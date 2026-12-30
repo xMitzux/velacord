@@ -32,7 +32,7 @@ impl<'img> KnownNames<'img> {
       const LARGEST: usize = 0x100;
       const LONGEST: usize = 64;
       let is_record = move |slot: usize| {
-         let len = image.read_usize(slot + WORD);
+         let len = image.one_word_from(slot + WORD);
          is_pointer(image, slot) && len.is_some_and(|len| (1..=LONGEST).contains(&len))
       };
       let strides = (2 * WORD..=LARGEST).step_by(WORD);
@@ -53,10 +53,10 @@ impl<'img> KnownNames<'img> {
 
    fn name(&self, index: usize) -> Option<&'img [u8]> {
       let at = index * self.stride;
-      let text = self.image.read_usize(self.texts + at)?;
+      let text = self.image.one_word_from(self.texts + at)?;
       self
          .image
-         .read(text, self.image.read_usize(self.lens + at)?)
+         .read(text, self.image.one_word_from(self.lens + at)?)
    }
 
    fn index_of(&self, slot: usize, name: &str) -> Option<usize> {
@@ -70,7 +70,7 @@ impl<'img> KnownNames<'img> {
 }
 
 fn is_pointer(image: &Image<'_>, slot: usize) -> bool {
-   let target = image.read_usize(slot);
+   let target = image.one_word_from(slot);
    target.is_some_and(|target| image.read(target, 1).is_some())
 }
 
@@ -81,18 +81,18 @@ fn run(slot: usize, stride: usize, holds: impl Fn(usize) -> bool) -> (usize, usi
    (slot - before * stride, before + from)
 }
 
-pub fn mana_icon(ix: &CodeMap<'_>, name: &str) -> Found<u16> {
+pub fn icon_of_mana(ix: &CodeMap<'_>, name: &str) -> Found<u16> {
    let strs = ix.strs().iter();
    let named = strs.filter(|text| ix.image.read(text.ptr, text.len) == Some(ANCHOR));
    let pointed = std::iter::once(ANCHOR)
       .flat_map(|anchor| ix.text(anchor))
-      .flat_map(|text| ix.image.pointers_to(text));
+      .flat_map(|text| ix.image.words_leading_to(text));
    let mut slots = named.map(|text| text.slot).chain(pointed);
    let index = slots.find_map(|slot| {
       let arrays = KnownNames::arrays(ix.image, slot).into_iter();
       let mut tables = arrays.chain(KnownNames::records(ix.image, slot));
       tables.find_map(|names| names.index_of(slot, name))
    });
-   let index = index.ok_or_else(|| format!("no Mana icon named {name}"))?;
+   let index = index.ok_or_else(|| format!("Mana has no icon called {name}"))?;
    u16::try_from(index).map_err(|_| format!("the Mana icon {name} has the number {index}"))
 }

@@ -5,13 +5,13 @@ use super::{
       base,
       looks::LookTrouble,
    },
-   files::FileError,
+   files::FileTrouble,
 };
 use crate::{
    AudioRefusal,
    CommandDenied,
    Denied,
-   LookError,
+   LookDenied,
    NavigationRefusal,
    Platform,
    PresenceRefusal,
@@ -20,7 +20,7 @@ use crate::{
    StreamRefusal,
    VoiceRefusal,
    discord::ApiFault,
-   favorites::FavoritesError,
+   favorites::FavoritesTrouble,
    lists::RuleError,
 };
 
@@ -142,31 +142,31 @@ impl From<ApiFault> for Trouble {
    }
 }
 
-impl From<FavoritesError> for Trouble {
-   fn from(err: FavoritesError) -> Self {
+impl From<FavoritesTrouble> for Trouble {
+   fn from(err: FavoritesTrouble) -> Self {
       match err {
-         FavoritesError::NoSession => Self::NotReady,
-         FavoritesError::Network => Self::Offline,
-         FavoritesError::Unreadable => Self::Invalid,
+         FavoritesTrouble::NoSession => Self::NotReady,
+         FavoritesTrouble::Network => Self::Offline,
+         FavoritesTrouble::Unreadable => Self::Invalid,
       }
    }
 }
 
-impl From<FileError> for Trouble {
-   fn from(err: FileError) -> Self {
+impl From<FileTrouble> for Trouble {
+   fn from(err: FileTrouble) -> Self {
       match err {
-         FileError::BadName => Self::Invalid,
-         FileError::TooLarge | FileError::Full => Self::TooBig,
-         FileError::Disk => Self::Failed,
+         FileTrouble::BadName => Self::Invalid,
+         FileTrouble::TooLarge | FileTrouble::Full => Self::TooBig,
+         FileTrouble::Disk => Self::Failed,
       }
    }
 }
 
-impl From<LookError> for LookTrouble {
-   fn from(err: LookError) -> Self {
+impl From<LookDenied> for LookTrouble {
+   fn from(err: LookDenied) -> Self {
       match err {
-         LookError::NotOnThisPlatform => Self::OtherSystem,
-         LookError::Failed(why) => Self::Failed(why),
+         LookDenied::NotOnThisPlatform => Self::OtherSystem,
+         LookDenied::Failed(why) => Self::Failed(why),
       }
    }
 }

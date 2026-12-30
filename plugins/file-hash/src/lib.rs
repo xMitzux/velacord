@@ -1,21 +1,18 @@
 mod sha256;
-use std::cell::RefCell;
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    app,
    build,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -26,10 +23,8 @@ use velacord_sdk::{
       Node,
       Touch,
    },
-   web::{
-      self,
-      WebTrouble,
-   },
+   web,
+   web::WebTrouble,
 };
 
 use crate::sha256::Sha256;
@@ -37,7 +32,7 @@ use crate::sha256::Sha256;
 const ROW: u32 = 1;
 const CLOSE: u32 = 2;
 const COPY_HASH: u32 = 3;
-const LOOK_UP: u32 = 4;
+const SEARCH_FOR: u32 = 4;
 const MOST_BYTES: u64 = 50 * 1024 * 1024;
 const SLICE: usize = 2 * 1024 * 1024;
 
@@ -53,10 +48,9 @@ struct Shown {
    hash:     String,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   BUSY: bool;
 }
 
 fn readable_size(bytes: u64) -> String {
@@ -115,13 +109,7 @@ async fn pick(files: Vec<Candidate>) -> Option<Candidate> {
    }
    let rows = files
       .iter()
-      .map(|file| {
-         Choice {
-            label:  file.name.clone(),
-            icon:   None,
-            danger: false,
-         }
-      })
+      .map(|file| Choice::new(file.name.clone()))
       .collect();
    let picked = screen::ask(Some("Fingerprint which file?".to_owned()), None, rows).await?;
    files.into_iter().nth(usize::try_from(picked).ok()?)
@@ -142,7 +130,7 @@ async fn download(url: String) -> Result<Vec<u8>, &'static str> {
          WebTrouble::BadUrl => "This file has no usable link",
          WebTrouble::Broken(detail) => {
             app::warn(&format!("file-hash: download failed: {detail}"));
-            "The file could not be downloaded"
+            "The file didn't download"
          },
       }
    })?;
@@ -151,7 +139,7 @@ async fn download(url: String) -> Result<Vec<u8>, &'static str> {
       403 | 404 | 410 => Err("This file is no longer available"),
       status => {
          app::warn(&format!("file-hash: download answered {status}"));
-         Err("The file could not be downloaded")
+         Err("The file didn't download")
       },
    }
 }
@@ -197,7 +185,7 @@ fn show(name: &str, size: u64, hash: String) -> Option<()> {
    );
    build::add(
       &footer,
-      build::button(LOOK_UP, "Look up on VirusTotal", ButtonLook::Main),
+      build::button(SEARCH_FOR, "Look up on VirusTotal", ButtonLook::Main),
    );
    let mounted = screen::open_dialog(
       &Dialog {
@@ -246,7 +234,7 @@ async fn run(message: &Message) {
    let hash = fingerprint(&bytes).await;
    SHOWN.set(None);
    if show(&file.name, bytes.len() as u64, hash).is_none() {
-      screen::toast("The fingerprint could not be shown");
+      screen::toast("The window for the fingerprint didn't open");
    }
 }
 
@@ -261,18 +249,11 @@ struct FileHash;
 )]
 impl Plugin for FileHash {
    async fn start() -> Result<(), String> {
-      let action = menus::add(ROW, Menu::Message, &Row {
-         face:       Choice {
-            label:  "File fingerprint".to_owned(),
-            icon:   Some(Icon::Named("PaperLock".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         ROW,
+         Menu::Message,
+         Row::new("File fingerprint", "PaperLock").asking(),
+      )?;
       Ok(())
    }
 
@@ -301,7 +282,7 @@ impl Plugin for FileHash {
                None => screen::toast("The fingerprint is no longer open"),
             }
          },
-         (LOOK_UP, Touch::Pressed) => {
+         (SEARCH_FOR, Touch::Pressed) => {
             let Some(hash) =
                SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.hash.clone()))
             else {

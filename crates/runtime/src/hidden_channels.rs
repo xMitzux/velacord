@@ -11,7 +11,7 @@ const EVENT: &str = "CHANNEL_UPDATE";
 const ORIGINAL: &str = "original:";
 const LOCK: &str = "🔒 ";
 const TOPIC: &str = "Locked. Discord hides the name and messages of this channel from you.";
-const VIEW_CHANNEL: u64 = 1 << 10;
+const SEE_CHANNEL: u64 = 1 << 10;
 const MEMBER: u64 = 1;
 const WAIT: Duration = Duration::from_secs(10);
 const ROUNDS: usize = 12;
@@ -37,7 +37,7 @@ fn run() {
       if wanted() {
          return;
       }
-      let originals = kept.get_or_insert_with(|| originals(&state.storage_path(PLUGIN)));
+      let originals = kept.get_or_insert_with(|| originals(&state.file_in_storage(PLUGIN)));
       if originals.is_empty() {
          return;
       }
@@ -47,7 +47,7 @@ fn run() {
       let mut open = 0;
       for (&user, originals) in originals.iter() {
          let database = state
-            .files_dir()
+            .folder_for_files()
             .join("store")
             .join(user.to_string())
             .join("cache.sqlite");
@@ -61,7 +61,7 @@ fn run() {
                continue;
             },
          };
-         if crate::account::current_user() == Some(user) {
+         if crate::account::person_signed_in() == Some(user) {
             open += left.len();
          }
          if !left.is_empty() {
@@ -71,10 +71,10 @@ fn run() {
             );
          }
          for original in left {
-            crate::gateway::enqueue_for(event, original.to_string(), Some(user));
+            crate::gateway::line_up_for(event, original.to_string(), Some(user));
          }
       }
-      if open == 0 && crate::account::current_user().is_some() {
+      if open == 0 && crate::account::person_signed_in().is_some() {
          return;
       }
    }
@@ -112,7 +112,7 @@ fn left_open<'a>(
    database: &Path,
    user: u64,
    originals: &'a BTreeMap<u64, Value>,
-) -> Result<Vec<&'a Value>, crate::store::StoreError> {
+) -> Result<Vec<&'a Value>, crate::store::StoreTrouble> {
    let rows = crate::store::query(database, "SELECT CAST(v AS TEXT) AS v FROM channels", &[])?;
    Ok(rows
       .rows
@@ -140,7 +140,7 @@ fn is_open(channel: &Value, user: u64) -> bool {
    let opened = |overwrite: &Value| {
       number(overwrite.get("id")) == Some(user)
          && number(overwrite.get("type")) == Some(MEMBER)
-         && number(overwrite.get("allow")).unwrap_or(0) & VIEW_CHANNEL != 0
+         && number(overwrite.get("allow")).unwrap_or(0) & SEE_CHANNEL != 0
    };
    text("name").starts_with(LOCK)
       || text("topic") == TOPIC

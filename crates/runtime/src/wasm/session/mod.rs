@@ -1,4 +1,5 @@
 mod budget;
+mod call;
 mod clock;
 mod exec;
 mod pool;
@@ -8,17 +9,13 @@ mod seat;
 use std::{
    collections::VecDeque,
    panic::Location,
-   pin::{
-      Pin,
-      pin,
-   },
+   pin::pin,
    sync::{
       Arc,
       Mutex,
       Weak,
       atomic::{
          AtomicBool,
-         AtomicUsize,
          Ordering,
       },
    },
@@ -34,14 +31,18 @@ use std::{
 
 pub(crate) use budget::{
    Budget,
-   arm,
    store,
+   within,
+};
+pub(crate) use call::{
+   Call,
+   Picked,
 };
 pub(crate) use clock::Clock;
 pub use exec::settle;
 pub(crate) use exec::{
+   begin_login,
    exec,
-   start_exec,
 };
 pub(crate) use pool::{
    Io,
@@ -71,13 +72,8 @@ const HOOK_WAITS: Duration = Duration::from_millis(20);
 const HOOK_MAY_TAKE: Duration = Duration::from_millis(100);
 const HOOK_IS_SLOW: Duration = Duration::from_millis(10);
 const BURST_MAY_TAKE: Duration = Duration::from_secs(5);
-const MOST_WAITING: usize = 256;
+const WAITING_LIMIT: usize = 256;
 const MOST_RUNNING: usize = 64;
-
-type Running<'call> = Pin<Box<dyn Future<Output = wasmtime::Result<()>> + Send + 'call>>;
-
-pub(crate) type Job =
-   Box<dyn for<'call> FnOnce(&'call Accessor<Guest>, Arc<Exports>) -> Running<'call> + Send>;
 
 pub(crate) struct Live {
    pub(crate) store:   Store<Guest>,
@@ -88,8 +84,8 @@ pub struct Session {
    pub(crate) shared: Arc<Shared>,
    plugin:            Weak<Plugin>,
    seat:              Seat<Live>,
-   waiting:           Mutex<VecDeque<Job>>,
-   running:           AtomicUsize,
+   waiting:           Mutex<VecDeque<Call>>,
+   running:           Arc<()>,
    queued:            AtomicBool,
    tidies_up:         AtomicBool,
 }
@@ -101,7 +97,7 @@ impl Session {
          plugin,
          seat: Seat::default(),
          waiting: Mutex::default(),
-         running: AtomicUsize::new(0),
+         running: Arc::default(),
          queued: AtomicBool::new(false),
          tidies_up: AtomicBool::new(false),
       }
@@ -124,23 +120,23 @@ impl Session {
       drop(last);
    }
 
-   pub(crate) fn run(self: &Arc<Self>, job: Job) {
+   pub(crate) fn run(self: &Arc<Self>, call: Call) {
       let mut waiting = lock(&self.waiting);
-      if waiting.len() == MOST_WAITING {
-         drop(waiting);
-         log::warn!(
-            "[{}] {MOST_WAITING} callbacks queued, dropped one",
-            self.shared.name
-         );
-         return;
+      let has_room = waiting.len() < WAITING_LIMIT;
+      if has_room {
+         waiting.push_back(call);
       }
-      waiting.push_back(job);
       drop(waiting);
-      self.queue();
+      if has_room {
+         self.queue();
+      } else {
+         let name = &self.shared.name;
+         log::warn!("[{name}] {WAITING_LIMIT} calls are waiting, one is left out");
+      }
    }
 
-   pub(crate) fn run_first(self: &Arc<Self>, job: Job) {
-      self.run(job);
+   pub(crate) fn run_first(self: &Arc<Self>, call: Call) {
+      self.run(call);
       if let Some(exec) = exec() {
          exec.hurry(self);
       }
@@ -153,8 +149,17 @@ impl Session {
       }
    }
 
+   fn has_a_free_place(&self) -> bool {
+      Arc::strong_count(&self.running) <= MOST_RUNNING
+   }
+
    fn can_start_more(&self) -> bool {
-      self.running.load(Ordering::Acquire) < MOST_RUNNING && !lock(&self.waiting).is_empty()
+      self.has_a_free_place() && !lock(&self.waiting).is_empty()
+   }
+
+   fn next_call(&self) -> Option<Call> {
+      let next = || lock(&self.waiting).pop_front();
+      self.has_a_free_place().then(next).flatten()
    }
 
    #[track_caller]
@@ -168,24 +173,21 @@ impl Session {
          Ok(turn) => turn?,
          Err(seat::Busy) => {
             log::warn!(
-               "[{}] busy past {HOOK_WAITS:?}, hook skipped",
+               "[{}] still busy after {HOOK_WAITS:?}, so it's not asked",
                self.shared.name
             );
             return None;
          },
       };
-      let running = self.running.load(Ordering::Acquire);
+      let running = Arc::strong_count(&self.running) - 1;
       let live = &mut *turn;
       let exports = Arc::clone(&live.exports);
       live.store.data_mut().blocking = true;
-      arm(&mut live.store, HOOK_MAY_TAKE);
       let began = Instant::now();
-      let ticking = host.clock().run();
-      let called = live
-         .store
-         .run_concurrent(async |accessor| call(accessor, &exports).await);
-      let (outcome, woken) = rouse::finish(self, called);
-      drop(ticking);
+      let (outcome, woken) = within(&mut live.store, host.clock(), HOOK_MAY_TAKE, |store| {
+         let called = store.run_concurrent(async |accessor| call(accessor, &exports).await);
+         rouse::finish(self, called)
+      });
       let took = began.elapsed();
       if took > HOOK_IS_SLOW {
          let file = hook.file().rsplit(['/', '\\']).next().unwrap_or_default();
@@ -223,51 +225,39 @@ impl Session {
          return;
       };
       match (trap, refused) {
-         (Some(trap), _) => plugin.trapped_in(self, &trap),
-         (None, Some(why)) => plugin.failed_by(self, format!("init: {why}")),
+         (Some(trap), _) => plugin.stopped_inside(self, &trap),
+         (None, Some(why)) => plugin.broke_because(self, format!("init: {why}")),
          (None, None) => {},
       }
    }
 
-   fn start_jobs(self: &Arc<Self>, live: &mut Live) {
-      while self.running.load(Ordering::Acquire) < MOST_RUNNING {
-         let Some(job) = lock(&self.waiting).pop_front() else {
-            return;
-         };
-         self.running.fetch_add(1, Ordering::AcqRel);
-         let (session, exports) = (Arc::downgrade(self), Arc::clone(&live.exports));
-         let name = self.shared.name.clone();
+   fn start_calls(&self, live: &mut Live) {
+      while let Some(call) = self.next_call() {
+         let (exports, shared) = (Arc::clone(&live.exports), Arc::clone(&self.shared));
+         let place = Arc::clone(&self.running);
          let started = live.store.spawn(async move |accessor: &Accessor<Guest>| {
-            let outcome = job(accessor, exports).await;
-            if let Some(session) = session.upgrade() {
-               session.running.fetch_sub(1, Ordering::AcqRel);
-            }
-            outcome.inspect_err(|err| log::error!("[{name}] {err:#}"))
+            let outcome = call.make(accessor, exports).await;
+            drop(place);
+            outcome.inspect_err(|err| log::error!("[{}] {err:#}", shared.name))
          });
          if let Err(err) = started {
-            log::debug!("[{}] a callback did not start: {err:#}", self.shared.name);
-            self.running.fetch_sub(1, Ordering::AcqRel);
+            log::debug!("[{}] a call can't start: {err:#}", self.shared.name);
          }
       }
    }
 
    fn go_on(self: &Arc<Self>, live: &mut Live, clock: &Clock) -> Option<wasmtime::Error> {
-      self.start_jobs(live);
-      let store = &mut live.store;
-      let left = BURST_MAY_TAKE.saturating_sub(store.data().budget.burst());
-      arm(store, left);
+      self.start_calls(live);
       let waker = Rouser::queueing(self).into();
-      let polled = {
-         let _ticking = clock.run();
+      let polled = budget::burst(&mut live.store, clock, BURST_MAY_TAKE, |store| {
          let everything = store.run_concurrent(async |_| std::future::pending::<()>().await);
          pin!(everything).poll(&mut Context::from_waker(&waker))
-      };
-      store.data_mut().budget.count_burst();
+      });
       if let Poll::Ready(Err(trap)) = polled {
          return Some(trap);
       }
       if !self.queued.load(Ordering::Acquire) {
-         store.data_mut().budget.end_burst();
+         live.store.data_mut().budget.end_burst();
       }
       if self.can_start_more() {
          self.queue();
@@ -286,10 +276,10 @@ mod tests {
          Arc::new(Shared::for_tests("full")),
          Weak::new(),
       ));
-      for _ in 0..MOST_WAITING + 9 {
-         session.run(Box::new(|_, _| Box::pin(async { Ok(()) })));
+      for _ in 0..WAITING_LIMIT + 9 {
+         session.run(Call::Account(1));
       }
-      assert!(lock(&session.waiting).len() <= MOST_WAITING);
+      assert!(lock(&session.waiting).len() <= WAITING_LIMIT);
       session.close();
       assert!(!session.can_start_more());
    }

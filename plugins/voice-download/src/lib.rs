@@ -1,14 +1,10 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    app,
    data::mark,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
@@ -20,10 +16,6 @@ const COPY_ROW: u32 = 1;
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
    Download,
-}
-
-thread_local! {
-   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
 }
 
 fn recording_in(message: &Message) -> Option<String> {
@@ -54,11 +46,7 @@ fn open_in_browser(link: &str) {
 }
 
 fn choice(label: &str, icon: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   Some(Icon::Named(icon.to_owned())),
-      danger: false,
-   }
+   Choice::new(label).icon(icon)
 }
 
 struct VoiceDownload;
@@ -71,16 +59,16 @@ struct VoiceDownload;
 )]
 impl Plugin for VoiceDownload {
    async fn start() -> Result<(), String> {
-      let row = menus::add(Hook::Download, Menu::Message, &Row {
-         face:       choice("Download voice message", "Download"),
-         order:      0,
-         asks_first: true,
-         children:   vec![
-            choice("Open in browser to save", "WindowLaunch"),
-            choice("Copy voice message link", "Link"),
-         ],
-      })?;
-      ROW.set(Some(row));
+      menus::keep(
+         Hook::Download,
+         Menu::Message,
+         Row::of(choice("Download voice message", "Download"))
+            .asking()
+            .with(vec![
+               choice("Open in browser to save", "WindowLaunch"),
+               choice("Copy the Voice Message's Link", "Link"),
+            ]),
+      )?;
       Ok(())
    }
 
@@ -89,15 +77,13 @@ impl Plugin for VoiceDownload {
    }
 
    async fn message_chosen(_tag: Hook, child: Option<u32>, message: &Message) {
-      let Some(link) = recording_link(message) else {
-         screen::toast("This message has no recording");
-         return;
-      };
-      if child == Some(COPY_ROW) {
-         screen::copy(&link);
-         screen::toast("Voice message link copied");
-      } else {
-         open_in_browser(&link);
+      match recording_link(message) {
+         Some(link) if child == Some(COPY_ROW) => {
+            screen::copy(&link);
+            screen::toast("The link of the voice message is copied");
+         },
+         Some(link) => open_in_browser(&link),
+         None => screen::toast("This message has no recording"),
       }
    }
 }

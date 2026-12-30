@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
@@ -12,39 +11,25 @@ use velacord_sdk::{
 };
 
 const CONFIRM_MS: u64 = 60_000;
-const RESTORE_DELAY_MS: u32 = 300;
+const WAIT_BEFORE_RESTORE: u32 = 300;
 const RESTORE: u32 = 1;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "everyone",
-      title = "@everyone and @here",
-      about = "Ask before a message pings the whole server or everyone online",
-      usual = true
-   )]
-   everyone: bool,
-   #[option(
-      key = "roles",
-      title = "Role pings",
-      about = "Ask before a message pings a role",
-      usual = true
-   )]
-   roles:    bool,
-   #[option(
-      key = "people",
-      title = "Many people at once",
-      about = "Ask when a message pings at least this many people, 0 turns it off",
-      usual = 5.0
-   )]
-   people:   f64,
-   #[option(
-      key = "dms",
-      title = "Also in group chats",
-      about = "Check group chats too, not only servers",
-      usual = false
-   )]
-   dms:      bool,
+velacord_sdk::options! {
+   everyone = switch(on),
+      "@everyone and @here",
+      "Ask before a message pings the whole server or everyone online";
+
+   roles = switch(on),
+      "Role pings",
+      "Ask before a message pings a role";
+
+   people = number(5.0),
+      "Many people at once",
+      "Ask when a message pings at least this many people, 0 turns it off";
+
+   dms = switch(off),
+      "Also in group chats",
+      "Check group chats too, not only servers";
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -61,11 +46,10 @@ struct Held {
    at:      u64,
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static RESTORING: RefCell<Option<String>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   HELD: Option<Held>;
+   RESTORING: Option<String>;
 }
 
 fn options() -> Options {
@@ -124,7 +108,7 @@ fn count(text: &str) -> Pings {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0..=100 first"
+   reason = "it stays between 0 and 100"
 )]
 fn people_limit(options: &Options) -> usize {
    if options.people.is_finite() {
@@ -175,7 +159,7 @@ struct MassPingGuard;
 )]
 impl Plugin for MassPingGuard {
    async fn start() -> Result<(), String> {
-      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
+      typing::follow(0u32, Moment::Send).hold()?;
       Ok(())
    }
 
@@ -208,7 +192,7 @@ impl Plugin for MassPingGuard {
       if tag != RESTORE {
          return;
       }
-      app::sleep(RESTORE_DELAY_MS).await;
+      app::sleep(WAIT_BEFORE_RESTORE).await;
       let Some(text) = RESTORING.take() else {
          return;
       };

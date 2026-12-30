@@ -1,39 +1,24 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   clock,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    rest,
+   screen,
    screen::{
-      self,
       Note,
       PictureShape,
    },
 };
 
 const INCOMING: u64 = 3;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
-const DAY_MS: u64 = 86_400_000;
-
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Young {
-   #[offer(value = "7", label = "7 days")]
-   Week,
-   #[offer(value = "30", label = "30 days")]
-   Month,
-   #[offer(value = "90", label = "90 days")]
-   Quarter,
-}
+const ONE_DAY: u64 = 86_400_000;
 
 impl Young {
    const fn days(self) -> u64 {
@@ -45,26 +30,18 @@ impl Young {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "every",
-      title = "Check every request",
-      about = "Send a summary for every friend request, not only for ones that look risky",
-      usual = false
-   )]
-   every: bool,
-   #[option(
-      key = "young",
-      title = "New account means younger than",
-      about = "Accounts younger than this count as new",
-      usual = Young::Month
-   )]
-   young: Young,
-}
+velacord_sdk::options! {
+   every = switch(off),
+      "Check every request",
+      "Send a summary for every friend request, not only for ones that look risky";
 
-thread_local! {
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   young = one_of Young {
+      Week as "7" "7 days",
+      *Month as "30" "30 days",
+      Quarter as "90" "90 days",
+   },
+      "New account means younger than",
+      "Accounts younger than this count as new";
 }
 
 struct Facts {
@@ -76,32 +53,11 @@ struct Facts {
    avatar:    Option<String>,
 }
 
-fn created_at(id: u64) -> u64 {
-   (id >> 22) + DISCORD_EPOCH
-}
-
-fn text_of(value: Option<Tree>) -> Option<String> {
-   value
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.is_empty())
-}
-
-fn cell_number(cell: Option<&Cell>) -> Option<u64> {
-   match cell? {
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      Cell::Text(text) => text.parse().ok(),
-      _ => None,
-   }
-}
-
 async fn cached_servers(user: u64) -> Option<usize> {
-   let rows = past::ask(
-      "SELECT COUNT(*) FROM members WHERE k LIKE ?".to_owned(),
-      vec![format!("%:{user:020}")],
-   )
-   .await
-   .ok()?;
-   cell_number(rows.rows.first()?.first()).and_then(|count| usize::try_from(count).ok())
+   let query = "SELECT COUNT(*) FROM members WHERE k LIKE ?";
+   past::first(query, vec![format!("%:{user:020}")])
+      .await
+      .number(0)
 }
 
 async fn profile(user: u64) -> Option<Tree> {
@@ -122,14 +78,15 @@ async fn profile(user: u64) -> Option<Tree> {
 }
 
 async fn gather(user: u64, person: &Tree) -> Facts {
-   let name = text_of(person.at("global_name"))
-      .or_else(|| text_of(person.at("username")))
+   let name = person
+      .word("global_name")
+      .or_else(|| person.word("username"))
       .unwrap_or_else(|| "Someone".to_owned());
-   let avatar_hash = text_of(person.at("avatar"));
+   let avatar_hash = person.word("avatar");
    let avatar = avatar_hash
       .as_ref()
       .map(|hash| format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=128"));
-   let age_days = app::clock().saturating_sub(created_at(user)) / DAY_MS;
+   let age_days = app::clock().saturating_sub(clock::made(user)) / ONE_DAY;
    let fetched = profile(user).await;
    let servers = match fetched
       .as_ref()
@@ -232,8 +189,7 @@ struct FriendRequestCheck;
 impl Plugin for FriendRequestCheck {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hook = events::listen(0u32, "RELATIONSHIP_ADD", all)?;
-      HOOKS.set(vec![hook]);
+      events::listen(0u32, "RELATIONSHIP_ADD", all).hold()?;
       Ok(())
    }
 

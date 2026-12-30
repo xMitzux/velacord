@@ -1,79 +1,48 @@
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   clock::Moment,
    data::mark,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    screen,
 };
 
-const DAY_MINUTES: i64 = 24 * 60;
+velacord_sdk::options! {
+   from = line("22:00"),
+      "Quiet from",
+      "When quiet time starts, in 24-hour time like 22:00";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Scope {
-   #[offer(value = "all", label = "All servers")]
-   All,
-   #[offer(value = "picked", label = "Only the servers I list")]
-   Picked,
-   #[offer(value = "except", label = "All servers except the ones I list")]
-   Except,
-}
+   until = line("07:00"),
+      "Quiet until",
+      "When quiet time ends, in 24-hour time like 07:00";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "from",
-      title = "Quiet from",
-      about = "When quiet time starts, in 24-hour time like 22:00",
-      usual = "22:00"
-   )]
-   from:     String,
-   #[option(
-      key = "until",
-      title = "Quiet until",
-      about = "When quiet time ends, in 24-hour time like 07:00",
-      usual = "07:00"
-   )]
-   until:    String,
-   #[option(
-      key = "scope",
-      title = "Where",
-      about = "Which servers stay quiet",
-      usual = Scope::All
-   )]
-   scope:    Scope,
-   #[option(
-      key = "servers",
-      title = "Servers",
-      about = "The servers for the list above",
-      usual = "",
-      ids = "servers"
-   )]
-   servers:  String,
-   #[option(
-      key = "dms",
-      title = "Also direct messages",
-      about = "Keep direct messages and group chats quiet too",
-      usual = false
-   )]
-   dms:      bool,
-   #[option(
-      key = "mentions",
-      title = "Let mentions of me through",
-      about = "Messages that mention you or reply to you still notify you",
-      usual = true
-   )]
-   mentions: bool,
+   scope = one_of Scope {
+      *All "All servers",
+      Picked "Only the servers I list",
+      Except "All servers except the ones I list",
+   },
+      "Where",
+      "Which servers stay quiet";
+
+   servers = servers,
+      "Servers",
+      "The servers for the list above";
+
+   dms = switch(off),
+      "Also direct messages",
+      "Keep direct messages and group chats quiet too";
+
+   mentions = switch(on),
+      "Let mentions of me through",
+      "Messages that mention you or reply to you still notify you";
 }
 
 struct Cached {
@@ -102,9 +71,8 @@ impl From<Options> for Cached {
    }
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Cached>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<Listener>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Cached>;
 }
 
 fn clock_minutes(text: &str) -> Option<i64> {
@@ -118,10 +86,7 @@ fn clock_minutes(text: &str) -> Option<i64> {
 }
 
 fn minutes_now() -> i64 {
-   let at = app::clock();
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0));
-   let seconds = i64::try_from(at / 1000).unwrap_or(0) + offset;
-   seconds.div_euclid(60).rem_euclid(DAY_MINUTES)
+   Moment::here(app::clock()).minute_of_day()
 }
 
 fn inside(from: i64, until: i64, minute: i64) -> bool {
@@ -177,7 +142,7 @@ impl Plugin for QuietHours {
    async fn start() -> Result<(), String> {
       reload();
       let all = Only::ALL;
-      HOOK.set(Some(events::listen_first(0u32, Event::MessageCreate, all)?));
+      events::listen_first(0u32, Event::MessageCreate, all).hold()?;
       Ok(())
    }
 

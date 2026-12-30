@@ -20,7 +20,7 @@ const fn letter(text: &[u8], at: usize) -> u8 {
    if at < text.len() { text[at] } else { b' ' }
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "two hex digits fit in a byte")]
+#[expect(clippy::cast_possible_truncation, reason = "a byte holds two hex digits")]
 const fn token(text: &[u8], at: usize) -> Option<(Token, usize)> {
    let (first, second) = (letter(text, at), letter(text, at + 1));
    match (first, second) {
@@ -118,12 +118,12 @@ mod tests {
 
    #[test]
    fn only_hex_bytes_and_question_marks_make_a_pattern() {
-      for good in ["48 8B", "E8 ? ? ? ? 48", "?? 0f", " 0F  05 "] {
-         assert!(Pattern::leak(good.to_owned()).is_some(), "{good}");
-      }
-      for bad in ["", "?", "?? ?", "4", "48 8", "488B", "4G", "48 ???", "?4"] {
-         assert!(Pattern::leak(bad.to_owned()).is_none(), "{bad}");
-      }
+      let texts = [
+         "c3", "  CC", "? 90", "90 ??  ? aF ", " ", "??", "? ?? ?", "C", "c3 9", "c390", "x3", "c3 0x90", "c3 ?9", "9? c3", "c3 ????",
+      ];
+      let usable = texts.map(|text| Pattern::leak(text.to_owned()).is_some());
+      assert_eq!(usable.iter().position(|usable| !usable), Some(4));
+      assert!(!usable[4..].contains(&true), "{usable:?}");
    }
 
    #[test]

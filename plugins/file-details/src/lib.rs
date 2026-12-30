@@ -1,42 +1,30 @@
-mod clock;
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      VecDeque,
-   },
-};
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Spot,
    Tree,
    app,
    build,
+   clock,
    data::{
       file_mark,
       mark,
    },
    marks::{
-      self,
-      Art,
       Drawing,
-      Marker,
+      Notes,
       Piece,
       Place,
       Symbol,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
    past,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -51,13 +39,12 @@ use velacord_sdk::{
 
 const ROW: u32 = 1;
 const CLOSE: u32 = 2;
-const COPY_LINK: u32 = 100;
+const COPY_ITS_LINK: u32 = 100;
 const MOST_FILES: usize = 25;
 const WARNING: u32 = 0xF2_3F_43;
 const CAUTION: u32 = 0xF0_B2_32;
 const NOTE: u32 = 3;
 const OPAQUE: u32 = 0xFF00_0000;
-const MAX_REMEMBERED: usize = 2000;
 const ALERT_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 3l10 18H2zM11 9v6h2V9zm0 7.5v2h2v-2z"/></svg>"#;
 
 const PICTURE_ENDINGS: [&str; 11] = [
@@ -117,25 +104,14 @@ enum Family {
 }
 
 impl Family {
-   const fn named(self) -> &'static str {
+   const fn words(self) -> (&'static str, &'static str) {
       match self {
-         Self::Picture => "picture",
-         Self::Video => "video",
-         Self::Sound => "sound file",
-         Self::Document => "document",
-         Self::Archive => "archive",
-         Self::Program => "program",
-      }
-   }
-
-   const fn reported(self) -> &'static str {
-      match self {
-         Self::Picture => "a picture",
-         Self::Video => "a video",
-         Self::Sound => "a sound file",
-         Self::Document => "a document",
-         Self::Archive => "an archive",
-         Self::Program => "a program",
+         Self::Archive => ("an", "archive"),
+         Self::Document => ("a", "document"),
+         Self::Picture => ("a", "picture"),
+         Self::Program => ("a", "program"),
+         Self::Sound => ("a", "sound file"),
+         Self::Video => ("a", "video"),
       }
    }
 
@@ -209,34 +185,9 @@ struct Shown {
    links:    Vec<Option<String>>,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static NOTES: RefCell<Notes> = RefCell::new(Notes::default());
-}
-
-#[derive(Default)]
-struct Notes {
-   found: HashMap<u64, Option<(String, u32)>>,
-   order: VecDeque<u64>,
-}
-
-impl Notes {
-   fn remember(&mut self, id: u64, note: Option<(String, u32)>) {
-      if self.found.insert(id, note).is_none() {
-         self.order.push_back(id);
-      }
-      while self.order.len() > MAX_REMEMBERED {
-         if let Some(old) = self.order.pop_front() {
-            self.found.remove(&old);
-         }
-      }
-   }
-}
-
-fn snowflake_of(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   NOTES: Notes<(String, u32)>;
 }
 
 fn readable_size(bytes: u64) -> String {
@@ -285,15 +236,16 @@ fn expiry_line(url: &str) -> Option<(String, bool)> {
    if until_ms <= app::clock() {
       Some(("Link has expired".to_owned(), true))
    } else {
-      Some((format!("Link valid until {}", clock::full(until_ms)), false))
+      Some((
+         format!("Link valid until {}", clock::long_stamp(until_ms)),
+         false,
+      ))
    }
 }
 
-fn json_for(all: &[Tree], id: Option<u64>, index: usize) -> Option<Tree> {
+fn as_json_for(all: &[Tree], id: Option<u64>, index: usize) -> Option<Tree> {
    if let Some(id) = id
-      && let Some(found) = all
-         .iter()
-         .position(|item| item.at("id").as_ref().and_then(snowflake_of) == Some(id))
+      && let Some(found) = all.iter().position(|item| item.id("id") == Some(id))
    {
       return all.get(found).and_then(|item| item.at(""));
    }
@@ -309,7 +261,7 @@ fn gather(message: &Message) -> Vec<FileFacts> {
       .take(MOST_FILES)
       .enumerate()
       .map(|(index, attachment)| {
-         let raw = json_for(&listed, attachment.id("id"), index);
+         let raw = as_json_for(&listed, attachment.id("id"), index);
          let field = |key: &str| raw.as_ref().and_then(|raw| raw.field(key));
          let name = attachment
             .text("filename")
@@ -371,10 +323,10 @@ fn gather(message: &Message) -> Vec<FileFacts> {
          let by_type = kind.as_deref().and_then(Family::from_type);
          let warning = match (by_name, by_type) {
             (Some(named), Some(reported)) if named != Family::Program && !named.fits(reported) => {
+               let (article, word) = reported.words();
                Some(format!(
-                  "The name says {}, but Discord reports {}",
-                  named.named(),
-                  reported.reported()
+                  "The name says {}, but Discord reports {article} {word}",
+                  named.words().1
                ))
             },
             _ => None,
@@ -416,7 +368,7 @@ fn file_card(index: usize, facts: &FileFacts) -> Option<Node> {
    }
    if facts.url.is_some() {
       let buttons = build::row(0, Gap::Small)?;
-      let tag = COPY_LINK + u32::try_from(index).unwrap_or(0);
+      let tag = COPY_ITS_LINK + u32::try_from(index).unwrap_or(0);
       build::add(
          &buttons,
          build::button(tag, "Copy link", ButtonLook::Second),
@@ -486,19 +438,10 @@ fn note_for(files: &[FileFacts]) -> Option<(String, u32)> {
    (!lines.is_empty()).then(|| (lines.join("\n"), color))
 }
 
-async fn look_up(id: u64) {
-   let note = past::message(id)
-      .await
-      .and_then(|message| note_for(&gather(&message)));
-   let shown = note.is_some();
-   NOTES.with_borrow_mut(|notes| notes.remember(id, note));
-   if shown {
-      DECORATOR.with_borrow(|decorator| {
-         if let Some(decorator) = decorator {
-            decorator.refresh(Some(id));
-         }
-      });
-   }
+async fn search_for(id: u64) {
+   let message = past::message(id).await;
+   let note = message.and_then(|message| note_for(&gather(&message)));
+   NOTES.with_borrow_mut(|notes| notes.set(id, note));
 }
 
 struct FileDetails;
@@ -511,59 +454,28 @@ struct FileDetails;
 )]
 impl Plugin for FileDetails {
    async fn start() -> Result<(), String> {
-      let action = menus::add(ROW, Menu::Message, &Row {
-         face:       Choice {
-            label:  "File details".to_owned(),
-            icon:   Some(Icon::Named("CircleInformation".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
-      if let Ok(decorator) = marks::add(NOTE, Place::MessageContent, 1) {
-         DECORATOR.set(Some(decorator));
-      }
+      menus::keep(
+         ROW,
+         Menu::Message,
+         Row::new("File details", "CircleInformation").asking(),
+      )?;
+      NOTES
+         .with_borrow_mut(|notes| notes.draws_at(NOTE, Place::MessageContent, 1))
+         .offer("no line under messages");
       Ok(())
    }
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
-      let note = NOTES.with_borrow_mut(|notes| {
-         match notes.found.get(&id) {
-            Some(note) => note.clone(),
-            None => {
-               notes.remember(id, None);
-               app::later(NOTE, id);
-               None
-            },
-         }
-      })?;
+      let note = NOTES.with_borrow_mut(|notes| notes.of(id, NOTE).cloned())?;
       let (text, color) = note;
-      Some(Drawing {
-         pieces: vec![
-            Piece {
-               text:    String::new(),
-               color:   None,
-               symbols: vec![Symbol {
-                  art:   Art::Still(ALERT_ICON.to_owned()),
-                  color: Some(OPAQUE | color),
-                  link:  None,
-               }],
-            },
-            Piece {
-               text:    format!(" {text}"),
-               color:   Some(OPAQUE | color),
-               symbols: Vec::new(),
-            },
-         ],
-         wash:   None,
-      })
+      Some(Drawing::row([
+         Piece::icons([Symbol::svg(ALERT_ICON, OPAQUE | color)]),
+         Piece::words(format!(" {text}")).tinted(OPAQUE | color),
+      ]))
    }
 
    async fn later(_tag: u32, id: u64) {
-      look_up(id).await;
+      search_for(id).await;
    }
 
    fn message_fits(_tag: u32, message: &Message) -> bool {
@@ -578,7 +490,7 @@ impl Plugin for FileDetails {
       }
       SHOWN.set(None);
       if show(&files).is_none() {
-         screen::toast("The file details could not be opened");
+         screen::toast("The details of the file didn't open");
       }
    }
 
@@ -587,12 +499,12 @@ impl Plugin for FileDetails {
          (CLOSE, Touch::Pressed) | (_, Touch::Closed) => {
             SHOWN.set(None);
          },
-         (tag, Touch::Pressed) if tag >= COPY_LINK => {
+         (tag, Touch::Pressed) if tag >= COPY_ITS_LINK => {
             let link = SHOWN.with_borrow(|shown| {
                shown
                   .as_ref()?
                   .links
-                  .get(usize::try_from(tag - COPY_LINK).ok()?)
+                  .get(usize::try_from(tag - COPY_ITS_LINK).ok()?)
                   .cloned()
                   .flatten()
             });

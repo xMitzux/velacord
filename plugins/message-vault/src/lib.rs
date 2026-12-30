@@ -1,63 +1,52 @@
 use velacord_sdk::{
    ToJson as _,
-   build,
+   screen::{
+      Fixed,
+      Fixture,
+   },
+   view::Button,
 };
-mod clock;
 mod images;
 mod view;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
-   Icon,
    Spot,
    Tree,
-   app::{
-      self,
-      Level,
-   },
+   app,
    data::Kind,
+   events,
    events::{
-      self,
       Heard,
       Listener,
       Only,
    },
+   options,
    options::{
-      self,
       Control,
       IdKind,
       IdRow,
       OptionRow,
-      Switch,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   past::Cell,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
-   screen::{
-      self,
-      Shown,
-      Slot,
-   },
+   screen,
+   screen::Slot,
    store,
    view::{
       ButtonLook,
-      Node,
       Touch,
    },
 };
@@ -70,7 +59,7 @@ const LABEL_BATCH: usize = 40;
 
 const HOOK_CREATE: u32 = 1;
 const HOOK_UPDATE: u32 = 2;
-const HOOK_DELETE: u32 = 3;
+const ON_DELETE: u32 = 3;
 const HOOK_BULK: u32 = 4;
 const HOOK_HISTORY: u32 = 5;
 const HOOK_FETCH: u32 = 6;
@@ -157,27 +146,22 @@ struct Memory {
    order: VecDeque<u64>,
 }
 
-struct ChatButton {
-   _node:    Node,
-   _mounted: Shown,
-}
-
 #[derive(Default)]
 struct Held {
    _hooks:       Vec<Listener>,
    _interceptor: Option<rest::Watch>,
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Options> = RefCell::default();
-   static MEMORY: RefCell<Memory> = RefCell::default();
-   static VAULT: RefCell<Option<Vec<Kept>>> = const { RefCell::new(None) };
-   static PENDING: RefCell<HashMap<u64, (u64, Option<u64>)>> = RefCell::default();
-   static RELEASED: RefCell<VecDeque<u64>> = RefCell::default();
-   static LABELS: RefCell<HashMap<u64, String>> = RefCell::default();
-   static HOMES: RefCell<HashMap<u64, Home>> = RefCell::default();
-   static BUTTON: RefCell<Option<ChatButton>> = const { RefCell::new(None) };
-   static HELD: RefCell<Held> = RefCell::default();
+velacord_sdk::memory! {
+   OPTIONS: Options;
+   MEMORY: Memory;
+   VAULT: Option<Vec<Kept>>;
+   PENDING: HashMap<u64, (u64, Option<u64>)>;
+   RELEASED: VecDeque<u64>;
+   LABELS: HashMap<u64, String>;
+   HOMES: HashMap<u64, Home>;
+   static BUTTON: Fixture = Fixture::new(Slot::ComposerActions, CHAT_BUTTON);
+   HELD: Held;
 }
 
 fn switch(key: &str, default: bool) -> bool {
@@ -245,36 +229,17 @@ fn seed_servers() {
    if store::read(SERVERS_KEY).is_some() {
       return;
    }
-   options::show(&[OptionRow {
-      key:     "servers".to_owned(),
-      title:   "Servers".to_owned(),
-      about:   None,
-      control: Control::Line(String::new()),
-   }]);
+   options::show(&[OptionRow::line(["servers", "Servers", ""], "")]);
    let earlier = ids("servers");
    set_tracked_servers(&earlier);
 }
 
-fn define_settings() {
+fn set_up_settings() {
    let switch_spec = |key: &str, title: &str, description: &str, default: bool| {
-      OptionRow {
-         key:     key.to_owned(),
-         title:   title.to_owned(),
-         about:   Some(description.to_owned()),
-         control: Control::Switch(Switch {
-            on:    default,
-            holds: None,
-         }),
-      }
+      OptionRow::switch([key, title, description], default)
    };
-   let text_spec = |key: &str, title: &str, description: &str| {
-      OptionRow {
-         key:     key.to_owned(),
-         title:   title.to_owned(),
-         about:   Some(description.to_owned()),
-         control: Control::Line(String::new()),
-      }
-   };
+   let text_spec =
+      |key: &str, title: &str, description: &str| OptionRow::line([key, title, description], "");
    let button_spec = |key: &str, title: &str, description: Option<&str>| {
       OptionRow {
          key:     key.to_owned(),
@@ -298,13 +263,13 @@ fn define_settings() {
              handled by the toggle above.",
          ),
       ),
-      OptionRow {
-         key:     "maxStored".to_owned(),
-         title:   "Max Stored".to_owned(),
-         about:   Some(
-            "How many deleted messages to keep before the oldest ones are pruned.".to_owned(),
-         ),
-         control: Control::Choice(options::Choice {
+      OptionRow::of(
+         [
+            "maxStored",
+            "Max Stored",
+            "How many deleted messages to keep before the oldest ones are pruned.",
+         ],
+         Control::Choice(options::Choice {
             offers: ["200", "500", "1000", "5000", "10000"]
                .into_iter()
                .map(|count| {
@@ -316,7 +281,7 @@ fn define_settings() {
                .collect(),
             usual:  "1000".to_owned(),
          }),
-      },
+      ),
       switch_spec(
          "cacheImages",
          "Cache Images",
@@ -393,14 +358,7 @@ fn tracked(options: &Options, kept: &Kept) -> bool {
    place_tracked(options, Some(kept.channel), kept.guild) && author_tracked(options, kept)
 }
 
-fn text_of(json: &Tree, key: &str) -> Option<String> {
-   json
-      .field(key)
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.is_empty())
-}
-
-fn size_of(json: &Tree, key: &str) -> Option<u32> {
+fn its_size(json: &Tree, key: &str) -> Option<u32> {
    json
       .field(key)
       .and_then(|value| value.as_id())
@@ -408,7 +366,7 @@ fn size_of(json: &Tree, key: &str) -> Option<u32> {
       .filter(|&value| value > 0)
 }
 
-fn file_name(url: &str, fallback: &str) -> String {
+fn name_of_file(url: &str, fallback: &str) -> String {
    url.split(['?', '#'])
       .next()
       .and_then(|path| path.rsplit('/').next())
@@ -422,13 +380,15 @@ fn files_of(json: &Tree) -> Vec<File> {
       .list("attachments")
       .iter()
       .filter_map(|attachment| {
-         let url = text_of(attachment, "url")?;
+         let url = attachment.word("url")?;
          Some(File {
-            name: text_of(attachment, "filename").unwrap_or_else(|| "file".to_owned()),
-            proxy: text_of(attachment, "proxy_url"),
-            kind: text_of(attachment, "content_type"),
-            width: size_of(attachment, "width"),
-            height: size_of(attachment, "height"),
+            name: attachment
+               .word("filename")
+               .unwrap_or_else(|| "file".to_owned()),
+            proxy: attachment.word("proxy_url"),
+            kind: attachment.word("content_type"),
+            width: its_size(attachment, "width"),
+            height: its_size(attachment, "height"),
             cache: None,
             bytes: None,
             url,
@@ -438,21 +398,21 @@ fn files_of(json: &Tree) -> Vec<File> {
    for embed in json.list("embeds") {
       let picture = ["image", "thumbnail"].into_iter().find_map(|key| {
          let part = embed.field(key)?;
-         let url = text_of(&part, "url")?;
+         let url = part.word("url")?;
          Some((part, url))
       });
       let Some((part, url)) = picture else {
          continue;
       };
-      let proxy = text_of(&part, "proxy_url");
+      let proxy = part.word("proxy_url");
       let kind = images::guess_kind(&url)
          .or_else(|| proxy.as_deref().and_then(images::guess_kind))
          .unwrap_or("image/png");
       files.push(File {
-         name: file_name(&url, "embed-image"),
+         name: name_of_file(&url, "embed-image"),
          kind: Some(kind.to_owned()),
-         width: size_of(&part, "width"),
-         height: size_of(&part, "height"),
+         width: its_size(&part, "width"),
+         height: its_size(&part, "height"),
          cache: None,
          bytes: None,
          proxy,
@@ -466,11 +426,12 @@ fn files_of(json: &Tree) -> Vec<File> {
 
 fn kept_from(json: &Tree) -> Option<Kept> {
    let id = json.id("id")?;
-   let channel = json.id("channel_id")?;
+   let channel = json.channel()?;
    let author = json.at("author")?;
-   let author_id = author.id("id")?;
-   let name = text_of(&author, "global_name")
-      .or_else(|| text_of(&author, "username"))
+   let id_of_author = author.id("id")?;
+   let name = author
+      .word("global_name")
+      .or_else(|| author.word("username"))
       .unwrap_or_else(|| "Unknown".to_owned());
    let stickers = json
       .at("sticker_items")
@@ -478,13 +439,13 @@ fn kept_from(json: &Tree) -> Option<Kept> {
       .map(|list| list.items())
       .unwrap_or_default()
       .iter()
-      .filter_map(|sticker| text_of(sticker, "name"))
+      .filter_map(|sticker| sticker.word("name"))
       .collect();
    Some(Kept {
       id,
       channel,
-      guild: json.id("guild_id"),
-      author: author_id,
+      guild: json.guild(),
+      author: id_of_author,
       name,
       bot: author.truth("bot").unwrap_or(false),
       text: json.text("content").unwrap_or_default(),
@@ -493,7 +454,7 @@ fn kept_from(json: &Tree) -> Option<Kept> {
       edits: Vec::new(),
       deleted: false,
       at: app::clock(),
-      avatar: text_of(&author, "avatar"),
+      avatar: author.word("avatar"),
       label: None,
    })
 }
@@ -711,8 +672,8 @@ fn on_delete(payload: &Heard) -> bool {
 
 fn on_bulk(payload: &Heard) {
    let json = payload;
-   let guild = json.id("guild_id");
-   let channel = json.id("channel_id");
+   let guild = json.guild();
+   let channel = json.channel();
    let options = options();
    if !place_tracked(&options, channel, guild) {
       return;
@@ -761,52 +722,21 @@ async fn fetch_deleted(id: u64) {
          list.pop_front();
       }
    });
-   let guild = guild.map_or_else(String::new, |guild| format!(r#","guild_id":"{guild}""#));
-   let delete = format!(r#"{{"id":"{id}","channel_id":"{channel}"{guild}}}"#);
-   if let Err(err) = events::feed(events::Event::MessageDelete, &delete) {
+   if let Err(err) = events::remove_message(channel, id, guild) {
       app::warn(&format!("passing a delete on: {}", err.name()));
       screen::toast("A deleted message may still show until you switch channels");
    }
-}
-
-pub(crate) fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-pub(crate) async fn rows(query: &str, params: Vec<String>) -> Vec<Vec<Cell>> {
-   match past::ask(query.to_owned(), params).await {
-      Ok(found) => found.rows,
-      Err(err) => {
-         app::log(Level::Debug, &format!("reading the cache: {err}"));
-         Vec::new()
-      },
-   }
-}
-
-async fn first_row(query: &str, key: String) -> Vec<Cell> {
-   rows(query, vec![key])
-      .await
-      .into_iter()
-      .next()
-      .unwrap_or_default()
 }
 
 async fn home_of(channel: u64) -> Option<Home> {
    if let Some(known) = HOMES.with_borrow(|homes| homes.get(&channel).copied()) {
       return Some(known);
    }
-   let row = first_row(
-      "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
+   let row = past::first("SELECT k FROM channels WHERE k LIKE ? LIMIT 1", vec![
       format!("%:{channel:020}"),
-   )
+   ])
    .await;
-   let home = match cell_text(row.first())?.split_once(':')?.0.parse().ok()? {
+   let home = match row.text(0)?.split_once(':')?.0.parse().ok()? {
       0 => Home::Dm,
       server => Home::Server(server),
    };
@@ -815,19 +745,23 @@ async fn home_of(channel: u64) -> Option<Home> {
 }
 
 async fn label_for(channel: u64, guild: Option<u64>) -> Option<String> {
-   let row = first_row(
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.type') \
        FROM channels WHERE k LIKE ? LIMIT 1",
-      format!("%:{channel:020}"),
+      vec![format!("%:{channel:020}")],
    )
    .await;
    if row.is_empty() {
       return None;
    }
-   let name = cell_text(row.first());
+   let name = row.text(0);
    let kind = match row.get(1) {
       Some(Cell::Whole(kind)) => Some(*kind),
-      other => cell_text(other).and_then(|kind| kind.parse().ok()),
+      other => {
+         other
+            .and_then(Cell::text)
+            .and_then(|kind| kind.parse().ok())
+      },
    };
    Some(match kind {
       Some(1) => "Direct message".to_owned(),
@@ -836,16 +770,14 @@ async fn label_for(channel: u64, guild: Option<u64>) -> Option<String> {
          let name = name.map_or_else(|| "channel".to_owned(), |name| format!("#{name}"));
          let server = match guild {
             Some(guild) => {
-               cell_text(
-                  first_row(
-                     "SELECT COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), \
+               past::first(
+                  "SELECT COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), \
                       json_extract(CAST(v AS TEXT), '$.name')) \
                       FROM guilds WHERE k = ? LIMIT 1",
-                     format!("{guild:020}"),
-                  )
-                  .await
-                  .first(),
+                  vec![format!("{guild:020}")],
                )
+               .await
+               .text(0)
             },
             None => None,
          };
@@ -913,7 +845,7 @@ pub(crate) fn label(kept: &Kept) -> String {
       })
 }
 
-pub(crate) fn remove_entry(id: u64) {
+pub(crate) fn take_entry_out(id: u64) {
    let removed = with_vault(|vault| {
       let at = vault.iter().position(|entry| entry.id == id)?;
       Some(vault.remove(at))
@@ -936,30 +868,6 @@ pub(crate) fn stored_count() -> usize {
    with_vault(|vault| vault.len())
 }
 
-fn sync_button() {
-   if BUTTON.with_borrow(Option::is_some) {
-      return;
-   }
-   let made = Node::new(
-      CHAT_BUTTON,
-      &build::face(
-         "Message Vault",
-         ButtonLook::Symbol,
-         Some(Icon::Drawn(VAULT_ICON.to_owned())),
-      ),
-   )
-   .and_then(|node| Ok((screen::place(Slot::ComposerActions, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         BUTTON.set(Some(ChatButton {
-            _node:    node,
-            _mounted: mounted,
-         }));
-      },
-      Err(err) => app::note(&format!("no chat bar button: {}", err.name())),
-   }
-}
-
 async fn confirm_wipe() {
    if view::confirm("Really wipe every stored deleted message?").await {
       wipe_all();
@@ -968,9 +876,9 @@ async fn confirm_wipe() {
 
 fn show_count() {
    let count = stored_count();
-   app::note(&format!("{count} deleted messages stored"));
+   app::note(&format!("It kept {count} deleted messages"));
    screen::toast(&format!(
-      "{count} deleted {} stored",
+      "It kept {count} deleted {}",
       if count == 1 { "message" } else { "messages" }
    ));
 }
@@ -987,14 +895,14 @@ struct MessageVault;
 impl Plugin for MessageVault {
    async fn start() -> Result<(), String> {
       seed_servers();
-      define_settings();
+      set_up_settings();
       OPTIONS.set(load_options());
       view::sync_saving();
       let all = Only::ALL;
       let hooks = vec![
          events::listen_first(HOOK_CREATE, events::Event::MessageCreate, all)?,
          events::listen_first(HOOK_UPDATE, events::Event::MessageUpdate, all)?,
-         events::listen_first(HOOK_DELETE, events::Event::MessageDelete, all)?,
+         events::listen_first(ON_DELETE, events::Event::MessageDelete, all)?,
          events::listen_first(HOOK_BULK, events::Event::MessageDeleteBulk, all)?,
       ];
       let history = rest::follow(
@@ -1005,7 +913,11 @@ impl Plugin for MessageVault {
          _hooks:       hooks,
          _interceptor: Some(history),
       });
-      sync_button();
+      BUTTON.show(true, || {
+         Button::new("Message Vault", ButtonLook::Symbol)
+            .drawn(VAULT_ICON)
+            .into()
+      });
       images::start();
       Ok(())
    }
@@ -1030,7 +942,7 @@ impl Plugin for MessageVault {
             }
             true
          },
-         HOOK_DELETE => on_delete(payload),
+         ON_DELETE => on_delete(payload),
          HOOK_BULK => {
             on_bulk(payload);
             true

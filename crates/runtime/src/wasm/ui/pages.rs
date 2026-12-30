@@ -21,9 +21,9 @@ use super::{
    },
 };
 use crate::{
+   DialogPlan,
    DialogSize,
-   DialogSpec,
-   PageSpec,
+   PagePlan,
    PageTouch,
    PluginTab,
    wasm::{
@@ -38,7 +38,10 @@ use crate::{
       lock,
       next_id,
       places,
-      session::Session,
+      session::{
+         Call,
+         Session,
+      },
       trouble::{
          Trouble,
          platform,
@@ -71,13 +74,13 @@ impl Sheet {
       self.trees().for_each(|tree| tree.data().page = page);
    }
 
-   fn draw(&self) -> (PageSpec, Keys) {
+   fn draw(&self) -> (PagePlan, Keys) {
       let mut keys = Keys::new();
-      let spec = PageSpec {
+      let spec = PagePlan {
          title:  self.title.clone(),
          root:   self.root.draw(&mut keys),
          dialog: self.dialog.as_ref().map(|dialog| {
-            DialogSpec {
+            DialogPlan {
                subtitle: dialog.subtitle.clone(),
                size:     dialog.size,
                footer:   dialog.footer.as_ref().map(|footer| footer.draw(&mut keys)),
@@ -108,11 +111,11 @@ pub(super) fn close(id: u64) {
    if forget(id)
       && let Some(platform) = crate::platform()
    {
-      platform.close_page(id);
+      platform.take_page_down(id);
    }
 }
 
-pub(super) fn redraw(tree: &Tree) {
+pub fn redraw(tree: &Tree) {
    let Some(id) = tree.upwards().last().and_then(|root| root.data().page) else {
       return;
    };
@@ -126,7 +129,7 @@ pub(super) fn redraw(tree: &Tree) {
       spec
    };
    if let Some(platform) = crate::platform() {
-      platform.update_page(id, &spec);
+      platform.refresh_page(id, &spec);
    }
 }
 
@@ -160,10 +163,10 @@ impl Guest {
          Some((tab, user)) => platform.fill_tab(tab, user, id, &spec),
          None => platform.open_page(id, &spec),
       };
-      if let Err(refused) = shown {
+      if shown.is_err() {
          forget(id);
-         return Err(refused.into());
       }
+      shown?;
       self.keep(Shown::new(Kind::Page, id))
    }
 
@@ -184,7 +187,7 @@ impl Guest {
       )
    }
 
-   pub(super) fn show_dialog(
+   pub(super) fn put_up_dialog(
       &mut self,
       dialog: screen::Dialog,
       root: &Resource<Node>,
@@ -252,18 +255,12 @@ pub fn event(id: u64, event: PageTouch) {
       return;
    };
    let (tag, touch, looks_different) = note(&tree, event);
-   let spot = places::here();
-   session.run(Box::new(move |accessor, exports| {
-      Box::pin(async move {
-         if looks_different {
-            redraw(&tree);
-         }
-         match &exports.touch {
-            Some(handler) => handler.call_touched(accessor, tag, touch, spot).await,
-            None => Ok(()),
-         }
-      })
-   }));
+   session.run(Call::Touched {
+      tag,
+      touch,
+      spot: places::here(),
+      page: looks_different.then_some(tree),
+   });
 }
 
 #[cfg(test)]

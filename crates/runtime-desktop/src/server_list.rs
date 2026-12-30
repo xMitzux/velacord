@@ -34,7 +34,7 @@ use phoenix_sigs::locate::{
    rail_entries::RailEntries,
    scroll::{
       self,
-      ScrollHandle,
+      HandleOfScroll,
    },
 };
 
@@ -51,57 +51,64 @@ use crate::{
    },
    gpui::{
       self,
-      RawDiv,
+      BareBox,
       RawElement,
+      Style,
+      append_any,
+      append_box,
+      bare_box,
+      chrome::faded,
+      dress_box,
       gpui_px,
-      h_row,
-      push_any,
-      push_div,
-      raw_div,
-      str_to_any,
-      style_div,
-      v_stack,
+      line_up,
+      pile_up,
+      words_as_any,
    },
    host::{
+      nth_word,
       put_word,
-      word_at,
    },
    located::{
       self,
+      ITEM_IN_RAIL,
       LazyMap,
       RAIL_ENTRIES,
-      RAIL_ITEM,
       RAIL_LIST,
       RAIL_PILL,
    },
    mana_theme::{
-      color_to_hsla,
+      color_as_hsla,
       velacord_palette,
    },
    modal,
    presses::{
       self,
-      OnPress,
+      WhenPressed,
+   },
+   redraw::{
+      Target,
+      redraw_somehow,
    },
    shape::{
       ABSOLUTE,
-      ALIGN_CENTER,
-      ALIGN_START,
+      CENTERED_ITEMS,
       POINTING_HAND,
+      STARTING_ITEMS,
       holding,
+      styled,
    },
    switches::Flag,
 };
 
 mod buttons;
 
-type ListFn = unsafe extern "C" fn(
+type ListCall = unsafe extern "C" fn(
    out: *mut u8,
    rail: *mut u8,
    window: *mut c_void,
    app: *mut c_void,
 ) -> *mut u8;
-type EntryFn = unsafe extern "C" fn(
+type EntryCall = unsafe extern "C" fn(
    out: *mut RawElement,
    rail: *mut u8,
    index: usize,
@@ -111,26 +118,26 @@ type EntryFn = unsafe extern "C" fn(
    window: usize,
    app: usize,
 ) -> *mut RawElement;
-type MeasureFn = unsafe extern "C" fn(list: *mut u8);
-type HandleFn = unsafe extern "C" fn() -> usize;
-type SetOffsetFn = unsafe extern "C" fn(*const usize, f32, f32);
-type MarkFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
+type MeasureCall = unsafe extern "C" fn(list: *mut u8);
+type HandleCall = unsafe extern "C" fn() -> usize;
+type SetOffsetCall = unsafe extern "C" fn(*const usize, f32, f32);
+type MarkCall = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
 
-static LIST: Original<ListFn> = Original::new();
-static ENTRY: Original<EntryFn> = Original::new();
-static MARK_BUILD: Original<MarkFn> = Original::new();
+static LIST: Original<ListCall> = Original::new();
+static ENTRY: Original<EntryCall> = Original::new();
+static MARK_BUILD: Original<MarkCall> = Original::new();
 static RAIL: OnceLock<rail::List> = OnceLock::new();
 static MARK_STATE: OnceLock<usize> = OnceLock::new();
-static SCROLL: OnceLock<ScrollHandle> = OnceLock::new();
+static SCROLL: OnceLock<HandleOfScroll> = OnceLock::new();
 static MEASURE_AGAIN: Flag = Flag::off();
 pub static ENTRIES: OnceLock<RailEntries> = OnceLock::new();
 
 const HOME: usize = 0;
-const JUSTIFY_CENTER: u8 = 4;
+const CENTER_PACKED: u8 = 4;
 const SEMIBOLD: f32 = 600.0;
 const MOST_FLAT: usize = 400;
-const ICON_PX: f32 = 40.0;
-const DISPLAY_FLEX: u8 = 1;
+const ICON_SIDE_PX: f32 = 40.0;
+const FLEX_DISPLAY: u8 = 1;
 const LEAST_FOLDER: f32 = 48.0;
 const ENTRY_PAD: f32 = 8.0;
 const BESIDE_FOLDER: f32 = 4.0;
@@ -155,9 +162,9 @@ const SEARCH_EDGE: f32 = 12.0;
 const SEARCH_TALL: f32 = 36.0;
 const SEARCH_FONT: f32 = 13.0;
 const LEAST_FOR_SEARCH: f32 = 700.0;
-const LINE_PX: f32 = 18.0;
+const LINE_HEIGHT_PX: f32 = 18.0;
 const LINE_WIDE: f32 = 2.0;
-const DISPLAY_NONE: u8 = 3;
+const HIDDEN_DISPLAY: u8 = 3;
 const AUTO: u64 = 0xFFFF_FFFF;
 const NEAR: f32 = 0.25;
 const STILL_MOVING: Duration = Duration::from_millis(150);
@@ -189,10 +196,10 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    match hook_rail(image, ix) {
       Ok(true) => {},
       Ok(false) => return,
-      Err(why) => return log::warn!("server list: {why}, no plugin buttons"),
+      Err(why) => return log::warn!("server list: {why}, so plugins can't add any"),
    }
    install_mark(image, ix);
-   match located::get("scroll::scroll_handle", || scroll::scroll_handle(ix)) {
+   match located::get("scroll::handle_of_scroll", || scroll::handle_of_scroll(ix)) {
       Ok(found) => {
          SCROLL.get_or_init(|| found);
       },
@@ -209,17 +216,21 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
 }
 
 fn hook_rail(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<bool, String> {
-   if !gpui::supports_push_any() {
+   if !gpui::can_append_any() {
       return Err("GPUI push primitives unavailable".to_owned());
    }
-   let (list, place) = (RAIL_LIST.get(ix)?, RAIL_ITEM.get(ix)?);
+   let (list, place) = (RAIL_LIST.get(ix)?, ITEM_IN_RAIL.get(ix)?);
    let list = RAIL.get_or_init(|| list);
    let is_hooked = unsafe {
-      LIST.at_builder(image, list.render, list_drawn, "server list render")
-         && ENTRY.at_builder(image, place, item, "server list")
+      LIST.at_builder(
+         image,
+         list.render,
+         draw_whole_list,
+         "drawing of the server list",
+      ) && ENTRY.at_builder(image, place, item, "server list")
    };
    if is_hooked {
-      log::info!("server list: hooked the entries @ {place:#x}");
+      log::info!("server list: following its entries at {place:#x}");
    }
    Ok(is_hooked)
 }
@@ -314,10 +325,7 @@ fn without_hidden<T>(rail: *mut u8, index: usize, draw: impl FnOnce() -> T) -> T
 }
 
 pub fn invalidate() {
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::ServerRail]);
-   #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   crate::accessories::invalidate_discord_windows();
+   redraw_somehow(&[Target::ServerRail]);
 }
 
 unsafe fn measure_again(rail: *mut u8) -> bool {
@@ -329,13 +337,13 @@ unsafe fn measure_again(rail: *mut u8) -> bool {
          && state.addr().is_multiple_of(align_of::<usize>())
          && read::<usize>(state, found.borrow) == 0;
       if is_free {
-         function_at::<MeasureFn>(found.measure_anew)(list);
+         function_at::<MeasureCall>(found.measure_anew)(list);
       }
       is_free
    }
 }
 
-unsafe extern "C" fn list_drawn(
+unsafe extern "C" fn draw_whole_list(
    out: *mut u8,
    rail: *mut u8,
    window: *mut c_void,
@@ -343,13 +351,13 @@ unsafe extern "C" fn list_drawn(
 ) -> *mut u8 {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe {
-      crate::redraw::capture(crate::redraw::Target::ServerRail, window);
+      crate::redraw::capture(Target::ServerRail, window);
       crate::redraw::remember_list_window(window);
    }
    #[cfg(all(windows, x86_desktop))]
    unsafe {
       if !app.is_null() {
-         crate::redraw::observe_app(app.cast::<*mut c_void>().read());
+         crate::redraw::watch_app(app.cast::<*mut c_void>().read());
       }
       crate::folders::follow(rail, app);
    }
@@ -392,10 +400,10 @@ struct Cells {
 impl Cells {
    fn now() -> Self {
       let bar = crate::arrange::server_bar();
-      let icon = (ICON_PX * crate::arrange::icons()).round();
+      let icon = (ICON_SIDE_PX * crate::arrange::icons()).round();
       Self {
          place: crate::arrange::bar_place(),
-         bar: crate::arrange::bar_px(),
+         bar: crate::arrange::bar_height(),
          cell: icon + bar.spacing,
          icon,
       }
@@ -413,7 +421,7 @@ impl Cells {
 fn new_handle() -> usize {
    SCROLL
       .get()
-      .map_or(0, |at| unsafe { function_at::<HandleFn>(at.make)() })
+      .map_or(0, |at| unsafe { function_at::<HandleCall>(at.make)() })
 }
 
 fn handle(held: &'static LocalKey<Cell<usize>>) -> usize {
@@ -432,7 +440,7 @@ fn cell_handle(index: usize) -> usize {
    })
 }
 
-fn track(div: &mut RawDiv, handle: usize) {
+fn track(div: &mut BareBox, handle: usize) {
    let Some(at) = SCROLL.get().filter(|_| handle != 0) else {
       return;
    };
@@ -440,7 +448,7 @@ fn track(div: &mut RawDiv, handle: usize) {
       return;
    };
    unsafe {
-      if word_at(interactivity, at.tracked) != 0 {
+      if nth_word(interactivity, at.tracked) != 0 {
          return;
       }
       let strong = ptr::with_exposed_provenance_mut::<usize>(handle);
@@ -449,7 +457,7 @@ fn track(div: &mut RawDiv, handle: usize) {
    }
 }
 
-pub fn track_end(div: &mut RawDiv) {
+pub fn track_end(div: &mut BareBox) {
    track(div, handle(&END));
 }
 
@@ -499,7 +507,7 @@ fn scroll_by(row: usize, axis: usize, by: f32) {
       let mut point = cell.add(at.cell.point).cast::<[f32; 2]>().read_unaligned();
       let most = held.add(at.most).cast::<[f32; 2]>().read_unaligned()[axis].max(0.0);
       point[axis] = (point[axis] + by).clamp(-most, 0.0);
-      function_at::<SetOffsetFn>(at.go)(&raw const row, point[0], point[1]);
+      function_at::<SetOffsetCall>(at.go)(&raw const row, point[0], point[1]);
    }
 }
 
@@ -597,11 +605,11 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawElemen
       modal::sideways("velacord-flat-servers", length, cells.bar)?
    } else {
       let mut column = modal::sideways("velacord-tall-servers", cells.bar, length)?;
-      style_div(&mut column, |s| {
+      dress_box(&mut column, |s| {
          s.set(s.at.overflow.y, s.read(s.at.overflow.x));
          s.set(s.at.overflow.x, OVERFLOW_VISIBLE);
          s.set(s.at.flex.direction, COLUMN);
-         s.set(s.at.flex.align, ALIGN_START);
+         s.set(s.at.flex.align, STARTING_ITEMS);
       });
       column
    };
@@ -609,7 +617,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawElemen
    track(&mut row, handle(&ROW));
    let centered = crate::arrange::server_bar().centered;
    if centered {
-      row = push_div(row, spring()?);
+      row = append_box(row, spring()?);
    }
    let offset = offset(handle(&ROW), axis);
    let step = (OFFSET.replace(offset) - offset).abs();
@@ -645,7 +653,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawElemen
          if mark == MARK_UNREAD {
             unread.push(cell_handle(index));
          }
-         row = push_div(row, empty_cell(cells, index, last - first)?);
+         row = append_box(row, empty_cell(cells, index, last - first)?);
          skipped = true;
          continue;
       }
@@ -661,12 +669,12 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawElemen
       let (mark, id) = MARK.take().unwrap_or_default();
       if cells.flat() && entry.line && index != HOME {
          if index < last {
-            row = push_div(row, flat_line(cells)?);
+            row = append_box(row, flat_line(cells)?);
          }
-         let mut unused = raw_div()?;
-         style_div(&mut unused, |s| s.set(s.at.display, DISPLAY_NONE));
-         push_any(&mut unused, &mut built);
-         row = push_div(row, unused);
+         let mut unused = bare_box()?;
+         dress_box(&mut unused, |s| s.set(s.at.display, HIDDEN_DISPLAY));
+         append_any(&mut unused, &mut built);
+         row = append_box(row, unused);
          continue;
       }
       if index == HOME && !cells.flat() {
@@ -681,10 +689,10 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawElemen
       };
       #[cfg(all(windows, x86_desktop))]
       if index == HOME && cells.flat() {
-         crate::folders::listen_home(&mut cell);
+         crate::folders::watch_home(&mut cell);
       }
       if let Some(mark) = cell_mark(cells, index, entry, mark) {
-         cell = push_div(cell, mark);
+         cell = append_box(cell, mark);
       }
       if mark == MARK_CHOSEN && index == HOME {
          at_home = true;
@@ -697,19 +705,19 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawElemen
       }
       track(&mut cell, cell_handle(index));
       marks[index] = Some(mark);
-      row = push_div(row, cell);
+      row = append_box(row, cell);
       if index == HOME && cells.flat() {
-         row = holding(row, buttons::beside_home());
+         row = holding(row, buttons::buttons_by_home());
       }
    }
    if centered {
-      row = push_div(row, spring()?);
+      row = append_box(row, spring()?);
    }
-   let mut whole = raw_div()?;
-   style_div(&mut whole, |s| {
+   let mut whole = bare_box()?;
+   dress_box(&mut whole, |s| {
       s.set(s.at.position, RELATIVE);
-      s.set(s.at.display, DISPLAY_FLEX);
-      s.set(s.at.flex.align, ALIGN_CENTER);
+      s.set(s.at.display, FLEX_DISPLAY);
+      s.set(s.at.flex.align, CENTERED_ITEMS);
       let size = if cells.flat() {
          [crate::arrange::window_width(), cells.bar]
       } else {
@@ -719,7 +727,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawElemen
          s.length(side, gpui_px(px));
       }
    });
-   whole = push_div(whole, row);
+   whole = append_box(whole, row);
    let seen = if cells.flat() {
       length
    } else {
@@ -742,7 +750,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawElemen
          if let Some(held) = held
             && let Some(jump) = jump_mark(cells, side, held, seen)
          {
-            whole = push_div(whole, jump);
+            whole = append_box(whole, jump);
          }
       }
    }
@@ -754,102 +762,79 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawElemen
    }
    if cells.flat()
       && searching(crate::arrange::window_width())
-      && let Some(field) = search_field(cells)
+      && let Some(field) = field_to_search(cells)
    {
-      whole = push_div(whole, field);
+      whole = append_box(whole, field);
    }
-   gpui::div_any(whole)
+   gpui::box_as_any(whole)
 }
 
-fn spring() -> Option<RawDiv> {
-   let mut spring = raw_div()?;
-   style_div(&mut spring, |s| {
-      s.lengths(&s.at.margin, gpui_px(0.0));
-      s.length(s.at.margin[0], AUTO);
-      s.length(s.at.margin[3], AUTO);
+fn spring() -> Option<BareBox> {
+   let spring = styled(bare_box()?, |s| {
+      let [above, right, below, left] = s.at.margin;
+      s.lengths(&[right, below], gpui_px(0.0));
+      s.lengths(&[above, left], AUTO);
    });
    Some(spring)
 }
 
-fn small_text(text: &str, color: [f32; 4], px: f32) -> Option<RawDiv> {
-   let mut label = raw_div()?;
-   style_div(&mut label, |s| {
-      s.length(s.at.text.size, gpui_px(px));
-      s.length(s.at.text.line_height, gpui_px(px + 3.0));
-      s.hsla(s.at.text.color, color);
+fn small_text(text: &str, color: [f32; 4], px: f32) -> Option<BareBox> {
+   let mut label = styled(bare_box()?, |s| {
+      s.letters([px, px + 3.0], color);
       if let Some(field) = s.at.text.weight {
          s.float(field, SEMIBOLD);
       }
    });
-   let mut text = str_to_any(text)?;
-   push_any(&mut label, &mut text).then_some(label)
+   let mut text = words_as_any(text)?;
+   append_any(&mut label, &mut text).then_some(label)
 }
 
-fn face(round: f32) -> Option<RawDiv> {
-   let mut face = h_row(0.0, false)?;
-   style_div(&mut face, |s| {
-      s.lengths(&s.at.border.corners, gpui_px(round));
-      s.set(s.at.flex.justify, JUSTIFY_CENTER);
-      s.set(s.at.flex.align, ALIGN_CENTER);
-      s.set(s.at.cursor, POINTING_HAND);
-      s.float(s.at.flex.shrink, 0.0);
+fn centered_button(s: &Style, corners: f32) {
+   s.lengths(&s.at.border.corners, gpui_px(corners));
+   s.set(s.at.flex.justify, CENTER_PACKED);
+   s.set(s.at.flex.align, CENTERED_ITEMS);
+   s.set(s.at.cursor, POINTING_HAND);
+}
+
+fn jump_mark(cells: Cells, side: usize, held: usize, length: f32) -> Option<BareBox> {
+   let along = |size: f32| [JUMP_EDGE, length - size - JUMP_EDGE][side];
+   let across = |size: f32| (cells.bar - size) / 2.0;
+   let [left, top] = if cells.flat() {
+      [along(JUMP_WIDE), across(JUMP_TALL)]
+   } else {
+      [across(JUMP_WIDE), along(JUMP_TALL)]
+   };
+   let jump = gpui::flex(gpui::placed([left, top, JUMP_WIDE, JUMP_TALL])?)?;
+   let mut jump = styled(jump, |s| {
+      centered_button(s, JUMP_TALL / 2.0);
+      s.plain_ground(color_as_hsla(velacord_palette().accent));
    });
-   Some(face)
-}
-
-fn jump_mark(cells: Cells, side: usize, held: usize, length: f32) -> Option<RawDiv> {
-   let palette = velacord_palette();
-   let mut jump = face(JUMP_TALL / 2.0)?;
    modal::block_mouse(&mut jump);
-   style_div(&mut jump, |s| {
-      s.set(s.at.position, ABSOLUTE);
-      s.length(s.at.size[0], gpui_px(JUMP_WIDE));
-      s.length(s.at.size[1], gpui_px(JUMP_TALL));
-      s.solid_background(color_to_hsla(palette.accent, None));
-      let [along, across] = if cells.flat() {
-         [JUMP_WIDE, JUMP_TALL]
-      } else {
-         [JUMP_TALL, JUMP_WIDE]
-      };
-      let start = if side == 0 {
-         JUMP_EDGE
-      } else {
-         length - along - JUMP_EDGE
-      };
-      let middle = (cells.bar - across) / 2.0;
-      let [left, top] = if cells.flat() {
-         [start, middle]
-      } else {
-         [middle, start]
-      };
-      s.length(s.at.inset[3], gpui_px(left));
-      s.length(s.at.inset[0], gpui_px(top));
-   });
-   jump = push_div(jump, small_text("New", WHITE, buttons::FONT)?);
    presses::listen::<Jump>(&mut jump, held as u64);
-   Some(jump)
+   Some(append_box(jump, small_text("New", WHITE, buttons::FONT)?))
 }
 
-fn search_field(cells: Cells) -> Option<RawDiv> {
+fn field_to_search(cells: Cells) -> Option<BareBox> {
    let palette = velacord_palette();
-   let mut field = face(8.0)?;
-   style_div(&mut field, |s| {
+   let mut field = styled(line_up(0.0, false)?, |s| {
+      centered_button(s, 8.0);
+      s.float(s.at.flex.shrink, 0.0);
       s.length(s.at.size[0], gpui_px(SEARCH_ROOM - 2.0 * SEARCH_EDGE));
       s.length(s.at.size[1], gpui_px(SEARCH_TALL.min(cells.bar)));
       s.lengths(&[s.at.margin[1], s.at.margin[3]], gpui_px(SEARCH_EDGE));
-      s.solid_background(color_to_hsla(palette.raised_back, None));
+      s.plain_ground(color_as_hsla(palette.raised_back));
    });
    #[cfg(all(windows, x86_desktop))]
-   gpui::hover_background(
+   gpui::ground_on_hover(
       &mut field,
       "velacord-server-bar-search",
-      color_to_hsla(palette.raised_back.mix(palette.text, 0.10), None),
+      color_as_hsla(palette.raised_back.mix(palette.text, 0.10)),
    );
-   field = push_div(
+   field = append_box(
       field,
       small_text(
          "Find or start a conversation",
-         color_to_hsla(palette.quiet_text, None),
+         color_as_hsla(palette.quiet_text),
          SEARCH_FONT,
       )?,
    );
@@ -862,9 +847,9 @@ fn tall_cell(
    index: usize,
    built: &mut RawElement,
    entry: crate::arrange::Entry,
-) -> Option<RawDiv> {
-   let mut cell = v_stack(0.0)?;
-   style_div(&mut cell, |s| {
+) -> Option<BareBox> {
+   let mut cell = pile_up(0.0)?;
+   dress_box(&mut cell, |s| {
       s.float(s.at.flex.shrink, 0.0);
       s.set(s.at.position, RELATIVE);
       s.length(s.at.size[0], gpui_px(cells.bar));
@@ -879,12 +864,12 @@ fn tall_cell(
          );
       }
    });
-   push_any(&mut cell, built).then_some(cell)
+   append_any(&mut cell, built).then_some(cell)
 }
 
-fn empty_cell(cells: Cells, index: usize, long: f32) -> Option<RawDiv> {
-   let mut cell = raw_div()?;
-   style_div(&mut cell, |s| {
+fn empty_cell(cells: Cells, index: usize, long: f32) -> Option<BareBox> {
+   let mut cell = bare_box()?;
+   dress_box(&mut cell, |s| {
       s.float(s.at.flex.shrink, 0.0);
       let [wide, tall] = if cells.flat() {
          [long, cells.bar]
@@ -904,7 +889,7 @@ fn empty_cell(cells: Cells, index: usize, long: f32) -> Option<RawDiv> {
    Some(cell)
 }
 
-fn mark_size(cells: Cells, state: u8) -> Option<f32> {
+fn mark_edge(cells: Cells, state: u8) -> Option<f32> {
    let shares = if cells.flat() {
       MARK_SHARES
    } else {
@@ -931,12 +916,11 @@ fn mark_color() -> [f32; 4] {
    if let Some((_, color)) = KNOWN.get().filter(|(known, _)| *known == key) {
       return color;
    }
-   let color = color_to_hsla(
+   let color = color_as_hsla(
       MARK_TOKENS
          .iter()
-         .find_map(|name| crate::mana_theme::read_token(name))
+         .find_map(|name| crate::mana_theme::token_value(name))
          .unwrap_or(text),
-      None,
    );
    KNOWN.set(Some((key, color)));
    color
@@ -950,9 +934,9 @@ fn mark_round(cells: Cells, long: f32) -> f32 {
    }
 }
 
-fn mark_face(cells: Cells, long: f32) -> Option<RawDiv> {
-   let mut mark = raw_div()?;
-   style_div(&mut mark, |s| {
+fn mark_face(cells: Cells, long: f32) -> Option<BareBox> {
+   let mut mark = bare_box()?;
+   dress_box(&mut mark, |s| {
       s.set(s.at.position, ABSOLUTE);
       let [wide, tall] = if cells.flat() {
          [long, MARK_PX]
@@ -969,7 +953,7 @@ fn mark_face(cells: Cells, long: f32) -> Option<RawDiv> {
             mark_round(cells, long)
          }),
       );
-      s.solid_background(mark_color());
+      s.plain_ground(mark_color());
    });
    Some(mark)
 }
@@ -979,10 +963,10 @@ fn cell_mark(
    index: usize,
    entry: crate::arrange::Entry,
    state: u8,
-) -> Option<RawDiv> {
-   let long = mark_size(cells, state)?;
+) -> Option<BareBox> {
+   let long = mark_edge(cells, state)?;
    let mut mark = mark_face(cells, long)?;
-   style_div(&mut mark, |s| {
+   dress_box(&mut mark, |s| {
       if cells.flat() {
          let before = if entry.folder { BESIDE_FOLDER } else { 0.0 };
          s.length(
@@ -1003,7 +987,7 @@ fn cell_mark(
    Some(mark)
 }
 
-pub fn mark_loose(tile: &mut RawDiv) {
+pub fn mark_loose(tile: &mut BareBox) {
    let Some((state, id)) = LOOSE.take() else {
       return;
    };
@@ -1013,13 +997,13 @@ pub fn mark_loose(tile: &mut RawDiv) {
       CHOSEN_AT.set(handle(&CHOSEN));
       track(tile, handle(&CHOSEN));
    }
-   let Some(long) = mark_size(cells, state) else {
+   let Some(long) = mark_edge(cells, state) else {
       return;
    };
    let Some(mut mark) = mark_face(cells, long) else {
       return;
    };
-   style_div(&mut mark, |s| {
+   dress_box(&mut mark, |s| {
       let middle = (cells.icon - long) / 2.0;
       let middle = gpui_px(if cells.flat() { middle.round() } else { middle });
       let beside =
@@ -1042,8 +1026,8 @@ pub fn mark_loose(tile: &mut RawDiv) {
          },
       }
    });
-   if let Some(mut mark) = gpui::div_any(mark) {
-      push_any(tile, &mut mark);
+   if let Some(mut mark) = gpui::box_as_any(mark) {
+      append_any(tile, &mut mark);
    }
 }
 
@@ -1052,9 +1036,9 @@ fn flat_cell(
    index: usize,
    built: &mut RawElement,
    entry: crate::arrange::Entry,
-) -> Option<RawDiv> {
-   let mut holder = raw_div()?;
-   style_div(&mut holder, |s| {
+) -> Option<BareBox> {
+   let mut holder = bare_box()?;
+   dress_box(&mut holder, |s| {
       let pad = if index == HOME { 0.0 } else { ENTRY_PAD };
       s.set(
          s.at.position,
@@ -1072,14 +1056,14 @@ fn flat_cell(
       if !entry.folder {
          s.length(s.at.size[0], gpui_px(cells.cell));
       }
-      s.set(s.at.display, DISPLAY_FLEX);
+      s.set(s.at.display, FLEX_DISPLAY);
       if !entry.folder {
-         s.set(s.at.flex.justify, JUSTIFY_CENTER);
+         s.set(s.at.flex.justify, CENTER_PACKED);
       }
    });
-   push_any(&mut holder, built);
-   let mut cell = raw_div()?;
-   style_div(&mut cell, |s| {
+   append_any(&mut holder, built);
+   let mut cell = bare_box()?;
+   dress_box(&mut cell, |s| {
       s.float(s.at.flex.shrink, 0.0);
       s.set(s.at.position, RELATIVE);
       s.length(
@@ -1095,21 +1079,21 @@ fn flat_cell(
          s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(BESIDE_FOLDER));
       }
    });
-   Some(push_div(cell, holder))
+   Some(append_box(cell, holder))
 }
 
-fn flat_line(cells: Cells) -> Option<RawDiv> {
-   let mut line = raw_div()?;
-   style_div(&mut line, |s| {
+fn flat_line(cells: Cells) -> Option<BareBox> {
+   let mut line = bare_box()?;
+   dress_box(&mut line, |s| {
       s.float(s.at.flex.shrink, 0.0);
       s.length(s.at.size[0], gpui_px(LINE_WIDE));
       s.length(s.at.size[1], gpui_px((cells.icon * 0.8).round()));
       s.lengths(
          &[s.at.margin[1], s.at.margin[3]],
-         gpui_px((LINE_PX - LINE_WIDE) / 2.0),
+         gpui_px((LINE_HEIGHT_PX - LINE_WIDE) / 2.0),
       );
       s.lengths(&s.at.border.corners, gpui_px(LINE_WIDE / 2.0));
-      s.solid_background(color_to_hsla(velacord_palette().text, Some(0.2)));
+      s.plain_ground(faded(color_as_hsla(velacord_palette().text), 0.2));
    });
    Some(line)
 }
@@ -1144,7 +1128,9 @@ fn install_mark(image: &Image<'static>, ix: &LazyMap<'_>) {
    match RAIL_PILL.get(ix) {
       Ok(found) => {
          MARK_STATE.get_or_init(|| found.state);
-         unsafe { MARK_BUILD.at_builder(image, found.build, mark_detour, "server list marks") };
+         unsafe {
+            MARK_BUILD.at_builder(image, found.build, mark_detour, "marks in the server list")
+         };
       },
       Err(err) => log::warn!("server list: {err}, unread marks stay beside the icons"),
    }
@@ -1225,7 +1211,7 @@ fn entry(
    let shown = shown_index(rail.cast_const(), index);
    let draw = || unsafe { ENTRY.function()(out, rail, shown, a3, a4, state, window, app) };
    #[cfg(all(windows, x86_desktop))]
-   let returned = crate::folders::draw_row(rail, shown, draw);
+   let returned = crate::folders::paint_row(rail, shown, draw);
    #[cfg(all(windows, x86_desktop))]
    guarded(|| crate::folders::hold_low(rail, shown, returned));
    #[cfg(not(all(windows, x86_desktop)))]
@@ -1240,7 +1226,7 @@ fn entry(
 
 struct Jump;
 
-impl OnPress for Jump {
+impl WhenPressed for Jump {
    fn press(held: u64) {
       if let Ok(held) = usize::try_from(held) {
          bring(held, Cells::now().axis(), true);
@@ -1251,9 +1237,9 @@ impl OnPress for Jump {
 
 struct Search;
 
-impl OnPress for Search {
+impl WhenPressed for Search {
    fn press(_: u64) {
       #[cfg(any(x86_desktop, target_os = "macos"))]
-      crate::gpui_shortcuts::press_after_input(b"k");
+      crate::window_keys::replay_press(b"k");
    }
 }

@@ -5,8 +5,8 @@ use super::{
    ClockStyle,
    Emoji,
    Item,
+   KindOfLine,
    Line,
-   LineKind,
    Markup,
    Mention,
    Span,
@@ -63,7 +63,7 @@ fn only_emojis(blocks: &[Block]) -> bool {
       let Block::Line(line) = block else {
          return false;
       };
-      line.kind == LineKind::Text
+      line.kind == KindOfLine::Text
          && !line.quote
          && line.bullet == 0
          && line.spans.iter().all(|span| {
@@ -116,15 +116,16 @@ impl Page {
    }
 }
 
-fn title(line: &str) -> Option<(LineKind, &str)> {
-   let (mark, title) = line.split_once(' ')?;
-   let kind = match mark {
-      "-#" => LineKind::Subtext,
-      "#" => LineKind::Heading(1),
-      "##" => LineKind::Heading(2),
-      "###" => LineKind::Heading(3),
-      _ => return None,
-   };
+const TITLES: [(&str, KindOfLine); 4] = [
+   ("# ", KindOfLine::Heading(1)),
+   ("## ", KindOfLine::Heading(2)),
+   ("### ", KindOfLine::Heading(3)),
+   ("-# ", KindOfLine::Subtext),
+];
+
+fn title(line: &str) -> Option<(KindOfLine, &str)> {
+   let mut titles = TITLES.iter();
+   let (kind, title) = titles.find_map(|&(mark, kind)| Some((kind, line.strip_prefix(mark)?)))?;
    (!title.trim().is_empty()).then_some((kind, title))
 }
 

@@ -1,35 +1,30 @@
-mod cache;
 mod fold;
 mod marks;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Tree,
    app,
+   clock,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
    lists::Which,
    marks::{
       Drawing,
       Place,
    },
-   screen::{
-      self,
-      Note,
-   },
+   names,
+   past,
+   screen,
+   screen::Note,
    store,
 };
 
@@ -38,8 +33,6 @@ const STAFF_BITS: u64 = 2 | 4 | 8 | 32 | 8192 | (1 << 28) | (1 << 40);
 const REBUILD_MS: u32 = 1_800_000;
 const FLAGGED: &str = "flagged";
 const SHORTEST: usize = 4;
-const BATCH: usize = 400;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const YOUNG_MS: u64 = 90 * 86_400_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -51,22 +44,14 @@ enum Hook {
    Rebuild,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "notify",
-      title = "Notify me",
-      about = "Send a notification the first time a fake moderator writes to you or sends a friend request",
-      usual = true
-   )]
-   notify: bool,
-   #[option(
-      key = "lists",
-      title = "Mark in your DM list",
-      about = "Show the mark in your DM list too, not only next to their messages",
-      usual = true
-   )]
-   lists:  bool,
+velacord_sdk::options! {
+   notify = switch(on),
+      "Notify me",
+      "Send a notification the first time a fake moderator writes to you or sends a friend request";
+
+   lists = switch(on),
+      "Mark in your DM list",
+      "Show the mark in your DM list too, not only next to their messages";
 }
 
 #[derive(Clone)]
@@ -82,7 +67,6 @@ struct State {
    staff:   HashMap<String, Vec<Staff>>,
    staffed: HashSet<u64>,
    friends: HashSet<u64>,
-   hooks:   Vec<Listener>,
 }
 
 #[derive(velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -91,8 +75,8 @@ struct Flag {
    text: String,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn role_permissions(roles: &str) -> HashMap<u64, u64> {
@@ -118,29 +102,27 @@ fn ids(text: Option<String>) -> Vec<u64> {
 }
 
 async fn build_index() {
-   let guilds = cache::rows(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.owner_id'), json_extract(CAST(v AS TEXT), '$.owner_id'), \
+   let guilds = past::rows("SELECT k, json_extract(CAST(v AS TEXT), '$.properties.owner_id'), json_extract(CAST(v AS TEXT), '$.owner_id'), \
        json_extract(CAST(v AS TEXT), '$.roles'), coalesce(json_extract(CAST(v AS TEXT), '$.properties.name'), \
-       json_extract(CAST(v AS TEXT), '$.name')) FROM guilds",
-      Vec::new(),
-   )
+       json_extract(CAST(v AS TEXT), '$.name')) FROM guilds", Vec::new())
    .await;
    let mut people: HashMap<u64, (String, Option<String>)> = HashMap::new();
    for row in &guilds {
-      let Some(guild) = cache::cell_text(row.first()).and_then(|key| key.parse::<u64>().ok())
-      else {
+      let Some(guild) = row.number::<u64>(0) else {
          continue;
       };
-      let server = cache::cell_text(row.get(4)).unwrap_or_else(|| "a server".to_owned());
-      if let Some(owner) = cache::cell_text(row.get(1))
-         .or_else(|| cache::cell_text(row.get(2)))
+      let server = row.text(4).unwrap_or_else(|| "a server".to_owned());
+      if let Some(owner) = row
+         .text(1)
+         .or_else(|| row.text(2))
          .and_then(|id| id.parse::<u64>().ok())
       {
          people
             .entry(owner)
             .or_insert_with(|| (server.clone(), None));
       }
-      let strong = cache::cell_text(row.get(3))
+      let strong = row
+         .text(3)
          .map(|text| role_permissions(&text))
          .unwrap_or_default()
          .into_iter()
@@ -150,24 +132,17 @@ async fn build_index() {
       if strong.is_empty() {
          continue;
       }
-      let members = cache::rows(
-         "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.roles'), json_extract(CAST(v AS TEXT), '$.nick') \
-          FROM members WHERE k LIKE ?",
-         vec![format!("{guild:020}:%")],
-      )
+      let members = past::rows("SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.roles'), json_extract(CAST(v AS TEXT), '$.nick') \
+          FROM members WHERE k LIKE ?", vec![format!("{guild:020}:%")])
       .await;
       for member in &members {
-         let Some(user) = cache::cell_text(member.first()).and_then(|id| id.parse::<u64>().ok())
-         else {
+         let Some(user) = member.number::<u64>(0) else {
             continue;
          };
-         if ids(cache::cell_text(member.get(1)))
-            .iter()
-            .any(|role| strong.contains(role))
-         {
+         if ids(member.text(1)).iter().any(|role| strong.contains(role)) {
             people
                .entry(user)
-               .or_insert_with(|| (server.clone(), cache::cell_text(member.get(2))));
+               .or_insert_with(|| (server.clone(), member.text(2)));
          }
       }
    }
@@ -178,46 +153,34 @@ async fn build_index() {
       .filter(|user| Some(*user) != me)
       .collect::<Vec<_>>();
    let mut staff: HashMap<String, Vec<Staff>> = HashMap::new();
-   for chunk in wanted.chunks(BATCH) {
-      let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-      let rows = cache::rows(
-         &format!(
-            "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') \
-             FROM users WHERE k IN ({marks})"
-         ),
-         chunk.iter().map(|user| format!("{user:020}")).collect(),
-      )
-      .await;
-      for row in &rows {
-         let Some(user) = cache::cell_text(row.first()).and_then(|id| id.parse::<u64>().ok())
-         else {
+   for person in names::people(&wanted).await {
+      let Some(user) = person.id else {
+         continue;
+      };
+      let Some((server, nick)) = people.get(&user) else {
+         continue;
+      };
+      let display = person.global_name;
+      let username = person.username;
+      let shown = nick
+         .clone()
+         .or_else(|| display.clone())
+         .or_else(|| username.clone())
+         .unwrap_or_default();
+      let login = username.as_deref().map(fold::fold).unwrap_or_default();
+      for name in [nick.clone(), display, username].into_iter().flatten() {
+         let key = fold::fold(&name);
+         if key.chars().count() < SHORTEST {
             continue;
-         };
-         let Some((server, nick)) = people.get(&user) else {
-            continue;
-         };
-         let display = cache::cell_text(row.get(1));
-         let username = cache::cell_text(row.get(2));
-         let shown = nick
-            .clone()
-            .or_else(|| display.clone())
-            .or_else(|| username.clone())
-            .unwrap_or_default();
-         let login = username.as_deref().map(fold::fold).unwrap_or_default();
-         for name in [nick.clone(), display, username].into_iter().flatten() {
-            let key = fold::fold(&name);
-            if key.chars().count() < SHORTEST {
-               continue;
-            }
-            let entry = staff.entry(key).or_default();
-            if !entry.iter().any(|known| known.user == user) {
-               entry.push(Staff {
-                  user,
-                  name: shown.clone(),
-                  login: login.clone(),
-                  server: server.clone(),
-               });
-            }
+         }
+         let entry = staff.entry(key).or_default();
+         if !entry.iter().any(|known| known.user == user) {
+            entry.push(Staff {
+               user,
+               name: shown.clone(),
+               login: login.clone(),
+               server: server.clone(),
+            });
          }
       }
    }
@@ -226,7 +189,7 @@ async fn build_index() {
       .flatten()
       .map(|known| known.user)
       .collect::<HashSet<_>>();
-   let friends = cache::friends().await.unwrap_or_default();
+   let friends = names::friends().await.unwrap_or_default();
    STATE.with_borrow_mut(|state| {
       state.staff = staff;
       state.staffed = staffed;
@@ -235,7 +198,7 @@ async fn build_index() {
 }
 
 fn young(user: u64) -> bool {
-   let created = (user >> 22) + DISCORD_EPOCH;
+   let created = clock::made(user);
    app::clock().saturating_sub(created) < YOUNG_MS
 }
 
@@ -286,13 +249,6 @@ fn save_flag(user: u64, text: &str) {
    }
 }
 
-fn text_of(json: &Tree, key: &str) -> Option<String> {
-   json
-      .field(key)?
-      .as_text()
-      .filter(|text| !text.trim().is_empty())
-}
-
 fn check(user: &Tree, how: &str) {
    let Some(id) = user.id("id") else {
       return;
@@ -300,8 +256,8 @@ fn check(user: &Tree, how: &str) {
    if Some(id) == app::me() || marks::has(id) {
       return;
    }
-   let display = text_of(user, "global_name");
-   let username = text_of(user, "username");
+   let display = user.word("global_name");
+   let username = user.word("username");
    let Some(found) = impersonated(
       id,
       &[display.clone(), username.clone()],
@@ -353,24 +309,11 @@ struct ModImpostorCheck;
 impl Plugin for ModImpostorCheck {
    async fn start() -> Result<(), String> {
       start_marks(&Options::load());
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Messages, Event::MessageCreate.name()),
          (Hook::Requests, Event::RelationshipAdd.name()),
          (Hook::Relations, Event::RelationshipRemove.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => {
-               app::note(&format!(
-                  "mod-impostor-check: no {event} events: {}",
-                  err.name()
-               ))
-            },
-         }
-      }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
+      ]);
       app::later(Hook::Rebuild, 0);
       Ok(())
    }

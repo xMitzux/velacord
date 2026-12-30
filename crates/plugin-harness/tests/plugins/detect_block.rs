@@ -1,4 +1,4 @@
-use phoenix_runtime::MenuTarget;
+use phoenix_runtime::WhereInMenu;
 use plugin_harness::{
    App,
    with_plugin,
@@ -12,7 +12,7 @@ const PROFILE: &str = "GET /users/*/profile";
 
 fn check(app: &App) -> Vec<String> {
    let them = app.world().add_person();
-   app.row(MenuTarget::User).press(them);
+   app.row(WhereInMenu::User).press(them);
    app.toasts()
 }
 

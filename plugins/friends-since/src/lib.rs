@@ -1,81 +1,38 @@
-mod cache;
-mod clock;
-
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
-};
-
 use velacord_sdk::{
+   Hold,
    app,
+   clock,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    marks::{
-      self,
       Drawing,
-      Marker,
-      Piece,
+      Notes,
    },
-};
-
-use crate::{
-   cache::{
-      cell_text,
-      first_row,
-   },
-   clock::{
-      date,
-      iso_ms,
-      span,
-   },
+   past,
 };
 
 const FRIEND: i64 = 1;
-const REMEMBERED: usize = 2000;
 
-thread_local! {
-   static SECTION: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static KNOWN: RefCell<HashMap<u64, Option<u64>>> = RefCell::new(HashMap::new());
-   static LOOKING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+velacord_sdk::memory! {
+   DATES: Notes<u64>;
 }
 
 async fn friends_since(user: u64) -> Option<u64> {
-   let row = first_row(
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.type'), json_extract(CAST(v AS TEXT), '$.since') \
        FROM relationships WHERE k = ? LIMIT 1",
       vec![format!("{user:020}")],
    )
    .await;
-   let kind = cell_text(row.first()).and_then(|kind| kind.parse::<i64>().ok());
+   let kind = row.number::<i64>(0);
    if kind != Some(FRIEND) {
       return None;
    }
-   cell_text(row.get(1)).and_then(|since| iso_ms(&since))
-}
-
-fn forget(user: Option<u64>) {
-   KNOWN.with_borrow_mut(|known| {
-      match user {
-         Some(user) => {
-            known.remove(&user);
-         },
-         None => known.clear(),
-      }
-   });
-   SECTION.with_borrow(|section| {
-      if let Some(section) = section {
-         section.refresh(user);
-      }
-   });
+   row.text(1).and_then(|since| clock::read(&since))
 }
 
 struct FriendsSince;
@@ -88,19 +45,16 @@ struct FriendsSince;
 )]
 impl Plugin for FriendsSince {
    async fn start() -> Result<(), String> {
-      let section =
-         marks::add_section(0u32, "Friends since", 0).map_err(|err| err.name().to_owned())?;
-      SECTION.set(Some(section));
+      let placed = DATES.with_borrow_mut(|dates| dates.draws_section(0u32, "Friends since", 0));
+      placed.map_err(|err| err.name().to_owned())?;
       let all = Only::ALL;
-      let hooks = [
+      for event in [
          Event::RelationshipAdd,
          Event::RelationshipUpdate,
          Event::RelationshipRemove,
-      ]
-      .into_iter()
-      .filter_map(|event| events::listen(1u32, event, all).ok())
-      .collect();
-      HOOKS.set(hooks);
+      ] {
+         events::listen(1u32, event, all).offer("the entry stays away");
+      }
       Ok(())
    }
 
@@ -108,52 +62,31 @@ impl Plugin for FriendsSince {
       if app::me() == Some(id) {
          return None;
       }
-      let Some(known) = KNOWN.with_borrow(|known| known.get(&id).copied()) else {
-         if LOOKING.with_borrow_mut(|looking| looking.insert(id)) {
-            app::later(0u32, id);
-         }
-         return None;
-      };
-      let since = known?;
+      let since = DATES.with_borrow_mut(|dates| dates.of(id, 0u32).copied())?;
       let gone = app::clock().saturating_sub(since);
       let text = if gone < 86_400_000 {
-         format!("{}, today", date(since))
+         format!("{}, today", clock::long_date(since))
       } else {
-         format!("{}, {}", date(since), span(gone))
+         format!("{}, {}", clock::long_date(since), clock::words(gone))
       };
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: None,
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(text, None))
    }
 
    async fn later(_tag: u32, id: u64) {
       let since = friends_since(id).await;
-      LOOKING.with_borrow_mut(|looking| looking.remove(&id));
-      KNOWN.with_borrow_mut(|known| {
-         if known.len() >= REMEMBERED {
-            known.clear();
-         }
-         known.insert(id, since);
-      });
-      SECTION.with_borrow(|section| {
-         if let Some(section) = section {
-            section.refresh(Some(id));
-         }
-      });
+      DATES.with_borrow_mut(|dates| dates.set(id, since));
    }
 
    async fn heard(_tag: u32, payload: &Heard) {
-      let json = payload;
-      let user = json.at("id").or_else(|| json.at("user_id")).and_then(|id| {
-         id.as_text()
-            .and_then(|text| text.parse().ok())
-            .or_else(|| id.as_id())
+      let user = payload.id("id").or_else(|| payload.id("user_id"));
+      DATES.with_borrow_mut(|dates| {
+         match user {
+            Some(user) => {
+               dates.forget(user);
+               dates.redraw(Some(user));
+            },
+            None => dates.start_over(),
+         }
       });
-      forget(user);
    }
 }

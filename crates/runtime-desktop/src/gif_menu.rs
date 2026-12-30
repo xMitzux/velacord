@@ -13,18 +13,19 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   ChosenGif,
    Denied,
    GifRow,
    IconChoice,
-   PickedGif,
+   LookOfRow,
 };
 use phoenix_sigs::locate::{
    favorite_media::tile::GifFields,
    gif_menu::{
       ENTRY_BYTES,
-      GifItem,
       GifMenu,
       ICON_BYTES,
+      ItemOfGif,
       MENU_BYTES,
       ROW_BYTES,
    },
@@ -34,20 +35,20 @@ use crate::{
    context_menu,
    detour::{
       Original,
-      X86_CODE,
+      X86_STUB,
       function_at,
       guarded,
    },
    gpui::{
       self,
       ClosureTable,
-      RcInner,
+      RcParts,
       Scratch,
       TextRef,
    },
    host::{
       Parts,
-      text_at,
+      words_at,
    },
    located::{
       GIF_ITEM,
@@ -58,55 +59,66 @@ use crate::{
       Flag,
       locked,
    },
+   threads,
 };
 
-type OpenFn = unsafe extern "C" fn(menu: *mut u8, url: *const u8, app: usize) -> *mut u8;
-type CopyFn = unsafe extern "C" fn(copy: *mut u8, gif: *const u8) -> *mut u8;
-type NewItemFn = unsafe extern "C" fn(
+type OpenCall = unsafe extern "C" fn(menu: *mut u8, url: *const u8, app: usize) -> *mut u8;
+type CopyCall = unsafe extern "C" fn(copy: *mut u8, gif: *const u8) -> *mut u8;
+type NewItemCall = unsafe extern "C" fn(
    item: *mut u8,
    id: *const u8,
    id_length: usize,
    label: *const TextRef,
 ) -> *mut u8;
-type AddIconFn = unsafe extern "C" fn(with: *mut u8, item: *mut u8, icon: *const u8) -> *mut u8;
-type ListenFn = unsafe extern "C" fn(
+type AddIconCall = unsafe extern "C" fn(with: *mut u8, item: *mut u8, icon: *const u8) -> *mut u8;
+type ListenCall = unsafe extern "C" fn(
    listening: *mut u8,
    entry: *mut u8,
-   data: *mut RcInner,
+   data: *mut RcParts,
    listener: *const ClosureTable,
 ) -> *mut u8;
-type AddItemFn = unsafe extern "C" fn(longer: *mut u8, menu: *mut u8, item: *mut u8) -> *mut u8;
+type AddItemCall = unsafe extern "C" fn(longer: *mut u8, menu: *mut u8, item: *mut u8) -> *mut u8;
 
 const LONGEST_URL: usize = 8 * 1024;
 const MOST_ROWS: usize = 64;
 const PICKER_CLOSES: Duration = Duration::from_millis(150);
 
-static OPEN: Original<OpenFn> = Original::new();
-static COPY: Original<CopyFn> = Original::new();
+static OPEN: Original<OpenCall> = Original::new();
+static COPY: Original<CopyCall> = Original::new();
 static MENU: OnceLock<GifMenu> = OnceLock::new();
-static GIF: OnceLock<GifItem> = OnceLock::new();
+static GIF: OnceLock<ItemOfGif> = OnceLock::new();
 static ROWS: Mutex<Vec<Row>> = Mutex::new(Vec::new());
 static HAS_ROWS: Flag = Flag::off();
 static SEEN: Mutex<Seen> = Mutex::new(Seen::none());
 
-static CLICK: ClosureTable = ClosureTable {
-   drop_in_place: forget_click as *const c_void,
-   ..ClosureTable::for_u64(clicked as *const c_void)
-};
+static CLICK: ClosureTable = ClosureTable::owning::<Click>(clicked as *const c_void);
 
 #[derive(Clone)]
-struct Row {
-   icon:   Option<String>,
-   label:  String,
-   action: u64,
+pub struct Row {
+   pub icon:   Option<String>,
+   pub label:  String,
+   pub action: u64,
+}
+
+impl Row {
+   pub fn new(action: u64, look: &LookOfRow) -> Self {
+      Self {
+         icon: match &look.icon {
+            Some(IconChoice::Mana(name)) => Some(name.clone()),
+            _ => None,
+         },
+         label: look.label.clone(),
+         action,
+      }
+   }
 }
 
 struct Click {
-   gif:    Arc<PickedGif>,
+   gif:    Arc<ChosenGif>,
    action: u64,
 }
 
-struct Seen(BTreeMap<String, PickedGif>);
+struct Seen(BTreeMap<String, ChosenGif>);
 
 impl Seen {
    const MOST: usize = 256;
@@ -115,7 +127,7 @@ impl Seen {
       Self(BTreeMap::new())
    }
 
-   fn add(&mut self, url: &str, gif: impl FnOnce() -> PickedGif) {
+   fn add(&mut self, url: &str, gif: impl FnOnce() -> ChosenGif) {
       if self.0.contains_key(url) {
          return;
       }
@@ -125,9 +137,9 @@ impl Seen {
       self.0.insert(url.to_owned(), gif());
    }
 
-   fn find(&self, url: &str) -> PickedGif {
+   fn find(&self, url: &str) -> ChosenGif {
       let unknown = || {
-         PickedGif {
+         ChosenGif {
             url:    url.to_owned(),
             src:    None,
             width:  0,
@@ -139,23 +151,23 @@ impl Seen {
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   if !X86_CODE {
+   if !X86_STUB {
       return;
    }
    let found = match GIF_MENU.get(ix) {
       Ok(found) => *MENU.get_or_init(|| found),
-      Err(err) => return log::warn!("gif menu: {err}"),
+      Err(err) => return log::warn!("trouble with the gif menu: {err}"),
    };
-   if !unsafe { OPEN.at_entry(image, found.build, opened, "gif menu: hook failed") } {
+   if !unsafe { OPEN.at_entry(image, found.build, opened, "gif menu: can't follow it") } {
       return;
    }
-   log::info!("gif menu: hooked {found:x?}");
+   log::info!("gif menu: following it, {found:x?}");
    match GIF_ITEM.get(ix) {
       Ok(found) => {
          let gif = GIF.get_or_init(|| found);
-         unsafe { COPY.at_entry(image, gif.copy, copied, "gif menu: clone hook failed") };
+         unsafe { COPY.at_entry(image, gif.copy, copied, "gif menu: can't follow copies") };
       },
-      Err(err) => log::info!("gif menu: {err}, presses carry only the url"),
+      Err(err) => log::info!("gif menu: {err}, a press only knows the address"),
    }
 }
 
@@ -171,14 +183,7 @@ pub fn added(action: &GifRow) -> Result<(), Denied> {
    if rows.len() >= MOST_ROWS {
       return Err(Denied::Failed);
    }
-   rows.push(Row {
-      action: action.id,
-      label:  action.row.label.clone(),
-      icon:   match &action.row.icon {
-         Some(IconChoice::Mana(name)) => Some(name.clone()),
-         _ => None,
-      },
-   });
+   rows.push(Row::new(action.id, &action.row));
    HAS_ROWS.turn(true);
    drop(rows);
    Ok(())
@@ -193,7 +198,7 @@ pub fn removed(action: u64) {
 unsafe fn text_in<'a>(field: *const u8) -> Option<&'a str> {
    let held = unsafe { Parts::at(field) };
    let is_whole = held.len <= held.cap && (1..=LONGEST_URL).contains(&held.len);
-   is_whole.then(|| unsafe { text_at(held.start(), held.len) })?
+   is_whole.then(|| unsafe { words_at(held.start(), held.len) })?
 }
 
 unsafe extern "C" fn copied(copy: *mut u8, gif: *const u8) -> *mut u8 {
@@ -213,7 +218,7 @@ unsafe fn remember(seen: &mut Seen, gif: *const u8, found: &GifFields) {
    let [wide, tall] = found.size;
    if let Some(url) = text(found.url) {
       seen.add(url, || {
-         PickedGif {
+         ChosenGif {
             url:    url.to_owned(),
             src:    text(found.gif_src)
                .or_else(|| text(found.src))
@@ -235,13 +240,13 @@ unsafe extern "C" fn opened(menu: *mut u8, url: *const u8, app: usize) -> *mut u
    if let Some(shown) = shown {
       guarded(|| {
          let gif = locked(&SEEN).find(&shown);
-         add_rows(menu, gif);
+         append_rows(menu, gif);
       });
    }
    made
 }
 
-fn add_rows(menu: *mut u8, gif: PickedGif) {
+fn append_rows(menu: *mut u8, gif: ChosenGif) {
    let gif = Arc::new(gif);
    let rows = locked(&ROWS).clone();
    for (place, row) in rows.into_iter().enumerate() {
@@ -249,7 +254,7 @@ fn add_rows(menu: *mut u8, gif: PickedGif) {
          action: row.action,
          gif:    Arc::clone(&gif),
       };
-      let Some(click) = gpui::alloc_rc_box(Box::new(click)) else {
+      let Some(click) = gpui::new_rc_box(Box::new(click)) else {
          return;
       };
       let id = format!("velacord-gif-action-{place}");
@@ -262,22 +267,22 @@ pub fn push_row(
    id: &str,
    label: &str,
    icon: Option<&str>,
-   data: *mut RcInner,
+   data: *mut RcParts,
    listener: &'static ClosureTable,
 ) {
    let Some(found) = MENU.get() else {
       return;
    };
-   let new_item = function_at::<NewItemFn>(found.new_item);
-   let listen = function_at::<ListenFn>(found.click.listen);
-   let add_item = function_at::<AddItemFn>(found.push);
+   let new_item = function_at::<NewItemCall>(found.new_item);
+   let listen = function_at::<ListenCall>(found.click.listen);
+   let add_item = function_at::<AddItemCall>(found.push);
 
    let id = gpui::intern_str(id);
    let label = TextRef::from_str(label);
    let mut item = Scratch::<ROW_BYTES>::zeroed();
    unsafe { new_item(item.as_mut_ptr(), id.as_ptr(), id.len(), &raw const label) };
-   if let Some(icon) = context_menu::map_icon(icon) {
-      item = unsafe { with_icon(found, item, icon) };
+   if let Some(icon) = context_menu::match_icon(icon) {
+      item = unsafe { put_icon_on(found, item, icon) };
    }
    let mut listening = Scratch::<ENTRY_BYTES>::zeroed();
    let mut longer = Scratch::<MENU_BYTES>::zeroed();
@@ -290,22 +295,19 @@ pub fn push_row(
    }
 }
 
-unsafe fn with_icon(
+unsafe fn put_icon_on(
    found: &GifMenu,
    mut item: Scratch<ROW_BYTES>,
    icon: u16,
 ) -> Scratch<ROW_BYTES> {
-   let add_icon = function_at::<AddIconFn>(found.icon.add);
    let mut picture = Scratch::<ICON_BYTES>::zeroed();
    picture.put(0, found.icon.tag);
    picture.put(found.icon.id, icon);
-   let mut with = Scratch::zeroed();
-   unsafe { add_icon(with.as_mut_ptr(), item.as_mut_ptr(), picture.as_ptr()) };
-   with
-}
-
-unsafe extern "C" fn forget_click(data: *mut *mut Click) {
-   drop(unsafe { Box::from_raw(data.read()) });
+   Scratch::built(|with| {
+      let add_icon = function_at::<AddIconCall>(found.icon.add);
+      unsafe { add_icon(with.cast(), item.as_mut_ptr(), picture.as_ptr()) };
+      with
+   })
 }
 
 unsafe extern "C" fn clicked(
@@ -315,28 +317,36 @@ unsafe extern "C" fn clicked(
    app: *mut c_void,
 ) {
    let Click { action, gif } = unsafe { &*kept.read() };
-   let (action, gif) = (*action, PickedGif::clone(gif));
+   let (action, gif) = (*action, ChosenGif::clone(gif));
    let tell = move || phoenix_runtime::wasm_gif_press(action, gif);
-   if !unsafe { close_picker(window, app) } {
+   unsafe { after_closing("gif", b"g", [window, app], tell) };
+}
+
+pub unsafe fn after_closing(
+   menu: &str,
+   key: &'static [u8; 1],
+   [window, app]: [*mut c_void; 2],
+   tell: impl FnOnce() + Send + 'static,
+) {
+   if !unsafe { close_picker(window, app, key) } {
       return tell();
    }
-   let later = thread::Builder::new().name("velacord-gif-press".to_owned());
-   let started = later.spawn(move || {
+   let started = threads::spawn(&format!("velacord-{menu}-press"), move || {
       thread::sleep(PICKER_CLOSES);
       tell();
    });
    if let Err(err) = started {
-      log::warn!("gif menu: starting the press thread: {err}");
+      log::warn!("{menu} menu: its thread didn't start: {err}");
    }
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
-unsafe fn close_picker(window: *mut c_void, app: *mut c_void) -> bool {
-   unsafe { crate::gpui_shortcuts::press(window, app, b"g") }
+unsafe fn close_picker(window: *mut c_void, app: *mut c_void, key: &'static [u8; 1]) -> bool {
+   unsafe { crate::window_keys::press(window, app, key) }
 }
 
 #[cfg(not(any(x86_desktop, target_os = "macos")))]
-const unsafe fn close_picker(_: *mut c_void, _: *mut c_void) -> bool {
+const unsafe fn close_picker(_: *mut c_void, _: *mut c_void, _: &[u8; 1]) -> bool {
    false
 }
 

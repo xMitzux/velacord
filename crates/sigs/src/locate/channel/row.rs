@@ -29,7 +29,7 @@ const ROW_ID: &[u8] = b"sidebar-channel";
 const NAME_ID: &[u8] = b"ch-name";
 const ROW_FILE: &str = "list_item.rs";
 const SETTER_BYTES: usize = 0x100;
-const ID_REACH: usize = 8;
+const ID_SPAN: usize = 8;
 const RBP: Reg = 5;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -39,7 +39,7 @@ pub struct ChannelRow {
    pub state:  RowState,
    pub name:   usize,
    pub label:  usize,
-   pub start:  Option<StartSlot>,
+   pub start:  Option<SlotAtStart>,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -56,7 +56,7 @@ pub struct RowState {
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct StartSlot {
+pub struct SlotAtStart {
    pub call: usize,
    pub slot: usize,
 }
@@ -68,36 +68,38 @@ pub struct PaintArgs {
 }
 
 pub fn channel_row(ix: &CodeMap<'_>) -> Found<ChannelRow> {
-   let rows = ix.literal(ROW_ID);
-   rows.iter().decoded("channel row", |row| {
-      if ix.isa == (Isa::X86_64 { win64: true }) {
-         frame_row(ix, row)
-      } else {
-         stack_row(ix, row)
-      }
-   })
-}
-
-pub fn channel_row_start(ix: &CodeMap<'_>) -> Found<StartSlot> {
-   let row = channel_row(ix)?;
-   let steps = ix.func(row.draw)?.steps();
-   let label_at = steps
+   let read = match ix.isa {
+      Isa::X86_64 { win64: true } => row_in_frame,
+      _ => row_on_stack,
+   };
+   ix.literal(ROW_ID)
       .iter()
-      .position(|step| step.at == row.naming.call)
-      .ok_or("the label call is not in the row")?;
-   start_slot(ix, &steps, label_at, row.naming.func, row.label)
+      .decoded("channel row", |func| read(ix, func))
 }
 
-fn frame_row(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelRow> {
+pub fn start_of_channel_row(ix: &CodeMap<'_>) -> Found<SlotAtStart> {
+   let ChannelRow {
+      draw,
+      naming,
+      label,
+      ..
+   } = channel_row(ix)?;
+   let steps = ix.func(draw)?.steps();
+   let label_at = steps.iter().position(|step| step.at == naming.call);
+   let label_at = label_at.ok_or("the row never sets its label")?;
+   slot_at_start(ix, &steps, label_at, naming.func, label)
+}
+
+fn row_in_frame(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelRow> {
    let steps = func.steps();
    let names = ix.text(NAME_ID);
    let loads = steps.iter().enumerate().filter_map(|(at, step)| {
       let (reg, text) = step.op.address()?;
       names.contains(&text).then_some((at, reg))
    });
-   let (name_at, name) = loads.single("channel name id load")?;
+   let (name_at, name) = loads.single("reading a channel name's id")?;
    let stores = || {
-      let next = steps.iter().enumerate().skip(name_at + 1).take(ID_REACH);
+      let next = steps.iter().enumerate().skip(name_at + 1).take(ID_SPAN);
       next.filter_map(|(at, step)| {
          let (value, into) = step.op.stores_word()?;
          Some((at, value, into))
@@ -108,48 +110,42 @@ fn frame_row(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelRow> {
    });
    let id = ids
       .map(|(_, _, into)| into.base)
-      .single("channel name id store")?;
+      .single("keeping a channel name's id")?;
    let channels = stores().filter(|&(_, _, into)| into == Place::word(id, 8));
-   let (stored_at, channel, _) = channels.single("channel id store")?;
+   let (stored_at, channel, _) = channels.single("keeping a channel's id")?;
    let loaded = set_before(ix.isa, &steps, stored_at, channel).and_then(|at| {
       let (_, from) = steps[at].op.loads_word()?;
       (from.base == RBP && from.disp >= 0).then_some((at, from.disp))
    });
-   let (loaded_at, channel) = loaded.ok_or("the channel id is not loaded from the frame")?;
+   let (loaded_at, channel) = loaded.ok_or("the channel's id comes from outside the frame")?;
 
    let setters = steps.iter().enumerate().filter_map(|(at, step)| {
       let setter = step.op.callee()?;
-      Some((at, setter, label_slot(ix, setter)?))
+      Some((at, setter, slot_for_label(ix, setter)?))
    });
-   let (call_at, setter, label) = setters.single("channel row label setter call")?;
+   let (call_at, setter, label) = setters.single("setting the label of a channel row")?;
    let call = &steps[call_at];
    if call_at < stored_at {
-      return Err(format!(
-         "the label is set at {:#x}, before the name",
-         call.at
-      ));
+      return Err(format!("{:#x} sets the label ahead of the name", call.at));
    }
    let framed = |at: usize, index: usize| framed_arg(ix.isa, &steps, at, ix.isa.arg(index)?);
    let args = [0, 1, 2].map(|index| framed(call_at, index));
    let [Some(_), Some(_), Some(name)] = args else {
-      return Err(format!(
-         "the label call at {:#x} passes no frame slots",
-         call.at
-      ));
+      return Err(format!("{:#x} sets the label without frame slots", call.at));
    };
    let mut between = stored_at + 1..call_at;
    if !between.any(|at| flow::calls(&steps[at]) && framed(at, 0) == Some(name)) {
-      return Err(format!(
-         "the label call at {:#x} is not handed the name",
-         call.at
-      ));
+      return Err(format!("{:#x} sets the label without the name", call.at));
    }
    let mut between = steps[loaded_at + 1..call_at].iter();
    if let Some(step) = between.find(|step| changes_slot(step, channel)) {
-      return Err(format!("the channel id slot changes at {:#x}", step.at));
+      return Err(format!(
+         "{:#x} writes over the slot of the channel's id",
+         step.at
+      ));
    }
    if !hookable(ix, call) {
-      return Err(format!("the label call at {:#x} cannot be hooked", call.at));
+      return Err(format!("nothing fits over the label at {:#x}", call.at));
    }
    Ok(ChannelRow {
       draw: func.start,
@@ -162,9 +158,9 @@ fn frame_row(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelRow> {
          channel: channel.cast_unsigned(),
          args:    spilled_args(ix.isa, &steps[..call_at]),
       },
-      name: usize::try_from(name).map_err(|_| "the name sits below the frame")?,
+      name: usize::try_from(name).map_err(|_| "the name is kept outside the frame")?,
       label,
-      start: start_slot(ix, &steps, call_at, setter, label).ok(),
+      start: slot_at_start(ix, &steps, call_at, setter, label).ok(),
    })
 }
 
@@ -215,8 +211,8 @@ fn spilled_args(isa: Isa, steps: &[Step]) -> Option<PaintArgs> {
    })
 }
 
-fn stack_row(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelRow> {
-   const CHANNEL_BELOW_NAME: isize = 0x10;
+fn row_on_stack(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelRow> {
+   const UNDER_CHANNEL_NAME: isize = 0x10;
    let isa = ix.isa;
    let body = func.flat_body();
    let names = ix.text(NAME_ID);
@@ -228,43 +224,41 @@ fn stack_row(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelRow> {
    };
    let ids =
       stores().filter(|(_, _, value)| matches!(value, Val::Addr(text) if names.contains(text)));
-   let (name_at, name_field, _) = ids.single("channel name id store")?;
+   let (name_at, name_field, _) = ids.single("keeping a channel name's id")?;
    let channels = stores().filter_map(|(at, slot, value)| {
-      let is_field = at.abs_diff(name_at) <= ID_REACH && slot == name_field - CHANNEL_BELOW_NAME;
+      let is_field = at.abs_diff(name_at) <= ID_SPAN && slot == name_field - UNDER_CHANNEL_NAME;
       match value {
          Val::Parked { slot, shift_by: 0 } if is_field => Some((at, slot)),
          _ => None,
       }
    });
-   let (stored_at, channel) = channels.single("channel id store")?;
+   let (stored_at, channel) = channels.single("keeping a channel's id")?;
    let setters = body
       .calls()
-      .filter_map(|(line, setter)| Some((line, setter, label_slot(ix, setter)?)));
-   let (call, setter, label) = setters.single("channel row label setter call")?;
+      .filter_map(|(line, setter)| Some((line, setter, slot_for_label(ix, setter)?)));
+   let (call, setter, label) = setters.single("setting the label of a channel row")?;
    let site = call.step.at;
    if call.at < stored_at || !func.holds(site) {
       return Err(format!(
-         "the label call at {site:#x} is not the row's own after the name"
+         "after the name, {site:#x} isn't where this row sets its label"
       ));
    }
    let Val::Stack(sp) = call.reg(isa.sp()) else {
-      return Err(format!(
-         "the stack pointer is lost at the label call {site:#x}"
-      ));
+      return Err(format!("at {site:#x} the stack can't be followed any more"));
    };
    let passed = [call.reg(isa.sret()), call.after_slot(0), call.after_slot(1)];
    let [Val::Stack(_), Val::Stack(_), Val::Stack(name)] = passed else {
-      return Err(format!("the label call at {site:#x} passes no stack slots"));
+      return Err(format!("{site:#x} sets the label without stack slots"));
    };
    if matches!(isa, Isa::X86_64 { .. }) && !hookable(ix, call.step) {
-      return Err(format!("the label call at {site:#x} cannot be hooked"));
+      return Err(format!("nothing fits over the label at {site:#x}"));
    }
    let changes = |slot: isize, from: usize| {
       let mut lines = body.lines().take(call.at).skip(from);
       lines.any(|line| overwrites(line, slot))
    };
    if changes(channel, stored_at) {
-      return Err("the channel id slot changes before the label call".to_owned());
+      return Err("the slot of the channel's id is written over too early".to_owned());
    }
    let from_sp = |slot: isize| usize::try_from(slot - sp).ok();
    let spill = |index: usize| {
@@ -287,10 +281,10 @@ fn stack_row(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelRow> {
       },
       state: RowState {
          frame: Frame::Stack,
-         channel: from_sp(channel).ok_or("the channel id sits below the stack pointer")?,
+         channel: from_sp(channel).ok_or("the channel's id is kept outside the stack")?,
          args,
       },
-      name: from_sp(name).ok_or("the name sits below the stack pointer")?,
+      name: from_sp(name).ok_or("the name is kept outside the stack")?,
       label,
       start: None,
    })
@@ -308,7 +302,7 @@ fn overwrites(line: Line<'_>, slot: isize) -> bool {
    })
 }
 
-fn label_slot(ix: &CodeMap<'_>, setter: usize) -> Option<usize> {
+fn slot_for_label(ix: &CodeMap<'_>, setter: usize) -> Option<usize> {
    let func = ix.func(setter).ok()?;
    if func.size() > SETTER_BYTES {
       return None;
@@ -318,8 +312,8 @@ fn label_slot(ix: &CodeMap<'_>, setter: usize) -> Option<usize> {
       let (Op::Addr { target, .. } | Op::Global { target, .. }) = step.op else {
          return false;
       };
-      let location = ix.location_at(target);
-      location.is_some_and(|location| ix.str_of(location.file).ends_with(ROW_FILE))
+      let location = ix.source_place(target);
+      location.is_some_and(|location| ix.words_behind(location.file).ends_with(ROW_FILE))
    });
    if !is_list_item {
       return None;
@@ -388,13 +382,13 @@ fn returns_slot(isa: Isa, steps: &[Step]) -> bool {
    given.is_some_and(|(_, given)| given == isa.sret())
 }
 
-fn start_slot(
+fn slot_at_start(
    ix: &CodeMap<'_>,
    steps: &[Step],
    label_at: usize,
    sets_label: usize,
    label: usize,
-) -> Found<StartSlot> {
+) -> Found<SlotAtStart> {
    let element_drop = ReplacedField::read(ix, &ix.func(sets_label)?)
       .and_then(|replaced| replaced.drop)
       .ok_or("the label setter drops no element")?;
@@ -405,15 +399,12 @@ fn start_slot(
       let is_start = replaced.drop == Some(element_drop) && replaced.field != label;
       is_start.then_some((step, replaced.field))
    });
-   let (call, slot) = setters.single("channel row start slot setter call")?;
+   let (call, slot) = setters.single("setting the space before a channel row")?;
    if hookable(ix, call) {
-      return Ok(StartSlot {
+      return Ok(SlotAtStart {
          call: call.at,
          slot,
       });
    }
-   Err(format!(
-      "the start slot call at {:#x} cannot be hooked",
-      call.at
-   ))
+   Err(format!("nothing fits over the space at {:#x}", call.at))
 }

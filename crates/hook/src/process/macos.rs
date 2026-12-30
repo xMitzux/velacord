@@ -104,7 +104,7 @@ struct LinkeditData {
    size:     u32,
 }
 
-fn name_of(segment: &SegmentCommand) -> &[u8] {
+fn label_for(segment: &SegmentCommand) -> &[u8] {
    segment.name.split(|letter| *letter == 0).next().unwrap_or_default()
 }
 
@@ -112,12 +112,12 @@ impl Image<'static> {
    #[must_use]
    pub unsafe fn loaded() -> Vec<Self> {
       let count = unsafe { _dyld_image_count() };
-      let image = |index| unsafe { read_headers(_dyld_get_image_header(index), _dyld_get_image_name(index)) };
+      let image = |index| unsafe { load_headers(_dyld_get_image_header(index), _dyld_get_image_name(index)) };
       (0..count).filter_map(image).collect()
    }
 }
 
-unsafe fn read_headers(header: *const MachHeader, name: *const c_char) -> Option<Image<'static>> {
+unsafe fn load_headers(header: *const MachHeader, name: *const c_char) -> Option<Image<'static>> {
    const MAGIC: u32 = 0xFEED_FACF;
    const SEGMENT: u32 = 0x19;
    const UUID: u32 = 0x1B;
@@ -144,7 +144,7 @@ unsafe fn read_headers(header: *const MachHeader, name: *const c_char) -> Option
       at += unsafe { (*command).size } as usize;
    }
 
-   let named = |name: &[u8]| segments.iter().find(|segment| name_of(segment) == name);
+   let named = |name: &[u8]| segments.iter().find(|segment| label_for(segment) == name);
    let text = named(b"__TEXT");
    let slide = text.map_or(0, |text| header.addr().wrapping_sub(text.addr));
    if let Some(starts) = starts
@@ -182,7 +182,7 @@ unsafe fn map(segment: &SegmentCommand, slide: usize, mapped: &mut Vec<MappedPar
       }
       return;
    }
-   let locked = LOCKED_AFTER_START.contains(&name_of(segment));
+   let locked = LOCKED_AFTER_START.contains(&label_for(segment));
    add(segment.addr, segment.size, false, allows(libc::PROT_WRITE) && !locked);
 }
 
@@ -386,7 +386,7 @@ pub fn code_changed(at: usize, len: usize) {
 }
 
 #[must_use]
-pub fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
+pub fn copy_from_process(addr: usize, len: usize) -> Option<Vec<u8>> {
    let mut bytes: Vec<u8> = Vec::with_capacity(len);
    let mut read = 0;
    let status = unsafe {

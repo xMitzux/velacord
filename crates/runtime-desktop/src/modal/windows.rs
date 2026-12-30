@@ -26,18 +26,18 @@ use super::{
 };
 use crate::{
    detour::{
-      X86_CODE,
+      X86_STUB,
       function_at,
-      sret_wrap,
+      with_result_place,
    },
    gpui::{
       self,
+      BareBox,
+      BareButton,
       Handler,
       Make1,
       Make2,
       Make3,
-      RawButton,
-      RawDiv,
       RawElement,
       Scratch,
       TextRef,
@@ -52,17 +52,17 @@ use crate::{
 };
 
 type RawWindow = Scratch<{ layout::SCRATCH_BYTES }>;
-type RawScale = Scratch<{ layout::SCALE_FADE_CAP }>;
+type RawScale = Scratch<{ layout::FADE_SPACE }>;
 
 pub struct Windows(Modal);
 
 pub static WINDOWS: OnceLock<Windows> = OnceLock::new();
-pub static DIV_ID: AtomicUsize = AtomicUsize::new(0);
+pub static BOX_NAME_CALL: AtomicUsize = AtomicUsize::new(0);
 static SCALE: OnceLock<ScaleFade> = OnceLock::new();
 
 impl Windows {
    pub fn new(mut found: Modal) -> Result<Self, &'static str> {
-      DIV_ID.store(found.name_div, Ordering::Release);
+      BOX_NAME_CALL.store(found.name_div, Ordering::Release);
       callable([
          &mut found.window.make,
          &mut found.window.finish,
@@ -77,17 +77,17 @@ impl Windows {
       &self.0
    }
 
-   pub fn identified(&self, mut div: RawDiv, id: &str) -> RawDiv {
-      let name: Make3<RawDiv, *mut RawDiv, *const u8, usize> = function_at(self.0.name_div);
+   pub fn identified(&self, mut div: BareBox, id: &str) -> BareBox {
+      let name: Make3<BareBox, *mut BareBox, *const u8, usize> = function_at(self.0.name_div);
       let id = intern_str(id);
-      RawDiv::built(|out| unsafe { name(out, &raw mut div, id.as_ptr(), id.len()) })
+      BareBox::built(|out| unsafe { name(out, &raw mut div, id.as_ptr(), id.len()) })
    }
 
-   pub fn build(&self, dialog: Dialog<'_>, on_close: Handler) -> RawElement {
+   pub fn build(&self, dialog: Dialog<'_>, runs_on_close: Handler) -> RawElement {
       let Self(found) = self;
       let new: Make1<RawWindow, *const TextRef> = function_at(found.window.make);
-      let hold: Make2<RawWindow, *mut RawWindow, *mut RawDiv> = function_at(found.window.hold);
-      let add: Make2<RawWindow, *mut RawWindow, *mut RawButton> = function_at(found.window.add);
+      let hold: Make2<RawWindow, *mut RawWindow, *mut BareBox> = function_at(found.window.hold);
+      let add: Make2<RawWindow, *mut RawWindow, *mut BareButton> = function_at(found.window.add);
       let finish: Make1<RawElement, *mut RawWindow> = function_at(found.window.finish);
       let Dialog {
          title,
@@ -102,7 +102,7 @@ impl Windows {
       if let Some(subtitle) = subtitle {
          window.put(found.places.subtitle, TextRef::from_str(subtitle));
       }
-      window.put(found.places.closed, on_close);
+      window.put(found.places.closed, runs_on_close);
       let window = RawWindow::built(|out| unsafe { hold(out, &raw mut window, &raw mut body) });
       let mut window = footer.into_iter().fold(window, |mut window, mut button| {
          RawWindow::built(|out| unsafe { add(out, &raw mut window, &raw mut button) })
@@ -149,41 +149,41 @@ pub fn scaled(window: RawElement, progress: f32, number: u64) -> RawElement {
 }
 
 pub fn find_scale(ix: &LazyMap<'_>) {
-   if X86_CODE {
+   if X86_STUB {
       return;
    }
    let wrapped = |found: ScaleFade| -> Found<ScaleFade> {
       Ok(ScaleFade {
-         finish: sret_wrap(found.finish)?,
+         finish: with_result_place(found.finish)?,
          ..found
       })
    };
    match SCALE_FADE.get(ix).and_then(wrapped) {
       Ok(found) => {
-         log::info!("desktop modal: resolved ScaleFade {:x?}", found.layout);
+         log::info!("windows: ScaleFade at {:x?}", found.layout);
          SCALE.get_or_init(|| found);
       },
-      Err(err) => log::info!("desktop modal: ScaleFade unavailable ({err}), fading opacity"),
+      Err(err) => log::info!("windows: no ScaleFade ({err}), only opacity fades"),
    }
 }
 
 #[cfg(x86_desktop)]
-pub fn supports_div_id() -> bool {
+pub fn can_set_box_name() -> bool {
    WINDOWS.get().is_some()
 }
 
 #[cfg(x86_desktop)]
-pub fn set_div_id(div: &mut RawDiv, id: &str) -> bool {
+pub fn set_box_name(div: &mut BareBox, id: &str) -> bool {
    let windows = WINDOWS.get();
    if let Some(windows) = windows {
-      *div = windows.identified(mem::replace(div, RawDiv::zeroed()), id);
+      *div = windows.identified(mem::replace(div, BareBox::zeroed()), id);
    }
    windows.is_some()
 }
 
-pub fn sideways(id: &str, width: f32, height: f32) -> Option<RawDiv> {
+pub fn sideways(id: &str, width: f32, height: f32) -> Option<BareBox> {
    let windows = WINDOWS.get()?;
-   let row = windows.identified(gpui::h_row(0.0, false)?, id);
+   let row = windows.identified(gpui::line_up(0.0, false)?, id);
    Some(row.styled(|s| {
       s.size([width, height].map(gpui_px));
       s.set(s.at.overflow.x, SCROLL);

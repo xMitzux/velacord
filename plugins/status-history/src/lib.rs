@@ -1,40 +1,26 @@
 use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod cache;
-mod clock;
-mod opts;
-mod page;
-mod presence;
-
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
-use velacord_sdk::{
    Spot,
+   ToJson as _,
    app,
+   build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   friends,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
+   names,
    options,
+   options::OptionRow,
+   page,
    screen,
    store,
    view::{
@@ -75,15 +61,13 @@ struct Person {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
    section: Option<Marker>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static PEOPLE: RefCell<Option<Vec<Person>>> = const { RefCell::new(None) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   PEOPLE: Option<Vec<Person>>;
+   SAVING: Cell<bool>;
 }
 
 fn with_people<R>(work: impl FnOnce(&mut Vec<Person>) -> R) -> R {
@@ -93,7 +77,7 @@ fn with_people<R>(work: impl FnOnce(&mut Vec<Person>) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -115,8 +99,8 @@ fn save_now() {
    }
 }
 
-async fn on_seen(seen: presence::Seen) {
-   if !presence::is_friend(seen.user) || !seen.after.online() {
+async fn on_seen(seen: friends::Seen) {
+   if !friends::is_friend(seen.user) || !seen.after.online() {
       return;
    }
    let Some(text) = seen.after.custom.clone() else {
@@ -131,7 +115,7 @@ async fn on_seen(seen: presence::Seen) {
    if latest.as_deref() == Some(text.as_str()) {
       return;
    }
-   let name = cache::user_name(seen.user).await;
+   let name = names::person(seen.user).await;
    let at = app::clock();
    with_people(|people| {
       let index = match people.iter().position(|person| person.user == seen.user) {
@@ -154,7 +138,7 @@ async fn on_seen(seen: presence::Seen) {
          person.statuses.drain(..extra);
       }
    });
-   save_soon();
+   write_shortly();
    STATE.with_borrow(|state| {
       if let Some(section) = &state.section {
          section.refresh(Some(seen.user));
@@ -181,7 +165,7 @@ fn profile_lines(user: u64) -> Option<String> {
          format!(
             "\u{201c}{}\u{201d} \u{b7} {}",
             status.text,
-            clock::date(status.at)
+            clock::short_date(status.at)
          )
       })
       .collect::<Vec<_>>();
@@ -218,7 +202,7 @@ fn build() -> Option<Node> {
          build::text(
             &format!(
                "{} \u{b7} {name} \u{b7} \u{201c}{}\u{201d}",
-               clock::stamp(status.at),
+               clock::short_recent(status.at),
                status.text
             ),
             Lettering::Normal,
@@ -247,7 +231,7 @@ async fn wipe() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    with_people(Vec::clear);
@@ -270,51 +254,38 @@ struct StatusHistory;
 impl Plugin for StatusHistory {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::button(
+         OptionRow::button([
             "open",
             "Open the status history",
             "Shows the latest custom statuses of your friends",
-         ),
-         opts::button(
+         ]),
+         OptionRow::button([
             "wipe",
             "Delete the status history",
             "Deletes every custom status saved so far",
-         ),
+         ]),
       ]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in presence::EVENTS {
-         match events::listen(HOOK_PRESENCE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(friends::EVENTS.map(|event| (HOOK_PRESENCE, event))) {
          return Err("This Discord version doesn't share custom statuses with plugins".to_owned());
       }
       let section = marks::add_section(SECTION, "Earlier statuses", 40)
-         .inspect_err(|err| app::note(&format!("no profile section: {}", err.name())))
+         .inspect_err(|err| {
+            app::note(&format!(
+               "the profile stays without its section: {}",
+               err.name()
+            ))
+         })
          .ok();
-      let command = commands::add(
-         COMMAND,
-         "statushistory",
-         "See your friends' latest custom statuses",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /statushistory: {err:?}")))
-      .ok();
+      Slash::new("statushistory", "See your friends' latest custom statuses").offer(COMMAND);
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.section = section;
-         state.command = command;
       });
-      presence::load_friends().await;
+      friends::load().await;
       Ok(())
    }
 
    async fn heard(_tag: u32, payload: &Heard) {
-      for seen in presence::handle(&payload.name.clone(), payload) {
+      for seen in friends::handle(&payload.name, payload) {
          on_seen(seen).await;
       }
    }
@@ -329,14 +300,7 @@ impl Plugin for StatusHistory {
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let text = profile_lines(id)?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: None,
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(text, None))
    }
 
    async fn run(_tag: u32, _call: Call) -> commands::Answer {
@@ -345,10 +309,10 @@ impl Plugin for StatusHistory {
    }
 
    async fn pressed(key: String) {
-      match key.as_str() {
-         "open" => open(),
-         "wipe" => wipe().await,
-         _ => {},
+      if key == "wipe" {
+         wipe().await;
+      } else {
+         open();
       }
    }
 

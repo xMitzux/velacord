@@ -49,16 +49,16 @@ pub fn text_end(ix: &CodeMap<'_>) -> Found<TextEnd> {
       .collect::<Vec<_>>();
    match &found[..] {
       [end] => Ok(end.clone()),
-      _ => Err(format!("text end matched {} times", found.len())),
+      _ => Err(format!("the text end fits {} times", found.len())),
    }
 }
 
 fn asked(ix: &CodeMap<'_>, position: &Func<'_>) -> Option<TextEnd> {
    let calls = position
-      .flat_call_sites()
+      .plain_call_places()
       .into_iter()
       .filter_map(|site| {
-         let steps = ix.function(site)?.flat_steps();
+         let steps = ix.function(site)?.plain_steps();
          let at = steps.iter().position(|step| step.at == site)?;
          let read = read(ix.isa, &steps, at)?;
          let floats = floats(ix, steps[read.made].at, site, read.holder);
@@ -75,7 +75,7 @@ fn asked(ix: &CodeMap<'_>, position: &Func<'_>) -> Option<TextEnd> {
       return None;
    }
    let (layout, len) = only(sure, "text end fields").ok()?;
-   let own = own_fields(ix.isa, &position.flat_steps(), layout)?;
+   let own = own_fields(ix.isa, &position.plain_steps(), layout)?;
    let ends = calls
       .iter()
       .filter(|(_, read, sure, _)| {

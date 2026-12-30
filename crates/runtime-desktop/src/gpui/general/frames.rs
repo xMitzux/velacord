@@ -5,7 +5,7 @@ use super::super::{
       Ui,
    },
    raw::{
-      RawDiv,
+      BareBox,
       share_done,
    },
 };
@@ -57,11 +57,11 @@ impl Limit {
          store(0);
          phoenix_ui_desktop::toast("Velacord can't change how often Discord draws on this PC.");
       }
-      std::thread::spawn(config::save_or_report);
+      std::thread::spawn(config::store_or_warn);
       settings::refresh();
    }
 
-   fn row(&'static self, ui: &Ui, mut config: StarterConfig) -> RawDiv {
+   fn row(&'static self, ui: &Ui, mut config: StarterConfig) -> BareBox {
       let now = *(self.field)(&mut config);
       let options = self.options.iter();
       let choice = Choice {
@@ -73,10 +73,13 @@ impl Limit {
          chosen:  options.clone().position(|(_, frames)| *frames == now),
          none:    self.options[0].0,
       };
-      let about = ui.kit.div().with(ui.kit.text_block(self.title, self.about));
+      let about = ui
+         .kit
+         .div()
+         .with(ui.kit.block_of_text(self.title, self.about));
       let row = ui
          .spread_row(16.0)
-         .styled(|s| s.pad_xy(0.0, 10.0))
+         .styled(|s| s.inset_both(0.0, 10.0))
          .with(about.styled(|s| s.wide(share_done(0.66))));
       if let Some(select) = ui.native_choice(&choice, share_done(0.3)) {
          return row.with(select);
@@ -86,7 +89,7 @@ impl Limit {
    }
 }
 
-pub(super) fn performance(ui: &Ui) -> Vec<RawDiv> {
+pub(super) fn performance(ui: &Ui) -> Vec<BareBox> {
    let config = config::load();
    let memory = ui.switch(
       "velacord-low-memory",

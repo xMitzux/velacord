@@ -15,7 +15,7 @@ use phoenix_sigs::{
    layout::SCRATCH_BYTES,
    locate::channel::{
       self,
-      ChannelToolbar,
+      ToolbarOfChannel,
    },
 };
 
@@ -31,7 +31,7 @@ use crate::{
       Scratch,
       TextRef,
    },
-   host::word_at,
+   host::nth_word,
    located::{
       self,
       LazyMap,
@@ -43,7 +43,7 @@ use crate::{
    },
 };
 
-type ButtonFn = unsafe extern "C" fn(
+type ButtonCall = unsafe extern "C" fn(
    made: *mut u8,
    id: *const u8,
    id_length: usize,
@@ -52,7 +52,7 @@ type ButtonFn = unsafe extern "C" fn(
    is_selected: u8,
    app: *mut c_void,
 ) -> *mut u8;
-type FlagButtonFn = unsafe extern "C" fn(
+type FlagButtonCall = unsafe extern "C" fn(
    made: *mut u8,
    id: *const u8,
    id_length: usize,
@@ -62,13 +62,13 @@ type FlagButtonFn = unsafe extern "C" fn(
    flag: u8,
    app: *mut c_void,
 ) -> *mut u8;
-type AddFn = unsafe extern "C" fn(longer: *mut u8, bar: *mut u8, button: *mut u8) -> *mut u8;
+type AddCall = unsafe extern "C" fn(longer: *mut u8, bar: *mut u8, button: *mut u8) -> *mut u8;
 type Made = Scratch<SCRATCH_BYTES>;
 
-static BUTTON: Original<ButtonFn> = Original::new();
-static FLAG_BUTTON: Original<FlagButtonFn> = Original::new();
-static ADD: Original<AddFn> = Original::new();
-static FOUND: OnceLock<ChannelToolbar> = OnceLock::new();
+static BUTTON: Original<ButtonCall> = Original::new();
+static FLAG_BUTTON: Original<FlagButtonCall> = Original::new();
+static ADD: Original<AddCall> = Original::new();
+static FOUND: OnceLock<ToolbarOfChannel> = OnceLock::new();
 static READY: Flag = Flag::off();
 static BUTTONS: LazyLock<Mutex<Arc<Vec<Button>>>> = LazyLock::new(Mutex::default);
 static PRESSES: Presses = Presses::new("velacord-header");
@@ -89,10 +89,12 @@ struct Button {
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    const WHAT: &str = "header buttons";
 
-   let found = located::get("channel::channel_toolbar", || channel::channel_toolbar(ix));
+   let found = located::get("channel::toolbar_of_channel", || {
+      channel::toolbar_of_channel(ix)
+   });
    let found = match found {
       Ok(found) => FOUND.get_or_init(|| found),
-      Err(err) => return log::warn!("{WHAT}: {err}, none are drawn"),
+      Err(err) => return log::warn!("{WHAT}: {err}, so there are none"),
    };
    let logged = |is_hooked: bool, place: usize| {
       if is_hooked {
@@ -127,7 +129,7 @@ pub fn set(id: u64, icon: u16, label: String) {
       element: gpui::intern_str(&format!("velacord-header-{id}")),
    };
    if put(&mut locked(&BUTTONS), new) {
-      accessories::invalidate_discord_windows();
+      accessories::redraw_all_windows();
    }
 }
 
@@ -146,7 +148,7 @@ fn put(buttons: &mut Arc<Vec<Button>>, new: Button) -> bool {
 
 pub fn remove(id: u64) {
    Arc::make_mut(&mut locked(&BUTTONS)).retain(|button| button.id != id);
-   accessories::invalidate_discord_windows();
+   accessories::redraw_all_windows();
 }
 
 fn saw(id: *const u8, app: *mut c_void) {
@@ -215,8 +217,8 @@ unsafe fn add(bar: *mut u8, button: &Button, app: *mut c_void) {
    let Some(mut made) = (unsafe { made(button, app) }) else {
       return;
    };
-   if unsafe { word_at(made.as_ptr(), found.button.click) } == 0
-      && let Some(id) = gpui::alloc_rc_u64(button.id)
+   if unsafe { nth_word(made.as_ptr(), found.button.click) } == 0
+      && let Some(id) = gpui::new_rc_number(button.id)
    {
       let listener = [
          id.expose_provenance(),

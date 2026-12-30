@@ -1,10 +1,8 @@
 use std::{
    ffi::c_void,
-   panic::AssertUnwindSafe,
    sync::{
       Mutex,
       OnceLock,
-      PoisonError,
    },
 };
 
@@ -15,12 +13,24 @@ use phoenix_sigs::locate::stream_codec::{
    codec_writer,
 };
 
-use crate::discord::VecParts;
+use crate::{
+   detour::{
+      Original,
+      guarded,
+   },
+   discord::VecParts,
+   located::{
+      self,
+      LazyMap,
+      OrWarn,
+   },
+   switches::locked,
+};
 
-type WriteFn = unsafe extern "C" fn(*mut c_void, *const u8) -> *mut c_void;
+type WriteCall = unsafe extern "C" fn(*mut c_void, *const u8) -> *mut c_void;
 
 const MOST_WORDS: usize = 32;
-const MOST_NAME: usize = 32;
+const NAME_ROOM: usize = 32;
 const FIRST: u32 = 10;
 const SECOND: u32 = 20;
 const VIDEO: &[u8] = b"video";
@@ -45,40 +55,32 @@ impl Wanted {
 }
 
 static WANTED: Mutex<Option<Wanted>> = Mutex::new(None);
-static WRITER: OnceLock<(WriteFn, CodecWriter)> = OnceLock::new();
+static WRITE: Original<WriteCall> = Original::new();
+static FIELDS: OnceLock<CodecWriter> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::get("stream_codec::codec_writer", || codec_writer(ix)) {
-      Ok(found) => found,
-      Err(err) => return log::warn!("stream codec: {err}"),
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::get("stream_codec::codec_writer", || codec_writer(ix));
+   let Some(found) = found.or_warn("stream codec", "") else {
+      return;
    };
-   if found.size > MOST_WORDS * size_of::<u64>() {
+   if found.size > size_of::<[u64; MOST_WORDS]>() {
       return log::warn!(
          "stream codec: {} bytes a codec is more than expected",
          found.size
       );
    }
-   let hooked = unsafe {
-      crate::hook_sret::<WriteFn>(
-         image,
-         found.write,
-         write_detour as *const () as usize,
-         "stream codec",
-      )
-   };
-   if let Some(original) = hooked
-      && WRITER.set((original, found)).is_ok()
-   {
-      log::info!("stream codec: hooked the codec writer @ {:#x}", found.write);
+   let place = FIELDS.get_or_init(|| found).write;
+   if unsafe { WRITE.at_builder(image, place, write, "stream codec") } {
+      log::info!("stream codec: hooked the codec writer @ {place:#x}");
    }
 }
 
 pub fn ready() -> bool {
-   WRITER.get().is_some()
+   WRITE.is_hooked()
 }
 
 pub fn set(wanted: Option<Wanted>) {
-   let mut held = WANTED.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut held = locked(&WANTED);
    if *held == wanted {
       return;
    }
@@ -95,18 +97,14 @@ pub fn set(wanted: Option<Wanted>) {
    }
 }
 
-unsafe extern "C" fn write_detour(out: *mut c_void, codec: *const u8) -> *mut c_void {
-   let (original, at) = WRITER.wait();
-   let changed = std::panic::catch_unwind(AssertUnwindSafe(|| {
-      let wanted = (*WANTED.lock().unwrap_or_else(PoisonError::into_inner))?;
-      unsafe { ranked(at, codec, wanted) }
-   }))
-   .ok()
+unsafe extern "C" fn write(out: *mut c_void, codec: *const u8) -> *mut c_void {
+   let own = guarded(|| {
+      let wanted = (*locked(&WANTED))?;
+      unsafe { ranked(FIELDS.get()?, codec, wanted) }
+   })
    .flatten();
-   changed.map_or_else(
-      || unsafe { original(out, codec) },
-      |copy| unsafe { original(out, copy.as_ptr().cast()) },
-   )
+   let codec = own.as_ref().map_or(codec, |own| own.as_ptr().cast());
+   unsafe { WRITE.function()(out, codec) }
 }
 
 unsafe fn ranked(at: &CodecWriter, codec: *const u8, wanted: Wanted) -> Option<[u64; MOST_WORDS]> {
@@ -137,7 +135,7 @@ unsafe fn ranked(at: &CodecWriter, codec: *const u8, wanted: Wanted) -> Option<[
 
 unsafe fn text<'a>(codec: *const u8, offset: usize) -> Option<&'a [u8]> {
    let text = unsafe { codec.add(offset).cast::<VecParts>().read_unaligned() };
-   if text.ptr.is_null() || text.len > MOST_NAME {
+   if text.ptr.is_null() || text.len > NAME_ROOM {
       return None;
    }
    Some(unsafe { std::slice::from_raw_parts(text.ptr, text.len) })

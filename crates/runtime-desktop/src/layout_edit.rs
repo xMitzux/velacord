@@ -46,7 +46,7 @@ use scene::{
 };
 
 use crate::{
-   gpui::RawDiv,
+   gpui::BareBox,
    layout::{
       self,
       Rect,
@@ -140,7 +140,7 @@ impl std::ops::Drop for Opened {
       input::stop();
       *editor() = None;
       OPEN.store(false, Ordering::Release);
-      modal::refresh_overlays();
+      modal::redraw_overlays();
    }
 }
 
@@ -181,7 +181,7 @@ enum Ended {
    Failed(&'static str),
 }
 
-fn turned_off(was_on: bool) -> bool {
+fn was_switched_off(was_on: bool) -> bool {
    was_on && !plugin_on()
 }
 
@@ -194,8 +194,11 @@ fn plugin_on() -> bool {
 fn follow() -> Ended {
    let was_on = plugin_on();
    let opened = Instant::now();
-   let opened_ms = crate::gpui::now_ms();
-   let mut applied = editor().as_ref().map(|editor| editor.work.pieces.clone()).unwrap_or_default();
+   let opened_ms = crate::gpui::millis_now();
+   let mut applied = editor()
+      .as_ref()
+      .map(|editor| editor.work.pieces.clone())
+      .unwrap_or_default();
    let mut looked = Instant::now();
    let mut again = AFTER.map(|after| opened + after).to_vec();
    loop {
@@ -229,10 +232,14 @@ fn follow() -> Ended {
          None => {},
       }
       if failed || !drawn && opened.elapsed() > APPEAR {
-         return Ended::Failed("The layout editor could not be shown. Open Discord's main window and try again.");
+         return Ended::Failed(
+            "The layout editor could not be shown. Open Discord's main window and try again.",
+         );
       }
       if modal::settings_drawn_after(opened_ms + SETTLE) {
-         return Ended::Failed("Close Discord's settings first, then open the layout editor again.");
+         return Ended::Failed(
+            "Close Discord's settings first, then open the layout editor again.",
+         );
       }
       let now = Instant::now();
       if pieces != applied {
@@ -246,24 +253,24 @@ fn follow() -> Ended {
       redraw |= again.len() != due;
       if looked.elapsed() >= LOOK {
          looked = now;
-         if turned_off(was_on) {
+         if was_switched_off(was_on) {
             return Ended::TurnedOff;
          }
          redraw |= !drawn || measured(&applied, window) != (rects, window);
       }
       if redraw {
-         modal::refresh_overlays();
+         modal::redraw_overlays();
          std::thread::sleep(FRAME);
       }
    }
 }
 
 fn measured(pieces: &[ScreenPiece], last: [f32; 2]) -> (Rects, [f32; 2]) {
-   let given = layout::window_size();
+   let given = layout::size_of_window();
    let window = if given[0] > 1.0 && given[1] > 1.0 {
       given
    } else {
-      input::window_size().unwrap_or(last)
+      input::size_of_window().unwrap_or(last)
    };
    let mut rects = Rects::default();
    for part in ScreenPart::ALL {
@@ -275,7 +282,7 @@ fn measured(pieces: &[ScreenPiece], last: [f32; 2]) -> (Rects, [f32; 2]) {
    (rects, window)
 }
 
-pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<BareBox> {
    if !is_open() {
       return None;
    }
@@ -396,9 +403,8 @@ impl Editor {
    fn tools_area(&self) -> Rect {
       let size = scene::tools_size(&self.work);
       let wanted = self.tools.unwrap_or_else(|| {
-         let chat = self.rects[at(ScreenPart::Chat)].unwrap_or_else(|| {
-            rect(0.0, 0.0, self.window[0], self.window[1])
-         });
+         let chat = self.rects[at(ScreenPart::Chat)]
+            .unwrap_or_else(|| rect(0.0, 0.0, self.window[0], self.window[1]));
          [
             chat.left + (chat.wide - size[0]) / 2.0,
             chat.tall.mul_add(0.45, chat.top),
@@ -469,7 +475,11 @@ impl Editor {
             self.area(part)
          },
          Act::MoveTools => self.tools_area(),
-         Act::MoveCard => self.card.map_or_else(Rect::default, |[left, top]| rect(left, top, 0.0, 0.0)),
+         Act::MoveCard => {
+            self
+               .card
+               .map_or_else(Rect::default, |[left, top]| rect(left, top, 0.0, 0.0))
+         },
       };
       if let Some(from) = point {
          self.held = Some(Held {
@@ -512,7 +522,11 @@ impl Editor {
             (ghost, Vec::new())
          },
          None => {
-            let start = carried(start, self.held.as_ref().map_or(point, |held| held.from), self.window);
+            let start = carried(
+               start,
+               self.held.as_ref().map_or(point, |held| held.from),
+               self.window,
+            );
             rules::moved(part, start, by, snaps, &self.rects, self.window)
          },
       };
@@ -602,8 +616,14 @@ impl Editor {
    }
 
    fn nudge(&mut self, part: ScreenPart, measure: rules::Measure, way: f32) {
-      let step = if measure == rules::Measure::Round { ROUND_STEP } else { STEP };
-      self.work.nudge(part, measure, way * step, self.area(part), self.window);
+      let step = if measure == rules::Measure::Round {
+         ROUND_STEP
+      } else {
+         STEP
+      };
+      self
+         .work
+         .nudge(part, measure, way * step, self.area(part), self.window);
    }
 
    fn key(&mut self, key: Key, shift: bool, control: bool) {
@@ -622,7 +642,10 @@ impl Editor {
          Key::Redo => self.work.redo(),
          Key::Next(back) => {
             let count = rules::ORDER.len();
-            let next = match self.chosen.and_then(|part| rules::ORDER.iter().position(|known| *known == part)) {
+            let next = match self
+               .chosen
+               .and_then(|part| rules::ORDER.iter().position(|known| *known == part))
+            {
                Some(index) if back => (index + count - 1) % count,
                Some(index) => (index + 1) % count,
                None => 0,
@@ -632,7 +655,13 @@ impl Editor {
          Key::Arrow([x, y]) => {
             if let Some(part) = self.chosen.filter(|&part| !self.work.piece(part).hidden) {
                let step = if shift { STEP } else { 1.0 };
-               self.work.arrow(part, [x * step, y * step], control, self.area(part), self.window);
+               self.work.arrow(
+                  part,
+                  [x * step, y * step],
+                  control,
+                  self.area(part),
+                  self.window,
+               );
             }
          },
       }
@@ -640,14 +669,23 @@ impl Editor {
 }
 
 fn expected(pieces: &[ScreenPiece], window: [f32; 2], part: ScreenPart) -> Option<Rect> {
-   layout::preview(pieces)
-      .map_or_else(|| rules::guess(pieces, window)[at(part)], |solved| solved.rect(part))
+   layout::preview(pieces).map_or_else(
+      || rules::guess(pieces, window)[at(part)],
+      |solved| solved.rect(part),
+   )
 }
 
 fn carried(start: Rect, from: Point, window: [f32; 2]) -> Rect {
-   let (wide, tall) = (start.wide.min(window[0] * 0.7), start.tall.min(window[1] * 0.7));
+   let (wide, tall) = (
+      start.wide.min(window[0] * 0.7),
+      start.tall.min(window[1] * 0.7),
+   );
    let keep = |from: f32, start: f32, full: f32, now: f32| {
-      let share = if full > 0.0 { (from - start) / full } else { 0.5 };
+      let share = if full > 0.0 {
+         (from - start) / full
+      } else {
+         0.5
+      };
       share.mul_add(-now, from)
    };
    rect(
@@ -701,18 +739,26 @@ mod tests {
       let mut editor = ready();
       swipe(&mut editor, [30.0, 300.0], [600.0, 868.0]);
       let place = editor.work.piece(ScreenPart::Servers).place;
-      assert!(matches!(place, ScreenPlace::Docked(dock) if dock.edge == Edge::Bottom && dock.hold == Hold::Fill));
+      assert!(
+         matches!(place, ScreenPlace::Docked(dock) if dock.edge == Edge::Bottom && dock.hold == Hold::Fill)
+      );
       let own = editor.rects[at(ScreenPart::Servers)].expect("shown");
       assert_eq!(own.bottom(), 873.0);
       editor.press(Press::Undo);
-      assert_eq!(editor.work.piece(ScreenPart::Servers).place, ScreenPlace::Usual);
+      assert_eq!(
+         editor.work.piece(ScreenPart::Servers).place,
+         ScreenPlace::Usual
+      );
    }
 
    #[test]
    fn dropping_in_the_open_places_freely() {
       let mut editor = ready();
       swipe(&mut editor, [1200.0, 300.0], [700.0, 500.0]);
-      assert!(matches!(editor.work.piece(ScreenPart::Members).place, ScreenPlace::Free(_)));
+      assert!(matches!(
+         editor.work.piece(ScreenPart::Members).place,
+         ScreenPlace::Free(_)
+      ));
    }
 
    #[test]
@@ -721,10 +767,15 @@ mod tests {
       editor.choose(Some(ScreenPart::Channels));
       redraw(&mut editor);
       swipe(&mut editor, [336.0, 780.0], [390.0, 780.0]);
-      assert!(matches!(editor.work.piece(ScreenPart::Channels).place, ScreenPlace::Docked(dock) if dock.size > 310.0));
+      assert!(
+         matches!(editor.work.piece(ScreenPart::Channels).place, ScreenPlace::Docked(dock) if dock.size > 310.0)
+      );
       editor.press(Press::Undo);
       assert!(!editor.work.can_undo());
-      assert_eq!(editor.work.piece(ScreenPart::Channels).place, ScreenPlace::Usual);
+      assert_eq!(
+         editor.work.piece(ScreenPart::Channels).place,
+         ScreenPlace::Usual
+      );
    }
 
    #[test]

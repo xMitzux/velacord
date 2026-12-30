@@ -9,25 +9,26 @@ use crate::{
    composer::buttons::account_row,
    gpui::{
       self,
-      RawDiv,
+      BareBox,
+      FULL_WIDTH,
       RawElement,
-      W_FULL,
+      chrome::faded,
       gpui_px,
       gpui_rems,
    },
    mana_theme::{
-      color_to_hsla,
+      color_as_hsla,
       velacord_palette,
    },
    modal,
    presses::{
       self,
-      OnPress,
       Presses,
+      WhenPressed,
    },
    shape::{
-      ALIGN_CENTER,
       BOTTOM,
+      CENTERED_ITEMS,
       LEFT,
       POINTING_HAND,
       RIGHT,
@@ -54,7 +55,7 @@ static PRESSES: Presses = Presses::new("velacord-user-panel");
 
 struct Press;
 
-impl OnPress for Press {
+impl WhenPressed for Press {
    fn press(held: u64) {
       PRESSES.send(held);
    }
@@ -71,21 +72,17 @@ impl Colors {
    fn now() -> Self {
       let palette = velacord_palette();
       Self {
-         line:   color_to_hsla(palette.border, None),
-         icon:   color_to_hsla(palette.icon, None),
-         accent: color_to_hsla(palette.accent, None),
-         muted:  color_to_hsla(palette.quiet_text, None),
+         line:   color_as_hsla(palette.border),
+         icon:   color_as_hsla(palette.icon),
+         accent: color_as_hsla(palette.accent),
+         muted:  color_as_hsla(palette.quiet_text),
       }
    }
 }
 
-const fn faded([hue, saturation, lightness, _]: Hsla, alpha: f32) -> Hsla {
-   [hue, saturation, lightness, alpha]
-}
-
-pub fn cards() -> Vec<RawDiv> {
+pub fn cards() -> Vec<BareBox> {
    let colors = Colors::now();
-   let now = gpui::now_ms();
+   let now = gpui::millis_now();
    let panels = locked(&PANELS);
    panels
       .iter()
@@ -93,23 +90,23 @@ pub fn cards() -> Vec<RawDiv> {
       .collect()
 }
 
-pub fn account_strip() -> Option<RawDiv> {
+pub fn account_strip() -> Option<BareBox> {
    const SIDES: f32 = 10.0;
 
    let row = account_row()?;
-   let mut strip = styled(gpui::h_row(0.0, false)?, |style| {
+   let mut strip = styled(gpui::line_up(0.0, false)?, |style| {
       let padding = style.at.padding;
       style.lengths(&[padding[RIGHT], padding[LEFT]], gpui_px(SIDES));
       style.float(style.at.flex.shrink, 0.0);
-      style.set(style.at.flex.align, ALIGN_CENTER);
+      style.set(style.at.flex.align, CENTERED_ITEMS);
    });
    modal::block_mouse(&mut strip);
-   let strip = gpui::push_div(strip, row);
-   Some(gpui::push_div(fixed()?, strip))
+   let strip = gpui::append_box(strip, row);
+   Some(gpui::append_box(fixed()?, strip))
 }
 
-fn fixed() -> Option<RawDiv> {
-   let fixed = styled(gpui::v_stack(0.0)?, |style| {
+fn fixed() -> Option<BareBox> {
+   let fixed = styled(gpui::pile_up(0.0)?, |style| {
       style.float(style.at.flex.shrink, 0.0);
    });
    Some(fixed)
@@ -146,52 +143,52 @@ fn height(panel: &Panel) -> f32 {
    parts.into_iter().sum()
 }
 
-fn card(shown: &Shown, colors: &Colors, now: u64) -> Option<RawDiv> {
+fn card(shown: &Shown, colors: &Colors, now: u64) -> Option<BareBox> {
    const SIDES: f32 = 14.0;
 
    let panel = &shown.panel;
-   let card = styled(gpui::v_stack(GAP)?, |style| {
+   let card = styled(gpui::pile_up(GAP)?, |style| {
       let above = if panel.subtitle.is_empty() { 5.0 } else { 8.0 };
       let padding = style.at.padding;
       style.lengths(&[padding[TOP], padding[BOTTOM]], gpui_px(above));
       style.lengths(&[padding[RIGHT], padding[LEFT]], gpui_px(SIDES));
-      style.length(style.at.size[WIDE], W_FULL);
+      style.length(style.at.size[WIDE], FULL_WIDTH);
       style.length(style.at.size[TALL], gpui_px(height(panel)));
       style.float(style.at.flex.shrink, 0.0);
       style.set(style.at.overflow.x, HIDDEN);
       style.set(style.at.text.wrap, ONE_LINE);
    });
-   let mut card = gpui::push_div(card, heading(panel)?);
+   let mut card = gpui::append_box(card, heading(panel)?);
    if let Some(progress) = &panel.progress {
       let value = shown.value(progress, now);
-      card = gpui::push_div(card, bar(value, progress, colors)?);
+      card = gpui::append_box(card, bar(value, progress, colors)?);
    }
    if !panel.buttons.is_empty() {
-      let row = styled(gpui::h_row(0.0, true)?, |style| {
-         style.length(style.at.size[WIDE], W_FULL);
-         style.set(style.at.flex.align, ALIGN_CENTER);
+      let row = styled(gpui::line_up(0.0, true)?, |style| {
+         style.length(style.at.size[WIDE], FULL_WIDTH);
+         style.set(style.at.flex.align, CENTERED_ITEMS);
       });
       let buttons = panel
          .buttons
          .iter()
          .filter_map(|button| cell(button, colors));
-      card = gpui::push_div(card, holding(row, buttons));
+      card = gpui::append_box(card, holding(row, buttons));
    }
-   Some(gpui::push_div(fixed()?, card))
+   Some(gpui::append_box(fixed()?, card))
 }
 
-fn text(text: &str, size: f32, line: f32, color: Option<Hsla>) -> Option<RawDiv> {
-   let words = styled(gpui::raw_div()?, |style| {
+fn text(text: &str, size: f32, line: f32, color: Option<Hsla>) -> Option<BareBox> {
+   let words = styled(gpui::bare_box()?, |style| {
       style.length(style.at.text.size, gpui_px(size));
-      style.length(style.at.text.line_height, gpui_px(line));
+      style.length(style.at.text.height_of_line, gpui_px(line));
       if let Some(color) = color {
          style.hsla(style.at.text.color, color);
       }
    });
-   around(words, gpui::str_to_any(text)?)
+   around(words, gpui::words_as_any(text)?)
 }
 
-fn heading(panel: &Panel) -> Option<RawDiv> {
+fn heading(panel: &Panel) -> Option<BareBox> {
    const BESIDE: f32 = 8.0;
    const CORNERS: f32 = 8.0;
 
@@ -200,21 +197,21 @@ fn heading(panel: &Panel) -> Option<RawDiv> {
          style.set(style.at.text.wrap, ONE_LINE);
       })
    } else {
-      gpui::text_block(&panel.title, &panel.subtitle)?
+      gpui::block_of_text(&panel.title, &panel.subtitle)?
    };
    let Some(url) = &panel.image else {
       return Some(words);
    };
-   let row = styled(gpui::h_row(BESIDE, false)?, |style| {
-      style.length(style.at.size[WIDE], W_FULL);
+   let row = styled(gpui::line_up(BESIDE, false)?, |style| {
+      style.length(style.at.size[WIDE], FULL_WIDTH);
    });
-   let picture = gpui::image_any(url, PICTURE, PICTURE, CORNERS);
+   let picture = gpui::picture_as_any(url, PICTURE, PICTURE, CORNERS);
    let picture = picture.and_then(|picture| framed(picture, CORNERS));
    Some(holding(row, picture.into_iter().chain([words])))
 }
 
-fn framed(picture: RawElement, corners: f32) -> Option<RawDiv> {
-   let frame = styled(gpui::raw_div()?, |style| {
+fn framed(picture: RawElement, corners: f32) -> Option<BareBox> {
+   let frame = styled(gpui::bare_box()?, |style| {
       style.lengths(&style.at.size, gpui_px(PICTURE));
       style.lengths(&style.at.border.corners, gpui_px(corners));
       style.float(style.at.flex.shrink, 0.0);
@@ -223,7 +220,7 @@ fn framed(picture: RawElement, corners: f32) -> Option<RawDiv> {
    around(frame, picture)
 }
 
-fn bar(value: f32, progress: &Progress, colors: &Colors) -> Option<RawDiv> {
+fn bar(value: f32, progress: &Progress, colors: &Colors) -> Option<BareBox> {
    const BESIDE: f32 = 6.0;
    const THICK: f32 = 4.0;
    const TRACK: f32 = 0.45;
@@ -235,25 +232,25 @@ fn bar(value: f32, progress: &Progress, colors: &Colors) -> Option<RawDiv> {
       }))
    };
    let line = |width: u64, color: Hsla| {
-      Some(styled(gpui::raw_div()?, |style| {
+      Some(styled(gpui::bare_box()?, |style| {
          style.length(style.at.size[WIDE], width);
          style.length(style.at.size[TALL], gpui_px(THICK));
          style.lengths(&style.at.border.corners, gpui_px(THICK / 2.0));
-         style.solid_background(color);
+         style.plain_ground(color);
       }))
    };
-   let track = styled(line(W_FULL, faded(colors.line, TRACK))?, |style| {
+   let track = styled(line(FULL_WIDTH, faded(colors.line, TRACK))?, |style| {
       style.float(style.at.flex.shrink, 1.0);
    });
    let done = line(gpui::share_done(value), colors.accent)?;
-   let row = styled(gpui::h_row(BESIDE, false)?, |style| {
-      style.length(style.at.size[WIDE], W_FULL);
+   let row = styled(gpui::line_up(BESIDE, false)?, |style| {
+      style.length(style.at.size[WIDE], FULL_WIDTH);
       style.length(style.at.size[TALL], gpui_px(PROGRESS));
-      style.set(style.at.flex.align, ALIGN_CENTER);
+      style.set(style.at.flex.align, CENTERED_ITEMS);
    });
    Some(holding(row, [
       time(&progress.start)?,
-      gpui::push_div(track, done),
+      gpui::append_box(track, done),
       time(&progress.end)?,
    ]))
 }
@@ -264,7 +261,7 @@ const fn brighter([hue, saturation, lightness, alpha]: Hsla) -> Hsla {
    [hue, saturation, (lightness + BRIGHTER).min(1.0), alpha]
 }
 
-fn cell(button: &Button, colors: &Colors) -> Option<RawDiv> {
+fn cell(button: &Button, colors: &Colors) -> Option<BareBox> {
    const WHITE: Hsla = [0.0, 0.0, 1.0, 1.0];
    const ROUND: f32 = 999.0;
    const ICON: f32 = 1.0;
@@ -277,17 +274,17 @@ fn cell(button: &Button, colors: &Colors) -> Option<RawDiv> {
       true => colors.accent,
       false => colors.icon,
    };
-   let mut cell = styled(gpui::h_row(0.0, false)?, |style| {
-      style.set(style.at.flex.align, ALIGN_CENTER);
+   let mut cell = styled(gpui::line_up(0.0, false)?, |style| {
+      style.set(style.at.flex.align, CENTERED_ITEMS);
       style.set(style.at.cursor, POINTING_HAND);
       style.lengths(&style.at.border.corners, gpui_px(ROUND));
       style.lengths(&style.at.padding, gpui_px(if is_main { 5.0 } else { 4.0 }));
       if is_main {
-         style.solid_background(colors.accent);
+         style.plain_ground(colors.accent);
       } else if button.icon.is_none() {
          let padding = style.at.padding;
          style.lengths(&[padding[RIGHT], padding[LEFT]], gpui_px(10.0));
-         style.solid_background(faded(color, BEHIND_WORD));
+         style.plain_ground(faded(color, BEHIND_WORD));
       }
    });
    let hovered = if is_main {
@@ -296,14 +293,14 @@ fn cell(button: &Button, colors: &Colors) -> Option<RawDiv> {
       faded(colors.accent, BEHIND_HOVERED)
    };
    let name = format!("velacord-panel-button-{}", button.id);
-   gpui::hover_background(&mut cell, &name, hovered);
+   gpui::ground_on_hover(&mut cell, &name, hovered);
 
    let icon = button
       .icon
-      .and_then(|icon| gpui::svg_any(icon, gpui_rems(ICON), color));
+      .and_then(|icon| gpui::svg_as_any(icon, gpui_rems(ICON), color));
    let mut cell = match icon {
       Some(icon) => around(cell, icon)?,
-      None => gpui::push_div(cell, text(&button.label, 13.0, 18.0, Some(color))?),
+      None => gpui::append_box(cell, text(&button.label, 13.0, 18.0, Some(color))?),
    };
    presses::listen::<Press>(&mut cell, button.id);
    Some(cell)

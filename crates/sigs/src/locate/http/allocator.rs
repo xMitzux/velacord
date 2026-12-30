@@ -6,7 +6,7 @@ use iced_x86::{
 use phoenix_hook::{
    arm64::{
       Insn,
-      thunk_target,
+      where_thunk_leads,
    },
    image::Format,
 };
@@ -35,21 +35,21 @@ use crate::{
 const WRAPPER: usize = 0x60;
 const COUNTING: usize = 0x40;
 
-pub fn host_allocator(ix: &CodeMap<'_>, alloc_or_oom: usize) -> Found<(usize, usize)> {
+pub fn allocator_of_discord(ix: &CodeMap<'_>, alloc_or_oom: usize) -> Found<(usize, usize)> {
    const THUNK: usize = 12;
    let first_call = |func: Func<'_>, wanted: &dyn Fn(usize) -> bool| {
-      let steps = func.flat_steps();
+      let steps = func.plain_steps();
       let mut callees = steps.iter().filter_map(|step| step.op.callee());
       callees.find(|&callee| wanted(callee))
    };
    let alloc = first_call(ix.func(alloc_or_oom)?, &|callee| {
       ix.image.is_function(callee)
    })
-   .ok_or("alloc_or_oom calls no allocator")?;
-   let bounds = ix.image.function_bounds(alloc);
-   let (_, end) = bounds.ok_or("__rust_alloc has no bounds")?;
-   let next = end + thunk_target(ix.image, end).map_or(0, |_| THUNK);
-   if let Some((start, end)) = ix.image.function_bounds(next)
+   .ok_or("alloc_or_oom never reaches an allocator")?;
+   let bounds = ix.image.ends_of_function(alloc);
+   let (_, end) = bounds.ok_or("where __rust_alloc ends isn't known")?;
+   let next = end + where_thunk_leads(ix.image, end).map_or(0, |_| THUNK);
+   if let Some((start, end)) = ix.image.ends_of_function(next)
       && start == next
       && frees(ix, start, end)
    {
@@ -68,7 +68,7 @@ pub fn host_allocator(ix: &CodeMap<'_>, alloc_or_oom: usize) -> Found<(usize, us
          _ => None,
       }
    });
-   let state = state.ok_or_else(|| format!("__rust_alloc {alloc:#x} reads no allocator state"))?;
+   let state = state.ok_or_else(|| format!("__rust_alloc at {alloc:#x} has no state to read"))?;
    let users = ix.funcs(ix.uses(state));
    let dealloc = users
       .iter()
@@ -86,7 +86,7 @@ pub fn frees(ix: &CodeMap<'_>, start: usize, end: usize) -> bool {
       let in_place = word & 0xFFE0_FC00 == 0xCB00_0000 && word & 0x1F == word >> 5 & 0x1F;
       from_zero || in_place && ix.image.format == Format::Pe
    };
-   op::decode(ix.image, ix.isa, start, end).iter().any(negates) && counts_down(ix, start, end)
+   op::decode(ix.image, ix.isa, start, end).iter().any(negates) && lowers_count(ix, start, end)
 }
 
 fn is_atomic(ix: &CodeMap<'_>, step: &Step) -> bool {
@@ -94,12 +94,12 @@ fn is_atomic(ix: &CodeMap<'_>, step: &Step) -> bool {
    matches!(step.op, Op::Atomic { .. }) || matches!(step.native, Native::X86(_)) && locked()
 }
 
-fn counts_down(ix: &CodeMap<'_>, start: usize, end: usize) -> bool {
+fn lowers_count(ix: &CodeMap<'_>, start: usize, end: usize) -> bool {
    let is_arm = ix.isa == Isa::Aarch64;
    let func = ix.func(start).ok().filter(|_| is_arm);
    let steps = func.map_or_else(
       || op::decode(ix.image, ix.isa, start, end),
-      |func| func.flat_steps(),
+      |func| func.plain_steps(),
    );
    steps.iter().any(|step| {
       is_atomic(ix, step) || is_arm && step.op.goes_to().is_some_and(|to| ends_atomic(ix, to))
@@ -111,7 +111,7 @@ fn ends_atomic(ix: &CodeMap<'_>, mut target: usize) -> bool {
    const STUB: usize = 12;
    for _ in 0..HOPS {
       let mut next = None;
-      for step in op::decode_head(ix.image, ix.isa, target, target + STUB * 4, STUB) {
+      for step in op::read_first_op(ix.image, ix.isa, target, target + STUB * 4, STUB) {
          match step.op {
             _ if is_atomic(ix, &step) => return true,
             Op::Ret => break,
@@ -140,8 +140,8 @@ pub(super) fn small<'ix>(ix: &'ix CodeMap<'ix>, at: usize, largest: usize) -> Op
    ix.function(at).filter(|func| func.size() <= largest)
 }
 
-pub(super) fn x86_allocator(ix: &CodeMap<'_>, send: &Func<'_>, boxer: usize) -> HostHeap {
-   let alloc = x86_alloc(ix, boxer);
+pub(super) fn allocator_on_x86(ix: &CodeMap<'_>, send: &Func<'_>, boxer: usize) -> HostHeap {
+   let alloc = alloc_on_x86(ix, boxer);
    let free = sized_dealloc(ix, send).or_else(|| alloc.and_then(|alloc| dealloc_beside(ix, alloc)));
    if let Some((alloc, free)) = alloc.zip(free) {
       let theirs = statics(ix, free);
@@ -155,7 +155,7 @@ pub(super) fn x86_allocator(ix: &CodeMap<'_>, send: &Func<'_>, boxer: usize) -> 
    HostHeap { alloc, free }
 }
 
-fn x86_alloc(ix: &CodeMap<'_>, boxer: usize) -> Option<usize> {
+fn alloc_on_x86(ix: &CodeMap<'_>, boxer: usize) -> Option<usize> {
    const ALIGN: Val = Val::Imm(8);
    const DEPTH: usize = 3;
    let boxer = ix.function(boxer)?;
@@ -187,7 +187,7 @@ fn x86_alloc(ix: &CodeMap<'_>, boxer: usize) -> Option<usize> {
 }
 
 fn within(ix: &CodeMap<'_>, start: usize, reach: usize) -> usize {
-   let end = ix.image.function_bounds(start).map(|(_, end)| end);
+   let end = ix.image.ends_of_function(start).map(|(_, end)| end);
    end.unwrap_or(usize::MAX).min(start + reach)
 }
 
@@ -195,11 +195,11 @@ fn is_checked(ix: &CodeMap<'_>, func: usize) -> bool {
    const HEAD: usize = 16;
    const LONGEST_INSN: usize = 15;
    let end = within(ix, func, COUNTING);
-   let head = op::decode_head(ix.image, ix.isa, func, end, HEAD);
+   let head = op::read_first_op(ix.image, ix.isa, func, end, HEAD);
    let Some(call) = head.iter().find(|step| flow::calls(step)) else {
       return false;
    };
-   let behind = op::decode_head(ix.image, ix.isa, call.end(), call.end() + LONGEST_INSN, 1);
+   let behind = op::read_first_op(ix.image, ix.isa, call.end(), call.end() + LONGEST_INSN, 1);
    let test = behind.first().and_then(|step| ix.x86(step));
    test.is_some_and(|insn| {
       insn.mnemonic() == Mnemonic::Test
@@ -218,7 +218,7 @@ fn sized_dealloc(ix: &CodeMap<'_>, send: &Func<'_>) -> Option<usize> {
    let steps = helpers.flat_map(|helper| helper.steps());
    let mut leaves = steps
       .filter_map(|step| step.op.callee())
-      .filter(|&leaf| ix.image.is_code(leaf));
+      .filter(|&leaf| ix.image.is_made_of_code(leaf));
    leaves.find_map(|leaf| {
       let mut frees_bytes = None;
       for step in op::decode(ix.image, ix.isa, leaf, leaf + LEAF) {
@@ -227,7 +227,7 @@ fn sized_dealloc(ix: &CodeMap<'_>, send: &Func<'_>) -> Option<usize> {
             Op::Jump(dealloc)
                if frees_bytes.is_some_and(|end| step.at < end)
                   && ix.image.is_function(dealloc)
-                  && counts_down(ix, dealloc, dealloc + COUNTING) =>
+                  && lowers_count(ix, dealloc, dealloc + COUNTING) =>
             {
                return Some(dealloc);
             },
@@ -242,7 +242,7 @@ fn dealloc_beside(ix: &CodeMap<'_>, alloc: usize) -> Option<usize> {
    const LONGEST_INSN: usize = 15;
    let this = ix.isa.arg(0)?;
    let passes = |site: usize| {
-      let step = op::decode_head(ix.image, ix.isa, site, site + LONGEST_INSN, 1);
+      let step = op::read_first_op(ix.image, ix.isa, site, site + LONGEST_INSN, 1);
       let address = step.first().and_then(|step| step.op.address());
       address.is_some_and(|(reg, _)| reg == this)
    };
@@ -251,10 +251,10 @@ fn dealloc_beside(ix: &CodeMap<'_>, alloc: usize) -> Option<usize> {
       .flat_map(|shared| ix.uses(shared));
    let users = sites
       .filter(|&site| passes(site))
-      .filter_map(|site| Some(ix.image.function_bounds(site)?.0));
+      .filter_map(|site| Some(ix.image.ends_of_function(site)?.0));
    let mut found = users.settled();
    found.retain(|&func| {
-      func != alloc && !is_checked(ix, func) && counts_down(ix, func, func + COUNTING)
+      func != alloc && !is_checked(ix, func) && lowers_count(ix, func, func + COUNTING)
    });
    if found.len() > 1 {
       found.retain(|&func| frees_given_size(ix, func));

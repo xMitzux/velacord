@@ -13,12 +13,12 @@ use crate::{
 
 type Run = Arc<dyn Fn() + Send + Sync>;
 
-pub struct TrayConfig {
-   pub devtools_url:     Arc<dyn Fn() -> String + Send + Sync>,
-   pub plugins_dir:      PathBuf,
-   pub on_reload_all:    Option<Run>,
-   pub on_check_updates: Option<Run>,
-   pub on_safe_restart:  Option<Run>,
+pub struct TrayPlan {
+   pub devtools_url:       Arc<dyn Fn() -> String + Send + Sync>,
+   pub folder_for_plugins: PathBuf,
+   pub on_reload_all:      Option<Run>,
+   pub on_check_updates:   Option<Run>,
+   pub on_safe_restart:    Option<Run>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,27 +34,27 @@ pub enum Entry {
 pub const MENU: [Option<(Entry, &str)>; 9] = [
    Some((Entry::DevTools, "Open DevTools")),
    None,
-   Some((Entry::Reload, "Reload All Plugins")),
+   Some((Entry::Reload, "Load All Plugins Again")),
    Some((Entry::Updates, "Check for Updates")),
    None,
-   Some((Entry::CopyAddress, "Copy DevTools URL")),
-   Some((Entry::PluginFolder, "Open Plugins Folder")),
+   Some((Entry::CopyAddress, "Copy the DevTools Address")),
+   Some((Entry::PluginFolder, "Show the Plugins Folder")),
    None,
-   Some((Entry::SafeRestart, "Restart Without Plugins")),
+   Some((Entry::SafeRestart, "Restart With Plugins Off")),
 ];
 
-static CONFIG: OnceLock<TrayConfig> = OnceLock::new();
+static CONFIG: OnceLock<TrayPlan> = OnceLock::new();
 
-pub fn start_tray(config: TrayConfig) {
+pub fn put_in_tray(config: TrayPlan) {
    if CONFIG.set(config).is_ok() {
-      system::start_tray();
+      system::put_in_tray();
    }
 }
 
-pub fn open_devtools() {
+pub fn bring_up_devtools() {
    if let Some(config) = CONFIG.get() {
       let address = (config.devtools_url)();
-      if let Err(err) = files::open_url(&address) {
+      if let Err(err) = files::follow_link(&address) {
          log::warn!("devtools: could not open {address}: {err}");
       }
    }
@@ -70,38 +70,38 @@ pub fn choose(at: usize) {
       }
    };
    match entry {
-      Entry::DevTools => open_devtools(),
+      Entry::DevTools => bring_up_devtools(),
       Entry::Reload => run(&config.on_reload_all),
       Entry::Updates => run(&config.on_check_updates),
       Entry::CopyAddress => copy_address(config),
-      Entry::PluginFolder => open_folder(config),
+      Entry::PluginFolder => bring_up_folder(config),
       Entry::SafeRestart => {
-         crate::in_background("velacord-safe-restart", || run_safe_restart(config));
+         crate::run_beside("velacord-safe-restart", || run_safe_restart(config));
       },
    }
 }
 
-fn run_safe_restart(config: &TrayConfig) {
+fn run_safe_restart(config: &TrayPlan) {
    if let Some(restart) = &config.on_safe_restart {
       restart();
    }
 }
 
-fn copy_address(config: &TrayConfig) {
+fn copy_address(config: &TrayPlan) {
    let address = (config.devtools_url)();
    match crate::copy(&address) {
       Ok(()) => system::notify("Velacord", &format!("Copied {address}")),
-      Err(err) => log::warn!("tray: could not copy the DevTools address: {err}"),
+      Err(err) => log::warn!("tray: the DevTools address can't be copied: {err}"),
    }
 }
 
-fn open_folder(config: &TrayConfig) {
-   let folder = &config.plugins_dir;
+fn bring_up_folder(config: &TrayPlan) {
+   let folder = &config.folder_for_plugins;
    let opened = std::fs::create_dir_all(folder)
       .map_err(|err| crate::Error::new(err.to_string()))
       .and_then(|()| system::open(&folder.to_string_lossy()));
    if let Err(err) = opened {
-      log::warn!("tray: could not open the plugins folder: {err}");
+      log::warn!("tray: the plugins folder can't be opened: {err}");
    }
 }
 

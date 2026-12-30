@@ -1,43 +1,31 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
+   Hold,
    Spot,
+   ToJson as _,
    Tree,
    app,
+   build,
+   clock,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   names,
+   options,
    options::{
-      self,
-      Control,
       IdKind,
       IdRow,
       OptionRow,
-      Switch,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   screen,
    screen::{
-      self,
       Note,
       PictureShape,
       Shown,
@@ -63,7 +51,6 @@ const LIVE_MS: u64 = 120_000;
 const SEEN_MS: u64 = 15 * 60_000;
 const OWNER_REFRESH_MS: u64 = 600_000;
 const SAVE_DELAY_MS: u32 = 3000;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const RED: u32 = 0xED_4245;
 const ORANGE: u32 = 0xF0_B232;
 const GREY: u32 = 0x80_848E;
@@ -125,14 +112,13 @@ struct Page {
    shown:      Vec<u64>,
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static JOINERS: RefCell<Option<Vec<Joiner>>> = const { RefCell::new(None) };
-   static SEEN: RefCell<HashMap<(u64, u64), u64>> = RefCell::default();
-   static OWNED: RefCell<Option<Owned>> = const { RefCell::new(None) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   JOINERS: Option<Vec<Joiner>>;
+   SEEN: HashMap<(u64, u64), u64>;
+   OWNED: Option<Owned>;
+   SAVING: Cell<bool>;
+   PAGE: Option<Page>;
 }
 
 fn ids_in(text: &str) -> HashSet<u64> {
@@ -159,58 +145,31 @@ fn options() -> Options {
    OPTIONS.with_borrow_mut(|options| options.get_or_insert_with(load_options).clone())
 }
 
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:     "alert".to_owned(),
-         title:   "Alert me about suspicious new members".to_owned(),
-         about:   Some(
+      OptionRow::switch(
+         [
+            "alert",
+            "Alert me about suspicious new members",
             "Get an alert when someone joins with two or more warning signs, like a brand new \
-             account and a name that pretends to be staff"
-               .to_owned(),
-         ),
-         control: Control::Switch(Switch {
-            on:    true,
-            holds: None,
-         }),
-      },
-      OptionRow {
-         key:     "servers".to_owned(),
-         title:   "Also watch these servers".to_owned(),
-         about:   Some(
-            "Servers you own are always watched. Add servers you moderate here".to_owned(),
-         ),
-         control: Control::Line(String::new()),
-      },
-      OptionRow {
-         key:     "openLog".to_owned(),
-         title:   "Open new member log".to_owned(),
-         about:   None,
-         control: Control::Button(None),
-      },
+             account and a name that pretends to be staff",
+         ],
+         true,
+      ),
+      OptionRow::line(
+         [
+            "servers",
+            "Also watch these servers",
+            "Servers you own are always watched. Add servers you moderate here",
+         ],
+         "",
+      ),
+      OptionRow::button(["openLog", "Open new member log", ""]),
    ]);
    options::show_ids(&[IdRow {
       key:  "servers".to_owned(),
       kind: IdKind::Servers,
    }]);
-}
-
-fn created_at(id: u64) -> u64 {
-   (id >> 22) + DISCORD_EPOCH
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   cell_text(cell)?.trim().parse().ok()
 }
 
 async fn owned_guilds() -> HashSet<u64> {
@@ -242,8 +201,8 @@ async fn owned_guilds() -> HashSet<u64> {
    };
    let guilds = rows
       .iter()
-      .filter(|row| cell_id(row.get(1)).or_else(|| cell_id(row.get(2))) == Some(me))
-      .filter_map(|row| cell_id(row.first()))
+      .filter(|row| row.id(1).or_else(|| row.id(2)) == Some(me))
+      .filter_map(|row| row.id(0))
       .collect::<HashSet<_>>();
    OWNED.set(Some(Owned {
       at:     app::clock(),
@@ -256,23 +215,7 @@ async fn in_scope(guild: u64) -> bool {
    options().servers.contains(&guild) || owned_guilds().await.contains(&guild)
 }
 
-async fn server_name(guild: u64) -> String {
-   let row = past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
-       json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{guild:020}")],
-   )
-   .await
-   .ok()
-   .and_then(|rows| rows.rows.into_iter().next())
-   .unwrap_or_default();
-   cell_text(row.first())
-      .or_else(|| cell_text(row.get(1)))
-      .unwrap_or_else(|| "your server".to_owned())
-}
-
-fn text_of(user: &Tree, key: &str) -> String {
+fn its_text(user: &Tree, key: &str) -> String {
    user
       .field(key)
       .and_then(|value| value.as_text())
@@ -318,7 +261,7 @@ fn has_link(name: &str) -> bool {
 
 fn flags_for(user: u64, name: &str, username: &str, avatar: &str, at: u64) -> Vec<String> {
    let mut flags = Vec::new();
-   if at.saturating_sub(created_at(user)) < YOUNG_MS {
+   if at.saturating_sub(clock::made(user)) < YOUNG_MS {
       flags.push("New account".to_owned());
    }
    if avatar.is_empty() {
@@ -341,7 +284,7 @@ fn with_joiners<R>(work: impl FnOnce(&mut Vec<Joiner>) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -387,8 +330,8 @@ async fn on_join(guild: u64, user: &Tree) {
    if !fresh || !in_scope(guild).await {
       return;
    }
-   let username = text_of(user, "username");
-   let display = text_of(user, "global_name");
+   let username = its_text(user, "username");
+   let display = its_text(user, "global_name");
    let name = if display.is_empty() {
       if username.is_empty() {
          "Someone".to_owned()
@@ -398,11 +341,13 @@ async fn on_join(guild: u64, user: &Tree) {
    } else {
       display
    };
-   let avatar = text_of(user, "avatar");
+   let avatar = its_text(user, "avatar");
    let flags = flags_for(id, &name, &username, &avatar, at);
    let joiner = Joiner {
       guild,
-      server: server_name(guild).await,
+      server: names::server(guild)
+         .await
+         .unwrap_or_else(|| "your server".to_owned()),
       user: id,
       name,
       username,
@@ -427,7 +372,7 @@ async fn on_join(guild: u64, user: &Tree) {
       joiners.insert(0, joiner);
       joiners.truncate(LOG_LIMIT);
    });
-   save_soon();
+   write_shortly();
    refresh_page();
 }
 
@@ -435,13 +380,13 @@ async fn on_message(json: &Tree) {
    if json.whole("type") != Some(7) {
       return;
    }
-   let Some(guild) = json.id("guild_id") else {
+   let Some(guild) = json.guild() else {
       return;
    };
    let Some(id) = json.id("id") else {
       return;
    };
-   if app::clock().saturating_sub(created_at(id)) > LIVE_MS {
+   if app::clock().saturating_sub(clock::made(id)) > LIVE_MS {
       return;
    }
    if let Some(author) = json.at("author") {
@@ -450,7 +395,7 @@ async fn on_message(json: &Tree) {
 }
 
 async fn on_member(json: &Tree) {
-   let Some(guild) = json.id("guild_id") else {
+   let Some(guild) = json.guild() else {
       return;
    };
    if let Some(user) = json.at("user") {
@@ -478,20 +423,23 @@ fn member_card(joiner: &Joiner, index: u32) -> Option<Node> {
    };
    let card = build::card(Some(&joiner.name), accent)?;
    let who = if joiner.username.is_empty() || joiner.username == joiner.name {
-      format!("Joined {} {}", joiner.server, clock::ago(joiner.at))
+      format!("Joined {} {}", joiner.server, clock::short_ago(joiner.at))
    } else {
       format!(
          "@{} joined {} {}",
          joiner.username,
          joiner.server,
-         clock::ago(joiner.at)
+         clock::short_ago(joiner.at)
       )
    };
    build::add(&card, build::text(&who, Lettering::Normal));
    build::add(
       &card,
       build::text(
-         &format!("Account created {}", clock::date(created_at(joiner.user))),
+         &format!(
+            "Account created {}",
+            clock::short_date(clock::made(joiner.user))
+         ),
          Lettering::Quiet,
       ),
    );
@@ -652,7 +600,7 @@ async fn clear_log() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    with_joiners(Vec::clear);
@@ -672,23 +620,12 @@ struct NewMemberCheck;
 )]
 impl Plugin for NewMemberCheck {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       OPTIONS.set(Some(load_options()));
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(
-         HOOK_MESSAGE,
-         events::Event::MessageCreate,
-         all,
-      )?];
-      match events::listen(HOOK_MEMBER, "GUILD_MEMBER_ADD", all) {
-         Ok(hook) => hooks.push(hook),
-         Err(err) => {
-            app::note(&format!(
-               "new-member-check: GUILD_MEMBER_ADD is not followed: {err:?}"
-            ));
-         },
-      }
-      HOOKS.set(hooks);
+      events::listen(HOOK_MESSAGE, events::Event::MessageCreate, all).hold()?;
+      events::listen(HOOK_MEMBER, "GUILD_MEMBER_ADD", all)
+         .offer("GUILD_MEMBER_ADD is not followed");
       Ok(())
    }
 
@@ -741,7 +678,7 @@ impl Plugin for NewMemberCheck {
             });
             if let Some(user) = user {
                screen::copy(&user.to_string());
-               screen::toast("Copied user ID");
+               screen::toast("The user ID is copied");
             }
          },
          _ => {},

@@ -160,23 +160,17 @@ fn closure_at<'ix>(ix: &'ix CodeMap<'ix>, maker: Func<'ix>, site: usize) -> Opti
 }
 
 fn closures_for<'ix>(ix: &'ix CodeMap<'ix>, cached: &Func<'_>) -> Found<Vec<Closure<'ix>>> {
-   let mut sites = ix.call_sites(cached.start);
-   sites.sort_unstable();
-   let mut closures = sites
-      .into_iter()
-      .filter_map(|site| closure_at(ix, ix.function(site)?, site))
-      .collect::<Vec<_>>();
-   let mut slots = BTreeMap::<isize, usize>::new();
-   for closure in &closures {
-      *slots.entry(closure.slot).or_default() += 1;
+   let sites = ix.call_sites(cached.start).into_iter().settled();
+   let passed = |&site: &usize| closure_at(ix, ix.function(site)?, site);
+   let mut closures = sites.iter().filter_map(passed).collect::<Vec<_>>();
+   let slots = closures.iter().map(|closure| closure.slot);
+   match slots.modes().last() {
+      Some(&usual) => {
+         closures.retain(|closure| closure.slot == usual);
+         Ok(closures)
+      },
+      None => Err(format!("{cached:?} is never passed a render closure")),
    }
-   let (_, slot) = slots
-      .into_iter()
-      .map(|(slot, count)| (count, slot))
-      .max()
-      .ok_or_else(|| format!("{cached:?} is never passed a render closure"))?;
-   closures.retain(|closure| closure.slot == slot);
-   Ok(closures)
 }
 
 fn updated_in<'ix>(ix: &'ix CodeMap<'ix>, render: usize) -> KnownNames<'ix> {
@@ -201,7 +195,7 @@ fn updated_in<'ix>(ix: &'ix CodeMap<'ix>, render: usize) -> KnownNames<'ix> {
 pub fn views(ix: &CodeMap<'_>) -> Found<ViewList> {
    let cached = ix
       .literal(b"a cached view is entity-backed")
-      .one("cached view helper")?;
+      .one("helper for a cached view")?;
    let closures = closures_for(ix, &cached)?;
 
    let text = [ix.isa.slot_arg(0), ix.isa.slot_arg(1)];
@@ -217,8 +211,9 @@ pub fn views(ix: &CodeMap<'_>) -> Found<ViewList> {
          .or_insert_with(|| updated_in(ix, *render));
    }
    let placeholder =
-      takes_most_types(built.values().flatten()).ok_or("no type name passed near the closures")?;
-   let update = takes_most_types(updated.values()).ok_or("no type name updated in the closures")?;
+      takes_most_types(built.values().flatten()).ok_or("the closures never hand on a type name")?;
+   let update =
+      takes_most_types(updated.values()).ok_or("the closures never change a type name")?;
 
    let (mut known, mut unnamed, mut checked) = (BTreeMap::new(), Vec::new(), 0);
    for Closure { maker, render, .. } in &closures {

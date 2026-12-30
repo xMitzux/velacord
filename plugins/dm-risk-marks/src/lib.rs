@@ -1,36 +1,28 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeMap,
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   BTreeMap,
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
-   Tree,
    app,
+   clock,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
 };
 
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const AMBER: u32 = 0xFFF0_B232;
 const DM_KEYS: &str = "00000000000000000000:%";
 const FRIEND: u64 = 1;
@@ -53,17 +45,6 @@ const HARMLESS_HOSTS: [&str; 8] = [
    "://media.giphy.com/",
 ];
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Young {
-   #[offer(value = "7", label = "7 days")]
-   Week,
-   #[default]
-   #[offer(value = "30", label = "30 days")]
-   Month,
-   #[offer(value = "90", label = "90 days")]
-   Quarter,
-}
-
 impl Young {
    const fn days(self) -> u64 {
       match self {
@@ -74,15 +55,14 @@ impl Young {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "young",
-      title = "Count an account as new when younger than",
-      about = "People who are not your friends get a warning while their account is this new",
-      usual = Young::Month
-   )]
-   young: Young,
+velacord_sdk::options! {
+   young = one_of Young {
+      Week as "7" "7 days",
+      *Month as "30" "30 days",
+      Quarter as "90" "90 days",
+   },
+      "Count an account as new when younger than",
+      "People who are not your friends get a warning while their account is this new";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -109,31 +89,10 @@ struct State {
    young:   u64,
    rules:   Option<RuleSet>,
    shown:   Vec<(u64, String)>,
-   hooks:   Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   cell_text(cell)?.trim().parse().ok()
-}
-
-fn id_of(value: &Tree) -> Option<u64> {
-   value
-      .as_text()
-      .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.as_id())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn sent_in(content: &str) -> Option<Sent> {
@@ -160,7 +119,7 @@ async fn direct_messages() -> HashMap<u64, u64> {
          rows
             .rows
             .iter()
-            .filter_map(|row| Some((cell_id(row.first())?, cell_id(row.get(1))?)))
+            .filter_map(|row| Some((row.id(0)?, row.id(1)?)))
             .collect()
       },
       Err(err) => {
@@ -171,22 +130,8 @@ async fn direct_messages() -> HashMap<u64, u64> {
 }
 
 async fn known_people() -> HashSet<u64> {
-   let query = "SELECT k, json_extract(CAST(v AS TEXT), '$.user_id'), \
-                json_extract(CAST(v AS TEXT), '$.type') FROM relationships";
-   match past::ask(query.to_owned(), Vec::new()).await {
-      Ok(rows) => {
-         rows
-            .rows
-            .iter()
-            .filter(|row| matches!(cell_id(row.get(2)), Some(FRIEND | OUTGOING_REQUEST)))
-            .filter_map(|row| cell_id(row.get(1)).or_else(|| cell_id(row.first())))
-            .collect()
-      },
-      Err(err) => {
-         app::warn(&format!("reading friends: {err}"));
-         HashSet::new()
-      },
-   }
+   let known = names::tied(&[names::FRIEND, names::ASKED_BY_ME]).await;
+   known.unwrap_or_default()
 }
 
 async fn official_or_bots() -> HashSet<u64> {
@@ -194,7 +139,7 @@ async fn official_or_bots() -> HashSet<u64> {
                 json_extract(CAST(v AS TEXT), '$.bot') = 1";
    let mut found = OFFICIAL_ACCOUNTS.into_iter().collect::<HashSet<_>>();
    match past::ask(query.to_owned(), Vec::new()).await {
-      Ok(rows) => found.extend(rows.rows.iter().filter_map(|row| cell_id(row.first()))),
+      Ok(rows) => found.extend(rows.rows.iter().filter_map(|row| row.id(0))),
       Err(err) => app::warn(&format!("reading official accounts: {err}")),
    }
    found
@@ -216,13 +161,13 @@ async fn links_sent(people: &HashMap<u64, u64>) -> HashMap<u64, Sent> {
    };
    let mut sent = HashMap::new();
    for row in &rows.rows {
-      let (Some(channel), Some(author)) = (cell_id(row.first()), cell_id(row.get(1))) else {
+      let (Some(channel), Some(author)) = (row.id(0), row.id(1)) else {
          continue;
       };
       if people.get(&channel) != Some(&author) {
          continue;
       }
-      if let Some(kind) = sent_in(&cell_text(row.get(2)).unwrap_or_default()) {
+      if let Some(kind) = sent_in(&row.any_text(2).unwrap_or_default()) {
          let best = sent
             .get(&author)
             .copied()
@@ -262,8 +207,8 @@ fn publish() {
             Some(**user) != me && !state.known.contains(user) && !state.ignored.contains(user)
          })
          .filter_map(|user| {
-            let created = (user >> 22) + DISCORD_EPOCH_MS;
-            let new_account = at.saturating_sub(created) < state.young * DAY_MS;
+            let created = clock::made(*user);
+            let new_account = at.saturating_sub(created) < state.young * ONE_DAY;
             Some((*user, warning(new_account, state.sent.get(user).copied())?))
          })
          .collect::<BTreeMap<_, _>>()
@@ -343,7 +288,7 @@ async fn arrived(payload: &Heard) {
 
 fn relation(payload: &Heard, removed: bool) {
    let json = payload;
-   let Some(user) = json.at("id").as_ref().and_then(id_of) else {
+   let Some(user) = json.id("id") else {
       return;
    };
    let kind = json.id("type");
@@ -376,25 +321,16 @@ impl Plugin for DmRiskMarks {
          return Ok(());
       }
       let list_rules = lists::rules(Which::Chats).map_err(|err| err.name().to_owned())?;
-      let all = Only::ALL;
-      let hooks = [
+      events::watch([
          (Hook::Ready, Event::Ready),
          (Hook::Created, Event::MessageCreate),
          (Hook::RelationAdded, Event::RelationshipAdd),
          (Hook::RelationChanged, Event::RelationshipUpdate),
          (Hook::RelationRemoved, Event::RelationshipRemove),
-      ]
-      .into_iter()
-      .filter_map(|(hook, event)| {
-         events::listen(hook, event, all)
-            .inspect_err(|err| app::warn(&format!("no {} events: {err:?}", event.name())))
-            .ok()
-      })
-      .collect();
+      ]);
       let young = Options::load().young.days();
       STATE.with_borrow_mut(|state| {
          state.rules = Some(list_rules);
-         state.hooks = hooks;
          state.young = young;
          state.shown.clear();
       });

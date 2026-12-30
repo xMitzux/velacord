@@ -1,48 +1,25 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    app,
+   clock,
+   clock::Moment,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
 };
 
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-const DAY_MS: i64 = 86_400_000;
 const MUTED: u32 = 0xFF94_9BA4;
 const DM_KEYS: &str = "00000000000000000000:%";
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Length {
-   #[offer(value = "short", label = "Short")]
-   Short,
-   #[default]
-   #[offer(value = "medium", label = "Medium")]
-   Medium,
-   #[offer(value = "long", label = "Long")]
-   Long,
-}
-
 impl Length {
    const fn chars(self) -> usize {
       match self {
@@ -53,22 +30,18 @@ impl Length {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "length",
-      title = "Preview length",
-      about = "How much of the last message to show",
-      usual = Length::Medium
-   )]
-   length:    Length,
-   #[option(
-      key = "showTime",
-      title = "Show the time",
-      about = "Add when the last message was sent",
-      usual = true
-   )]
-   show_time: bool,
+velacord_sdk::options! {
+   length = one_of Length {
+      Short "Short",
+      *Medium "Medium",
+      Long "Long",
+   },
+      "Preview length",
+      "How much of the last message to show";
+
+   show_time = switch(on),
+      "Time of the last message",
+      "Add when the last message was sent";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -91,24 +64,10 @@ struct State {
    length: usize,
    time:   bool,
    rules:  Option<RuleSet>,
-   hooks:  Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   cell_text(cell)?.trim().parse().ok()
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 async fn direct_messages() -> HashMap<u64, u64> {
@@ -119,7 +78,7 @@ async fn direct_messages() -> HashMap<u64, u64> {
          rows
             .rows
             .iter()
-            .filter_map(|row| Some((cell_id(row.first())?, cell_id(row.get(1))?)))
+            .filter_map(|row| Some((row.id(0)?, row.id(1)?)))
             .collect()
       },
       Err(err) => {
@@ -140,10 +99,10 @@ async fn last_messages(me: Option<u64>) -> HashMap<u64, Last> {
             .rows
             .iter()
             .filter_map(|row| {
-               let channel = cell_id(row.first())?;
-               let message = cell_id(row.get(1))?;
-               let text = cell_text(row.get(2)).unwrap_or_default();
-               let author = cell_id(row.get(3));
+               let channel = row.id(0)?;
+               let message = row.id(1)?;
+               let text = row.any_text(2).unwrap_or_default();
+               let author = row.id(3);
                Some((channel, Last {
                   message,
                   mine: author.is_some() && author == me,
@@ -171,52 +130,13 @@ fn shorten(text: &str, most: usize) -> String {
    format!("{}…", cut.trim_end())
 }
 
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn month_and_day(days: i64) -> (usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (month, left + 1)
-}
-
-fn civil(millis: i64) -> (usize, i64, i64, i64) {
-   let minutes = millis.div_euclid(60_000);
-   let (month, day) = month_and_day(minutes.div_euclid(1440));
-   let clock = minutes.rem_euclid(1440);
-   (month, day, clock / 60, clock % 60)
-}
-
-fn local(millis: u64) -> i64 {
-   let offset = app::utc_offset(millis).map_or(0, |seconds| i64::from(seconds) * 1000);
-   i64::try_from(millis).unwrap_or(i64::MAX) + offset
-}
-
 fn when(message: u64) -> String {
-   let sent = (message >> 22) + DISCORD_EPOCH_MS;
-   let (sent, today) = (local(sent), local(app::clock()));
-   let (month, day, hour, minute) = civil(sent);
-   if sent.div_euclid(DAY_MS) == today.div_euclid(DAY_MS) {
-      format!("{hour:02}:{minute:02}")
-   } else {
-      format!("{day} {}", MONTHS.get(month).copied().unwrap_or(""))
+   let sent = Moment::here(clock::made(message));
+   if sent.day() == clock::today() {
+      return sent.time();
    }
+   let date = sent.date();
+   format!("{} {}", date.day, &date.month_name()[..3])
 }
 
 fn label(last: &Last, most: usize, time: bool) -> String {
@@ -320,20 +240,12 @@ impl Plugin for MessagePeek {
          return Ok(());
       }
       let list_rules = lists::rules(Which::Chats).map_err(|err| err.name().to_owned())?;
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Created, Event::MessageCreate),
          (Hook::Ready, Event::Ready),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::warn(&format!("no {} events: {err:?}", event.name())),
-         }
-      }
+      ]);
       STATE.with_borrow_mut(|state| {
          state.rules = Some(list_rules);
-         state.hooks = hooks;
       });
       take_options(&Options::load());
       reload().await;
@@ -346,9 +258,10 @@ impl Plugin for MessagePeek {
    }
 
    async fn heard(tag: Hook, payload: &Heard) {
-      match tag {
-         Hook::Created => arrived(payload).await,
-         Hook::Ready => reload().await,
+      if tag == Hook::Created {
+         arrived(payload).await;
+      } else {
+         reload().await;
       }
    }
 }

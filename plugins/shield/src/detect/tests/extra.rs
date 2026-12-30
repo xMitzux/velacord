@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::{
    DAY,
-   utc,
+   DECEMBER_2,
 };
 use crate::detect::{
    extra::{
@@ -114,7 +114,7 @@ fn copied_server_names_and_friend_requests() {
    assert!(copied_server(9, "abc", &mine).is_none());
 
    let friends = HashMap::from([("lena".to_owned(), "Lena".to_owned())]);
-   let now = utc(2026, 12, 2);
+   let now = DECEMBER_2;
    let request = |username, age_days, mutual_servers| {
       friend_request_risk(&FriendRequest {
          username,

@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Tree,
    Verdict,
    screen,
@@ -18,61 +17,34 @@ const WATCHING: u64 = 3;
 const CUSTOM_STATUS: u64 = 4;
 const COMPETING: u64 = 5;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "hidePlaying",
-      title = "Hide games",
-      about = "Others will not see what you are playing",
-      usual = true
-   )]
-   hide_playing:   bool,
-   #[option(
-      key = "hideStreaming",
-      title = "Hide streaming",
-      about = "Others will not see that you are streaming",
-      usual = false
-   )]
-   hide_streaming: bool,
-   #[option(
-      key = "hideListening",
-      title = "Hide listening",
-      about = "Others will not see what you listen to, like Spotify",
-      usual = false
-   )]
-   hide_listening: bool,
-   #[option(
-      key = "hideWatching",
-      title = "Hide watching",
-      about = "Others will not see what you are watching",
-      usual = false
-   )]
-   hide_watching:  bool,
-   #[option(
-      key = "hideCompeting",
-      title = "Hide competing",
-      about = "Others will not see what you are competing in",
-      usual = false
-   )]
-   hide_competing: bool,
-   #[option(
-      key = "alwaysHide",
-      title = "Always hide these",
-      about = "Activity names to hide no matter what, separated by commas",
-      usual = ""
-   )]
-   always_hide:    String,
-   #[option(
-      key = "alwaysShow",
-      title = "Always show these",
-      about = "Activity names that stay visible even when their kind is hidden, separated by commas",
-      usual = ""
-   )]
-   always_show:    String,
-}
+velacord_sdk::options! {
+   hide_playing = switch(on),
+      "Hide games",
+      "Others will not see what you are playing";
 
-thread_local! {
-   static HOOK: RefCell<Option<wire::Watch>> = const { RefCell::new(None) };
+   hide_streaming = switch(off),
+      "Hide streaming",
+      "Others will not see that you are streaming";
+
+   hide_listening = switch(off),
+      "Hide listening",
+      "Others will not see what you listen to, like Spotify";
+
+   hide_watching = switch(off),
+      "Hide watching",
+      "Others will not see what you are watching";
+
+   hide_competing = switch(off),
+      "Hide competing",
+      "Others will not see what you are competing in";
+
+   always_hide = line,
+      "Always hide these",
+      "Activity names to hide no matter what, separated by commas";
+
+   always_show = line,
+      "Always show these",
+      "Activity names that stay visible even when their kind is hidden, separated by commas";
 }
 
 fn names(list: &str) -> Vec<String> {
@@ -120,8 +92,7 @@ struct IgnoreActivities;
 )]
 impl Plugin for IgnoreActivities {
    async fn start() -> Result<(), String> {
-      let hook = wire::follow(0u32, Op::Presence)?;
-      HOOK.set(Some(hook));
+      wire::follow(0u32, Op::Presence).hold()?;
       Ok(())
    }
 

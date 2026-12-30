@@ -50,7 +50,7 @@ main() {
       [ -n "$builds" ] || no_tested
       if [ -n "$installed" ] && ! newer "$version" "$installed"; then
          if [ "$version" = "$installed" ]; then
-            echo "Discord $installed is up to date."
+            echo "You already have the newest Discord, $installed."
             move_launchers
          else
             echo "Discord $installed stays. It is newer than $version, the build Velacord is tested with."
@@ -116,7 +116,7 @@ know_system() {
          settings=${LIBDISCORD_DATA_DIR:-$home/libdiscord}/velacord
          [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" != 1 ] || machine=arm64
          ;;
-      *) stop "This installer is for Linux and macOS." ;;
+      *) stop "This only works on Linux and macOS." ;;
    esac
    case $machine in
       x86_64 | amd64) machine=x86_64 arch=x64 ;;
@@ -384,7 +384,7 @@ download() {
    mkdir -p "$near"
    place=$folder
    work=$(mktemp -d "$near/.install-discord.XXXXXX")
-   echo "Downloading Discord $version..."
+   echo "Getting Discord $version..."
    curl -fL --proto =https --proto-redir =https --progress-bar -o "$work/package" "$url" ||
       stop "The download of Discord broke off. Nothing was changed."
    if [ -n "$size" ] && [ "$(wc -c <"$work/package" | tr -d ' ')" != "$size" ]; then

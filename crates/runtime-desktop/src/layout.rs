@@ -29,12 +29,12 @@ use crate::{
    arrange::HEADER_HEIGHT,
    gpui::{
       self,
+      BareBox,
       ClosureTable,
-      RawDiv,
+      append_any,
+      bare_box,
+      dress_box,
       gpui_px,
-      push_any,
-      raw_div,
-      style_div,
    },
    modal,
 };
@@ -75,15 +75,13 @@ impl Rect {
       self.top + self.tall
    }
 
+   pub const fn numbers(&self) -> [f32; 4] {
+      [self.left, self.top, self.wide, self.tall]
+   }
+
    fn like(&self, other: &Self) -> bool {
-      [
-         self.left - other.left,
-         self.top - other.top,
-         self.wide - other.wide,
-         self.tall - other.tall,
-      ]
-      .into_iter()
-      .all(|change| change.abs() <= SAME_PX)
+      let mut pairs = self.numbers().into_iter().zip(other.numbers());
+      pairs.all(|(before, next)| (before - next).abs() <= SAME_PX)
    }
 
    fn cut(&mut self, edge: Edge, size: f32) -> Self {
@@ -147,6 +145,13 @@ pub struct Scene {
    pub present:  [bool; PARTS],
 }
 
+fn alike<T>(before: Option<&T>, next: Option<&T>, like: fn(&T, &T) -> bool) -> bool {
+   match (before, next) {
+      (Some(before), Some(next)) => like(before, next),
+      (before, next) => before.is_none() && next.is_none(),
+   }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Solved {
    rects:      [Option<Rect>; PARTS],
@@ -161,12 +166,8 @@ impl Solved {
    }
 
    fn like(&self, other: &Self) -> bool {
-      self.rects.iter().zip(&other.rects).all(|pair| {
-         match pair {
-            (Some(before), Some(next)) => before.like(next),
-            (before, next) => before.is_none() && next.is_none(),
-         }
-      })
+      let mut parts = self.rects.iter().zip(&other.rects);
+      parts.all(|(before, next)| alike(before.as_ref(), next.as_ref(), Rect::like))
    }
 
    pub fn rect(&self, part: ScreenPart) -> Option<Rect> {
@@ -739,7 +740,7 @@ pub fn set(pieces: &[ScreenPiece]) -> bool {
    REVISION.fetch_add(1, Ordering::AcqRel);
    drop(held);
    fresh_input();
-   crate::accessories::invalidate_discord_windows();
+   crate::accessories::redraw_all_windows();
    true
 }
 
@@ -833,11 +834,7 @@ fn place(next: Option<Solved>) {
    );
    PLACED.store(next.is_some(), Ordering::Release);
    crate::arrange::follow_bar(next.and_then(|solved| solved.rect(ScreenPart::Servers)));
-   let same = match (&before, &next) {
-      (Some(before), Some(next)) => before.like(next),
-      (before, next) => before.is_none() && next.is_none(),
-   };
-   if !same && settle() {
+   if !alike(before.as_ref(), next.as_ref(), Solved::like) && settle() {
       crate::server_list::refilter();
    }
 }
@@ -894,11 +891,11 @@ fn settle_after_resize() {
          }
          RUNNING.store(false, Ordering::Release);
          RESIZING.store(false, Ordering::Release);
-         crate::accessories::invalidate_discord_windows();
+         crate::accessories::redraw_all_windows();
       });
    if started.is_err() {
       RUNNING.store(false, Ordering::Release);
-      crate::accessories::invalidate_discord_windows();
+      crate::accessories::redraw_all_windows();
    }
 }
 
@@ -924,12 +921,12 @@ fn settle() -> bool {
       .spawn(|| {
          std::thread::sleep(SETTLE);
          WAITING.store(false, Ordering::Release);
-         crate::accessories::invalidate_discord_windows();
+         crate::accessories::redraw_all_windows();
       });
    if let Err(err) = started {
       WAITING.store(false, Ordering::Release);
       log::warn!("layout: {err}");
-      crate::accessories::invalidate_discord_windows();
+      crate::accessories::redraw_all_windows();
    }
    true
 }
@@ -987,7 +984,7 @@ pub fn measured(part: ScreenPart) -> Option<Rect> {
       .parts[part as usize]
 }
 
-pub fn window_size() -> [f32; 2] {
+pub fn size_of_window() -> [f32; 2] {
    MEASURED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -995,28 +992,16 @@ pub fn window_size() -> [f32; 2] {
       .map_or([0.0; 2], |window| [window.wide, window.tall])
 }
 
-pub fn part_of_id(id: &[u8]) -> Option<ScreenPart> {
-   Some(match id {
-      b"rail" => ScreenPart::Servers,
-      b"channels" => ScreenPart::Channels,
-      b"chat-pane" | b"friends-main" | b"forum-page" => ScreenPart::Chat,
-      b"user-panels-host" => ScreenPart::Panel,
-      b"title-bar" => ScreenPart::TitleBar,
-      b"composer-area" => ScreenPart::MessageBox,
-      _ => return None,
-   })
-}
-
-pub fn watch_window(div: &mut RawDiv) {
+pub fn watch_window(div: &mut BareBox) {
    watch(div, PARTS);
 }
 
-pub fn watch_body(div: &mut RawDiv) {
+pub fn watch_body(div: &mut BareBox) {
    watch(div, PARTS + 1);
 }
 
 #[cfg(x86_desktop)]
-pub fn watch_bar(div: &mut RawDiv) {
+pub fn watch_bar(div: &mut BareBox) {
    BARRED.store(true, Ordering::Release);
    watch(div, PARTS + 2);
 }
@@ -1034,17 +1019,17 @@ pub fn body_origin() -> Option<[f32; 2]> {
       .map(|body| [body.left, body.top])
 }
 
-pub fn watch_part(div: &mut RawDiv, part: ScreenPart) {
+pub fn watch_part(div: &mut BareBox, part: ScreenPart) {
    watch(div, part as usize);
 }
 
 #[expect(clippy::cast_precision_loss, reason = "there are only a few parts")]
-fn watch(div: &mut RawDiv, slot: usize) {
+fn watch(div: &mut BareBox, slot: usize) {
    for (end, tall) in [(false, MARKER_START), (true, MARKER_END)] {
-      let Some(mut marker) = raw_div() else {
+      let Some(mut marker) = bare_box() else {
          return;
       };
-      style_div(&mut marker, |style| {
+      dress_box(&mut marker, |style| {
          let inset = if end {
             gpui_px(0.0)
          } else {
@@ -1055,11 +1040,11 @@ fn watch(div: &mut RawDiv, slot: usize) {
          style.length(style.at.size[0], gpui_px(MARKER_PX + slot as f32));
          style.length(style.at.size[1], gpui_px(tall));
       });
-      if !modal::listen_mouse_down(&mut marker, ptr::dangling_mut(), &NOTHING) {
+      if !modal::on_mouse_press(&mut marker, ptr::dangling_mut(), &NOTHING) {
          return;
       }
-      if let Some(mut marker) = gpui::div_any(marker) {
-         push_any(div, &mut marker);
+      if let Some(mut marker) = gpui::box_as_any(marker) {
+         append_any(div, &mut marker);
       }
    }
 }
@@ -1384,31 +1369,51 @@ mod tests {
    }
 
    #[test]
-   fn redraws_stop_when_nothing_settles() {
+   fn areas_that_never_settle_wait_longer_each_time() {
+      const EACH_MS: u64 = 100;
       let start = Instant::now();
       let at = |ms: u64| start + Duration::from_millis(ms);
-      let mut redraws = Redraws::new();
-      let first = (0..100).filter(|step| redraws.allow(at(step * 30))).count();
-      assert_eq!(first, usize::from(MOST_REDRAWS));
-      let minute = (100..2000)
-         .filter(|step| redraws.allow(at(step * 30)))
-         .count();
-      assert!(minute <= 4 * usize::from(MOST_REDRAWS));
-      assert!(redraws.allow(at(10_000_000)));
-      let calm = (0..50)
-         .filter(|step| redraws.allow(at(20_000_000 + step * 4000)))
-         .count();
-      assert_eq!(calm, 50);
+      let (mut redraws, mut bursts) = (Redraws::new(), Vec::<(u64, u8)>::new());
+      let mut drew = false;
+      for ms in (0..1_000_000).step_by(EACH_MS as usize) {
+         let draws = redraws.allow(at(ms));
+         match bursts.last_mut() {
+            Some((_, length)) if drew && draws => *length += 1,
+            _ if draws => bursts.push((ms, 1)),
+            _ => {},
+         }
+         drew = draws;
+      }
+      assert!(bursts.iter().all(|&(_, length)| length == MOST_REDRAWS));
+      let drawing = u64::from(MOST_REDRAWS) * EACH_MS;
+      let pauses = bursts
+         .windows(2)
+         .map(|pair| (pair[1].0 - pair[0].0 - drawing) / 1000);
+      assert_eq!(pauses.collect::<Vec<_>>(), [
+         5, 10, 20, 40, 80, 160, 300, 300
+      ]);
+
+      let rested =
+         |redraws: &mut Redraws, ms: u64| (0..99).all(|step| redraws.allow(at(ms + step * 3100)));
+      assert!(rested(&mut redraws, 9_000_000));
    }
 
    #[test]
-   fn another_window_does_not_take_over() {
+   fn a_second_window_enters_once_the_first_was_quiet_for_a_second() {
       let mut measured = *MEASURED.lock().unwrap_or_else(PoisonError::into_inner);
+      measured.main = None;
       let start = Instant::now();
-      assert!(measured.enter(1, start));
-      assert!(!measured.enter(2, start + Duration::from_millis(16)));
-      assert!(measured.enter(1, start + Duration::from_millis(32)));
-      assert!(measured.enter(2, start + Duration::from_secs(5)));
+      for (window, ms, enters) in [
+         (7, 0, true),
+         (8, 400, false),
+         (7, 900, true),
+         (8, 1899, false),
+         (8, 1900, true),
+         (7, 2000, false),
+      ] {
+         let now = start + Duration::from_millis(ms);
+         assert_eq!(measured.enter(window, now), enters, "{window} at {ms} ms");
+      }
    }
 
    #[test]

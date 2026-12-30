@@ -1,23 +1,16 @@
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    screen,
-   sound::{
-      self,
-      Clip,
-   },
+   sound,
+   sound::Clip,
    tone::{
       Note,
       Wave,
@@ -27,7 +20,7 @@ use velacord_sdk::{
 
 const MOYAI: &str = "\u{1F5FF}";
 const REACTION_ADD: &str = "MESSAGE_REACTION_ADD";
-const COOLDOWN_MS: u64 = 1500;
+const REST_BETWEEN: u64 = 1500;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -35,28 +28,25 @@ enum Hook {
    Reaction,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(key = "messages", title = "Boom on messages", usual = true)]
-   messages:  bool,
-   #[option(key = "reactions", title = "Boom on reactions", usual = true)]
-   reactions: bool,
-   #[option(key = "own", title = "Boom on your own moyai too", usual = false)]
-   own:       bool,
-   #[option(
-      key = "volume",
-      title = "Volume",
-      about = "From 0 to 100",
-      usual = 60.0
-   )]
-   volume:    f64,
+velacord_sdk::options! {
+   messages = switch(on),
+      "Boom on messages";
+
+   reactions = switch(on),
+      "Boom on reactions";
+
+   own = switch(off),
+      "Boom on your own moyai too";
+
+   volume = number(60.0),
+      "Volume",
+      "From 0 to 100";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static LAST: Flag<u64> = const { Flag::new(0) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   LAST: Cell<u64>;
+   WARNED: Cell<bool>;
 }
 
 fn options() -> Options {
@@ -66,7 +56,7 @@ fn options() -> Options {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0..=100 first"
+   reason = "it stays between 0 and 100"
 )]
 fn volume(options: &Options) -> u8 {
    if options.volume.is_finite() {
@@ -92,7 +82,7 @@ fn in_open_channel(channel: Option<u64>) -> bool {
 
 async fn boom(options: &Options) {
    let at = app::clock();
-   if at.saturating_sub(LAST.get()) < COOLDOWN_MS {
+   if at.saturating_sub(LAST.get()) < REST_BETWEEN {
       return;
    }
    LAST.set(at);
@@ -121,12 +111,8 @@ struct Moyai;
 impl Plugin for Moyai {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(Hook::Message, Event::MessageCreate, all)?];
-      match events::listen(Hook::Reaction, REACTION_ADD, all) {
-         Ok(hook) => hooks.push(hook),
-         Err(err) => app::note(&format!("moyai: reactions not followed: {}", err.name())),
-      }
-      HOOKS.set(hooks);
+      events::listen(Hook::Message, Event::MessageCreate, all).hold()?;
+      events::listen(Hook::Reaction, REACTION_ADD, all).offer("reactions not followed");
       Ok(())
    }
 

@@ -57,10 +57,10 @@ impl Queued {
 }
 
 pub fn enqueue(event: EventNumber, data: String) {
-   enqueue_for(event, data, None);
+   line_up_for(event, data, None);
 }
 
-pub fn enqueue_for(event: EventNumber, data: String, only: Option<u64>) {
+pub fn line_up_for(event: EventNumber, data: String, only: Option<u64>) {
    if let Some(gateway) = GATEWAY.get() {
       leaving::queued(gateway.name(event), &data);
    }
@@ -98,7 +98,7 @@ pub(super) fn flush(call: Call) {
    for (event, data) in due(call.store.addr(), || accounts::of(call.store)) {
       let name = gateway().name(event);
       if !call.deliver(event, &data) {
-         log::warn!("Phoenix rejected a queued {name}");
+         log::warn!("Discord didn't want {name} from the queue");
       }
       if accounts::on_screen(call.store, name) {
          leaving::given(name, &data);
@@ -133,7 +133,7 @@ mod tests {
             .collect::<Vec<_>>()
       };
       enqueue(event(), "all".to_owned());
-      enqueue_for(event(), "eleven".to_owned(), Some(11));
+      line_up_for(event(), "eleven".to_owned(), Some(11));
       assert_eq!(given(1, Some(22)), ["all"]);
       assert_eq!(given(1, Some(11)), ["eleven"]);
       assert_eq!(given(2, None), ["all", "eleven"]);
@@ -144,7 +144,7 @@ mod tests {
             queued.since = Instant::now().checked_sub(age).unwrap();
          }
       };
-      enqueue_for(event(), "waits".to_owned(), Some(33));
+      line_up_for(event(), "waits".to_owned(), Some(33));
       old(STAYS);
       assert_eq!(given(3, Some(44)), Vec::<String>::new());
       assert_eq!(held(&QUEUE).len(), 1);

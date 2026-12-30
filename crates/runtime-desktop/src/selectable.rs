@@ -16,11 +16,11 @@ use phoenix_sigs::locate::selectable::{
 #[cfg(any(x86_desktop, target_os = "macos"))]
 use crate::modal;
 use crate::{
+   border_scroll,
    detour::function_at,
-   edge_scroll,
    gpui::{
       self,
-      RawDiv,
+      BareBox,
       RawElement,
       TextRef,
    },
@@ -71,22 +71,22 @@ impl Room {
 pub fn install(ix: &LazyMap<'_>) {
    match located::SELECTABLE.get(ix) {
       Ok(found) if Room::holds(&found) => {
-         log::info!("selectable text: text_into_any @ {:#x}", found.text.finish);
+         log::info!("selecting text: its builder is at {:#x}", found.text.finish);
          FOUND.get_or_init(|| found);
       },
-      Ok(_) => log::warn!("selectable text: a value outgrew its room, page text stays plain"),
-      Err(err) => log::warn!("selectable text: {err}, page text stays plain"),
+      Ok(_) => log::warn!("text selection: something didn't fit, page text can't be marked"),
+      Err(err) => log::warn!("text selection: {err}, page text can't be marked"),
    }
    match located::SELECTION_COPY.get(ix) {
       Ok(copy) => {
          COPY.get_or_init(|| copy);
       },
-      Err(err) => log::warn!("selectable text: {err}, Ctrl+C copies nothing"),
+      Err(err) => log::warn!("text selection: {err}, Ctrl+C does nothing"),
    }
 }
 
 pub fn ready() -> bool {
-   FOUND.get().is_some() && gpui::supports_push_any()
+   FOUND.get().is_some() && gpui::can_append_any()
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -174,10 +174,10 @@ pub fn region(child: RawElement, page: u64, key: u64) -> RawElement {
    }
 }
 
-pub fn code_box(mut code: RawDiv, id: &str, page: u64, key: u64) -> RawElement {
-   edge_scroll::attach(&mut code, id, page);
+pub fn box_for_code(mut code: BareBox, id: &str, page: u64, key: u64) -> RawElement {
+   border_scroll::attach(&mut code, id, page);
    let mut any = MaybeUninit::uninit();
-   gpui::write_any(code, any.as_mut_ptr());
+   gpui::store_any(code, any.as_mut_ptr());
    region(unsafe { any.assume_init() }, page, key)
 }
 
@@ -188,8 +188,8 @@ mod tests {
       selectable::{
          SelectableText,
          SelectionHandle,
+         ShapeOfText,
          SpanLayout,
-         TextLayout,
       },
    };
 
@@ -209,7 +209,7 @@ mod tests {
          Selectable {
             text:   SelectableText {
                finish: 0,
-               places: TextLayout {
+               places: ShapeOfText {
                   bytes:    text,
                   keyed:    0,
                   key:      0,

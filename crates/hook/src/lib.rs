@@ -24,11 +24,11 @@ pub use inline::{
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
-   #[error("could not hook {target:#x}: {reason}")]
+   #[error("{target:#x} can't be followed: {reason}")]
    Attach { target: usize, reason: String },
-   #[error("could not unhook {target:#x}: {reason}")]
+   #[error("{target:#x} can't be let go: {reason}")]
    Detach { target: usize, reason: String },
-   #[error("{addr:#x} is not in any mapping")]
+   #[error("no mapping holds {addr:#x}")]
    Unmapped { addr: usize },
    #[error("the page at {addr:#x} stays locked")]
    Protect {

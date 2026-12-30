@@ -1,45 +1,24 @@
-use std::{
-   cell::{
-      Cell as Counter,
-      RefCell,
-   },
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
    app,
+   clock,
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
 };
 
 const LOOK_EVERY_MS: u32 = 2_000;
 const REFRESH_EVERY_MS: u64 = 60_000;
 const HOUR_MS: u64 = 3_600_000;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const FRESH_GREEN: u32 = 0xFF2E_CC71;
 const MOST_MARKS: usize = 5_000;
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Recent {
-   #[offer(value = "1", label = "1 day")]
-   Day,
-   #[offer(value = "3", label = "3 days")]
-   ThreeDays,
-   #[default]
-   #[offer(value = "7", label = "1 week")]
-   Week,
-   #[offer(value = "30", label = "30 days")]
-   Month,
-}
 
 impl Recent {
    const fn days(self) -> u64 {
@@ -52,15 +31,15 @@ impl Recent {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "recent",
-      title = "Count as new for",
-      about = "How long after joining someone keeps the new mark",
-      usual = Recent::Week
-   )]
-   recent: Recent,
+velacord_sdk::options! {
+   recent = one_of Recent {
+      Day as "1" "1 day",
+      ThreeDays as "3" "3 days",
+      *Week as "7" "1 week",
+      Month as "30" "30 days",
+   },
+      "Count as new for",
+      "How long after joining someone keeps the new mark";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -77,65 +56,18 @@ struct State {
    shown:      Vec<(u64, String)>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static ROUND: Counter<u64> = const { Counter::new(0) };
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   cell_text(cell)?.trim().parse().ok()
-}
-
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let before = usize::try_from(month - 1).unwrap_or(0);
-   new_year(year) + month_lengths(year).iter().take(before).sum::<i64>() + day - 1
-}
-
-fn iso_millis(text: &str) -> Option<u64> {
-   let number = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
-   let days = days_from_civil(number(0, 4)?, number(5, 7)?, number(8, 10)?);
-   let seconds = number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
-   let zone = text
-      .get(19..)?
-      .trim_start_matches(|letter: char| letter == '.' || letter.is_ascii_digit());
-   let offset = match zone.as_bytes().first() {
-      Some(sign @ (b'+' | b'-')) => {
-         let hours = zone.get(1..3)?.parse::<i64>().ok()?;
-         let minutes = zone.get(4..6)?.parse::<i64>().ok()?;
-         let size = hours * 3600 + minutes * 60;
-         if *sign == b'-' { -size } else { size }
-      },
-      _ => 0,
-   };
-   u64::try_from((days * 86_400 + seconds - offset) * 1000).ok()
+velacord_sdk::memory! {
+   STATE: State;
+   ROUND: Cell<u64>;
 }
 
 fn label(age_ms: u64) -> String {
    if age_ms < HOUR_MS {
       "new · just now".to_owned()
-   } else if age_ms < DAY_MS {
+   } else if age_ms < ONE_DAY {
       format!("new · {}h", age_ms / HOUR_MS)
    } else {
-      format!("new · {}d", age_ms / DAY_MS)
+      format!("new · {}d", age_ms / ONE_DAY)
    }
 }
 
@@ -160,10 +92,10 @@ async fn newcomers(server: u64, days: u64) -> BTreeMap<u64, String> {
       .rows
       .iter()
       .filter_map(|row| {
-         let user = cell_id(row.first())?;
-         let joined = iso_millis(&cell_text(row.get(1))?)?;
+         let user = row.id(0)?;
+         let joined = clock::read(&row.any_text(1)?)?;
          let age = at.saturating_sub(joined);
-         (Some(user) != me && age < days * DAY_MS).then(|| (user, label(age)))
+         (Some(user) != me && age < days * ONE_DAY).then(|| (user, label(age)))
       })
       .take(MOST_MARKS)
       .collect()

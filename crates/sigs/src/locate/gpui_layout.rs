@@ -19,7 +19,7 @@ use crate::{
       },
    },
    layout::{
-      DIV_CAP,
+      BOX_SPACE,
       SCRATCH_BYTES,
    },
    locate::{
@@ -32,35 +32,35 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct GpuiLayout {
-   pub div:    DivLayout,
-   pub switch: SwitchLayout,
-   pub button: ButtonLayout,
-   pub style:  StyleOffsets,
+   pub div:    ShapeOfDiv,
+   pub switch: ShapeOfSwitch,
+   pub button: ShapeOfButton,
+   pub style:  StylePlaces,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct DivLayout {
+pub struct ShapeOfDiv {
    pub bytes:         usize,
    pub children:      usize,
    pub interactivity: Boxed,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct SwitchLayout {
+pub struct ShapeOfSwitch {
    pub label:   usize,
    pub about:   usize,
    pub changed: usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct ButtonLayout {
+pub struct ShapeOfButton {
    pub clicked: usize,
    pub look:    usize,
    pub scale:   usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct StyleOffsets {
+pub struct StylePlaces {
    pub bytes:      usize,
    pub text:       TextStyle,
    pub flex:       FlexStyle,
@@ -81,19 +81,19 @@ pub struct StyleOffsets {
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct TextStyle {
-   pub family:      usize,
-   pub size:        usize,
-   pub line_height: usize,
-   pub weight:      Option<usize>,
-   pub slant:       Option<usize>,
-   pub color:       usize,
-   pub wrap:        usize,
-   pub underline:   Option<TextLine>,
-   pub strike:      Option<TextLine>,
+   pub family:         usize,
+   pub size:           usize,
+   pub height_of_line: usize,
+   pub weight:         Option<usize>,
+   pub slant:          Option<usize>,
+   pub color:          usize,
+   pub wrap:           usize,
+   pub underline:      Option<LineOfText>,
+   pub strike:         Option<LineOfText>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TextLine {
+pub struct LineOfText {
    pub start:     usize,
    pub color:     usize,
    pub thickness: usize,
@@ -129,28 +129,35 @@ const LENGTH: usize = 8;
 const STRING: usize = 24;
 const RC_DYN: usize = 16;
 
-impl TextLine {
+impl LineOfText {
    fn end(&self) -> usize {
       let wave = self.wave.map_or(0, |wave| wave + 1);
       self.start + wave.max(self.thickness + 4).max(self.color + COLOR)
    }
 }
 
-pub(crate) fn handler_store(ix: &CodeMap<'_>, setter: usize) -> Option<(usize, usize)> {
+pub(crate) fn where_handler_goes(ix: &CodeMap<'_>, setter: usize) -> Option<(usize, usize)> {
    const REACH: usize = 12;
-   let body = ix.func(setter).ok()?.flat_body();
-   let (field, stored) = stored_handler(&body)?;
-   let copy = body
-      .copies(ix)
-      .find(|copy| (stored + 1..stored + REACH).contains(&copy.at))?;
-   Some((field.field()?, copy.len))
+   kept_handler(ix, setter, |body, stored| {
+      let mut near = body.after(stored).take(REACH - 1);
+      near.find_map(|line| line.copies(ix)).map(|copy| copy.len)
+   })
 }
 
 pub(crate) fn inline_handler_store(ix: &CodeMap<'_>, setter: usize) -> Option<(usize, usize)> {
+   kept_handler(ix, setter, |body, _| {
+      inline_move(ix, &body.steps, ix.isa.slot_arg(0)?)
+   })
+}
+
+fn kept_handler(
+   ix: &CodeMap<'_>,
+   setter: usize,
+   moved: impl FnOnce(&Body, usize) -> Option<usize>,
+) -> Option<(usize, usize)> {
    let body = ix.func(setter).ok()?.flat_body();
-   let (field, _) = stored_handler(&body)?;
-   let moved = inline_move(ix, &body.steps, ix.isa.slot_arg(0)?)?;
-   Some((field.field()?, moved))
+   let (field, stored) = stored_handler(&body)?;
+   Some((field.field()?, moved(&body, stored)?))
 }
 
 fn stored_handler(body: &Body) -> Option<(Place, usize)> {
@@ -158,7 +165,7 @@ fn stored_handler(body: &Body) -> Option<(Place, usize)> {
    body.lines().find_map(|line| {
       let mut words = line.op().stores();
       let (value, field) = words.next().filter(|(_, place)| place.size == 8)?;
-      if !matches!(value, Value::Reg(_)) || !line.off_stack(field.base) {
+      if !matches!(value, Value::Reg(_)) || !line.away_from_stack(field.base) {
          return None;
       }
       let mut near = body.lines().skip(line.at).take(REACH);
@@ -172,7 +179,7 @@ fn stored_handler(body: &Body) -> Option<(Place, usize)> {
    })
 }
 
-pub(crate) fn option_string_field(ix: &CodeMap<'_>, setter: usize) -> Option<usize> {
+pub(crate) fn optional_text_field(ix: &CodeMap<'_>, setter: usize) -> Option<usize> {
    let func = ix.func(setter).ok()?;
    replaced_string(&func).or_else(|| {
       let callees = func.calls().into_iter();
@@ -206,7 +213,7 @@ fn replaced_string(func: &Func<'_>) -> Option<usize> {
       };
       let next = body.after(line.at).take(REACH);
       let mut held = next.take_while(|line| line.op() == unset || !line.step.sets(reg));
-      let replaces = disp > 0 && line.off_stack(base) && held.any(|line| line.op() == unset);
+      let replaces = disp > 0 && line.away_from_stack(base) && held.any(|line| line.op() == unset);
       replaces.then(|| usize::try_from(disp).ok())?
    })
 }
@@ -214,7 +221,7 @@ fn replaced_string(func: &Func<'_>) -> Option<usize> {
 fn bytes_set_after(ix: &CodeMap<'_>, ctor: usize, size: usize) -> Found<Vec<(usize, usize)>> {
    const REACH: usize = 16;
    let mut fields = Vec::new();
-   for caller in ix.func(ctor)?.flat_callers().iter() {
+   for caller in ix.func(ctor)?.plain_callers().iter() {
       let body = caller.flat_body();
       for call in body.lines().filter(|line| line.op() == Op::Call(ctor)) {
          let Val::Stack(built) = call.slot() else {
@@ -244,7 +251,7 @@ fn filled(
    given: &[(u8, isize)],
    depth: usize,
 ) -> Vec<(isize, usize)> {
-   let steps = ix.func(func).map(|func| func.flat_steps());
+   let steps = ix.func(func).map(|func| func.plain_steps());
    let body = Body::given(ix, steps.unwrap_or_default(), given);
    let mut spans = Vec::new();
    for line in body.lines() {
@@ -370,12 +377,12 @@ fn debug_fields(ix: &CodeMap<'_>, func: &Func<'_>, depth: usize) -> HashMap<Stri
    fields
 }
 
-struct StyleFields {
+struct FieldsOfStyle {
    fields: HashMap<String, usize>,
    bytes:  usize,
 }
 
-impl StyleFields {
+impl FieldsOfStyle {
    fn locate(ix: &CodeMap<'_>, bytes: usize) -> Found<Self> {
       const KNOWN: [&str; 5] = ["text", "padding", "gap", "padding.top", "gap.width"];
       let users = ix.text_users(b"StyleRefinement");
@@ -405,7 +412,7 @@ impl StyleFields {
    fn at(&self, name: &str, size: usize) -> Found<usize> {
       self
          .maybe(name, size)?
-         .ok_or_else(|| format!("StyleRefinement Debug has no {name}"))
+         .ok_or_else(|| format!("Debug of StyleRefinement doesn't mention {name}"))
    }
 
    fn lengths<const N: usize>(&self, name: &str, parts: [&str; N]) -> Found<[usize; N]> {
@@ -424,32 +431,37 @@ impl StyleFields {
       self.lengths(name, ["width", "height"])
    }
 
-   fn text_line(
+   fn line_of_text(
       &self,
       ix: &CodeMap<'_>,
       name: &str,
       kind: &str,
       wavy: bool,
-   ) -> Found<Option<TextLine>> {
+   ) -> Found<Option<LineOfText>> {
       let line = self
          .fields
          .get(name)
-         .and_then(|&at| text_line(ix, at, kind, wavy));
+         .and_then(|&at| line_of_text(ix, at, kind, wavy));
       self.within(name, line.map_or(0, |line| line.end()))?;
       Ok(line)
    }
 
    fn text(&self, ix: &CodeMap<'_>) -> Found<TextStyle> {
       Ok(TextStyle {
-         family:      self.at("text.font_family", STRING)?,
-         size:        self.at("text.font_size", LENGTH)?,
-         line_height: self.at("text.line_height", LENGTH)?,
-         weight:      self.maybe("text.font_weight", LENGTH)?,
-         slant:       self.maybe("text.font_style", 1)?,
-         color:       self.at("text.color", COLOR)?,
-         wrap:        self.at("text.white_space", 1)?,
-         underline:   self.text_line(ix, "text.underline", "UnderlineStyle", true)?,
-         strike:      self.text_line(ix, "text.strikethrough", "StrikethroughStyle", false)?,
+         family:         self.at("text.font_family", STRING)?,
+         size:           self.at("text.font_size", LENGTH)?,
+         height_of_line: self.at("text.line_height", LENGTH)?,
+         weight:         self.maybe("text.font_weight", LENGTH)?,
+         slant:          self.maybe("text.font_style", 1)?,
+         color:          self.at("text.color", COLOR)?,
+         wrap:           self.at("text.white_space", 1)?,
+         underline:      self.line_of_text(ix, "text.underline", "UnderlineStyle", true)?,
+         strike:         self.line_of_text(
+            ix,
+            "text.strikethrough",
+            "StrikethroughStyle",
+            false,
+         )?,
       })
    }
 
@@ -473,9 +485,9 @@ impl StyleFields {
       })
    }
 
-   fn offsets(&self, ix: &CodeMap<'_>) -> Found<StyleOffsets> {
+   fn offsets(&self, ix: &CodeMap<'_>) -> Found<StylePlaces> {
       const BACKGROUND: usize = 0x48;
-      Ok(StyleOffsets {
+      Ok(StylePlaces {
          bytes:      self.bytes,
          text:       self.text(ix)?,
          flex:       self.flex()?,
@@ -500,37 +512,32 @@ impl StyleFields {
    }
 }
 
-fn text_line(ix: &CodeMap<'_>, at: usize, kind: &str, wavy: bool) -> Option<TextLine> {
+fn line_of_text(ix: &CodeMap<'_>, at: usize, kind: &str, wavy: bool) -> Option<LineOfText> {
    let func = ix.text_users(kind.as_bytes()).one(kind).ok()?;
    let this = ix.isa.arg(0)?;
    let body = Body::given(ix, func.steps(), &[(this, 0)]);
-   let known = body.regs.iter().flatten();
-   let reads = known.filter_map(|value| {
-      match value.read_from_given() {
-         Some((0, field)) => usize::try_from(field).ok(),
-         _ => None,
-      }
+   let reads = body.regs.iter().flatten().filter_map(|value| {
+      let (at, field) = value.read_from_given()?;
+      usize::try_from(field).ok().filter(|_| at == 0)
    });
-   let mut fields = reads.settled();
-   let wavy = if wavy { Some(fields.pop()?) } else { None };
-   let [first, second] = fields[..] else {
-      return None;
+   let (first, second, last) = match (wavy, &reads.settled()[..]) {
+      (true, &[first, second, last]) => (first, second, Some(last)),
+      (false, &[first, second]) => (first, second, None),
+      _ => return None,
    };
    let (color, thickness) = if second - first >= COLOR {
       (first, second)
    } else {
       (second, first)
    };
-   let aligned = [color, thickness]
-      .iter()
-      .all(|field| field.is_multiple_of(4));
+   let aligned = (color | thickness).is_multiple_of(4);
    let apart = thickness > color || thickness + 4 <= color;
-   let ends = thickness > color || wavy.is_none_or(|wavy| wavy - color >= COLOR);
-   (aligned && apart && ends).then_some(TextLine {
+   let ends = thickness > color || last.is_none_or(|last| last - color >= COLOR);
+   (aligned && apart && ends).then_some(LineOfText {
       start: at,
       color,
       thickness,
-      wave: wavy,
+      wave: last,
    })
 }
 
@@ -541,7 +548,7 @@ fn sized(line: &Line<'_>) -> Option<(u64, u64)> {
    }
 }
 
-fn stored_result(ix: &CodeMap<'_>, body: &Body, call: usize) -> Option<Place> {
+fn result_it_keeps(ix: &CodeMap<'_>, body: &Body, call: usize) -> Option<Place> {
    let mut lines = body.after(call);
    let mut stored = None;
    flow::follow(
@@ -555,7 +562,7 @@ fn stored_result(ix: &CodeMap<'_>, body: &Body, call: usize) -> Option<Place> {
          let mut words = step.op.stores().filter(|&(value, place)| {
             place.size == 8
                && matches!(value, Value::Reg(reg) if holds(reg))
-               && line.off_stack(place.base)
+               && line.away_from_stack(place.base)
          });
          stored = stored.or_else(|| words.next().map(|(_, place)| place));
       },
@@ -563,10 +570,10 @@ fn stored_result(ix: &CodeMap<'_>, body: &Body, call: usize) -> Option<Place> {
    stored
 }
 
-fn div_layout(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<DivLayout> {
+fn shape_of_div(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<ShapeOfDiv> {
    const CHILDREN: usize = 0x48;
    let first = ix.isa.takes(0)?;
-   let child = ix.func(gpui.div.with_div)?.flat_body();
+   let child = ix.func(gpui.div.on_box)?.flat_body();
    let pushed = child.lines().find_map(|line| {
       let Op::Offset { reg, base, disp } = line.op() else {
          return None;
@@ -574,14 +581,14 @@ fn div_layout(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<DivLayout> {
       let mut next = child.after(line.at).take(3);
       let pushes = reg == first
          && disp > 0
-         && line.off_stack(base)
+         && line.away_from_stack(base)
          && next.any(|line| flow::calls(line.step));
       pushes.then(|| usize::try_from(disp).ok())?
    });
    let children = pushed.ok_or("Div keeps its children nowhere")?;
-   let moved = built(ix, gpui.div.with_div, 0)?;
+   let moved = built(ix, gpui.div.on_box, 0)?;
    let size = moved.iter().map(|&(at, len)| at + len).max();
-   let div = Built::within("Div", size.ok_or("Div is never moved")?, DIV_CAP)?;
+   let div = Built::within("Div", size.ok_or("Div is never moved")?, BOX_SPACE)?;
 
    let new = ix.func(gpui.div.make)?.flat_body();
    let allocates = new.lines().find_map(|line| {
@@ -590,41 +597,41 @@ fn div_layout(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<DivLayout> {
       Some((line.at, usize::try_from(size).ok()?))
    });
    let (call, bytes) = allocates.ok_or("Div::new boxes no Interactivity")?;
-   let boxed = stored_result(ix, &new, call).and_then(Place::field);
+   let boxed = result_it_keeps(ix, &new, call).and_then(Place::field);
    let at = boxed.ok_or("Div::new drops its Interactivity")?;
    div.holds(children + CHILDREN)?;
    div.holds(at + 8)?;
    div.sets(ix, gpui.div.make, &[at])?;
-   Ok(DivLayout {
+   Ok(ShapeOfDiv {
       bytes: div.size,
       children,
       interactivity: Boxed { at, bytes },
    })
 }
 
-fn switch_layout(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<SwitchLayout> {
+fn shape_of_switch(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<ShapeOfSwitch> {
    let (changed, size) =
-      handler_store(ix, gpui.switch.changed).ok_or("Switch::on_change stores no handler")?;
+      where_handler_goes(ix, gpui.switch.changed).ok_or("Switch::on_change stores no handler")?;
    let switch = Built::within("Switch", size, SCRATCH_BYTES)?;
    let string = |setter: usize| {
-      let field = option_string_field(ix, setter);
+      let field = optional_text_field(ix, setter);
       field.ok_or_else(|| format!("the Switch setter at {setter:#x} replaces no string"))
    };
    let (label, about) = (string(gpui.switch.label)?, string(gpui.switch.about)?);
    switch.holds(label.max(about) + STRING)?;
    switch.holds(changed + RC_DYN)?;
    switch.sets(ix, gpui.switch.make, &[changed])?;
-   Ok(SwitchLayout {
+   Ok(ShapeOfSwitch {
       label,
       about,
       changed,
    })
 }
 
-fn button_layout(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<ButtonLayout> {
+fn shape_of_button(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<ShapeOfButton> {
    const AHEAD: usize = 3;
    let (clicked, size) =
-      handler_store(ix, gpui.button.clicked).ok_or("Button::on_click stores no handler")?;
+      where_handler_goes(ix, gpui.button.clicked).ok_or("Button::on_click stores no handler")?;
    let button = Built::within("Button", size, SCRATCH_BYTES)?;
    button.holds(clicked + RC_DYN)?;
    let set = bytes_set_after(ix, gpui.button.make, size)?;
@@ -642,19 +649,19 @@ fn button_layout(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<ButtonLayout> {
    let mut fields = vec![clicked, look, scale];
    fields.retain(|&field| field < size);
    button.sets(ix, gpui.button.make, &fields)?;
-   Ok(ButtonLayout {
+   Ok(ShapeOfButton {
       clicked,
       look,
       scale,
    })
 }
 
-fn style_bytes(ix: &CodeMap<'_>, div_new: usize) -> Found<usize> {
+fn bytes_of_style(ix: &CodeMap<'_>, div_new: usize) -> Found<usize> {
    const HEAD: usize = 40;
    let callees = ix.func(div_new)?.calls().into_iter();
    let mut callees = callees.filter_map(|callee| ix.func(callee).ok());
    let boxed = callees.find_map(|callee| {
-      let mut head = callee.flat_steps();
+      let mut head = callee.plain_steps();
       head.truncate(HEAD);
       let body = Body::new(ix, head);
       let mut sizes = body.lines().filter_map(|line| sized(&line));
@@ -664,12 +671,12 @@ fn style_bytes(ix: &CodeMap<'_>, div_new: usize) -> Found<usize> {
    size.ok_or_else(|| "Interactivity::default boxes no StyleRefinement".to_owned())
 }
 
-pub fn gpui_layouts(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
-   let style = StyleFields::locate(ix, style_bytes(ix, gpui.div.make)?)?;
+pub fn all_shapes(ix: &CodeMap<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
+   let style = FieldsOfStyle::locate(ix, bytes_of_style(ix, gpui.div.make)?)?;
    Ok(GpuiLayout {
-      div:    div_layout(ix, gpui)?,
-      switch: switch_layout(ix, gpui)?,
-      button: button_layout(ix, gpui)?,
+      div:    shape_of_div(ix, gpui)?,
+      switch: shape_of_switch(ix, gpui)?,
+      button: shape_of_button(ix, gpui)?,
       style:  style.offsets(ix)?,
    })
 }

@@ -1,56 +1,45 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Tree,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
    screen,
+   stay,
    store,
 };
 
 const PICKED_KEY: &str = "blocked";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "stickers",
-      title = "Stickers to hide (sticker IDs)",
-      about = "Sticker IDs separated by commas. You can also pick Block this sticker on a message",
-      usual = ""
-   )]
-   stickers: String,
+velacord_sdk::options! {
+   stickers = line,
+      "Stickers to hide (sticker IDs)",
+      "Sticker IDs separated by commas. You can also pick Block this sticker on a message";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -64,15 +53,11 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   picked:       BTreeSet<u64>,
-   hooks:        Vec<Listener>,
-   interceptors: Vec<rest::Watch>,
-   action:       Option<Entry>,
-   command:      Option<Command>,
+   picked: BTreeSet<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn ids_in(text: &str) -> BTreeSet<u64> {
@@ -116,7 +101,7 @@ fn blocked(id: u64) -> bool {
       || STATE.with_borrow(|state| state.picked.contains(&id))
 }
 
-fn sticker_id(item: &Tree) -> Option<u64> {
+fn id_on_sticker(item: &Tree) -> Option<u64> {
    item.at("id").and_then(|id| {
       id.as_text()
          .and_then(|id| id.parse().ok())
@@ -133,7 +118,7 @@ fn strip(message: &Tree) -> bool {
       let items = list.items();
       let kept = items
          .iter()
-         .filter(|item| !sticker_id(item).is_some_and(blocked))
+         .filter(|item| !id_on_sticker(item).is_some_and(blocked))
          .map(|it| it.json(false))
          .collect::<Vec<_>>();
       if kept.len() != items.len() {
@@ -208,42 +193,26 @@ struct StickerBlocker;
 impl Plugin for StickerBlocker {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hooks = vec![
-         events::listen_first(Hook::Created, Event::MessageCreate, all)
-            .map_err(|err| format!("no message events: {err:?}"))?,
-         events::listen_first(Hook::Updated, Event::MessageUpdate, all)
-            .map_err(|err| format!("no message events: {err:?}"))?,
-      ];
-      let interceptors = vec![rest::hold_answers(
+      events::listen_first(Hook::Created, Event::MessageCreate, all).needed("no message events")?;
+      events::listen_first(Hook::Updated, Event::MessageUpdate, all).needed("no message events")?;
+      stay(rest::hold_answers(
          Hook::History,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      )];
-      let action = menus::add(Hook::Block, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Block this sticker".to_owned(),
-            icon:   Some(Icon::Named("EyeSlash".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })?;
-      let command = commands::add(
-         Hook::Unblock,
+      ));
+      menus::add(
+         Hook::Block,
+         Menu::Message,
+         &Row::new("Block this sticker", "EyeSlash").asking(),
+      )
+      .hold()?;
+      Slash::new(
          "unblockstickers",
          "Shows every sticker again that you blocked from the message menu",
-         None,
-         &Form::Words,
       )
-      .inspect_err(|err| app::note(&format!("sticker-blocker: no command: {err:?}")))
-      .ok();
+      .offer(Hook::Unblock);
       let picked = load_picked();
       STATE.with_borrow_mut(|state| {
          state.picked = picked;
-         state.hooks = hooks;
-         state.interceptors = interceptors;
-         state.action = Some(action);
-         state.command = command;
       });
       Ok(())
    }
@@ -295,11 +264,11 @@ impl Plugin for StickerBlocker {
          save_picked(&state.picked);
          count
       });
-      let in_settings = ids_in(&Options::load().stickers).len();
+      let stands_in_settings = ids_in(&Options::load().stickers).len();
       if count > 0 {
          show_again().await;
       }
-      let text = match (count, in_settings) {
+      let text = match (count, stands_in_settings) {
          (0, 0) => "You have no blocked stickers".to_owned(),
          (0, _) => {
             "Only stickers from the plugin settings are blocked. Remove them there".to_owned()

@@ -27,11 +27,11 @@ use crate::{
          self,
          Val,
       },
-      last_write,
+      newest_write,
    },
    locate::{
-      serde_layout,
-      stack_arity,
+      arguments_on_stack,
+      serde_shape,
       terms::gpr,
    },
    pick::Pick,
@@ -43,12 +43,12 @@ pub const BUILD_ARGS: usize = 14;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Autocomplete {
    pub build: usize,
-   pub state: StateLayout,
+   pub state: ShapeOfState,
    pub item:  ItemLayout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StateLayout {
+pub struct ShapeOfState {
    pub none:      u32,
    pub opened_by: usize,
    pub query:     usize,
@@ -76,10 +76,10 @@ fn ranges(size: usize, fields: &mut [(usize, usize)]) -> Found<()> {
 
 pub fn autocomplete(ix: &CodeMap<'_>) -> Found<Autocomplete> {
    let func = builder(ix)?;
-   if stack_arity(ix, &func).is_none_or(|args| args > BUILD_ARGS) {
+   if arguments_on_stack(ix, &func).is_none_or(|args| args > BUILD_ARGS) {
       return Err("the autocomplete builder takes other arguments".to_owned());
    }
-   let body = Body::given(ix, func.flat_steps(), &[(ix.isa.takes(0)?, 0)]);
+   let body = Body::given(ix, func.plain_steps(), &[(ix.isa.takes(0)?, 0)]);
    let (state_size, state) = returned_state(ix, &body)?;
    let empty = body.lines().filter_map(|line| {
       let (place, value) = line.op().compares()?;
@@ -103,7 +103,7 @@ pub fn autocomplete(ix: &CodeMap<'_>) -> Found<Autocomplete> {
       (items, STRING),
    ])?;
    let item = match mention(ix, item_size) {
-      Ok(item) if rewrites_mention(ix, &body.steps, item.insert) => item,
+      Ok(item) if changes_mention(ix, &body.steps, item.insert) => item,
       Ok(_) => return Err("no suggestion that mentions a user is rewritten".to_owned()),
       Err(serde) => {
          dropped(ix, &func, &body.steps, item_size).map_err(|drop| format!("{serde}; {drop}"))?
@@ -112,7 +112,7 @@ pub fn autocomplete(ix: &CodeMap<'_>) -> Found<Autocomplete> {
    let none = u32::try_from(none).map_err(|err| format!("empty state {none:#x}: {err}"))?;
    Ok(Autocomplete {
       build: func.start,
-      state: StateLayout {
+      state: ShapeOfState {
          none,
          opened_by,
          query,
@@ -295,7 +295,7 @@ fn mention(ix: &CodeMap<'_>, size: usize) -> Found<ItemLayout> {
       b"static_route",
       b"surrogate",
    ];
-   let item = serde_layout::serializer(ix, b"AutocompleteItem", &[b"name", b"insert"])?;
+   let item = serde_shape::serializer(ix, b"AutocompleteItem", &[b"name", b"insert"])?;
    let shows = |key: &[u8]| String::from_utf8_lossy(key).into_owned();
    let absent_when = |key: &[u8], disp: isize, size: u8, none: u64| {
       let writer = ix.func(item.writer(key)?)?;
@@ -312,7 +312,7 @@ fn mention(ix: &CodeMap<'_>, size: usize) -> Found<ItemLayout> {
       Err(format!("{} is not left out for {none:#x}", shows(key)))
    };
    let string = item.writer(b"name")?;
-   if string != item.writer(b"insert")? || !serde_layout::serializes_string(ix, string)? {
+   if string != item.writer(b"insert")? || !serde_shape::writes_string(ix, string)? {
       return Err("name and insert are not both written as text".to_owned());
    }
    absent_when(b"secondary", 0, 8, u64::MAX)?;
@@ -321,7 +321,7 @@ fn mention(ix: &CodeMap<'_>, size: usize) -> Found<ItemLayout> {
    absent_when(b"bot", 0, 1, 2)?;
    let kinds = ix.func(item.writer(b"kind")?)?.calls().into_iter();
    let mut kinds = kinds.filter_map(|callee| ix.func(callee).ok());
-   if !kinds.any(|kind| serde_layout::variant(ix, kind, b"user") == Ok(0)) {
+   if !kinds.any(|kind| serde_shape::variant(ix, kind, b"user") == Ok(0)) {
       return Err("a user is not the first kind of suggestion".to_owned());
    }
 
@@ -678,7 +678,7 @@ fn item_layout(ix: &CodeMap<'_>, drop: usize, arg: Register, size: usize) -> Opt
    })
 }
 
-fn item_drop(ix: &CodeMap<'_>, build: &Func<'_>, arg: Register, size: usize) -> Found<Dropped> {
+fn drops_item(ix: &CodeMap<'_>, build: &Func<'_>, arg: Register, size: usize) -> Found<Dropped> {
    let mut seen = BTreeSet::from([build.start]);
    let mut layer = vec![build.start];
    let mut strided = BTreeSet::new();
@@ -727,11 +727,11 @@ fn item_drop(ix: &CodeMap<'_>, build: &Func<'_>, arg: Register, size: usize) -> 
 }
 
 fn dropped(ix: &CodeMap<'_>, build: &Func<'_>, steps: &[Step], size: usize) -> Found<ItemLayout> {
-   let arg = first_arg(ix).ok_or("no first argument register")?;
-   let layout = item_drop(ix, build, arg, size)?;
+   let arg = first_arg(ix).ok_or("the first argument isn't in a register")?;
+   let layout = drops_item(ix, build, arg, size)?;
    let strings = || layout.strings.iter().copied();
    let insert = strings()
-      .filter(|&at| rewrites_mention(ix, steps, at))
+      .filter(|&at| changes_mention(ix, steps, at))
       .single("mention insert Strings")?;
    let name = strings()
       .find(|&at| at != insert)
@@ -746,26 +746,26 @@ fn dropped(ix: &CodeMap<'_>, build: &Func<'_>, steps: &[Step], size: usize) -> F
    })
 }
 
-fn rewrites_mention(ix: &CodeMap<'_>, steps: &[Step], insert: usize) -> bool {
+fn changes_mention(ix: &CodeMap<'_>, steps: &[Step], insert: usize) -> bool {
    const ARM: usize = 36;
    const REACH: usize = 5;
    let Some(first) = ix.isa.arg(0) else {
       return false;
    };
    let passes = |(at, step): (usize, &Step), arm: &[Step]| {
-      let reg = insert_address(ix, step, insert)?;
+      let reg = where_it_inserts(ix, step, insert)?;
       let next = &arm[at + 1..];
       let call = next.iter().take(REACH).position(flow::calls)?;
       let moves = Op::Move {
          dst: first,
          src: reg,
       };
-      let write = last_write(&next[..call], first);
+      let write = newest_write(&next[..call], first);
       let passed = write.map_or(reg == first, |write| next[write].op == moves);
       passed.then_some(())
    };
    (0..steps.len()).any(|branch| {
-      let arm = tag_arm(ix, steps, branch);
+      let arm = arm_of_tag(ix, steps, branch);
       let start = arm.and_then(|arm| steps.iter().position(|step| step.at == arm));
       start.is_some_and(|start| {
          let arm = &steps[start..];
@@ -775,7 +775,7 @@ fn rewrites_mention(ix: &CodeMap<'_>, steps: &[Step], insert: usize) -> bool {
    })
 }
 
-fn tag_arm(ix: &CodeMap<'_>, steps: &[Step], branch: usize) -> Option<usize> {
+fn arm_of_tag(ix: &CodeMap<'_>, steps: &[Step], branch: usize) -> Option<usize> {
    const WINDOW: usize = 4;
    let Op::Fork(arm) = steps[branch].op else {
       return None;
@@ -828,7 +828,7 @@ fn tag_arm(ix: &CodeMap<'_>, steps: &[Step], branch: usize) -> Option<usize> {
    is_tag.then_some(arm)
 }
 
-fn insert_address(ix: &CodeMap<'_>, step: &Step, insert: usize) -> Option<Reg> {
+fn where_it_inserts(ix: &CodeMap<'_>, step: &Step, insert: usize) -> Option<Reg> {
    match (step.op, step.native) {
       (Op::Offset { reg, base, disp }, _) => {
          (reg == base && usize::try_from(disp) == Ok(insert)).then_some(reg)

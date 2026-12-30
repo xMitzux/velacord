@@ -1,29 +1,19 @@
-mod cache;
-mod clock;
-mod rest;
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
    Spot,
    Tree,
-   app::{
-      self,
-      Level,
-   },
+   app,
+   app::Level,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   past,
+   rest,
+   screen,
+   screen::Shown,
    travel,
    view::{
       ButtonLook,
@@ -35,25 +25,9 @@ use velacord_sdk::{
    wording,
 };
 
-use crate::{
-   cache::{
-      cell_text,
-      rows,
-   },
-   clock::{
-      full,
-      iso_ms,
-      span,
-   },
-   rest::{
-      snowflake,
-      word,
-   },
-};
-
 const PAGE_ROOT: u32 = 10;
 const OPEN: u32 = 1000;
-const GAP_MS: u32 = 300;
+const TIME_BETWEEN: u32 = 300;
 const MOST_SERVERS: usize = 120;
 const MOST_EVENTS: usize = 80;
 const GREEN: u32 = 0x23A5_5A;
@@ -78,14 +52,13 @@ struct Page {
    targets:  Vec<(u64, u64)>,
 }
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static BUSY: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
+   BUSY: Cell<bool>;
 }
 
 async fn servers() -> Vec<(u64, String)> {
-   rows(
+   past::rows(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name') FROM guilds",
       Vec::new(),
    )
@@ -93,8 +66,8 @@ async fn servers() -> Vec<(u64, String)> {
    .iter()
    .filter_map(|row| {
       Some((
-         cell_text(row.first())?.parse().ok()?,
-         cell_text(row.get(1)).unwrap_or_else(|| "A server".to_owned()),
+         row.number(0)?,
+         row.text(1).unwrap_or_else(|| "A server".to_owned()),
       ))
    })
    .collect()
@@ -105,20 +78,24 @@ fn read_event(json: &Tree, guild: u64, server: &str) -> Option<Upcoming> {
    if status != 1 && status != 2 {
       return None;
    }
-   let starts = word(json, "scheduled_start_time").and_then(|at| iso_ms(&at))?;
+   let starts = json
+      .word("scheduled_start_time")
+      .and_then(|at| clock::read(&at))?;
    Some(Upcoming {
-      name: word(json, "name").unwrap_or_else(|| "Unnamed event".to_owned()),
+      name: json
+         .word("name")
+         .unwrap_or_else(|| "Unnamed event".to_owned()),
       server: server.to_owned(),
       guild,
-      channel: snowflake(json.at("channel_id")),
+      channel: json.channel(),
       starts,
-      ends: word(json, "scheduled_end_time").and_then(|at| iso_ms(&at)),
+      ends: json
+         .word("scheduled_end_time")
+         .and_then(|at| clock::read(&at)),
       live: status == 2,
-      place: json
-         .at("entity_metadata")
-         .and_then(|meta| word(&meta, "location")),
+      place: json.word("entity_metadata/location"),
       interested: json.id("user_count").unwrap_or(0),
-      about: word(json, "description"),
+      about: json.word("description"),
    })
 }
 
@@ -129,9 +106,9 @@ async fn gather() -> (Vec<Upcoming>, usize, usize) {
    let mut failed = 0;
    for (index, (guild, server)) in list.iter().take(MOST_SERVERS).enumerate() {
       if index > 0 {
-         app::sleep(GAP_MS).await;
+         app::sleep(TIME_BETWEEN).await;
       }
-      match velacord_sdk::rest::get(format!(
+      match rest::get(format!(
          "/guilds/{guild}/scheduled-events?with_user_count=true"
       ))
       .await
@@ -168,14 +145,21 @@ fn when(event: &Upcoming) -> String {
    let at = app::clock();
    if event.live {
       return match event.ends {
-         Some(ends) if ends > at => format!("Happening now, ends in {}", span(ends - at)),
+         Some(ends) if ends > at => format!("Happening now, ends in {}", clock::words(ends - at)),
          _ => "Happening now".to_owned(),
       };
    }
    if event.starts > at {
-      format!("{} · in {}", full(event.starts), span(event.starts - at))
+      format!(
+         "{} · in {}",
+         clock::long_stamp(event.starts),
+         clock::words(event.starts - at)
+      )
    } else {
-      format!("{} · should start any moment", full(event.starts))
+      format!(
+         "{} · should start any moment",
+         clock::long_stamp(event.starts)
+      )
    }
 }
 
@@ -292,15 +276,9 @@ struct EventOverview;
 )]
 impl Plugin for EventOverview {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
-         "events",
-         "See upcoming events in all your servers",
-         None,
-         &Form::Fields(Vec::new()),
-      )
-      .map_err(|err| format!("no /events: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("events", "See upcoming events in all your servers")
+         .asks([])
+         .needed(0u32)?;
       Ok(())
    }
 

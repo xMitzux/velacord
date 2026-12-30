@@ -5,9 +5,9 @@ use super::{
    mounts,
 };
 use crate::{
-   PanelButtonSpec,
-   PanelSpec,
-   ProgressSpec,
+   ButtonOnPanel,
+   PanelPlan,
+   ProgressPlan,
    wasm::{
       Guest,
       bindings::velacord::api::screen::{
@@ -36,10 +36,10 @@ pub struct UserPanel {
 impl Drop for UserPanel {
    fn drop(&mut self) {
       for button in &self.buttons {
-         mounts::let_go(button.id);
+         mounts::release_hold(button.id);
       }
       if let Some(platform) = crate::platform() {
-         platform.remove_user_panel(self.id);
+         platform.take_panel_down(self.id);
       }
    }
 }
@@ -73,24 +73,24 @@ fn match_up(
 }
 
 impl Guest {
-   fn panel(&self, panel: Panel, ids: &[Button]) -> PanelSpec {
+   fn panel(&self, panel: Panel, ids: &[Button]) -> PanelPlan {
       let allowed = |url: &str| self.plugin.permissions.image(url);
       let buttons = panel.buttons.into_iter().zip(ids).map(|(button, known)| {
          let icon = button.icon.filter(|icon| picture(icon).is_none_or(allowed));
-         PanelButtonSpec {
+         ButtonOnPanel {
             id:     known.id,
             icon:   icon.map(Into::into),
             label:  button.label,
             active: button.active,
          }
       });
-      PanelSpec {
+      PanelPlan {
          buttons:  buttons.collect(),
          image:    panel.picture.filter(|url| allowed(url)),
          title:    panel.title,
          subtitle: panel.subtitle,
          progress: panel.bar.map(|bar| {
-            ProgressSpec {
+            ProgressPlan {
                value: bar.done.max(0.0).min(1.0),
                start: bar.left,
                end:   bar.right,
@@ -99,7 +99,7 @@ impl Guest {
       }
    }
 
-   fn show_panel(&mut self, shown: &Resource<UserPanel>, panel: Option<Panel>) {
+   fn present_panel(&mut self, shown: &Resource<UserPanel>, panel: Option<Panel>) {
       let Ok(user_panel) = self.table.get_mut(shown) else {
          return;
       };
@@ -114,11 +114,11 @@ impl Guest {
          mounts::hold(button.id, self.target(button.tag));
       }
       for button in matched.gone {
-         mounts::let_go(button.id);
+         mounts::release_hold(button.id);
       }
       let spec = panel.map(|panel| self.panel(panel, &matched.buttons));
       if let Some(platform) = crate::platform() {
-         platform.show_user_panel(id, spec.as_ref());
+         platform.put_panel_up(id, spec.as_ref());
       }
    }
 
@@ -126,25 +126,24 @@ impl Guest {
       &mut self,
       panel: Option<Panel>,
    ) -> Result<Resource<UserPanel>, Trouble> {
-      platform()?.user_panels()?;
+      platform()?.panels_by_user()?;
       let empty = UserPanel {
          id:      next_id(),
          buttons: Vec::new(),
       };
       let shown = self.keep(empty)?;
-      self.show_panel(&shown, panel);
+      self.present_panel(&shown, panel);
       Ok(shown)
    }
 }
 
 impl HostUserPanel for Guest {
    fn show(&mut self, shown: Resource<UserPanel>, panel: Option<Panel>) {
-      self.show_panel(&shown, panel);
+      self.present_panel(&shown, panel);
    }
 
    fn drop(&mut self, shown: Resource<UserPanel>) -> wasmtime::Result<()> {
-      self.table.delete(shown)?;
-      Ok(())
+      self.release(shown)
    }
 }
 

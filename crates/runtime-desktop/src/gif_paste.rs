@@ -18,22 +18,22 @@ use crate::{
    switches::Flag,
 };
 
-type SendFn =
+type SendCall =
    unsafe extern "C" fn(usize, usize, *const VecParts, usize, usize, usize, usize, usize);
 
 const LONGEST_LINK: usize = 4 << 10;
 
-static SEND: Original<SendFn> = Original::new();
+static SEND: Original<SendCall> = Original::new();
 static INTO_BOX: Flag = Flag::off();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   match located::get("gif_picker::gif_send", || gif_picker::gif_send(ix)) {
+   match located::get("gif_picker::sends_gif", || gif_picker::sends_gif(ix)) {
       Ok(place) => {
          if unsafe { SEND.at_entry(image, place, picked, "gif send") } {
-            log::info!("gif paste: hooked the send @ {place:#x}");
+            log::info!("gif paste: following what is sent at {place:#x}");
          }
       },
-      Err(err) => log::warn!("gif paste: {err}"),
+      Err(err) => log::warn!("trouble with pasting a gif: {err}"),
    }
 }
 
@@ -53,10 +53,10 @@ unsafe fn link_in(text: Option<&VecParts>) -> Option<&str> {
 
 unsafe fn into_message_box(text: *const VecParts) -> bool {
    let Some(link) = (unsafe { link_in(text.as_ref()) }) else {
-      log::warn!("gif paste: no link where expected");
+      log::warn!("gif paste: there was no link at that place");
       return false;
    };
-   let channel = input::drawn_channel();
+   let channel = input::channel_on_screen();
    if let Some(channel) = channel {
       input::queue(channel, &format!("{link} "));
    }

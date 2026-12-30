@@ -200,7 +200,7 @@ mod tests {
       assert!(windows.contains("start_recording"));
       assert!(!linux.contains("start_recording") && !macos.contains("start_recording"));
       for calls in [linux, macos, windows] {
-         assert!(calls.contains("copy") && calls.contains("open_url"));
+         assert!(calls.contains("copy") && calls.contains("follow_link"));
       }
    }
 }

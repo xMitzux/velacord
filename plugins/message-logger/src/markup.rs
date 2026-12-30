@@ -1,29 +1,11 @@
+use velacord_sdk::clock::{
+   Date,
+   Moment,
+   WEEKDAYS,
+};
+
 const LAST_SECOND: i64 = 8_640_000_000_000;
-const DAY: i64 = 86_400;
 const FENCE: &str = "```";
-const MONTHS: [&str; 12] = [
-   "January",
-   "February",
-   "March",
-   "April",
-   "May",
-   "June",
-   "July",
-   "August",
-   "September",
-   "October",
-   "November",
-   "December",
-];
-const WEEKDAYS: [&str; 7] = [
-   "Thursday",
-   "Friday",
-   "Saturday",
-   "Sunday",
-   "Monday",
-   "Tuesday",
-   "Wednesday",
-];
 const PAGES: [(&str, &str); 4] = [
    ("customize", "Channels & Roles"),
    ("browse", "Browse Channels"),
@@ -217,10 +199,10 @@ impl<'text, N: Known> Reader<'text, N> {
    }
 
    fn code(&mut self) -> Option<usize> {
-      self.code_block().or_else(|| self.code_span())
+      self.block_as_code().or_else(|| self.span_as_code())
    }
 
-   fn code_block(&mut self) -> Option<usize> {
+   fn block_as_code(&mut self) -> Option<usize> {
       let inside = self.rest().strip_prefix(FENCE)?;
       let end = inside
          .find(FENCE)
@@ -250,7 +232,7 @@ impl<'text, N: Known> Reader<'text, N> {
       }
    }
 
-   fn code_span(&mut self) -> Option<usize> {
+   fn span_as_code(&mut self) -> Option<usize> {
       let rest = self.rest();
       let ticks = run(rest, '`');
       let mut from = ticks;
@@ -441,49 +423,20 @@ fn shown_time(time: &str, clock: Clock) -> Option<String> {
       .and_then(|seconds| (clock.offset)(seconds * 1000));
    let zone = if offset.is_some() { "" } else { " UTC" };
    let local = seconds + offset.map_or(0, i64::from);
-   let (days, second) = (local.div_euclid(DAY), local.rem_euclid(DAY));
-   let (year, month, day) = date(days);
-   let clock = format!("{:02}:{:02}", second / 3600, second / 60 % 60);
-   let long = format!("{} {day}, {year}", MONTHS[month - 1]);
+   let moment = Moment::wall(local * 1000);
+   let date = moment.date();
+   let Date { year, month, day } = date;
+   let clock = moment.time();
+   let long = format!("{} {day}, {year}", date.month_name());
    Some(match style {
       "t" => format!("{clock}{zone}"),
-      "T" => format!("{clock}:{:02}{zone}", second % 60),
+      "T" => format!("{}{zone}", moment.seconds()),
       "d" => format!("{month:02}/{day:02}/{year}"),
       "D" => long,
       "f" => format!("{long} {clock}{zone}"),
-      "F" => {
-         let weekday = usize::try_from(days.rem_euclid(7)).map_or("", |day| WEEKDAYS[day]);
-         format!("{weekday}, {long} {clock}{zone}")
-      },
+      "F" => format!("{}, {long} {clock}{zone}", WEEKDAYS[moment.weekday()]),
       _ => return None,
    })
-}
-
-fn date(days: i64) -> (i64, usize, i64) {
-   let mut year = 1970 + days.div_euclid(146_097) * 400;
-   let mut left = days.rem_euclid(146_097);
-   loop {
-      let length = if is_leap(year) { 366 } else { 365 };
-      if left < length {
-         break;
-      }
-      left -= length;
-      year += 1;
-   }
-   let february = if is_leap(year) { 29 } else { 28 };
-   let mut month = 1;
-   for length in [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30] {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
-}
-
-const fn is_leap(year: i64) -> bool {
-   year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 fn relative(seconds: i64) -> String {
@@ -527,7 +480,7 @@ mod tests {
 
    fn shown(text: &str) -> String {
       plain(text, &People, Clock {
-         now:    1_765_000_000_000,
+         now:    1_790_003_707_000,
          offset: |_| None,
       })
    }
@@ -541,8 +494,8 @@ mod tests {
    #[test]
    fn names_take_the_place_of_mentions() {
       check(&[
-         ("hi <@1> and <@!1>", "hi @Ada and @Ada"),
-         ("<#2> <@&3> <@&4>", "#general @Mods @everyone"),
+         ("ask <@1>, not <@!1>", "ask @Ada, not @Ada"),
+         ("<@&3> in <#2> or <@&4>", "@Mods in #general or @everyone"),
          ("<@9> <#9> <@&9>", "@unknown-user #unknown @deleted-role"),
          ("<:blob:123> <a:party:456>", ":blob: :party:"),
          ("</ban user:789>", "/ban user"),
@@ -563,36 +516,36 @@ mod tests {
    #[test]
    fn times_read_like_in_the_chat() {
       check(&[
-         ("<t:0:F>", "Thursday, January 1, 1970 00:00 UTC"),
-         ("<t:1765000000>", "December 6, 2025 05:46 UTC"),
-         ("<t:1765000000:f>", "December 6, 2025 05:46 UTC"),
-         ("<t:1765000000:t>", "05:46 UTC"),
-         ("<t:1765000000:T>", "05:46:40 UTC"),
-         ("<t:1765000000:d>", "12/06/2025"),
-         ("<t:1765000000:D>", "December 6, 2025"),
+         ("<t:86400:F>", "Friday, January 2, 1970 00:00 UTC"),
+         ("<t:1790003707>", "September 21, 2026 15:15 UTC"),
+         ("<t:1790003707:f>", "September 21, 2026 15:15 UTC"),
+         ("<t:1790003707:t>", "15:15 UTC"),
+         ("<t:1790003707:T>", "15:15:07 UTC"),
+         ("<t:1790003707:d>", "09/21/2026"),
+         ("<t:1790003707:D>", "September 21, 2026"),
          ("<t:1709164800:F>", "Thursday, February 29, 2024 00:00 UTC"),
          ("<t:-1:F>", "Wednesday, December 31, 1969 23:59 UTC"),
-         ("<t:1764996400:R>", "1 hour ago"),
-         ("<t:1765172800:R>", "in 2 days"),
-         ("<t:1765000000:R>", "in 0 seconds"),
-         ("<t:1765000001:R>", "in 1 second"),
+         ("<t:1790000107:R>", "1 hour ago"),
+         ("<t:1790176507:R>", "in 2 days"),
+         ("<t:1790003707:R>", "in 0 seconds"),
+         ("<t:1790003708:R>", "in 1 second"),
       ]);
-      let local = plain("<t:1765000000:F>", &People, Clock {
+      let local = plain("<t:1790003707:F>", &People, Clock {
          now:    0,
          offset: |_| Some(3600),
       });
-      assert_eq!(local, "Saturday, December 6, 2025 06:46");
+      assert_eq!(local, "Monday, September 21, 2026 16:15");
    }
 
    #[test]
    fn marks_go_away_only_in_pairs() {
       check(&[
-         ("**bold** *it* _it_ __u__ ~~s~~ ||sp||", "bold it it u s sp"),
-         ("***both***", "both"),
          (
-            "snake_case_name 2*3*4 a * b * c",
-            "snake_case_name 234 a * b * c",
+            "__line__ **fat** ~~gone~~ *lean* ||hidden|| _lean_",
+            "line fat gone lean hidden lean",
          ),
+         ("***both***", "both"),
+         ("my_file_name 7*8*9 x * y * z", "my_file_name 789 x * y * z"),
          ("**unclosed", "**unclosed"),
          ("**a*", "*a"),
          ("~one~ |two| ~~~", "~one~ |two| ~~~"),
@@ -609,8 +562,8 @@ mod tests {
       check(&[
          ("`<@1> **x**` \\*no\\*", "<@1> **x** *no*"),
          ("``a ` b`` `open", "a ` b `open"),
-         ("```rust\nlet a = *b*;\n```", "let a = *b*;"),
-         ("see ```one``` two", "see \none\n two"),
+         ("```c\nint *p = *q;\n```", "int *p = *q;"),
+         ("run ```this``` now", "run \nthis\n now"),
          ("a\n```\nx\n  y\n```\nb", "a\nx\n  y\nb"),
          ("```\n\n```", "```\n\n```"),
       ]);

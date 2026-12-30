@@ -1,44 +1,29 @@
-mod cache;
 mod friends;
 mod pay;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashSet,
-      VecDeque,
-   },
-};
-
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    marks::{
-      self,
       Drawing,
-      Marker,
-      Piece,
+      Notes,
       Place,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
    store,
 };
 
 const RED: u32 = 0xFFF2_3F43;
 const MOST_PER_PERSON: usize = 20;
-const MARKED: usize = 500;
-
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
    Messages,
@@ -46,34 +31,18 @@ enum Hook {
    Header,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "servers",
-      title = "Also in servers",
-      about = "Watch payment details people post in servers too, not only in DMs and group chats",
-      usual = false
-   )]
-   servers: bool,
-   #[option(
-      key = "mark",
-      title = "Mark the message",
-      about = "Put a warning in the header of the message with the changed details",
-      usual = true
-   )]
-   mark:    bool,
+velacord_sdk::options! {
+   servers = switch(off),
+      "Also in servers",
+      "Watch payment details people post in servers too, not only in DMs and group chats";
+
+   mark = switch(on),
+      "Mark the message",
+      "Put a warning in the header of the message with the changed details";
 }
 
-#[derive(Default)]
-struct State {
-   marked:    HashSet<u64>,
-   order:     VecDeque<u64>,
-   decorator: Option<Marker>,
-   hooks:     Vec<Listener>,
-}
-
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   CHANGED: Notes<()>;
 }
 
 fn key(user: u64) -> String {
@@ -90,40 +59,19 @@ fn store(user: u64, list: &[String]) {
    }
 }
 
-fn mark(message: u64) {
-   STATE.with_borrow_mut(|state| {
-      if state.marked.insert(message) {
-         state.order.push_back(message);
-      }
-      while state.order.len() > MARKED {
-         if let Some(old) = state.order.pop_front() {
-            state.marked.remove(&old);
-         }
-      }
-      if let Some(decorator) = &state.decorator {
-         decorator.refresh(Some(message));
-      }
-   });
-}
-
-fn name_of(author: &Tree) -> String {
+fn its_name(author: &Tree) -> String {
    ["global_name", "username"]
       .into_iter()
-      .find_map(|key| {
-         author
-            .field(key)?
-            .as_text()
-            .filter(|name| !name.trim().is_empty())
-      })
+      .find_map(|key| author.text(key).filter(|name| !name.trim().is_empty()))
       .unwrap_or_else(|| "Someone".to_owned())
 }
 
 fn check(json: &Tree) {
    let options = Options::load();
-   let in_server = json
+   let is_on_that_server = json
       .at("guild_id")
       .is_some_and(|guild| guild.sort() != data::Kind::Nothing);
-   if in_server && !options.servers {
+   if is_on_that_server && !options.servers {
       return;
    }
    let Some(author) = json.at("author") else {
@@ -163,7 +111,7 @@ fn check(json: &Tree) {
    if options.mark
       && let Some(id) = json.id("id")
    {
-      mark(id);
+      CHANGED.with_borrow_mut(|notes| notes.set(id, Some(())));
    }
    let what = changed
       .iter()
@@ -181,7 +129,7 @@ fn check(json: &Tree) {
          "Payment details changed",
          &format!(
             "{} sent {what}, different from what they sent before. {advice}",
-            name_of(&author)
+            its_name(&author)
          ),
       )
       .stay(),
@@ -202,56 +150,26 @@ struct PaymentDetailWatch;
 impl Plugin for PaymentDetailWatch {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(Hook::Messages, Event::MessageCreate, all)?];
-      for event in friends::EVENTS {
-         match events::listen(Hook::Relations, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => {
-               app::note(&format!(
-                  "payment-detail-watch: no {event} events: {}",
-                  err.name()
-               ))
-            },
-         }
-      }
-      let decorator = match marks::add(Hook::Header, Place::MessageHeader, 0) {
-         Ok(decorator) => Some(decorator),
-         Err(err) => {
-            app::note(&format!(
-               "payment-detail-watch: no header decoration: {}",
-               err.name()
-            ));
-            None
-         },
-      };
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.decorator = decorator;
-      });
+      events::listen(Hook::Messages, Event::MessageCreate, all).hold()?;
+      events::watch(friends::EVENTS.map(|event| (Hook::Relations, event)));
+      CHANGED
+         .with_borrow_mut(|notes| notes.draws_at(Hook::Header, Place::MessageHeader, 0))
+         .offer("the name stays without its mark");
       friends::load().await;
       Ok(())
    }
 
    fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
-      STATE
-         .with_borrow(|state| state.marked.contains(&id))
-         .then(|| {
-            Drawing {
-               pieces: vec![Piece {
-                  text:    "changed payment details".to_owned(),
-                  color:   Some(RED),
-                  symbols: Vec::new(),
-               }],
-               wash:   None,
-            }
-         })
+      CHANGED
+         .with_borrow(|notes| notes.known(id).is_some())
+         .then(|| Drawing::words("changed payment details", RED))
    }
 
    async fn heard(tag: Hook, payload: &Heard) {
       let json = payload;
       match tag {
          Hook::Messages => check(&json),
-         Hook::Relations => friends::handle(&payload.name.clone(), &json),
+         Hook::Relations => friends::handle(&payload.name, &json),
          Hook::Header => {},
       }
    }

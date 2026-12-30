@@ -53,7 +53,7 @@ pub fn string(text: &str) -> Id {
    }
 }
 
-pub unsafe fn text_of(string: Id) -> Option<String> {
+pub unsafe fn text_behind(string: Id) -> Option<String> {
    if string.is_null() {
       return None;
    }
@@ -90,17 +90,14 @@ pub fn object_with(name: &CStr, method: &CStr, code: extern "C" fn(Id, Sel, Id))
    }
 }
 
-pub fn on_main(work: impl FnOnce() + Send + 'static) {
-   type Work = Box<dyn FnOnce() + Send>;
-
-   extern "C" fn run(work: *mut c_void) {
+pub fn on_first_thread<Work: FnOnce() + Send + 'static>(work: Work) {
+   extern "C" fn run<Work: FnOnce()>(work: *mut c_void) {
       let work = unsafe { Box::from_raw(work.cast::<Work>()) };
       work();
    }
 
-   let work: Work = Box::new(work);
-   let work = Box::into_raw(Box::new(work));
-   unsafe { dispatch_async_f(&raw const _dispatch_main_q, work.cast(), run) };
+   let work = Box::into_raw(Box::new(work)).cast();
+   unsafe { dispatch_async_f(&raw const _dispatch_main_q, work, run::<Work>) };
 }
 
 pub fn from_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -108,7 +105,7 @@ pub fn from_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
       return Some(work());
    }
    let (answer, answered) = std::sync::mpsc::channel();
-   on_main(move || {
+   on_first_thread(move || {
       if answer.send(work()).is_err() {
          log::debug!("desktop ui: nobody waited for the main thread");
       }

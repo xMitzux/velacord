@@ -1,43 +1,27 @@
-mod cache;
-
-use std::{
-   cell::{
-      Cell as Counter,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Tree,
    app,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
+   past,
 };
 
-use crate::cache::{
-   cell_text,
-   rows,
-};
-
-const SETTLE_MS: u32 = 3_000;
+const CALM_DOWN: u32 = 3_000;
 const MOST_MARKS: usize = 5_000;
 const GREY: u32 = 0xFF94_9BA4;
 const ADMINISTRATOR: u64 = 1 << 3;
-const VIEW_CHANNEL: u64 = 1 << 10;
+const SEES_CHANNEL: u64 = 1 << 10;
 const SEND_MESSAGES: u64 = 1 << 11;
 const ALL: u64 = u64::MAX;
 const RELOAD: u32 = 99;
@@ -57,7 +41,6 @@ const EVENTS: [&str; 8] = [
 struct State {
    rules: Option<RuleSet>,
    shown: Vec<u64>,
-   hooks: Vec<Listener>,
 }
 
 struct Server {
@@ -65,17 +48,9 @@ struct Server {
    roles: HashMap<u64, u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static PENDING: Counter<u64> = const { Counter::new(0) };
-}
-
-fn number(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value
-      .as_text()
-      .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.as_id())
+velacord_sdk::memory! {
+   STATE: State;
+   PENDING: Cell<u64>;
 }
 
 fn key_id(text: &str, part: usize) -> Option<u64> {
@@ -83,27 +58,19 @@ fn key_id(text: &str, part: usize) -> Option<u64> {
 }
 
 async fn servers() -> HashMap<u64, Server> {
-   let found = rows(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.owner_id'), json_extract(CAST(v AS TEXT), '$.roles') FROM guilds",
-      Vec::new(),
-   )
+   let found = past::rows("SELECT k, json_extract(CAST(v AS TEXT), '$.properties.owner_id'), json_extract(CAST(v AS TEXT), '$.roles') FROM guilds", Vec::new())
    .await;
    found
       .iter()
       .filter_map(|row| {
-         let guild = cell_text(row.first())?.parse().ok()?;
-         let owner = cell_text(row.get(1)).and_then(|owner| owner.parse().ok());
-         let roles = cell_text(row.get(2))
-            .and_then(|text| Tree::parse(&text))
+         let guild = row.number(0)?;
+         let owner = row.number(1);
+         let roles = row
+            .tree(2)
             .map(|list| list.items())
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|role| {
-               Some((
-                  number(role.at("id"))?,
-                  number(role.at("permissions")).unwrap_or(0),
-               ))
-            })
+            .filter_map(|role| Some((role.id("id")?, role.id("permissions").unwrap_or(0))))
             .collect();
          Some((guild, Server { owner, roles }))
       })
@@ -111,21 +78,21 @@ async fn servers() -> HashMap<u64, Server> {
 }
 
 async fn my_roles(me: u64) -> HashMap<u64, HashSet<u64>> {
-   rows(
+   past::rows(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k LIKE ?",
       vec![format!("%:{me:020}")],
    )
    .await
    .iter()
    .filter_map(|row| {
-      let guild = key_id(&cell_text(row.first())?, 0)?;
-      let roles = cell_text(row.get(1))
-         .and_then(|text| Tree::parse(&text))
+      let guild = key_id(&row.text(0)?, 0)?;
+      let roles = row
+         .tree(1)
          .map(|list| {
             list
                .items()
                .into_iter()
-               .filter_map(|role| number(Some(role)))
+               .filter_map(|role| Some(role).and_then(|value| value.id("")))
                .collect()
          })
          .unwrap_or_default();
@@ -153,10 +120,10 @@ fn in_channel(mut bits: u64, guild: u64, me: u64, mine: &HashSet<u64>, overwrite
       .iter()
       .filter_map(|overwrite| {
          Some((
-            number(overwrite.at("id"))?,
+            overwrite.id("id")?,
             overwrite.whole("type").unwrap_or(0),
-            number(overwrite.at("allow")).unwrap_or(0),
-            number(overwrite.at("deny")).unwrap_or(0),
+            overwrite.id("allow").unwrap_or(0),
+            overwrite.id("deny").unwrap_or(0),
          ))
       })
       .collect();
@@ -187,7 +154,7 @@ async fn read_only_channels() -> Option<Vec<u64>> {
    let me = app::me()?;
    let servers = servers().await;
    let roles = my_roles(me).await;
-   let channels = rows(
+   let channels = past::rows(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.permission_overwrites') FROM channels \
        WHERE json_extract(CAST(v AS TEXT), '$.type') IN (0, 5)",
       Vec::new(),
@@ -196,7 +163,7 @@ async fn read_only_channels() -> Option<Vec<u64>> {
    let empty = HashSet::new();
    let mut found = Vec::new();
    for row in &channels {
-      let Some(key) = cell_text(row.first()) else {
+      let Some(key) = row.text(0) else {
          continue;
       };
       let (Some(guild), Some(channel)) = (key_id(&key, 0), key_id(&key, 1)) else {
@@ -211,12 +178,9 @@ async fn read_only_channels() -> Option<Vec<u64>> {
       else {
          continue;
       };
-      let overwrites = cell_text(row.get(1))
-         .and_then(|text| Tree::parse(&text))
-         .map(|list| list.items())
-         .unwrap_or_default();
+      let overwrites = row.tree(1).map(|list| list.items()).unwrap_or_default();
       let bits = in_channel(base(guild, server, me, mine), guild, me, mine, &overwrites);
-      if bits & VIEW_CHANNEL != 0 && bits & SEND_MESSAGES == 0 {
+      if bits & SEES_CHANNEL != 0 && bits & SEND_MESSAGES == 0 {
          found.push(channel);
       }
    }
@@ -275,14 +239,9 @@ impl Plugin for ReadonlyMarks {
          return Ok(());
       }
       let rules = lists::rules(Which::Channels).map_err(|err| err.name().to_owned())?;
-      let all = Only::ALL;
-      let hooks = EVENTS
-         .iter()
-         .filter_map(|event| events::listen(0u32, event, all).ok())
-         .collect();
+      events::watch(EVENTS.map(|event| (0u32, event)));
       STATE.with_borrow_mut(|state| {
          state.rules = Some(rules);
-         state.hooks = hooks;
          state.shown.clear();
       });
       reload().await;
@@ -293,7 +252,7 @@ impl Plugin for ReadonlyMarks {
       if tag != RELOAD {
          return;
       }
-      app::sleep(SETTLE_MS).await;
+      app::sleep(CALM_DOWN).await;
       if PENDING.get() == id {
          reload().await;
       }
@@ -301,7 +260,10 @@ impl Plugin for ReadonlyMarks {
 
    async fn heard(_tag: u32, payload: &Heard) {
       if payload.name.clone() == "GUILD_MEMBER_UPDATE" {
-         let user = number(payload.at("user").and_then(|user| user.at("id")));
+         let user = payload
+            .at("user")
+            .and_then(|user| user.at("id"))
+            .and_then(|value| value.id(""));
          if user.is_none() || user != app::me() {
             return;
          }

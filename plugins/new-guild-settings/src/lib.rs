@@ -1,25 +1,19 @@
-use velacord_sdk::ToJson as _;
-mod clock;
-
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
+   Hold,
+   ToJson as _,
    Tree,
    app,
+   clock,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
 };
 
 const JUST_JOINED_MS: u64 = 2 * 60 * 1000;
@@ -29,18 +23,6 @@ const HIGHLIGHTS_OFF: u8 = 1;
 enum Hook {
    Joined,
    Left,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum MessageNotifications {
-   #[offer(value = "0", label = "All messages")]
-   All,
-   #[offer(value = "1", label = "Only @mentions")]
-   Mentions,
-   #[offer(value = "2", label = "Nothing")]
-   Nothing,
-   #[offer(value = "3", label = "Server default")]
-   ServerDefault,
 }
 
 impl MessageNotifications {
@@ -54,57 +36,39 @@ impl MessageNotifications {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "guild",
-      title = "Mute new servers",
-      about = "A server you join is muted right away",
-      usual = true
-   )]
-   guild:               bool,
-   #[option(
-      key = "messages",
-      title = "Notification level",
-      about = "Which messages of a new server may notify you",
-      usual = MessageNotifications::ServerDefault
-   )]
-   messages:            MessageNotifications,
-   #[option(
-      key = "everyone",
-      title = "Suppress @everyone and @here",
-      about = "No pings from @everyone and @here in a new server",
-      usual = true
-   )]
-   everyone:            bool,
-   #[option(
-      key = "role",
-      title = "Suppress role @mentions",
-      about = "No pings when somebody mentions one of your roles in a new server",
-      usual = true
-   )]
-   role:                bool,
-   #[option(
-      key = "highlights",
-      title = "Suppress highlights",
-      about = "No notifications about popular messages in a new server",
-      usual = true
-   )]
-   highlights:          bool,
-   #[option(
-      key = "events",
-      title = "Mute new events",
-      about = "No notifications when a new server plans an event",
-      usual = true
-   )]
-   events:              bool,
-   #[option(
-      key = "hideMutedChannels",
-      title = "Hide muted channels",
-      about = "Channels you mute in a new server disappear from its channel list",
-      usual = false
-   )]
-   hide_muted_channels: bool,
+velacord_sdk::options! {
+   guild = switch(on),
+      "Mute servers you join",
+      "A server you join is muted right away";
+
+   messages = one_of MessageNotifications {
+      All as "0" "All messages",
+      Mentions as "1" "Only @mentions",
+      Nothing as "2" "Nothing",
+      *ServerDefault as "3" "Server default",
+   },
+      "Notification level",
+      "Which messages of a new server may notify you";
+
+   everyone = switch(on),
+      "Suppress @everyone and @here",
+      "No pings from @everyone and @here in a new server";
+
+   role = switch(on),
+      "No pings from roles",
+      "No pings when somebody mentions one of your roles in a new server";
+
+   highlights = switch(on),
+      "Suppress highlights",
+      "No notifications about popular messages in a new server";
+
+   events = switch(on),
+      "Mute their events too",
+      "No notifications when a new server plans an event";
+
+   hide_muted_channels = switch(off),
+      "Hide muted channels",
+      "Channels you mute in a new server disappear from its channel list";
 }
 
 #[derive(velacord_sdk::ToJson)]
@@ -134,64 +98,37 @@ impl From<Options> for Notifications {
    }
 }
 
-thread_local! {
-   static DONE: RefCell<HashSet<(u64, u64)>> = RefCell::default();
-   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+velacord_sdk::memory! {
+   DONE: HashSet<(u64, u64)>;
 }
 
-fn id_in(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
-}
-
-fn is_marked(server: &Tree, key: &str) -> bool {
-   server.field(key).and_then(|mark| mark.as_truth()) == Some(true)
-}
-
-fn owner_of(server: &Tree) -> Option<u64> {
-   id_in(server, "owner_id").or_else(|| id_in(&server.at("properties")?, "owner_id"))
+fn whose_is(server: &Tree) -> Option<u64> {
+   server
+      .id("owner_id")
+      .or_else(|| server.at("properties")?.id("owner_id"))
 }
 
 fn just_joined(server: &Tree) -> bool {
    server
       .text("joined_at")
-      .and_then(|joined| clock::unix_ms(&joined))
+      .and_then(|joined| clock::read(&joined))
       .is_some_and(|joined| app::clock().abs_diff(joined) <= JUST_JOINED_MS)
 }
 
 fn about_someone_else(server: &Tree, me: u64) -> bool {
    let members = server.list("members");
    let is_me = |member: &Tree| {
-      let user = member
-         .at("user")
-         .and_then(|user| id_in(&user, "id"))
-         .or_else(|| id_in(member, "user_id"));
+      let user = member.id("user/id").or_else(|| member.id("user_id"));
       user == Some(me)
    };
    !members.is_empty() && !members.iter().any(is_me)
 }
 
 async fn quiet(server: u64) {
-   let notifications = Notifications::from(Options::load());
-   let sent = rest::send(
-      Method::Patch,
-      format!("/users/@me/guilds/{server}/settings"),
-      Some(notifications.to_json()),
-   )
-   .await;
-   match sent {
-      Ok(response) if (200..300).contains(&response.status) => {},
-      Ok(response) => {
-         app::warn(&format!(
-            "Discord refused the notification settings of a new server with status {}",
-            response.status
-         ));
-      },
-      Err(err) => {
-         app::warn(&format!(
-            "the notification settings of a new server weren't sent: {}",
-            err.name()
-         ));
-      },
+   let wanted = Notifications::from(Options::load()).to_json();
+   let path = format!("/users/@me/guilds/{server}/settings");
+   if let Err(why) = rest::finish(Method::Patch, path, Some(wanted)).await {
+      app::warn(&format!("a new server keeps its notifications: {why}"));
    }
 }
 
@@ -209,26 +146,24 @@ struct NewGuildSettings;
 impl Plugin for NewGuildSettings {
    async fn start() -> Result<(), String> {
       let everywhere = Only::ALL;
-      LISTENERS.set(vec![
-         events::listen(Hook::Joined, Event::GuildCreate, everywhere)?,
-         events::listen(Hook::Left, Event::GuildDelete, everywhere)?,
-      ]);
+      events::listen(Hook::Joined, Event::GuildCreate, everywhere).hold()?;
+      events::listen(Hook::Left, Event::GuildDelete, everywhere).hold()?;
       Ok(())
    }
 
    async fn heard(tag: Hook, payload: &Heard) {
       let json = payload;
-      let (Some(me), Some(server)) = (app::me(), id_in(&json, "id")) else {
+      let (Some(me), Some(server)) = (app::me(), json.id("id")) else {
          return;
       };
-      if is_marked(&json, "lurker") || is_marked(&json, "unavailable") {
+      if json.yes("lurker") || json.yes("unavailable") {
          return;
       }
       if tag == Hook::Left {
          DONE.with_borrow_mut(|done| done.remove(&(me, server)));
          return;
       }
-      if owner_of(&json) == Some(me) || !just_joined(&json) || about_someone_else(&json, me) {
+      if whose_is(&json) == Some(me) || !just_joined(&json) || about_someone_else(&json, me) {
          return;
       }
       if DONE.with_borrow_mut(|done| done.insert((me, server))) {

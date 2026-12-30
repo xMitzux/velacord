@@ -16,13 +16,13 @@ use crate::{
       RegSet,
       Step,
    },
-   locate::serde_layout::struct_serializer,
+   locate::serde_shape::writes_struct,
    pick::Pick,
 };
 
-pub const CHOICE_INTEGER: u64 = 1 << 63;
+pub const WHOLE_CHOICE: u64 = 1 << 63;
 
-const CHOICE_SIZE: usize = 0x60;
+const CHOICE_BYTES: usize = 0x60;
 const SHIM: usize = 0x400;
 const DEPTH: usize = 3;
 
@@ -57,9 +57,7 @@ pub fn command_choices(ix: &CodeMap<'_>, code: &CommandCode) -> Found<CommandCho
    const LARGEST: usize = 0x4000;
    const DEEPEST: usize = 4;
    const WORD: usize = 8;
-   let reached = ix
-      .reached(code.convert.call.at, LARGEST, DEEPEST)
-      .into_iter();
+   let reached = ix.reached([code.convert.call.at], LARGEST, DEEPEST);
    let pushes = reached.filter_map(|func| Some((func, pushes_option(ix, &func)?)));
    let pushes = pushes.collect::<Vec<_>>();
    let acc_behind = pushes.iter().map(|&(_, behind)| behind);
@@ -74,10 +72,10 @@ pub fn command_choices(ix: &CodeMap<'_>, code: &CommandCode) -> Found<CommandCho
       sizes.push(in_range.single("size of a built-in option")?);
       let callees = push.calls().into_iter().filter_map(|at| ix.function(at));
       let mut small = callees.filter(|callee| callee.size() <= LARGEST);
-      let choice = CHOICE_SIZE as u64;
+      let choice = CHOICE_BYTES as u64;
       if !own.contains(&choice) && !small.any(|callee| factors(ix, &callee).contains(&choice)) {
          return Err(format!(
-            "{push:?} pushes an option without choices of {CHOICE_SIZE:#x} bytes"
+            "{push:?} pushes an option without choices of {CHOICE_BYTES:#x} bytes"
          ));
       }
       at_most(ix, push.start, 2, "option push")?;
@@ -98,7 +96,7 @@ pub fn command_choices(ix: &CodeMap<'_>, code: &CommandCode) -> Found<CommandCho
          choices_at: 0x50,
       },
       choice: ChoiceRecord {
-         size:     CHOICE_SIZE,
+         size:     CHOICE_BYTES,
          value_at: 0x48,
       },
    })
@@ -106,7 +104,7 @@ pub fn command_choices(ix: &CodeMap<'_>, code: &CommandCode) -> Found<CommandCho
 
 fn pushes_option(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<bool> {
    const HEAD: usize = 64;
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    let flags = steps.iter().filter_map(|step| step.op.load());
    let flags = flags.filter(|(_, from)| from.size == 1);
    let flags = flags.filter_map(|(_, from)| from.field()).settled();
@@ -141,7 +139,7 @@ pub struct Span {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct OptionLayout {
+pub struct OptionShape {
    pub value:      Span,
    pub length:     Span,
    pub types_at:   usize,
@@ -175,7 +173,7 @@ impl Number {
       }
    }
 
-   fn read_by(self, ix: &CodeMap<'_>, step: &Step) -> Vec<Place> {
+   fn as_read_by(self, ix: &CodeMap<'_>, step: &Step) -> Vec<Place> {
       if self == Self::Double {
          return double_read(ix, step).into_iter().collect();
       }
@@ -184,8 +182,8 @@ impl Number {
    }
 }
 
-pub fn command_option_layout(ix: &CodeMap<'_>, choices: &CommandChoices) -> Found<OptionLayout> {
-   let option = struct_serializer(ix, b"CommandOption", &[
+pub fn command_option_layout(ix: &CodeMap<'_>, choices: &CommandChoices) -> Found<OptionShape> {
+   let option = writes_struct(ix, b"CommandOption", &[
       b"type",
       b"required",
       b"choices",
@@ -204,7 +202,7 @@ pub fn command_option_layout(ix: &CodeMap<'_>, choices: &CommandChoices) -> Foun
       ));
    }
    let given = [(ix.isa.takes_after_slot(0)?, 0)];
-   let body = Body::given(ix, option.func.flat_steps(), &given);
+   let body = Body::given(ix, option.func.plain_steps(), &given);
    let reads = body.lines().filter_map(|line| {
       let read = line.op().reads()?;
       Some((usize::try_from(line.in_given(read)?).ok()?, read.size))
@@ -227,7 +225,7 @@ pub fn command_option_layout(ix: &CodeMap<'_>, choices: &CommandChoices) -> Foun
          width: tag_size,
       })
    };
-   Ok(OptionLayout {
+   Ok(OptionShape {
       value:      Span {
          min: bound(b"min_value", Number::Double)?,
          max: bound(b"max_value", Number::Double)?,
@@ -237,15 +235,15 @@ pub fn command_option_layout(ix: &CodeMap<'_>, choices: &CommandChoices) -> Foun
          max: bound(b"max_length", Number::Unsigned)?,
       },
       types_at:   option.offset(b"channel_types")?,
-      number_tag: choice_number(ix, choices)?,
+      number_tag: number_choice(ix, choices)?,
    })
 }
 
 fn follows_tag(ix: &CodeMap<'_>, serializer: usize, number: Number) -> bool {
    let behind = isize::from(number.size());
-   let reached = ix.reached(serializer, SHIM, DEPTH);
-   reached.iter().any(|func| {
-      let steps = func.flat_steps();
+   let mut reached = ix.reached([serializer], SHIM, DEPTH);
+   reached.any(|func| {
+      let steps = func.plain_steps();
       let mut tagged = RegSet::default();
       for step in &steps {
          let first = step.op.loads().next().map(|(_, from)| from);
@@ -257,7 +255,7 @@ fn follows_tag(ix: &CodeMap<'_>, serializer: usize, number: Number) -> bool {
          }
       }
       tagged.remove(ix.isa.sp());
-      let mut numbers = steps.iter().flat_map(|step| number.read_by(ix, step));
+      let mut numbers = steps.iter().flat_map(|step| number.as_read_by(ix, step));
       numbers.any(|from| from.disp == behind && tagged.has(from.base))
    })
 }
@@ -270,8 +268,8 @@ fn double_read(ix: &CodeMap<'_>, step: &Step) -> Option<Place> {
    ix.touches(step).first().map(|touch| touch.place)
 }
 
-fn choice_number(ix: &CodeMap<'_>, choices: &CommandChoices) -> Found<u64> {
-   let choice = struct_serializer(ix, b"CommandChoice", &[b"name", b"value"])?;
+fn number_choice(ix: &CodeMap<'_>, choices: &CommandChoices) -> Found<u64> {
+   let choice = writes_struct(ix, b"CommandChoice", &[b"name", b"value"])?;
    let value_at = choice.offset(b"value")?;
    if value_at != choices.choice.value_at {
       return Err(format!(
@@ -279,10 +277,10 @@ fn choice_number(ix: &CodeMap<'_>, choices: &CommandChoices) -> Found<u64> {
          choices.choice.value_at
       ));
    }
-   let serializers = ix.reached(choice.writer(b"value")?, SHIM, DEPTH);
-   let highest = serializers.iter().filter_map(|func| highest_tag(ix, func));
+   let serializers = ix.reached([choice.writer(b"value")?], SHIM, DEPTH);
+   let highest = serializers.filter_map(|func| highest_tag(ix, &func));
    match highest.agreed("tags of a choice's value")? {
-      1 => Ok(CHOICE_INTEGER + 1),
+      1 => Ok(WHOLE_CHOICE + 1),
       highest => {
          Err(format!(
             "a choice's value has {} tags besides its text",
@@ -298,7 +296,7 @@ fn highest_tag(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<u64> {
    if func.size() > LARGEST {
       return None;
    }
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    let mut words = steps.iter().filter_map(|step| step.op.loads_word());
    let (_, tag) = words.find(|(_, from)| from.disp == 0)?;
    let [value, len] = [tag.next(), tag.next().next()];

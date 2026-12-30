@@ -1,4 +1,3 @@
-use proc_macro2::Span;
 use syn::{
    Attribute,
    Error,
@@ -11,21 +10,12 @@ use syn::{
 };
 
 pub struct Given {
-   attribute: &'static str,
-   place:     Span,
-   entries:   Vec<(Ident, Option<Expr>)>,
+   entries: Vec<(Ident, Option<Expr>)>,
 }
 
 impl Given {
-   pub fn read(
-      attribute: &'static str,
-      known: &[&str],
-      attributes: &[Attribute],
-      place: Span,
-   ) -> syn::Result<Self> {
+   pub fn read(attribute: &str, known: &[&str], attributes: &[Attribute]) -> syn::Result<Self> {
       let mut given = Self {
-         attribute,
-         place,
          entries: Vec::new(),
       };
       for written in attributes {
@@ -60,7 +50,7 @@ impl Given {
       self.entry(key).is_some()
    }
 
-   pub fn value(&self, key: &str) -> Option<&Expr> {
+   fn value(&self, key: &str) -> Option<&Expr> {
       self.entry(key)?.1.as_ref()
    }
 
@@ -79,17 +69,5 @@ impl Given {
          value,
          format!("{key} needs a text in quotes"),
       ))
-   }
-
-   pub fn needed(&self, key: &str) -> Error {
-      let attribute = self.attribute;
-      Error::new(
-         self.place,
-         format!("#[{attribute}({key} = ...)] is missing"),
-      )
-   }
-
-   pub fn needed_text(&self, key: &str) -> syn::Result<&LitStr> {
-      self.text(key)?.ok_or_else(|| self.needed(key))
    }
 }

@@ -39,12 +39,12 @@ use windows_sys::Win32::{
 };
 
 use super::{
-   last_error,
    wide,
+   windows_error,
 };
 use crate::Error;
 
-const LONGEST_NAME: usize = 16_384;
+const LETTERS_PER_NAME: usize = 16_384;
 const LONGEST_TEXT: usize = 4_096;
 
 pub struct Key(HKEY);
@@ -66,7 +66,7 @@ fn text(units: &[u16], bytes: u32) -> String {
 
 impl Key {
    fn open(path: &str, access: u32) -> Result<Self, Error> {
-      let mut key = Self(ptr::null_mut());
+      let mut key = ptr::null_mut();
       let path = wide(path);
       check("RegCreateKeyExW", unsafe {
          RegCreateKeyExW(
@@ -77,11 +77,11 @@ impl Key {
             0,
             access,
             ptr::null(),
-            &raw mut key.0,
+            &raw mut key,
             ptr::null_mut(),
          )
       })?;
-      Ok(key)
+      Ok(Self(key))
    }
 
    pub fn watched(path: &str) -> Result<Self, Error> {
@@ -91,7 +91,7 @@ impl Key {
    pub fn check_on_change(&self, mut look: impl FnMut() -> Result<(), Error>) -> Result<(), Error> {
       let changed = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
       if changed.is_null() {
-         return Err(last_error("CreateEventW"));
+         return Err(windows_error("CreateEventW"));
       }
       loop {
          check("RegNotifyChangeKeyValue", unsafe {
@@ -105,9 +105,7 @@ impl Key {
 
 impl Drop for Key {
    fn drop(&mut self) {
-      if !self.0.is_null() {
-         unsafe { RegCloseKey(self.0) };
-      }
+      unsafe { RegCloseKey(self.0) };
    }
 }
 
@@ -157,10 +155,10 @@ pub fn read(path: &str, name: &str) -> Option<String> {
 
 pub fn texts(path: &str) -> Result<Vec<(String, String)>, Error> {
    let key = Key::open(path, KEY_QUERY_VALUE)?;
-   let (mut name, mut units) = (vec![0_u16; LONGEST_NAME], vec![0_u16; LONGEST_TEXT]);
+   let (mut name, mut units) = (vec![0_u16; LETTERS_PER_NAME], vec![0_u16; LONGEST_TEXT]);
    let mut found = Vec::new();
    for at in 0.. {
-      let (mut letters, mut kind) = (LONGEST_NAME as u32, 0);
+      let (mut letters, mut kind) = (LETTERS_PER_NAME as u32, 0);
       let mut bytes = size_of_val(units.as_slice()) as u32;
       let code = unsafe {
          RegEnumValueW(

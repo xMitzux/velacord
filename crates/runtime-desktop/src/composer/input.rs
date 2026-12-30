@@ -23,8 +23,8 @@ use phoenix_runtime::{
    Denied,
    Platform,
 };
-use phoenix_sigs::locate::gpui::composer_input::{
-   ComposerInput,
+use phoenix_sigs::locate::gpui::field_of_composer::{
+   FieldOfComposer,
    InsertUpdate,
    Insertion,
 };
@@ -41,14 +41,15 @@ use crate::{
    located::{
       COMPOSER_INPUT,
       LazyMap,
+      OrWarn as _,
    },
    place,
    switches::locked,
 };
 
-type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawElement;
-type InsertFn = unsafe extern "C" fn(*const u8, *mut c_void, *const Parts);
-type UpdateFn =
+type RenderCall = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawElement;
+type InsertCall = unsafe extern "C" fn(*const u8, *mut c_void, *const Parts);
+type UpdateCall =
    unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize, *mut Change, *const u8);
 
 #[repr(C)]
@@ -60,8 +61,8 @@ struct Change {
 
 const PATIENCE: Duration = Duration::from_secs(1);
 
-static INPUT: OnceLock<ComposerInput> = OnceLock::new();
-static FIELD: Original<RenderFn> = Original::new();
+static INPUT: OnceLock<FieldOfComposer> = OnceLock::new();
+static FIELD: Original<RenderCall> = Original::new();
 static DRAWS_ON: OnceLock<ThreadId> = OnceLock::new();
 
 #[derive(Clone, Copy, Default)]
@@ -72,7 +73,7 @@ pub(super) struct Drawn {
 
 thread_local! {
    static SEEN: Cell<Drawn> = const { Cell::new(Drawn { field: false, list: false }) };
-   static IN_FIELD: Cell<bool> = const { Cell::new(false) };
+   static INSIDE_FIELD: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn watch<T>(draw: impl FnOnce() -> T) -> (T, Drawn) {
@@ -91,20 +92,19 @@ pub fn located() -> bool {
    INPUT.get().is_some()
 }
 
-pub(super) fn bar_draws_field() -> bool {
+pub(super) fn field_comes_from_bar() -> bool {
    INPUT.get().is_some_and(|input| input.field.is_none())
 }
 
-pub(super) fn in_field() -> bool {
-   IN_FIELD.get()
+pub(super) fn inside_field() -> bool {
+   INSIDE_FIELD.get()
 }
 
 pub(super) fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let input = match COMPOSER_INPUT.get(ix) {
-      Ok(input) => input,
-      Err(err) => return log::warn!("composer insertion: {err}"),
+   let Some(input) = COMPOSER_INPUT.get(ix).or_warn("composer insertion", "") else {
+      return;
    };
-   let what = "composer insertion: message box hook failed";
+   let what = "message box: can't follow what gets inserted";
    let ready = input
       .field
       .is_none_or(|field| unsafe { FIELD.at_entry(image, field, draw_field, what) });
@@ -121,9 +121,9 @@ unsafe extern "C" fn draw_field(
    cx: usize,
 ) -> RawElement {
    let (field, seen) = watch(|| {
-      let outer = IN_FIELD.replace(true);
+      let outer = INSIDE_FIELD.replace(true);
       let field = unsafe { (FIELD.function())(pane, channel, c, window, cx) };
-      IN_FIELD.set(outer);
+      INSIDE_FIELD.set(outer);
       field
    });
    if seen.field {
@@ -218,14 +218,14 @@ pub fn queue(channel: u64, text: &str) {
 }
 
 pub fn insert_soon(text: &str) -> bool {
-   let channel = drawn_channel();
+   let channel = channel_on_screen();
    if let Some(channel) = channel {
       queue(channel, text);
    }
    channel.is_some()
 }
 
-pub fn drawn_channel() -> Option<u64> {
+pub fn channel_on_screen() -> Option<u64> {
    let (channel, _) = place::COMPOSER.last()?;
    Some(channel)
 }
@@ -244,7 +244,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    }
    let editor = ptr::with_exposed_provenance::<u8>(pane).wrapping_add(input.editor);
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   crate::ctrl_enter::message_box_drawn(unsafe { editor.cast::<u64>().read_unaligned() }, list);
+   crate::enter_to_send::editor_was_drawn(unsafe { editor.cast::<u64>().read_unaligned() }, list);
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    let _ = list;
    for edit in EDITS.take(channel) {
@@ -259,7 +259,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    }
 }
 
-unsafe fn window_active(input: &ComposerInput, window: usize) -> bool {
+unsafe fn window_active(input: &FieldOfComposer, window: usize) -> bool {
    let window = ptr::with_exposed_provenance::<*const usize>(window);
    unsafe {
       let shared = window.byte_add(input.active).read();
@@ -275,7 +275,7 @@ unsafe fn write_text(how: Insertion, editor: *const u8, app: *mut c_void, text: 
    };
    match how {
       Insertion::Call(insert) => {
-         unsafe { function_at::<InsertFn>(insert)(editor, app, &raw const text) };
+         unsafe { function_at::<InsertCall>(insert)(editor, app, &raw const text) };
          true
       },
       Insertion::Update(held) => unsafe { update(held, editor, app, &text) },
@@ -291,7 +291,7 @@ unsafe fn update(held: InsertUpdate, editor: *const u8, app: *mut c_void, text: 
       done: &raw mut done,
    };
    unsafe {
-      function_at::<UpdateFn>(held.update)(
+      function_at::<UpdateCall>(held.update)(
          app,
          editor,
          ptr::with_exposed_provenance(held.name),

@@ -1,9 +1,5 @@
-use std::cell::{
-   Cell as Counter,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Trouble,
    Verdict,
@@ -28,23 +24,17 @@ const BEEP: u32 = 1;
 const CAPS_IN_A_ROW: u32 = 3;
 const QUIET_MS: u64 = 60_000;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "beep",
-      title = "Also play a short beep",
-      about = "A soft beep along with the message",
-      usual = false
-   )]
-   beep: bool,
+velacord_sdk::options! {
+   beep = switch(off),
+      "Also play a short beep",
+      "A soft beep along with the message";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static IN_A_ROW: Counter<u32> = const { Counter::new(0) };
-   static WARNED_AT: Counter<u64> = const { Counter::new(0) };
-   static SOUND_FAILED: Counter<bool> = const { Counter::new(false) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   IN_A_ROW: Cell<u32>;
+   WARNED_AT: Cell<u64>;
+   SOUND_FAILED: Cell<bool>;
 }
 
 fn options() -> Options {
@@ -98,15 +88,7 @@ struct CapsLockWarning;
 )]
 impl Plugin for CapsLockWarning {
    async fn start() -> Result<(), String> {
-      match typing::follow(0u32, Moment::Key) {
-         Ok(hook) => HOOK.set(Some(hook)),
-         Err(err) => {
-            app::note(&format!(
-               "caps-lock-warning: no key hook in this build: {}",
-               err.name()
-            ))
-         },
-      }
+      typing::follow(0u32, Moment::Key).offer("keys can't be followed here");
       Ok(())
    }
 

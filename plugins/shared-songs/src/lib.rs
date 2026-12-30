@@ -1,19 +1,17 @@
-mod clock;
-mod history;
-mod names;
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Spot,
    Tree,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   history,
+   links,
+   names,
    screen,
    travel,
    view::{
@@ -36,6 +34,14 @@ const COPY_BASE: u32 = 30_000;
 const SCANNED: usize = 1000;
 const MOST_ROWS: usize = 200;
 
+const KINDS: [(Kind, &str); 5] = [
+   (Kind::Song, "Songs"),
+   (Kind::Album, "Albums"),
+   (Kind::Playlist, "Playlists"),
+   (Kind::Artist, "Artists"),
+   (Kind::Video, "Videos"),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
    Song,
@@ -44,26 +50,6 @@ enum Kind {
    Artist,
    Video,
 }
-
-impl Kind {
-   const fn heading(self) -> &'static str {
-      match self {
-         Self::Song => "Songs",
-         Self::Album => "Albums",
-         Self::Playlist => "Playlists",
-         Self::Artist => "Artists",
-         Self::Video => "Videos",
-      }
-   }
-}
-
-const KINDS: [Kind; 5] = [
-   Kind::Song,
-   Kind::Album,
-   Kind::Playlist,
-   Kind::Artist,
-   Kind::Video,
-];
 
 #[derive(Clone)]
 struct Found {
@@ -76,15 +62,10 @@ struct Found {
    at:      u64,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "videos",
-      title = "Include YouTube videos",
-      about = "List YouTube videos too, not only music links",
-      usual = true
-   )]
-   videos: bool,
+velacord_sdk::options! {
+   videos = switch(on),
+      "Include YouTube videos",
+      "List YouTube videos too, not only music links";
 }
 
 struct Shown {
@@ -95,10 +76,9 @@ struct Shown {
    guild:    Option<u64>,
 }
 
-thread_local! {
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   BUSY: bool;
 }
 
 fn host_and_path(link: &str) -> Option<(String, String)> {
@@ -215,35 +195,13 @@ fn classify(link: &str, videos: bool) -> Option<(Kind, &'static str)> {
    }
 }
 
-fn links_in(text: &str) -> Vec<String> {
-   let mut found = Vec::new();
-   let mut rest = text;
-   while let Some(start) = rest.find("https://") {
-      let tail = &rest[start..];
-      let end = tail
-         .find(|letter: char| {
-            letter.is_whitespace() || matches!(letter, '<' | '>' | '"' | ')' | ']' | '|')
-         })
-         .unwrap_or(tail.len());
-      let link = tail[..end].trim_end_matches(['.', ',', '!', '*', '_', '~']);
-      if !found.iter().any(|known: &String| known == link) {
-         found.push(link.to_owned());
-      }
-      rest = &tail[end.max(1)..];
-   }
-   found
-}
-
 fn embed_title(message: &Tree, link: &str) -> Option<String> {
    message.at("embeds")?.items().into_iter().find_map(|embed| {
       let url = embed.text("url")?;
       if url != link && !link.starts_with(&url) && !url.starts_with(link) {
          return None;
       }
-      let title = embed
-         .at("title")?
-         .as_text()
-         .filter(|title| !title.is_empty())?;
+      let title = embed.text("title").filter(|title| !title.is_empty())?;
       let by = embed
          .text("author/name")
          .or_else(|| embed.text("description"))
@@ -258,11 +216,11 @@ fn embed_title(message: &Tree, link: &str) -> Option<String> {
 fn gather(messages: &[Tree], videos: bool) -> Vec<Found> {
    let mut found: Vec<Found> = Vec::new();
    for message in messages {
-      let Some(id) = history::message_id(message) else {
+      let Some(id) = message.id("id") else {
          continue;
       };
       let content = message.text("content").unwrap_or_default();
-      for link in links_in(&content) {
+      for link in links::addresses(&content) {
          let Some((kind, service)) = classify(&link, videos) else {
             continue;
          };
@@ -274,9 +232,9 @@ fn gather(messages: &[Tree], videos: bool) -> Vec<Found> {
             url: link,
             kind,
             service,
-            author: history::author_name(message),
+            author: names::author(message),
             message: id,
-            at: clock::snowflake_ms(id),
+            at: clock::made(id),
          });
       }
    }
@@ -301,7 +259,7 @@ fn row(index: usize, found: &Found) -> Option<Node> {
             "{} · {} · {}",
             found.service,
             found.author,
-            clock::short(found.at)
+            clock::long_recent(found.at)
          ),
          Lettering::Quiet,
       ),
@@ -328,13 +286,10 @@ fn build(title: &str, rows: &[Found], scanned: usize) -> Option<(Node, screen::S
    let body = build::scroll()?;
    let column = build::column(0, Gap::Medium)?;
    let stats = build::row(0, Gap::Small)?;
-   for kind in KINDS {
+   for (kind, heading) in KINDS {
       let count = rows.iter().filter(|found| found.kind == kind).count();
       if count > 0 {
-         build::add(
-            &stats,
-            build::stat(kind.heading(), &count.to_string(), None, None),
-         );
+         build::add(&stats, build::stat(heading, &count.to_string(), None, None));
       }
    }
    build::add(
@@ -348,11 +303,11 @@ fn build(title: &str, rows: &[Found], scanned: usize) -> Option<(Node, screen::S
       build::button(COPY_ALL, "Copy all links", ButtonLook::Second),
    );
    build::add(&column, Some(actions));
-   for kind in KINDS {
+   for (kind, heading) in KINDS {
       if !rows.iter().any(|found| found.kind == kind) {
          continue;
       }
-      let card = build::card(Some(kind.heading()), None)?;
+      let card = build::card(Some(heading), None)?;
       for (index, found) in rows
          .iter()
          .enumerate()
@@ -372,7 +327,7 @@ fn build(title: &str, rows: &[Found], scanned: usize) -> Option<(Node, screen::S
 
 async fn show(place: Spot) {
    let Some(channel) = place.channel else {
-      screen::toast("Open a channel or chat first");
+      screen::toast("Go to a channel or chat before you do this");
       return;
    };
    if BUSY.replace(true) {
@@ -380,7 +335,7 @@ async fn show(place: Spot) {
       return;
    }
    screen::toast("Looking for music…");
-   let result = history::recent(PLUGIN, channel, SCANNED).await;
+   let result = history::recent(channel, SCANNED).await;
    BUSY.set(false);
    let messages = match result {
       Ok(messages) => messages,
@@ -395,7 +350,7 @@ async fn show(place: Spot) {
       return;
    }
    rows.truncate(MOST_ROWS);
-   let title = names::place_title(PLUGIN, channel, "Music").await;
+   let title = names::titled(channel, "Music").await;
    SHOWN.set(None);
    match build(&title, &rows, messages.len()) {
       Some((root, mounted)) => {
@@ -431,15 +386,7 @@ struct SharedSongs;
 )]
 impl Plugin for SharedSongs {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
-         "songs",
-         "List the music shared in this chat",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /songs command: {}", err.name()))?;
-      SLASH.set(Some(command));
+      Slash::new("songs", "List the music shared in this chat").needed(COMMAND)?;
       Ok(())
    }
 

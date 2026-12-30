@@ -13,7 +13,7 @@ use crate::{
          tile::GifFields,
       },
       parts::Boxed,
-      serde_layout,
+      serde_shape,
    },
    pick::Pick,
 };
@@ -23,14 +23,14 @@ pub const MENU_BYTES: usize = 0x200;
 pub const ENTRY_BYTES: usize = 0x100;
 pub const ICON_BYTES: usize = 0x20;
 
-const COPY_LINK: &[u8] = b"gif-picker-copy-link";
+const COPY_THE_LINK: &[u8] = b"gif-picker-copy-link";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GifMenu {
    pub build:    usize,
    pub new_item: usize,
    pub icon:     ItemIcon,
-   pub click:    ItemClick,
+   pub click:    ClickOnItem,
    pub push:     usize,
    pub bytes:    usize,
 }
@@ -43,19 +43,19 @@ pub struct ItemIcon {
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ItemClick {
+pub struct ClickOnItem {
    pub listen: usize,
    pub entry:  Boxed,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct GifItem {
+pub struct ItemOfGif {
    pub copy: usize,
    pub gif:  GifFields,
 }
 
 fn unlike(what: &str) -> String {
-   format!("GIF picker menu: {what}")
+   format!("menu of the GIF picker: {what}")
 }
 
 const fn stacked(value: Val) -> Option<isize> {
@@ -71,7 +71,7 @@ fn local(value: Val) -> Option<isize> {
 }
 
 fn body_given(ix: &CodeMap<'_>, func: usize, position: usize) -> Found<Body> {
-   let steps = ix.func(func)?.flat_steps();
+   let steps = ix.func(func)?.plain_steps();
    Ok(Body::given(ix, steps, &[(ix.isa.takes(position)?, 0)]))
 }
 
@@ -96,7 +96,7 @@ fn stored_in(body: &Body, lines: Range<usize>, base: isize) -> impl Iterator<Ite
       })
 }
 
-fn loaded_once(ix: &CodeMap<'_>, text: &[u8], what: &str) -> Found<(usize, usize)> {
+fn only_load_of(ix: &CodeMap<'_>, text: &[u8], what: &str) -> Found<(usize, usize)> {
    let texts = ix.text(text).into_iter();
    let users = texts.flat_map(|at| {
       let funcs = ix.uses(at).filter_map(|site| ix.function(site));
@@ -106,7 +106,7 @@ fn loaded_once(ix: &CodeMap<'_>, text: &[u8], what: &str) -> Found<(usize, usize
 }
 
 fn copy_link_in(ix: &CodeMap<'_>, func: usize) -> Found<usize> {
-   let mut texts = ix.text(COPY_LINK).into_iter();
+   let mut texts = ix.text(COPY_THE_LINK).into_iter();
    texts
       .find(|&text| ix.funcs(ix.uses(text)).starts_with(func))
       .ok_or_else(|| unlike("the builder loads no Copy Link id"))
@@ -119,8 +119,8 @@ struct Builder {
 }
 
 fn builder(ix: &CodeMap<'_>) -> Found<Builder> {
-   const WHAT: &str = "GIF picker menu builder";
-   if let Ok((id, build)) = loaded_once(ix, COPY_LINK, WHAT) {
+   const WHAT: &str = "building the menu of the GIF picker";
+   if let Ok((id, build)) = only_load_of(ix, COPY_THE_LINK, WHAT) {
       return Ok(Builder {
          build,
          items: build,
@@ -128,13 +128,13 @@ fn builder(ix: &CodeMap<'_>) -> Found<Builder> {
       });
    }
    let favorites = ix.literal(b"gif-picker-favorite");
-   let links = ix.literal(COPY_LINK);
+   let links = ix.literal(COPY_THE_LINK);
    let outlined = links.iter().filter_map(|items| {
       let build = items.callers().into_iter().lone()?.start;
       favorites.starts_with(build).then_some((build, items.start))
    });
-   let outlined = outlined.agreed("GIF picker menu builder with outlined items");
-   let whole = ix.literal(COPY_LINK).and(&favorites).one(WHAT);
+   let outlined = outlined.agreed("building the menu of the GIF picker, item by item");
+   let whole = ix.literal(COPY_THE_LINK).and(&favorites).one(WHAT);
    let whole = whole.and_then(|build| {
       let id = copy_link_in(ix, build.start)?;
       Ok(Builder {
@@ -156,29 +156,29 @@ fn builder(ix: &CodeMap<'_>) -> Found<Builder> {
 pub fn gif_menu(ix: &CodeMap<'_>) -> Found<GifMenu> {
    let Builder { build, items, id } = builder(ix)?;
    let body = body_given(ix, items, 0)?;
-   let id_length = Val::Imm(COPY_LINK.len() as u64);
+   let id_length = Val::Imm(COPY_THE_LINK.len() as u64);
    let calls = body.calls().collect::<Vec<_>>();
    let named = calls
       .iter()
       .position(|(line, _)| line.arg(1) == Val::Addr(id) && line.arg(2) == id_length)
-      .ok_or_else(|| unlike("no item named Copy Link's id"))?;
+      .ok_or_else(|| unlike("Copy Link has no item"))?;
    let [
       (new, item_new),
-      (icon, with_icon),
+      (icon, put_icon_on),
       (click, boxes),
       (push, pushes),
       ..,
    ] = calls[named..]
    else {
-      return Err(unlike("fewer than 3 calls after the item"));
+      return Err(unlike("not even 3 calls come after the item"));
    };
-   let item = stacked(new.arg(0)).ok_or_else(|| unlike("the item is not a local"))?;
+   let item = stacked(new.arg(0)).ok_or_else(|| unlike("the item isn't kept in the frame"))?;
    if icon.arg(1) != Val::Stack(item) || click.arg(1) != icon.arg(0) || push.arg(2) != click.arg(0)
    {
-      return Err(unlike("the item does not go icon, click, push"));
+      return Err(unlike("icon, click and push don't follow each other"));
    }
 
-   let spec = stacked(icon.arg(2)).ok_or_else(|| unlike("the icon is not a local"))?;
+   let spec = stacked(icon.arg(2)).ok_or_else(|| unlike("the icon isn't kept in the frame"))?;
    let numbers = stored_in(&body, new.at + 1..icon.at, spec).map(|word| {
       let number = if let Val::Imm(number) = word.held {
          Some(number)
@@ -203,7 +203,7 @@ pub fn gif_menu(ix: &CodeMap<'_>) -> Found<GifMenu> {
       .filter(|icon| (8..=ICON_BYTES - 2).contains(icon))
       .ok_or_else(|| unlike("no icon id"))?;
 
-   let click = ItemClick::boxed_by(ix, boxes)?;
+   let click = ClickOnItem::boxed_by(ix, boxes)?;
    let (item_bytes, bytes) = pushed_sizes(ix, pushes)?;
    let entry = &click.entry;
    let fits = item_bytes <= ROW_BYTES
@@ -215,7 +215,7 @@ pub fn gif_menu(ix: &CodeMap<'_>) -> Found<GifMenu> {
          .is_some_and(|end| end <= item_bytes);
    if !fits {
       return Err(unlike(&format!(
-         "item {item_bytes:#x}, menu {bytes:#x}, entry {:#x}+{:#x}",
+         "sizes: item {item_bytes:#x}, menu {bytes:#x}, entry {:#x}+{:#x}",
          entry.at, entry.bytes
       )));
    }
@@ -223,7 +223,7 @@ pub fn gif_menu(ix: &CodeMap<'_>) -> Found<GifMenu> {
       build,
       new_item: item_new,
       icon: ItemIcon {
-         add: with_icon,
+         add: put_icon_on,
          tag,
          id,
       },
@@ -233,7 +233,7 @@ pub fn gif_menu(ix: &CodeMap<'_>) -> Found<GifMenu> {
    })
 }
 
-impl ItemClick {
+impl ClickOnItem {
    fn boxed_by(ix: &CodeMap<'_>, boxes: usize) -> Found<Self> {
       let body = body_given(ix, boxes, 1)?;
       let (entry, sets) = body
@@ -242,12 +242,12 @@ impl ItemClick {
             let copy = local(line.arg(1))?;
             Some((Self::copied(ix, &body, line.at, copy)?, callee))
          })
-         .ok_or_else(|| unlike("on_click copies no entry"))?;
+         .ok_or_else(|| unlike("no entry goes into on_click"))?;
       let body = ix.func(sets)?.flat_body();
       let setters = body
          .calls()
          .filter(|(line, _)| matches!(line.arg(3), Val::Addr(_)) && stacked(line.arg(1)).is_some());
-      let (_, listen) = setters.single("GIF picker menu handler setter")?;
+      let (_, listen) = setters.single("giving the menu of the GIF picker its handler")?;
       Ok(Self { listen, entry })
    }
 
@@ -285,8 +285,8 @@ fn pushed_sizes(ix: &CodeMap<'_>, push: usize) -> Found<(usize, usize)> {
       blocks.map(|block| block.len).agreed(what)
    };
    Ok((
-      len(false, "GIF picker menu push's item copy")?,
-      len(true, "GIF picker menu push's menu copy")?,
+      len(false, "pushing an item copies it")?,
+      len(true, "pushing an item copies the menu")?,
    ))
 }
 
@@ -302,12 +302,12 @@ fn each_field(disp: impl Fn(&[u8]) -> Found<usize>) -> Found<GifFields> {
 }
 
 fn serialized_fields(ix: &CodeMap<'_>) -> Found<GifFields> {
-   let item = serde_layout::serializer(ix, b"GifItem", &FIELDS)?;
+   let item = serde_shape::serializer(ix, b"GifItem", &FIELDS)?;
    let offsets = each_field(|name| item.offset(name))?;
    let string = item.writer(b"url")?;
    let same = item.writer(b"src")? == string && item.writer(b"gif_src")? == string;
-   if !same || !serde_layout::serializes_string(ix, string)? {
-      return Err("GifItem's url, src and gif_src are not one String layout".to_owned());
+   if !same || !serde_shape::writes_string(ix, string)? {
+      return Err("url, src and gif_src of a GifItem aren't the same kind of String".to_owned());
    }
    Ok(offsets)
 }
@@ -317,46 +317,46 @@ fn printed_fields(ix: &CodeMap<'_>) -> Found<GifFields> {
    each_field(|name| gif.offset(name))
 }
 
-pub fn gif_item(ix: &CodeMap<'_>) -> Found<GifItem> {
-   let (menu, render) = loaded_once(ix, b"gif-result-menu", "GIF tile render")?;
+pub fn item_of_gif(ix: &CodeMap<'_>) -> Found<ItemOfGif> {
+   let (menu, render) = only_load_of(ix, b"gif-result-menu", "drawing a GIF tile")?;
    let gif = serialized_fields(ix)
       .or_else(|first| {
          favorite_media::tile::tile_fields(ix, render).map_err(|err| format!("{first}; {err}"))
       })
       .or_else(|first| printed_fields(ix).map_err(|err| format!("{first}; {err}")))?;
    let copy = item_clone(ix, menu, render, &gif)?;
-   if !copies_size(ix, copy, gif.size)? {
+   if !copies_that_many(ix, copy, gif.size)? {
       return Err(format!(
-         "GifItem clone {copy:#x} does not copy width and height"
+         "{copy:#x} clones a GifItem without its width and height"
       ));
    }
-   Ok(GifItem { copy, gif })
+   Ok(ItemOfGif { copy, gif })
 }
 
 fn item_clone(ix: &CodeMap<'_>, menu: usize, render: usize, gif: &GifFields) -> Found<usize> {
    let body = body_given(ix, render, 3)?;
    let named = body
       .loading(menu)
-      .ok_or("GIF tile render: the menu's name load not decoded")?;
+      .ok_or("drawing a GIF tile: the menu's name can't be read")?;
    let (url_clone, _) = body
       .calls()
       .take_while(|(line, _)| line.at < named)
       .last()
-      .ok_or("GIF tile render: no url clone before the menu")?;
+      .ok_or("drawing a GIF tile: the url isn't cloned ahead of the menu")?;
    let Some(url_at) = local(body.resolved(url_clone.at, url_clone.arg(1))) else {
-      return borrowed_clone(ix, render, |clone| {
-         Ok(copies_size(ix, clone, gif.size)?
+      return clone_of_borrow(ix, render, |clone| {
+         Ok(copies_that_many(ix, clone, gif.size)?
             && favorite_media::tile::clones_strings(ix, clone, gif.texts())?)
       });
    };
    let item = url_at - isize::try_from(gif.url).map_err(|err| err.to_string())?;
    let mut before = body.calls().take_while(|(line, _)| line.at < url_clone.at);
    let clone = before.find(|(line, _)| line.arg(0) == Val::Stack(item));
-   let (_, clone) = clone.ok_or("GIF tile render: no GifItem clone")?;
+   let (_, clone) = clone.ok_or("drawing a GIF tile: the GifItem isn't cloned")?;
    Ok(clone)
 }
 
-fn borrowed_clone(
+fn clone_of_borrow(
    ix: &CodeMap<'_>,
    render: usize,
    is_clone: impl Fn(usize) -> Found<bool>,
@@ -396,7 +396,7 @@ fn borrowed_clone(
    }
    found
       .into_iter()
-      .agreed("GIF tile render callers' GifItem clone")
+      .agreed("who draws GIF tiles and clones a GifItem")
 }
 
 fn moved_through(ix: &CodeMap<'_>, body: &Body, before: usize, lent: isize) -> Vec<isize> {
@@ -427,7 +427,7 @@ fn forwards_to(ix: &CodeMap<'_>, wrapper: usize) -> Option<usize> {
    (line.arg(0).given() == Some(0)).then_some(callee)
 }
 
-fn copies_size(ix: &CodeMap<'_>, clone: usize, size: [usize; 2]) -> Found<bool> {
+fn copies_that_many(ix: &CodeMap<'_>, clone: usize, size: [usize; 2]) -> Found<bool> {
    let body = body_given(ix, clone, 0)?;
    let stores = body.lines().filter_map(|line| {
       let (_, place) = line.op().store()?;

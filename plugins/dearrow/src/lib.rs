@@ -1,34 +1,32 @@
 mod crowd;
 mod links;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
+   Hold,
    Message,
    Tree,
    Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
+   stay,
 };
 
 use crate::crowd::Rewording;
@@ -36,29 +34,21 @@ use crate::crowd::Rewording;
 const NEW_MESSAGE: u32 = 1;
 const HISTORY: u32 = 2;
 const ASK: u32 = 3;
-const HAND_OVER: u32 = 4;
+const PASS_IT_ON: u32 = 4;
 
 const MOST_REMEMBERED: usize = 2_000;
 const MOST_HELPERS: u32 = 3;
 const PAUSE_MS: u64 = 60_000;
 const HISTORY_SETTLES_MS: u32 = 800;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "titles",
-      title = "Replace titles",
-      about = "Show the title people on DeArrow wrote for the video",
-      usual = true
-   )]
-   titles:     bool,
-   #[option(
-      key = "thumbnails",
-      title = "Replace thumbnails",
-      about = "Show the frame people on DeArrow picked for the video",
-      usual = true
-   )]
-   thumbnails: bool,
+velacord_sdk::options! {
+   titles = switch(on),
+      "Replace titles",
+      "Show the title people on DeArrow wrote for the video";
+
+   thumbnails = switch(on),
+      "Replace thumbnails",
+      "Show the frame people on DeArrow picked for the video";
 }
 
 struct Parcel {
@@ -76,8 +66,6 @@ struct State {
    questions:   VecDeque<String>,
    helpers:     u32,
    quiet_until: u64,
-   hooks:       Vec<Listener>,
-   history:     Option<rest::Watch>,
 }
 
 impl State {
@@ -107,14 +95,14 @@ impl State {
       self.asked.remove(video);
       for (id, parcel) in &mut self.parcels {
          if parcel.missing.remove(video) && parcel.missing.is_empty() {
-            app::later(HAND_OVER, *id);
+            app::later(PASS_IT_ON, *id);
          }
       }
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 #[derive(Default)]
@@ -132,9 +120,7 @@ fn reword(embed: &Tree, rewording: &Rewording, options: &Options) -> Result<bool
       embed.put_text("title", title)?;
       changed = true;
    }
-   let before = embed
-      .at("thumbnail")
-      .and_then(|picture| picture.text("url"));
+   let before = embed.text("thumbnail/url");
    if options.thumbnails
       && let Some(picture) = &rewording.picture
       && before.is_some_and(|before| before != *picture)
@@ -152,7 +138,7 @@ fn reword_all(message: &Message, options: &Options) -> Outcome {
       embeds.extend(forwarded.list("embeds"));
    }
    for embed in embeds {
-      let Some(video) = embed.text("url").and_then(|link| links::video_id(&link)) else {
+      let Some(video) = embed.text("url").and_then(|link| links::id_of_video(&link)) else {
          continue;
       };
       let known = STATE.with_borrow(|state| state.rewordings.get(&video).cloned());
@@ -228,7 +214,7 @@ async fn ask_the_crowd() {
    }
 }
 
-async fn hand_over(id: u64) {
+async fn pass_it_on(id: u64) {
    let from_history = STATE.with_borrow(|state| {
       state
          .parcels
@@ -270,15 +256,12 @@ struct DeArrow;
 impl Plugin for DeArrow {
    async fn start() -> Result<(), String> {
       let everywhere = Only::ALL;
-      let hooks = vec![
-         events::listen_first(NEW_MESSAGE, Event::MessageCreate, everywhere)?,
-         events::listen_first(NEW_MESSAGE, Event::MessageUpdate, everywhere)?,
-      ];
-      let history = rest::hold_answers(HISTORY, &Route::to(Endpoint::Messages).only(Method::Get));
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.history = Some(history);
-      });
+      events::listen_first(NEW_MESSAGE, Event::MessageCreate, everywhere).hold()?;
+      events::listen_first(NEW_MESSAGE, Event::MessageUpdate, everywhere).hold()?;
+      stay(rest::hold_answers(
+         HISTORY,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      ));
       Ok(())
    }
 
@@ -299,10 +282,10 @@ impl Plugin for DeArrow {
    }
 
    async fn later(tag: u32, id: u64) {
-      match tag {
-         ASK => ask_the_crowd().await,
-         HAND_OVER => hand_over(id).await,
-         _ => {},
+      if tag == ASK {
+         ask_the_crowd().await;
+      } else {
+         pass_it_on(id).await;
       }
    }
 

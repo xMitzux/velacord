@@ -4,6 +4,7 @@ use crate::{
       CodeMap,
       Func,
       Op,
+      Place,
       Reg,
       Step,
       Value,
@@ -38,7 +39,7 @@ pub struct ChannelButtons {
    pub size:    usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct Field {
    at:   usize,
    disp: usize,
@@ -62,7 +63,7 @@ fn decode_buttons(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelButtons> {
    let data = ix
       .isa
       .slot_arg(1)
-      .ok_or("no register for the captured values")?;
+      .ok_or("captured values have no register")?;
    let fields = fields(ix, &steps, data);
    let behind = |size: u8| {
       fields
@@ -81,46 +82,40 @@ fn decode_buttons(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelButtons> {
          func.start
       ));
    }
-   let length = ix.isa.arg(2).ok_or("no third argument register")?;
+   let length = ix.isa.takes(2)?;
    let held = holding(ix, &steps, data);
-   let (filled, badge, size) = steps
+   let mut badges = steps
       .iter()
-      .enumerate()
-      .find_map(|(at, step)| {
-         let Op::CmpMem {
-            base,
-            disp: filled,
-            size: 8,
-            value: 1,
-         } = step.op
+      .zip(&held)
+      .zip(1..)
+      .filter_map(|((step, held), next)| {
+         let (
+            Place {
+               base,
+               disp: filled,
+               size: 8,
+            },
+            1,
+         ) = step.op.compares()?
          else {
             return None;
          };
-         if held[at] & (1 << base) == 0 {
+         if held & 1 << base == 0 {
             return None;
          }
-         let near = &steps[at + 1..steps.len().min(at + 1 + NEAR)];
-         let badge = near.iter().find_map(|step| {
-            match step.op {
-               Op::Offset {
-                  base: from, disp, ..
-               } if from == base && disp > filled => Some(disp),
-               _ => None,
-            }
-         })?;
-         let size = near.iter().find_map(|step| {
-            match step.op {
-               Op::Imm { reg, value } if reg == length => usize::try_from(value).ok(),
-               _ => None,
-            }
-         })?;
+         let near = steps[next..].iter().take(NEAR);
+         let mut inside = near.clone().filter_map(|step| step.op.offset());
+         let (_, badge) = inside.find(|(_, badge)| badge.base == base && badge.disp > filled)?;
+         let mut numbers = near.filter_map(|step| step.op.constant());
+         let (_, size) = numbers.find(|&(reg, _)| reg == length)?;
          Some((
             usize::try_from(filled).ok()?,
-            usize::try_from(badge).ok()?,
-            size,
+            badge.field()?,
+            usize::try_from(size).ok()?,
          ))
-      })
-      .ok_or("the channel buttons take no badge")?;
+      });
+   let badge = badges.next();
+   let (filled, badge, size) = badge.ok_or("the channel buttons take no badge")?;
    if badge + size > shown.disp {
       return Err(format!(
          "the badge at +{badge:#x} runs into the flag at +{:#x}",
@@ -154,11 +149,14 @@ fn points_at(steps: &[Step], at: usize) -> Option<u8> {
 
 fn decode(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelLine> {
    let steps = func.steps();
-   let data = ix.isa.arg(0).ok_or("no first argument register")?;
+   let data = ix
+      .isa
+      .arg(0)
+      .ok_or("the first argument isn't in a register")?;
    let fields = fields(ix, &steps, data);
    let first = |size: u8| fields.iter().copied().find(|field| field.size == size);
    let channel = first(8).ok_or("the channel line reads no channel id")?;
-   let slot = kept(&steps, channel.at).ok_or("the channel id is not kept in the frame")?;
+   let slot = kept(&steps, channel.at).ok_or("the channel's id isn't in the frame")?;
    let kind = first(2).ok_or("the channel line reads no channel type")?;
    let asked = next_call(&steps, kind.at + 1).ok_or("nothing is called after the channel type")?;
    let flag = |index: usize| {
@@ -176,7 +174,10 @@ fn decode(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelLine> {
          steps[asked.0].at
       ));
    }
-   let id = ix.isa.arg(0).ok_or("no first argument register")?;
+   let id = ix
+      .isa
+      .arg(0)
+      .ok_or("the first argument isn't in a register")?;
    let (named_at, name) = steps
       .iter()
       .enumerate()
@@ -268,20 +269,11 @@ fn holding(ix: &CodeMap<'_>, steps: &[Step], data: Reg) -> Vec<u64> {
 }
 
 fn kept(steps: &[Step], at: usize) -> Option<(Reg, isize)> {
-   let Op::Load { reg: loaded, .. } = steps[at].op else {
-      return None;
-   };
-   steps[at + 1..].iter().take(NEAR).find_map(|step| {
-      match step.op {
-         Op::Store {
-            value: Value::Reg(reg),
-            base,
-            disp,
-            size: 8,
-         } if reg == loaded => Some((base, disp)),
-         _ => None,
-      }
-   })
+   let (loaded, _) = steps[at].op.load()?;
+   let near = steps[at + 1..].iter().take(NEAR);
+   let mut kept = near.filter_map(|step| step.op.stores_word());
+   let (_, slot) = kept.find(|&(reg, _)| reg == loaded)?;
+   Some((slot.base, slot.disp))
 }
 
 fn next_call(steps: &[Step], from: usize) -> Option<(usize, usize)> {

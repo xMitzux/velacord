@@ -1,26 +1,23 @@
 mod access;
-mod rest;
 mod shared;
-use std::cell::RefCell;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Spot,
    Tree,
-   Trouble,
    app,
    build,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
+   names,
+   past,
+   rest,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -37,13 +34,12 @@ use crate::{
       ADMINISTRATOR,
       Overwrite,
       Role,
+      SEES_CHANNEL,
       SEND_MESSAGES,
       Server,
-      VIEW_CHANNEL,
       overwrites_of,
       roles_of,
    },
-   rest::fetch,
    shared::{
       GREEN,
       GREY,
@@ -51,16 +47,9 @@ use crate::{
       RED,
       VIOLET,
       YELLOW,
-      cell_text,
       id_list,
       more_line,
-      number,
       plural,
-      rows,
-      server_name,
-      snowflake,
-      user_name,
-      word,
    },
 };
 
@@ -75,9 +64,8 @@ struct Shown {
    _root:    Node,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
 struct Audience {
@@ -96,11 +84,14 @@ struct Audience {
 }
 
 async fn channel_with_rules(id: u64) -> Result<(Tree, Option<String>), String> {
-   let channel = fetch(&format!("/channels/{id}"), "this channel").await?;
-   if number(&channel, "type").is_some_and(|kind| THREADS.contains(&kind)) {
-      let thread = word(&channel, "name");
-      if let Some(parent) = snowflake(channel.at("parent_id")) {
-         let parent = fetch(&format!("/channels/{parent}"), "this thread's channel").await?;
+   let channel = rest::load(format!("/channels/{id}"), "this channel").await?;
+   if channel
+      .id("type")
+      .is_some_and(|kind| THREADS.contains(&kind))
+   {
+      let thread = channel.word("name");
+      if let Some(parent) = channel.id("parent_id") {
+         let parent = rest::load(format!("/channels/{parent}"), "this thread's channel").await?;
          return Ok((parent, thread));
       }
    }
@@ -111,7 +102,7 @@ async fn names_of(people: &[u64]) -> (Vec<String>, usize) {
    let mut names = Vec::new();
    for &person in people.iter().take(NAMES_SHOWN) {
       names.push(
-         user_name(person)
+         names::find_person(person)
             .await
             .unwrap_or_else(|| format!("User {person}")),
       );
@@ -123,7 +114,7 @@ async fn names_of(people: &[u64]) -> (Vec<String>, usize) {
 }
 
 async fn loaded_readers(guild: u64, server: &Server, overwrites: &[Overwrite]) -> (usize, usize) {
-   let found = rows(
+   let found = past::rows(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k LIKE ?",
       vec![format!("{guild:020}:%")],
    )
@@ -131,14 +122,12 @@ async fn loaded_readers(guild: u64, server: &Server, overwrites: &[Overwrite]) -
    let readers = found
       .iter()
       .filter(|row| {
-         let user = cell_text(row.first()).and_then(|key| {
+         let user = row.text(0).and_then(|key| {
             key.split_once(':')
                .and_then(|(_, user)| user.parse::<u64>().ok())
          });
-         let roles = cell_text(row.get(1))
-            .map(|text| id_list(&text))
-            .unwrap_or_default();
-         server.allowed(user, &roles, overwrites) & VIEW_CHANNEL != 0
+         let roles = row.text(1).map(|text| id_list(&text)).unwrap_or_default();
+         server.allowed(user, &roles, overwrites) & SEES_CHANNEL != 0
       })
       .count();
    (found.len(), readers)
@@ -146,21 +135,23 @@ async fn loaded_readers(guild: u64, server: &Server, overwrites: &[Overwrite]) -
 
 async fn audience(id: u64) -> Result<Audience, String> {
    let (channel, thread) = channel_with_rules(id).await?;
-   let Some(guild) = snowflake(channel.at("guild_id")) else {
+   let Some(guild) = channel.guild() else {
       return Err("This chat isn't in a server, so only its members can see it".to_owned());
    };
-   let info = fetch(&format!("/guilds/{guild}"), "this server's roles").await?;
+   let info = rest::load(format!("/guilds/{guild}"), "this server's roles").await?;
    let mut roles = roles_of(&info);
    roles.sort_by_key(|role| (std::cmp::Reverse(role.position), role.id));
-   let server = Server::new(guild, snowflake(info.at("owner_id")), &roles);
+   let server = Server::new(guild, info.id("owner_id"), &roles);
    let overwrites = overwrites_of(&channel);
-   let postable = number(&channel, "type").is_some_and(|kind| POSTABLE.contains(&kind));
-   let everyone = server.allowed(None, &[], &overwrites) & VIEW_CHANNEL != 0;
+   let postable = channel
+      .id("type")
+      .is_some_and(|kind| POSTABLE.contains(&kind));
+   let everyone = server.allowed(None, &[], &overwrites) & SEES_CHANNEL != 0;
    let mut readers = Vec::new();
    let mut shut_out = Vec::new();
    for role in roles.iter().filter(|role| role.id != guild) {
       let granted = server.allowed(None, &[role.id], &overwrites);
-      if granted & VIEW_CHANNEL != 0 {
+      if granted & SEES_CHANNEL != 0 {
          readers.push((role.clone(), granted & SEND_MESSAGES != 0));
       } else {
          shut_out.push(role.clone());
@@ -173,10 +164,12 @@ async fn audience(id: u64) -> Result<Audience, String> {
          .map(|entry| entry.id)
          .collect::<Vec<_>>()
    };
-   let allowed_people = personal(|entry| entry.allow & VIEW_CHANNEL != 0);
-   let blocked_people = personal(|entry| entry.deny & VIEW_CHANNEL != 0);
+   let allowed_people = personal(|entry| entry.allow & SEES_CHANNEL != 0);
+   let blocked_people = personal(|entry| entry.deny & SEES_CHANNEL != 0);
    let (loaded, loaded_read) = loaded_readers(guild, &server, &overwrites).await;
-   let name = word(&channel, "name").unwrap_or_else(|| "this channel".to_owned());
+   let name = channel
+      .word("name")
+      .unwrap_or_else(|| "this channel".to_owned());
    let title = match thread {
       Some(thread) => format!("{thread} in #{name}"),
       None => format!("#{name}"),
@@ -191,9 +184,9 @@ async fn audience(id: u64) -> Result<Audience, String> {
          plural(readers.len(), "role", "roles")
       )
    };
-   let server = match word(&info, "name") {
+   let server = match info.word("name") {
       Some(name) => name,
-      None => server_name(guild).await.unwrap_or_default(),
+      None => names::server(guild).await.unwrap_or_default(),
    };
    Ok(Audience {
       title,
@@ -385,34 +378,9 @@ struct ChannelAudience;
 )]
 impl Plugin for ChannelAudience {
    async fn start() -> Result<(), String> {
-      let entry = Row {
-         face:       Choice {
-            label:  "Who can see this".to_owned(),
-            icon:   Some(Icon::Named("Eye".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      };
-      let placed = match menus::add(MENU, On::Channel, &entry) {
-         Err(Trouble::OtherSystem) => {
-            menus::add(MENU, Menu::Message, &Row {
-               asks_first: true,
-               ..entry
-            })
-         },
-         placed => placed,
-      };
-      match placed {
-         Ok(action) => ACTION.set(Some(action)),
-         Err(err) => {
-            app::note(&format!(
-               "channel-audience: no channel menu row: {}",
-               err.name()
-            ));
-         },
-      }
+      let entry = Row::new("Who can see this", "Eye");
+      menus::add_somewhere(MENU, On::Channel, entry)
+         .offer("the menu of channels stays without its row");
       Ok(())
    }
 

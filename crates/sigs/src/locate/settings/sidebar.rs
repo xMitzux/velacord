@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use phoenix_hook::image::Format;
 
-use super::icons::mana_icon;
+use super::icons::icon_of_mana;
 use crate::{
    Found,
    index::{
@@ -16,7 +16,7 @@ use crate::{
       Value,
       flow::Val,
    },
-   locate::stack_arity,
+   locate::arguments_on_stack,
    pick::Pick,
 };
 
@@ -29,7 +29,7 @@ pub enum Push {
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct SidebarRows {
+pub struct RowsOfSidebar {
    pub draw:       usize,
    pub stack_args: Option<usize>,
    pub selected:   SelectedPage,
@@ -49,17 +49,17 @@ pub struct SidebarRow {
    pub build: usize,
    pub bytes: usize,
    pub gear:  u16,
-   pub click: RowClick,
+   pub click: ClickOnRow,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct RowClick {
+pub struct ClickOnRow {
    pub vtable: usize,
    pub at:     usize,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct SidebarGroup {
+pub struct GroupInSidebar {
    pub heading:    usize,
    pub experience: Category,
    pub separator:  u32,
@@ -103,9 +103,9 @@ impl<'ix> Sidebar<'ix> {
       let named = named.ok_or("the sidebar never takes the address of its log out id")?;
       let mut callees = steps[named..]
          .iter()
-         .filter_map(|step| func.through_outlined(step.op.callee()?));
+         .filter_map(|step| func.past_split_parts(step.op.callee()?));
       let (Some(row), Some(push)) = (callees.next(), callees.next()) else {
-         return Err("the log out row is never built and pushed".to_owned());
+         return Err("the row to log out never shows up".to_owned());
       };
       let calls = func.calls().into_iter();
       let pushes = calls.filter(|&callee| callee == push).count();
@@ -123,7 +123,7 @@ impl<'ix> Sidebar<'ix> {
    }
 }
 
-pub fn settings_sidebar_rows(ix: &CodeMap<'_>, page_offset: usize) -> Found<SidebarRows> {
+pub fn rows_in_sidebar(ix: &CodeMap<'_>, page_offset: usize) -> Found<RowsOfSidebar> {
    const CLICK: usize = 8;
    let sidebar = Sidebar::find(ix)?;
    let bytes = entry_size(&ix.func(sidebar.push)?)?;
@@ -136,15 +136,15 @@ pub fn settings_sidebar_rows(ix: &CodeMap<'_>, page_offset: usize) -> Found<Side
    }
    let push = push_kind(ix, &sidebar, bytes)?;
    let selected = selected_page(ix, &sidebar.steps, page_offset)?;
-   Ok(SidebarRows {
+   Ok(RowsOfSidebar {
       draw: sidebar.func.start,
-      stack_args: stack_arity(ix, &sidebar.func),
+      stack_args: arguments_on_stack(ix, &sidebar.func),
       selected,
       push,
       row: SidebarRow {
          build: sidebar.row,
          bytes,
-         gear: mana_icon(ix, "Settings")?,
+         gear: icon_of_mana(ix, "Settings")?,
          click,
       },
    })
@@ -165,21 +165,21 @@ fn entry_size(push: &Func<'_>) -> Found<usize> {
 
 fn push_kind(ix: &CodeMap<'_>, sidebar: &Sidebar<'_>, entry_size: usize) -> Found<Push> {
    let push = sidebar.push;
-   let steps = ix.func(push)?.flat_steps();
+   let steps = ix.func(push)?.plain_steps();
    let mut stores = steps.iter().filter_map(|step| step.op.store());
    if stores.any(|(_, into)| into.disp == LIST_LEN && into.size == 8) {
       return Ok(Push::Call(push));
    }
    let body = Body::new(ix, sidebar.steps.clone());
-   if inline_pushes(ix, &sidebar.func, &body, push, entry_size).is_empty() {
+   if pushes_in_place(ix, &sidebar.func, &body, push, entry_size).is_empty() {
       return Err(format!("{push:#x} adds nothing to the list of the sidebar"));
    }
    Ok(Push::Inline { grow: push })
 }
 
-fn click_handler(ix: &CodeMap<'_>, row: usize) -> Found<RowClick> {
+fn click_handler(ix: &CodeMap<'_>, row: usize) -> Found<ClickOnRow> {
    const SCATTERED: usize = 6;
-   let steps = ix.func(row)?.flat_steps();
+   let steps = ix.func(row)?.plain_steps();
    let is_merged = ix.isa == Isa::Aarch64 && !ix.image.has_function_starts();
    let reach = if is_merged { SCATTERED } else { 1 };
    let mut handlers = steps.iter().enumerate().rev().filter_map(|(at, step)| {
@@ -194,7 +194,7 @@ fn click_handler(ix: &CodeMap<'_>, row: usize) -> Found<RowClick> {
          }
       });
       let at = used??;
-      Some(RowClick { vtable, at })
+      Some(ClickOnRow { vtable, at })
    });
    handlers
       .next()
@@ -217,7 +217,7 @@ fn selected_page(ix: &CodeMap<'_>, steps: &[Step], page_offset: usize) -> Found<
       next.find_map(|step| {
          Some(SelectedPage {
             map:  step.op.callee()?,
-            slot: call_slot(ix, step),
+            slot: slot_in_call(ix, step),
             call: step.at,
          })
       })
@@ -226,16 +226,18 @@ fn selected_page(ix: &CodeMap<'_>, steps: &[Step], page_offset: usize) -> Found<
    if maps.len() > 1 {
       let is_plain = |target: usize| {
          ix.func(target).is_ok_and(|func| {
-            let mut steps = func.flat_steps().into_iter();
+            let mut steps = func.plain_steps().into_iter();
             steps.all(|step| !matches!(step.op, Op::Addr { .. } | Op::Global { .. } | Op::Call(_)))
          })
       };
       maps.retain(|page| is_plain(page.map));
    }
-   maps.into_iter().single("sidebar selected-page map")
+   maps
+      .into_iter()
+      .single("the map from the sidebar to its page")
 }
 
-fn call_slot(ix: &CodeMap<'_>, step: &Step) -> Option<usize> {
+fn slot_in_call(ix: &CodeMap<'_>, step: &Step) -> Option<usize> {
    if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Call)) {
       return None;
    }
@@ -245,7 +247,7 @@ fn call_slot(ix: &CodeMap<'_>, step: &Step) -> Option<usize> {
    usize::try_from(insn.ip_rel_memory_address()).ok()
 }
 
-pub fn settings_sidebar_group(ix: &CodeMap<'_>, rows: &SidebarRows) -> Found<SidebarGroup> {
+pub fn group_in_settings_sidebar(ix: &CodeMap<'_>, rows: &RowsOfSidebar) -> Found<GroupInSidebar> {
    const LONGEST: usize = 0x1000;
    const REACH: usize = 8;
    const ICONS: [&str; 5] = [
@@ -256,7 +258,7 @@ pub fn settings_sidebar_group(ix: &CodeMap<'_>, rows: &SidebarRows) -> Found<Sid
       "Download",
    ];
    let sidebar = ix.func(rows.draw)?;
-   let body = Body::new(ix, sidebar.flat_steps());
+   let body = Body::new(ix, sidebar.plain_steps());
    let (at, last) = category_load(ix, &body, "USER_SETTINGS_UTILITY_SECTION")?;
    let (_, first) = category_load(ix, &body, "USER_SETTINGS_USER_SECTION")?;
    if last < first || last - first > LONGEST {
@@ -266,28 +268,28 @@ pub fn settings_sidebar_group(ix: &CodeMap<'_>, rows: &SidebarRows) -> Found<Sid
    }
    let mut categories = (first..last).step_by(size_of::<usize>());
    let experience = categories.find_map(|at| {
-      let kind = category_kind(ix, at, "USER_SETTINGS_EXPERIENCE_SECTION")?;
+      let kind = kind_of_category(ix, at, "USER_SETTINGS_EXPERIENCE_SECTION")?;
       Some(Category { at, kind })
    });
    let experience = experience.ok_or("the sidebar has no Experience category")?;
    let mut next = body.after(at).take(REACH);
    let heading = next
-      .find_map(|line| sidebar.through_outlined(line.op().callee()?))
+      .find_map(|line| sidebar.past_split_parts(line.op().callee()?))
       .ok_or("the sidebar builds no category")?;
    let (inline, list_at) = match rows.push {
       Push::Call(_) => (Vec::new(), None),
       Push::Inline { grow } => {
-         let inline = inline_pushes(ix, &sidebar, &body, grow, rows.row.bytes);
+         let inline = pushes_in_place(ix, &sidebar, &body, grow, rows.row.bytes);
          let list_at = list_from_heading(&sidebar, &body, heading, &inline)?;
          (inline, Some(list_at))
       },
    };
    let separator = pushed_tag(&sidebar, &body, at, rows.push, &inline);
-   Ok(SidebarGroup {
+   Ok(GroupInSidebar {
       heading,
       experience,
       separator: separator.ok_or("the sidebar puts no separator before its last category")?,
-      icons: ICONS.map(|name| mana_icon(ix, name).unwrap_or(rows.row.gear)),
+      icons: ICONS.map(|name| icon_of_mana(ix, name).unwrap_or(rows.row.gear)),
       list_at,
    })
 }
@@ -314,7 +316,7 @@ fn pushed_tag(
       };
       let tag = |slot: &isize| tags.get(slot).copied().flatten();
       match push {
-         Push::Call(push) if sidebar.through_outlined(callee) == Some(push) => {
+         Push::Call(push) if sidebar.past_split_parts(callee) == Some(push) => {
             last = match line.arg(1) {
                Val::Stack(entry) => tag(&entry),
                _ => None,
@@ -335,16 +337,16 @@ fn pushed_tag(
 fn category_load(ix: &CodeMap<'_>, body: &Body, key: &str) -> Found<(usize, usize)> {
    let mut loads = body.lines().filter_map(|line| {
       let (_, category) = line.op().address()?;
-      category_kind(ix, category, key).map(|_| (line.at, category))
+      kind_of_category(ix, category, key).map(|_| (line.at, category))
    });
    loads
       .next()
       .ok_or_else(|| format!("the sidebar never loads the category {key}"))
 }
 
-fn category_kind(ix: &CodeMap<'_>, at: usize, key: &str) -> Option<usize> {
+fn kind_of_category(ix: &CodeMap<'_>, at: usize, key: &str) -> Option<usize> {
    const WORD: usize = size_of::<usize>();
-   let [kind, text, len] = [0, 1, 2].map(|word| ix.image.read_usize(at + word * WORD));
+   let [kind, text, len] = [0, 1, 2].map(|word| ix.image.one_word_from(at + word * WORD));
    let kind = kind.filter(|&kind| kind <= 1 && len == Some(key.len()))?;
    (ix.image.read(text?, key.len()) == Some(key.as_bytes())).then_some(kind)
 }
@@ -355,7 +357,7 @@ struct InlinePush {
    entries: Vec<isize>,
 }
 
-fn inline_pushes(
+fn pushes_in_place(
    ix: &CodeMap<'_>,
    sidebar: &Func<'_>,
    body: &Body,
@@ -367,7 +369,7 @@ fn inline_pushes(
    let copies = copies.collect::<Vec<_>>();
    let grows = body
       .calls()
-      .filter(|&(_, callee)| sidebar.through_outlined(callee) == Some(grow));
+      .filter(|&(_, callee)| sidebar.past_split_parts(callee) == Some(grow));
    let pushes = grows.filter_map(|(call, _)| {
       let Val::Stack(list) = call.arg(0) else {
          return None;
@@ -412,7 +414,7 @@ fn list_from_heading(
    let mut found = Vec::new();
    let headings = body
       .calls()
-      .filter(|&(_, callee)| sidebar.through_outlined(callee) == Some(heading));
+      .filter(|&(_, callee)| sidebar.past_split_parts(callee) == Some(heading));
    for (line, _) in headings {
       let site = line.step.at;
       let Val::Stack(entry) = line.slot() else {

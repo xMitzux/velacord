@@ -1,20 +1,12 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
-   app,
-   typing::{
-      self,
-      Moment,
-   },
+   typing,
+   typing::Moment,
 };
 
 const MOST_URL_CHARS: usize = 4000;
-
-thread_local! {
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-}
 
 fn plain_link(text: &str) -> bool {
    let link = text.trim();
@@ -35,10 +27,7 @@ struct NoMaskedUrlPaste;
 )]
 impl Plugin for NoMaskedUrlPaste {
    async fn start() -> Result<(), String> {
-      match typing::follow(0u32, Moment::Paste) {
-         Ok(hook) => HOOK.set(Some(hook)),
-         Err(err) => app::note(&format!("no paste hook in this build: {}", err.name())),
-      }
+      typing::follow(0u32, Moment::Paste).offer("pasting can't be followed here");
       Ok(())
    }
 

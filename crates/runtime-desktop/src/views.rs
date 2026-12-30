@@ -15,19 +15,15 @@ use crate::{
       RawElement,
       gpui_px,
    },
-   host::word_at,
+   host::nth_word,
    located::{
       LazyMap,
       VIEWS,
    },
-   shape::{
-      ABSOLUTE,
-      styled,
-   },
    switches::Flag,
 };
 
-type DrawFn = unsafe extern "C" fn(
+type DrawCall = unsafe extern "C" fn(
    drawn: *mut RawElement,
    view: usize,
    window: usize,
@@ -41,14 +37,14 @@ const MAX_AVATARS: usize = 32;
 
 static AVATARS: OnceLock<Vec<usize>> = OnceLock::new();
 static COVERED: Flag = Flag::off();
-static DRAW: [Original<DrawFn>; MAX_AVATARS] = [const { Original::new() }; MAX_AVATARS];
+static DRAW: [Original<DrawCall>; MAX_AVATARS] = [const { Original::new() }; MAX_AVATARS];
 
 pub fn install(ix: &LazyMap<'_>) {
    let entries = match VIEWS.get(ix) {
       Ok(found) => found.named,
       Err(err) => return log::warn!("views: {err}, avatars cannot be covered"),
    };
-   log::info!("views: {} named render entries", entries.len());
+   log::info!("views: {} entries have a name", entries.len());
    AVATARS.get_or_init(|| avatars(&entries));
 }
 
@@ -80,7 +76,7 @@ pub fn cover_avatars(on: bool) {
 fn redraw() {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    for &entry in found() {
-      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::View(entry)]);
+      crate::redraw::redraw_somehow(&[crate::redraw::Target::View(entry)]);
    }
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    crate::modal::force_redraw();
@@ -88,13 +84,13 @@ fn redraw() {
 
 macro_rules! detours {
    ($($place:literal)*) => {
-      const DETOURS: [DrawFn; MAX_AVATARS] = [$(drawn::<$place>),*];
+      const DETOURS: [DrawCall; MAX_AVATARS] = [$(drawn::<$place>),*];
    };
 }
 detours!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
 
 fn hook_avatars() -> Result<(), String> {
-   let state = phoenix_runtime::state().ok_or("Velacord has not started")?;
+   let state = phoenix_runtime::state().ok_or("Velacord isn't running yet")?;
    let found = found();
    if found.is_empty() {
       return Err("no avatar was found on this build".to_owned());
@@ -105,7 +101,7 @@ fn hook_avatars() -> Result<(), String> {
    for ((&place, draw), detour) in found.iter().zip(&DRAW).zip(DETOURS) {
       let what = "views: hooking an avatar";
       if !draw.is_hooked() && !unsafe { draw.at_entry(&state.image, place, detour, what) } {
-         return Err(format!("{place:#x} cannot be hooked"));
+         return Err(format!("{place:#x} can't be followed"));
       }
    }
    Ok(())
@@ -137,26 +133,20 @@ fn cover(out: *mut RawElement) {
       gpui::push_child(children.cast(), &mut veil);
       return;
    }
-   let Some(mut column) = gpui::v_stack(0.0) else {
-      return;
-   };
-   let mut avatar = unsafe { ptr::read(out) };
-   if !gpui::push_any(&mut column, &mut avatar) {
-      unsafe { ptr::write(out, avatar) };
-      return;
+   let column = gpui::pile_up(0.0).and_then(|column| unsafe { gpui::moved_into(column, out) });
+   if let Some(mut column) = column {
+      gpui::append_any(&mut column, &mut veil);
+      gpui::store_any(column, out);
    }
-   gpui::push_any(&mut column, &mut veil);
-   gpui::write_any(column, out);
 }
 
 fn veil() -> Option<RawElement> {
-   let veil = styled(gpui::raw_div()?, |style| {
-      style.set(style.at.position, ABSOLUTE);
+   let veil = gpui::absolute(|style| {
       style.lengths(&style.at.inset, gpui_px(0.0));
       style.lengths(&style.at.border.corners, gpui_px(VEIL_RADIUS));
-      style.solid_background(gpui::argb_to_hsla(VEIL));
+      style.plain_ground(gpui::argb_as_hsla(VEIL));
    });
-   gpui::div_any(veil)
+   gpui::box_as_any(veil?)
 }
 
 #[derive(Clone, Copy)]
@@ -167,7 +157,7 @@ struct Boxed {
 
 impl Boxed {
    unsafe fn of(element: *const RawElement) -> Self {
-      let [data, table] = [1, 2].map(|word| unsafe { word_at(element.cast(), word * 8) });
+      let [data, table] = [1, 2].map(|word| unsafe { nth_word(element.cast(), word * 8) });
       Self { data, table }
    }
 }
@@ -186,14 +176,14 @@ impl Shape {
 
    fn measure() -> Option<Self> {
       let at = &gpui::layout()?.div;
-      let mut div = gpui::raw_div()?;
-      let inside = unsafe { word_at(div.as_mut_ptr(), at.interactivity.at) };
-      let boxed = gpui::div_any(div)?;
+      let mut div = gpui::bare_box()?;
+      let inside = unsafe { nth_word(div.as_mut_ptr(), at.interactivity.at) };
+      let boxed = gpui::box_as_any(div)?;
       let Boxed { data, table } = unsafe { Boxed::of(&raw const boxed) };
       let data = ptr::with_exposed_provenance(data);
       let found = (0..at.bytes * 4)
          .step_by(8)
-         .find(|&place| unsafe { word_at(data, place) } == inside)?;
+         .find(|&place| unsafe { nth_word(data, place) } == inside)?;
       Some(Self {
          table,
          children: found.checked_sub(at.interactivity.at)? + at.children,

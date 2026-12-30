@@ -24,7 +24,7 @@ mod shaders;
 pub use self::scene::{
    SceneLayers,
    ScenePaint,
-   scene_draw,
+   draws_scene,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -47,7 +47,7 @@ pub struct GradientTag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ManaThemeLayout {
+pub struct ManaShape {
    pub link:       Links,
    pub arc:        ArcOffsets,
    pub base_theme: usize,
@@ -85,7 +85,7 @@ pub struct ManaTheme {
    pub sync:   Syncs,
    pub theme:  ThemeValue,
    pub colors: ColorTable,
-   pub layout: ManaThemeLayout,
+   pub layout: ManaShape,
 }
 
 pub fn mana_theme(ix: &CodeMap<'_>) -> Found<ManaTheme> {
@@ -94,11 +94,11 @@ pub fn mana_theme(ix: &CodeMap<'_>) -> Found<ManaTheme> {
    readers
       .into_iter()
       .decoded("App::global::<ManaTheme>", |global| {
-         read_by(ix, &global, &starts)
+         as_read_by(ix, &global, &starts)
       })
 }
 
-fn read_by(ix: &CodeMap<'_>, global: &Func<'_>, readers: &[usize]) -> Found<ManaTheme> {
+fn as_read_by(ix: &CodeMap<'_>, global: &Func<'_>, readers: &[usize]) -> Found<ManaTheme> {
    let setter = type_ids(ix, global).into_iter().flat_map(|id| {
       match id {
          TypeId::At(slot) => ix.funcs(ix.uses(slot)),
@@ -136,7 +136,7 @@ fn read_by(ix: &CodeMap<'_>, global: &Func<'_>, readers: &[usize]) -> Found<Mana
          size:       colors.size,
          table_size: colors.table_size(ix, drop, compared.arc_colors_data)?,
       },
-      layout: ManaThemeLayout {
+      layout: ManaShape {
          link:       Links {
             base:   refs.theme,
             colors: refs.colors,
@@ -175,7 +175,7 @@ fn type_ids(ix: &CodeMap<'_>, global: &Func<'_>) -> Vec<TypeId> {
          _ => None,
       }
    });
-   ids.filter(|id| !matches!(id, TypeId::At(slot) if ix.image.is_code(*slot)))
+   ids.filter(|id| !matches!(id, TypeId::At(slot) if ix.image.is_made_of_code(*slot)))
       .settled()
 }
 
@@ -230,13 +230,13 @@ fn boxes_theme(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Setter> {
       calls.any(|(line, _)| [line.arg(0), line.arg(1)] == wanted)
    };
    let addresses = body.steps.iter().filter_map(|step| step.op.address());
-   let mut tables = addresses.filter(|&(_, at)| !ix.image.is_code(at));
+   let mut tables = addresses.filter(|&(_, at)| !ix.image.is_made_of_code(at));
    tables.find_map(|(_, at)| {
       let table = ix.vtable(at)?;
       let fits = SIZES.contains(&table.size)
          && table.size.is_multiple_of(ALIGN)
          && table.align == ALIGN
-         && ix.image.is_code(table.drop);
+         && ix.image.is_made_of_code(table.drop);
       (fits && boxes(table.size)).then_some(Setter {
          func: func.start,
          drop: table.drop,

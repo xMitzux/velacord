@@ -268,7 +268,7 @@ mod system {
 
    pub fn half_day() -> bool {
       let mut text = [0; 80];
-      let size = i32::try_from(text.len()).expect("a short text");
+      let size = i32::try_from(text.len()).expect("text that fits");
       let len = unsafe { GetLocaleInfoEx(ptr::null(), SHOWS_TIMES_AS, text.as_mut_ptr(), size) };
       let shown = &text[..usize::try_from(len).unwrap_or(0)];
       let hour = shown
@@ -331,27 +331,16 @@ mod tests {
 
    #[test]
    fn half_days_are_only_used_where_people_do() {
-      for locale in [
-         "en_US.UTF-8",
-         "en-CA",
-         "en",
-         "C",
-         "POSIX",
-         "fil_PH@x",
-         "zh_TW",
+      for (locales, expected) in [
+         (
+            "es_MX.UTF-8 ar-SA ko_KR hi_IN@latin zh-TW.Big5 C.UTF-8 en",
+            true,
+         ),
+         ("es-AR fr_CA.UTF-8 ko_KP zh_HK en_ZA posix @euro", false),
       ] {
-         assert!(counts_to_twelve(locale), "{locale}");
-      }
-      for locale in [
-         "en_GB.UTF-8",
-         "de_DE@euro",
-         "de",
-         "zh_CN",
-         "es_ES",
-         "xen_US",
-         "",
-      ] {
-         assert!(!counts_to_twelve(locale), "{locale}");
+         for locale in locales.split(' ') {
+            assert_eq!(counts_to_twelve(locale), expected, "{locale}");
+         }
       }
    }
 

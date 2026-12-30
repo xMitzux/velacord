@@ -1,7 +1,7 @@
 use velacord_sdk::{
    Tree,
    marks::{
-      Art,
+      Drawing,
       Piece,
       Symbol,
    },
@@ -10,14 +10,17 @@ use velacord_sdk::{
 const ART: &str = "https://velacord.dev/assets/platform-indicators/";
 const FIRST_BADGE: usize = 1_100_000_000;
 
-const HEAD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">"##;
+pub const IN_LISTS: &str = "0 0 24 24";
+pub const IN_CHATS: &str = "-3.12 -3.12 30.24 30.24";
+
+const HEAD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=""##;
 const FOOT: &str = "</svg>";
 
-const DESKTOP: &str = r##"<path fill="#fff" fill-rule="evenodd" d="M5 3h14a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-5v2h2.5a1 1 0 0 1 0 2h-9a1 1 0 0 1 0-2H10v-2H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3zM5 5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1z"/>"##;
-const MOBILE: &str = r##"<path fill="#fff" fill-rule="evenodd" d="M7.5 1.5h9A2.5 2.5 0 0 1 19 4v16a2.5 2.5 0 0 1-2.500 2.500h-9A2.5 2.5 0 0 1 5 20V4A2.5 2.5 0 0 1 7.500 1.500zM7.500 4a.5.5 0 0 0-.5.5v12a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5v-12a.5.5 0 0 0-.5-.5zM11 18.75a.75.75 0 0 0 0 1.5h2a.75.75 0 0 0 0-1.5z"/>"##;
-const WEB: &str = r##"<g fill="none" stroke="#fff" stroke-width="2"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3.2 8.7h17.6M3.2 15.3h17.6"/></g>"##;
-const CONSOLE: &str = r##"<path fill="#fff" fill-rule="evenodd" d="M7.5 5h9A6.5 6.5 0 0 1 23 11.5v3.2a4.3 4.3 0 0 1-7.900 2.400l-.5-.8a1.500 1.500 0 0 0-1.300-.7h-2.600a1.500 1.500 0 0 0-1.300.7l-.5.8A4.300 4.300 0 0 1 1 14.700V11.500A6.500 6.500 0 0 1 7.500 5zM6.400 7.700v1.700H4.700v2h1.700v1.700h2v-1.700h1.700v-2H8.400V7.700zM14.100 11.800a1.300 1.300 0 1 0 2.600 0a1.300 1.300 0 1 0-2.600 0zM16.900 9a1.300 1.300 0 1 0 2.600 0a1.300 1.300 0 1 0-2.600 0z"/>"##;
-const HEADSET: &str = r##"<path fill="#fff" fill-rule="evenodd" d="M5 5.500h14a4 4 0 0 1 4 4v5a4 4 0 0 1-4 4h-2.600a3 3 0 0 1-2.500-1.350l-.700-1.050a1.440 1.440 0 0 0-2.400 0l-.700 1.050A3 3 0 0 1 7.600 18.500H5a4 4 0 0 1-4-4v-5a4 4 0 0 1 4-4zM4.600 11.500a2.600 2.600 0 1 0 5.200 0a2.600 2.600 0 1 0-5.200 0zM14.200 11.500a2.600 2.600 0 1 0 5.200 0a2.600 2.600 0 1 0-5.200 0z"/>"##;
+const DESKTOP: &str = r##"<path fill="#fff" fill-rule="evenodd" d="M5 3h14a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3zM8.800 5.300v9l2.500-2.200h3.900zM8 19h8a1 1 0 0 1 0 2H8a1 1 0 0 1 0-2z"/>"##;
+const MOBILE: &str = r##"<path fill="#fff" fill-rule="evenodd" d="M8.5 2.8h7.01a2.63 2.63 0 0 1 2.63 2.63v13.14a2.63 2.63 0 0 1-2.63 2.63H8.5a2.63 2.63 0 0 1-2.63-2.63v-13.14a2.63 2.63 0 0 1 2.63-2.63zM9.37 7.01a1.23 1.23 0 0 0-1.23 1.23v3.68A1.23 1.23 0 0 0 9.37 13.14h0.61v2.02l2.19-2.02H14.63a1.23 1.23 0 0 0 1.23-1.23V8.23A1.23 1.23 0 0 0 14.63 7.01zM10.25 17.78a0.74 0.74 0 0 0 0 1.49h3.5a0.74 0.74 0 0 0 0-1.49z"/>"##;
+const WEB: &str = r##"<g fill="none" stroke="#fff" stroke-width="2.1"><circle cx="12" cy="12" r="8.2"/><ellipse cx="12" cy="12" rx="4.1" ry="8.2"/><path stroke-width="2.4" d="M3.8 12h16.4"/></g>"##;
+const CONSOLE: &str = r##"<path fill="#fff" fill-rule="evenodd" d="M7.8 4.5h8.4A6.3 6.3 0 0 1 22.5 10.8v4.5a4.2 4.2 0 0 1-7.7 2.3l-.6-.9a1.5 1.5 0 0 0-1.3-.7h-1.8a1.5 1.5 0 0 0-1.3.7l-.6.9a4.2 4.2 0 0 1-7.7-2.3v-4.5A6.3 6.3 0 0 1 7.8 4.5zM6.6 7.7v2h-2v2h2v2h2v-2h2v-2h-2v-2zM13.7 12.2a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0zM16.5 9.4a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0z"/>"##;
+const HEADSET: &str = r##"<path fill="none" stroke="#fff" stroke-width="2.14" stroke-linecap="round" d="M5.01 8.11C6.07 5.49 8.7 4.23 12 4.23s5.93 1.26 6.99 3.89"/><path fill="#fff" fill-rule="evenodd" d="M5.2 9.57h13.6a3.4 3.4 0 0 1 3.4 3.4v4.47a3.4 3.4 0 0 1-3.4 3.4h-2.43a2.91 2.91 0 0 1-2.23-1.07l-.87-1.07a1.65 1.65 0 0 0-2.53 0l-.87 1.07a2.91 2.91 0 0 1-2.23 1.07H5.2a3.4 3.4 0 0 1-3.4-3.4v-4.47A3.4 3.4 0 0 1 5.2 9.57zM6.17 12.1a1.46 1.46 0 0 0-1.46 1.46v1.26a0.87 0.87 0 0 0 1.75 0v-.97h3.11a0.87 0.87 0 0 0 0-1.75z"/>"##;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
@@ -26,38 +29,42 @@ pub enum Status {
    Online,
 }
 
+struct Look {
+   status: Status,
+   word:   &'static str,
+   title:  &'static str,
+   color:  u32,
+}
+
+static LOOKS: [Look; 3] = [
+   Look {
+      status: Status::Idle,
+      word:   "idle",
+      title:  "Idle",
+      color:  0xFFF0_B232,
+   },
+   Look {
+      status: Status::Busy,
+      word:   "dnd",
+      title:  "Do Not Disturb",
+      color:  0xFFF2_3F43,
+   },
+   Look {
+      status: Status::Online,
+      word:   "online",
+      title:  "Online",
+      color:  0xFF23_A55A,
+   },
+];
+
 impl Status {
-   fn read(name: &str) -> Option<Self> {
-      match name {
-         "online" => Some(Self::Online),
-         "idle" => Some(Self::Idle),
-         "dnd" => Some(Self::Busy),
-         _ => None,
-      }
+   fn read(word: &str) -> Option<Self> {
+      let look = LOOKS.iter().find(|look| look.word == word)?;
+      Some(look.status)
    }
 
-   const fn file(self) -> &'static str {
-      match self {
-         Self::Online => "online",
-         Self::Idle => "idle",
-         Self::Busy => "dnd",
-      }
-   }
-
-   const fn title(self) -> &'static str {
-      match self {
-         Self::Online => "Online",
-         Self::Idle => "Idle",
-         Self::Busy => "Do Not Disturb",
-      }
-   }
-
-   const fn color(self) -> u32 {
-      match self {
-         Self::Online => 0xFF23_A55A,
-         Self::Idle => 0xFFF0_B232,
-         Self::Busy => 0xFFF2_3F43,
-      }
+   const fn look(self) -> &'static Look {
+      &LOOKS[self as usize]
    }
 }
 
@@ -104,41 +111,40 @@ const DEVICES: [Device; 5] = [
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Online([Option<Status>; DEVICES.len()]);
 
-fn text(json: &Tree, key: &str) -> Option<String> {
-   json.field(key)?.as_text()
-}
-
 fn hex(text: &str) -> String {
    text.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn link(device: &Device, status: Status) -> String {
-   format!("{ART}{}-{}.svg", device.key, status.file())
+   format!("{ART}{}-{}.svg?v=4", device.key, status.look().word)
 }
 
 impl Online {
    pub fn from_presence(presence: &Tree) -> Option<Self> {
-      if text(presence, "status").is_some_and(|status| Status::read(&status).is_none()) {
+      if presence
+         .text("status")
+         .is_some_and(|status| Status::read(&status).is_none())
+      {
          return Some(Self::default());
       }
       let client = presence.at("client_status")?;
       Some(Self(std::array::from_fn(|place| {
-         Status::read(&text(&client, DEVICES[place].key)?)
+         Status::read(&client.text(DEVICES[place].key)?)
       })))
    }
 
    pub fn from_sessions(sessions: &[Tree]) -> Self {
       let mut online = Self::default();
       for session in sessions {
-         let client = session
-            .at("client_info")
-            .and_then(|info| text(&info, "client"));
-         let status = text(session, "status").and_then(|status| Status::read(&status));
+         let client = session.text("client_info/client");
+         let status = session
+            .text("status")
+            .and_then(|status| Status::read(&status));
          let place = DEVICES
             .iter()
             .position(|device| Some(device.key) == client.as_deref());
          if let (Some(place), Some(_)) = (place, status)
-            && text(session, "session_id").as_deref() != Some("all")
+            && session.text("session_id").as_deref() != Some("all")
          {
             online.0[place] = online.0[place].max(status);
          }
@@ -159,26 +165,17 @@ impl Online {
          .filter_map(|(place, (status, device))| Some((place, device, status?)))
    }
 
-   pub fn pieces(&self) -> Vec<Piece> {
-      self
+   pub fn drawing(&self, view: &str) -> Drawing {
+      let (texts, symbols) = self
          .each()
          .map(|(_, device, status)| {
-            Piece {
-               text:    device.text.to_owned(),
-               color:   Some(status.color()),
-               symbols: vec![Symbol {
-                  art:   Art::Still(format!("{HEAD}{}{FOOT}", device.shape)),
-                  color: Some(status.color()),
-                  link:  Some(format!(
-                     "{}#velacord-tip={} \u{b7} {}",
-                     link(device, status),
-                     device.title,
-                     status.title()
-                  )),
-               }],
-            }
+            let look = status.look();
+            let art = format!("{HEAD}{view}\">{}{FOOT}", device.shape);
+            let tip = format!("#velacord-tip={} \u{b7} {}", device.title, look.title);
+            (device.text, Symbol::svg(art, look.color).linked(tip))
          })
-         .collect()
+         .unzip::<_, _, String, Vec<_>>();
+      Drawing::row([Piece::words(texts).with(symbols)])
    }
 
    pub fn badges(&self) -> Vec<String> {
@@ -190,7 +187,7 @@ impl Online {
             format!(
                r#"{{"id":"{id}","description":"{} \u00b7 {}","icon":"phx_u_{}","simple_icon_url":"{link}"}}"#,
                device.title,
-               status.title(),
+               status.look().title,
                hex(&link)
             )
          })

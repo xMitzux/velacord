@@ -1,49 +1,45 @@
 mod kit;
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
+   Hold,
    Icon,
    Spot,
    Tree,
    Verdict,
    app,
    build,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data,
+   menus,
    menus::{
-      self,
       Choice,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
    },
+   stay,
    store,
+   tweaks,
    tweaks::{
-      self,
       Dial,
       Kept,
       Tweak,
@@ -79,49 +75,25 @@ const SEARCH_FROM: usize = 10;
 const LIST_HEIGHT: u32 = 320;
 const DOT: &str = "\u{25cf}";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Who {
-   #[offer(value = "listed", label = "Only the people and roles listed")]
-   Listed,
-   #[offer(
-      value = "others",
-      label = "Everyone except the people and roles listed"
-   )]
-   Others,
-}
+velacord_sdk::options! {
+   people = people,
+      "People",
+      "Replies to these people follow the choice below. You can also right-click someone";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "people",
-      title = "People",
-      about = "Replies to these people follow the choice below. You can also right-click someone",
-      usual = "",
-      ids = "people"
-   )]
-   people:      String,
-   #[option(
-      key = "roles",
-      title = "Roles",
-      about = "Role IDs. Replies to someone with one of these roles in that server follow the choice below. You can also right-click a server icon",
-      usual = "",
-      ids = "anything"
-   )]
-   roles:       String,
-   #[option(
-      key = "who",
-      title = "Who gets pinged",
-      about = "Whose replies start with the ping on. Everyone else starts with it off",
-      usual = Who::Listed
-   )]
-   who:         Who,
-   #[option(
-      key = "shift_pings",
-      title = "Shift+Reply pings",
-      about = "Hold Shift when you click Reply to flip the ping. Off: Shift always skips the ping",
-      usual = true
-   )]
-   shift_pings: bool,
+   roles = anything,
+      "Roles",
+      "Role IDs. Replies to someone with one of these roles in that server follow the choice below. You can also right-click a server icon";
+
+   who = one_of Who {
+      *Listed "Only the people and roles listed",
+      Others "Everyone except the people and roles listed",
+   },
+      "Who gets pinged",
+      "Whose replies start with the ping on. Everyone else starts with it off";
+
+   shift_pings as "shift_pings" = switch(on),
+      "Shift+Reply pings",
+      "Hold Shift when you click Reply to flip the ping. Off: Shift always skips the ping";
 }
 
 struct RoleRow {
@@ -160,17 +132,15 @@ struct Overview {
 struct State {
    quiet:    Option<Kept>,
    rules:    Vec<Kept>,
-   hook:     Option<rest::Watch>,
    people:   BTreeSet<u64>,
    roles:    BTreeSet<u64>,
    menus:    Vec<menus::Entry>,
-   command:  Option<Command>,
    picker:   Option<Picker>,
    overview: Option<Overview>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn ids(list: &str) -> BTreeSet<u64> {
@@ -231,14 +201,11 @@ fn apply(options: &Options) {
          .into_iter()
          .map(|role| Dial::ReplyPingRole(role).to_string()),
    );
-   let mut held = Vec::new();
-   for name in names {
-      match tweaks::take(&name) {
-         Ok(one) => held.push(one),
-         Err(err) => app::warn(&format!("{PLUGIN}: {name}: {}", err.name())),
-      }
-   }
-   STATE.with_borrow_mut(|state| state.rules = held);
+   let rules = names
+      .iter()
+      .filter_map(|name| tweaks::take(name).noted(name))
+      .collect();
+   STATE.with_borrow_mut(|state| state.rules = rules);
 }
 
 fn ping_label(who: Who) -> &'static str {
@@ -248,17 +215,13 @@ fn ping_label(who: Who) -> &'static str {
    }
 }
 
-fn menu_row(label: &str, icon: Option<&str>, conditional: bool) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   icon.map(|name| Icon::Named(name.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: conditional,
-      children:   Vec::new(),
-   }
+fn row_for_menu(label: &str, icon: Option<&str>, conditional: bool) -> Row {
+   Row::of(Choice {
+      label:  label.to_owned(),
+      icon:   icon.map(|name| Icon::Named(name.to_owned())),
+      danger: false,
+   })
+   .asking_if(conditional)
 }
 
 fn add_menus(who: Who) {
@@ -266,66 +229,54 @@ fn add_menus(who: Who) {
       (
          MENU_ADD,
          On::Person,
-         menu_row(ping_label(who), Some("At"), true),
+         row_for_menu(ping_label(who), Some("At"), true),
       ),
       (
          MENU_REMOVE,
          On::Person,
-         menu_row(ping_label(who), Some("CheckmarkLarge"), true),
+         row_for_menu(ping_label(who), Some("CheckmarkLarge"), true),
       ),
       (
          MENU_ROLES,
          On::Guild,
-         menu_row("Reply pings for roles…", Some("Bell"), false),
+         row_for_menu("Reply pings for roles…", Some("Bell"), false),
       ),
    ];
-   let mut menus = Vec::new();
-   for (tag, target, row) in rows {
-      match menus::add(tag, target, &row) {
-         Ok(action) => menus.push(action),
-         Err(err) => app::note(&format!("{PLUGIN}: no menu row: {}", err.name())),
-      }
-   }
+   let menus = rows
+      .into_iter()
+      .filter_map(|(tag, target, row)| {
+         menus::add(tag, target, &row).noted("the menu stays without its row")
+      })
+      .collect();
    STATE.with_borrow_mut(|state| state.menus = menus);
 }
 
 fn strip_every_ping() {
-   let hook = rest::hold_requests(0u32, &Route::to(Endpoint::Messages).only(Method::Post));
-   STATE.with_borrow_mut(|state| state.hook = Some(hook));
+   stay(rest::hold_requests(
+      0u32,
+      &Route::to(Endpoint::Messages).only(Method::Post),
+   ));
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Number(_) | Cell::Nothing => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-async fn first_text(query: &str, args: Vec<String>) -> Option<String> {
+async fn text_that_comes_first(query: &str, args: Vec<String>) -> Option<String> {
    match past::ask(query.to_owned(), args).await {
-      Ok(found) => cell_text(found.rows.first()?.first()),
+      Ok(found) => found.rows.first()?.text(0),
       Err(err) => {
-         app::warn(&format!("{PLUGIN}: reading the cache: {err}"));
+         app::warn(&format!(
+            "{PLUGIN}: what Discord keeps can't be read: {err}"
+         ));
          None
       },
    }
 }
 
-async fn user_name(user: u64) -> String {
-   let found = first_text(
-      "SELECT coalesce(json_extract(CAST(v AS TEXT), '$.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.username')) FROM users WHERE k = ? LIMIT 1",
-      vec![format!("{user:020}")],
-   )
-   .await;
-   found.unwrap_or_else(|| user.to_string())
+async fn name_of_user(user: u64) -> String {
+   let name = names::find_person(user).await;
+   name.unwrap_or_else(|| user.to_string())
 }
 
 async fn role_name(role: u64) -> String {
-   let found = first_text(
+   let found = text_that_comes_first(
       "SELECT json_extract(item.value, '$.name') FROM guilds g, \
        json_each(json_extract(CAST(g.v AS TEXT), '$.roles')) item \
        WHERE CAST(json_extract(item.value, '$.id') AS TEXT) = ? LIMIT 1",
@@ -342,8 +293,8 @@ struct Role {
    position: i64,
 }
 
-async fn guild_roles(guild: u64) -> Vec<Role> {
-   let Some(text) = first_text(
+async fn roles_of_server(guild: u64) -> Vec<Role> {
+   let Some(text) = text_that_comes_first(
       "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1",
       vec![format!("{guild:020}")],
    )
@@ -403,7 +354,7 @@ fn role_row(tag: u32, role: &Role, checked: bool) -> Option<(Node, Node)> {
 }
 
 async fn open_picker(guild: u64) {
-   let roles = guild_roles(guild).await;
+   let roles = roles_of_server(guild).await;
    if roles.is_empty() {
       screen::toast("No roles found for this server yet. Open the server once and try again");
       return;
@@ -508,19 +459,21 @@ fn filter_roles(typed: &str) {
 
 fn save_roles() {
    let options = Options::load();
-   let in_settings = ids(&options.roles);
+   let stands_in_settings = ids(&options.roles);
    let outcome = STATE.with_borrow_mut(|state| {
       let picker = state.picker.take()?;
-      let guild_roles = picker
+      let roles_of_server = picker
          .rows
          .iter()
          .map(|row| row.id)
          .collect::<BTreeSet<_>>();
-      state.roles.retain(|role| !guild_roles.contains(role));
-      state.roles.extend(picker.checked.difference(&in_settings));
-      let stuck = guild_roles
+      state.roles.retain(|role| !roles_of_server.contains(role));
+      state
+         .roles
+         .extend(picker.checked.difference(&stands_in_settings));
+      let stuck = roles_of_server
          .iter()
-         .any(|role| in_settings.contains(role) && !picker.checked.contains(role));
+         .any(|role| stands_in_settings.contains(role) && !picker.checked.contains(role));
       app::note(&format!("{PLUGIN}: saved roles for {}", picker.guild));
       Some((save(ROLES_KEY, &state.roles), stuck))
    });
@@ -529,7 +482,7 @@ fn save_roles() {
    };
    apply(&options);
    if !saved {
-      screen::toast("Couldn't save the roles");
+      screen::toast("The roles weren't saved");
    } else if stuck {
       screen::toast("Saved. Some roles are in the plugin settings, remove them there");
    } else {
@@ -552,7 +505,7 @@ fn toggle_person(user: u64) {
    });
    apply(&options);
    if !saved {
-      screen::toast("Couldn't save the change");
+      screen::toast("Your change wasn't saved");
    } else if added {
       screen::toast("Added to your reply ping list");
    } else {
@@ -592,7 +545,7 @@ async fn open_overview() {
       lines.push((
          user,
          false,
-         user_name(user).await,
+         name_of_user(user).await,
          picked_people.contains(&user),
       ));
    }
@@ -684,7 +637,7 @@ async fn open_overview() {
    }
 }
 
-fn remove_entry(index: usize, role: bool) {
+fn take_entry_out(index: usize, role: bool) {
    let saved = STATE.with_borrow_mut(|state| {
       let overview = state.overview.as_mut()?;
       let entry = overview
@@ -711,7 +664,7 @@ fn remove_entry(index: usize, role: bool) {
    screen::toast(if saved {
       "Removed"
    } else {
-      "Couldn't save the change"
+      "Your change wasn't saved"
    });
 }
 
@@ -739,16 +692,7 @@ impl Plugin for NoReplyMention {
             let options = Options::load();
             apply(&options);
             add_menus(options.who);
-            let command = commands::add(
-               COMMAND,
-               "noreply",
-               "Show who your replies ping",
-               None,
-               &Form::Words,
-            )
-            .inspect_err(|err| app::note(&format!("{PLUGIN}: no command: {}", err.name())))
-            .ok();
-            STATE.with_borrow_mut(|state| state.command = command);
+            Slash::new("noreply", "Show who your replies ping").offer(COMMAND);
          },
          Err(err) => {
             app::note(&format!("{PLUGIN}: {}, replies never ping", err.name()));
@@ -843,9 +787,9 @@ impl Plugin for NoReplyMention {
          },
          (tag, Touch::Pressed) => {
             if let Some(index) = index_of(PERSON_REMOVE_TAGS, tag) {
-               remove_entry(index, false);
+               take_entry_out(index, false);
             } else if let Some(index) = index_of(ROLE_REMOVE_TAGS, tag) {
-               remove_entry(index, true);
+               take_entry_out(index, true);
             }
          },
          _ => {},

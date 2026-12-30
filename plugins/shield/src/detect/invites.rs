@@ -26,14 +26,14 @@ pub struct InviteAssessment {
 }
 
 pub struct InviteInput<'a> {
-   pub guild_name:       &'a str,
-   pub guild_created_at: i64,
-   pub message_sent_at:  i64,
-   pub verified:         bool,
-   pub now:              i64,
+   pub how_server_is_called: &'a str,
+   pub guild_created_at:     i64,
+   pub message_sent_at:      i64,
+   pub verified:             bool,
+   pub now:                  i64,
 }
 
-const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+const ONE_DAY: i64 = 24 * 60 * 60 * 1000;
 const TAKEOVER_SLACK_MS: i64 = 60 * 60 * 1000;
 
 static BAIT_NAME: LazyLock<Pattern> = LazyLock::new(|| {
@@ -70,7 +70,7 @@ fn claims_to_be_discord(name: &str) -> bool {
 }
 
 pub fn format_age(ms: i64) -> String {
-   let days = ms.div_euclid(DAY_MS);
+   let days = ms.div_euclid(ONE_DAY);
    if days <= 0 {
       return "today".to_owned();
    }
@@ -91,7 +91,7 @@ pub fn format_age(ms: i64) -> String {
 pub fn assess_invite(input: &InviteInput<'_>) -> InviteAssessment {
    let mut findings = Vec::new();
    let age_ms = input.now - input.guild_created_at;
-   let age_days = age_ms as f64 / DAY_MS as f64;
+   let age_days = age_ms as f64 / ONE_DAY as f64;
 
    if input.guild_created_at > input.message_sent_at + TAKEOVER_SLACK_MS {
       findings.push(InviteFinding {
@@ -99,14 +99,14 @@ pub fn assess_invite(input: &InviteInput<'_>) -> InviteAssessment {
          text: "This invite was taken over: the server it leads to was created after this message was sent. Scammers re-register old invite links.".to_owned(),
       });
    }
-   if !input.verified && claims_to_be_discord(input.guild_name) {
+   if !input.verified && claims_to_be_discord(input.how_server_is_called) {
       findings.push(InviteFinding {
          high: true,
          text: "Calls itself an official Discord server, but Discord hasn't verified it."
             .to_owned(),
       });
    }
-   if age_days < 30.0 && BAIT_NAME.test(input.guild_name) {
+   if age_days < 30.0 && BAIT_NAME.test(input.how_server_is_called) {
       findings.push(InviteFinding {
          high: age_days < 7.0,
          text: "A brand-new server about giveaways, Nitro, Steam or support: typical for scam servers that make you \"verify\" with a QR code or a command.".to_owned(),

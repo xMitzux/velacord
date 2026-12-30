@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::Color;
 
 const MOST: usize = 16;
-const LONGEST_NAME: usize = 32;
+const LETTERS_PER_NAME: usize = 32;
 const SHADER_WORDS: &str =
    "NULL Self abstract active alias alignas alignof as asm asm_fragment async attribute auto \
     await become break case cast catch class co_await co_return co_yield coherent column_major \
@@ -61,7 +61,7 @@ pub enum KnobKind {
 
 fn hex_color<'de, D: Deserializer<'de>>(input: D) -> Result<[u8; 3], D::Error> {
    let text = String::deserialize(input)?;
-   parse_hex(&text).ok_or_else(|| D::Error::custom("not a #rrggbb color"))
+   parse_hex(&text).ok_or_else(|| D::Error::custom("this color isn't written as #rrggbb"))
 }
 
 #[must_use]
@@ -84,7 +84,7 @@ fn between(value: f64, min: Option<f64>, max: Option<f64>) -> f64 {
 }
 
 fn fits_a_shader(name: &str) -> bool {
-   name.len() <= LONGEST_NAME
+   name.len() <= LETTERS_PER_NAME
       && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
       && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
       && name != "_"
@@ -252,48 +252,44 @@ mod tests {
    fn a_tag_names_a_kind_a_default_and_a_label() {
       for (tag, kind, label) in [
          (
-            "speed number 1 0.25..4 Speed up",
-            number(1.0, Some((0.25, 4.0))),
-            "Speed up",
+            "zoom number 3 0.5..6 Zoom in",
+            number(3.0, Some((0.5, 6.0))),
+            "Zoom in",
          ),
+         ("zoom NUMBER 9 0..4", number(4.0, Some((0.0, 4.0))), "zoom"),
          (
-            "speed NUMBER 9 0..4",
-            number(4.0, Some((0.0, 4.0))),
-            "speed",
-         ),
-         (
-            "speed number 2 4..1 Two words",
+            "zoom number 2 4..1 A long name",
             number(2.0, None),
-            "Two words",
+            "A long name",
          ),
          (
-            "speed number -2 Wait... longer",
+            "zoom number -2 Hold on... there",
             number(-2.0, None),
-            "Wait... longer",
+            "Hold on... there",
          ),
          (
-            "glow color #f80 Glow",
+            "tint color #08f Tint",
             KnobKind::Color {
-               default: [0xFF, 0x88, 0x00],
+               default: [0x00, 0x88, 0xFF],
             },
-            "Glow",
+            "Tint",
          ),
          (
-            "trails switch on",
+            "ripple switch on",
             KnobKind::Switch { default: true },
-            "trails",
+            "ripple",
          ),
          (
-            "trails switch FALSE",
+            "ripple switch FALSE",
             KnobKind::Switch { default: false },
-            "trails",
+            "ripple",
          ),
          (
-            "mood select calm||wild",
+            "tone select soft||loud",
             KnobKind::Select {
-               options: vec!["calm".into(), "wild".into()],
+               options: vec!["soft".into(), "loud".into()],
             },
-            "mood",
+            "tone",
          ),
       ] {
          let param = read(tag).unwrap_or_else(|| panic!("{tag} is a setting"));
@@ -303,27 +299,27 @@ mod tests {
 
    #[test]
    fn half_a_tag_is_no_setting() {
-      let crowded = format!("mood select {}", ["x"; MOST + 1].join("|"));
-      let long = format!("{} switch on", "a".repeat(LONGEST_NAME + 1));
+      let crowded = format!("tone select {}", ["x"; MOST + 1].join("|"));
+      let long = format!("{} switch on", "a".repeat(LETTERS_PER_NAME + 1));
       for tag in [
          "",
-         "speed",
-         "speed number",
-         "speed number fast",
-         "speed number inf",
-         "speed number 1 0..inf",
-         "speed number 1 ..5",
-         "speed number 1 0..",
-         "speed number 1 0..nan",
-         "speed kind 1",
-         "glow color red",
-         "glow color #12345",
-         "glow color #1234",
-         "glow color #ggg",
-         "trails switch maybe",
-         "mood select |",
+         "zoom",
+         "zoom number",
+         "zoom number fast",
+         "zoom number inf",
+         "zoom number 1 0..inf",
+         "zoom number 1 ..5",
+         "zoom number 1 0..",
+         "zoom number 1 0..nan",
+         "zoom kind 1",
+         "tint color red",
+         "tint color #12345",
+         "tint color #1234",
+         "tint color #ggg",
+         "ripple switch maybe",
+         "tone select |",
          "9lives switch on",
-         "my-speed switch on",
+         "my-zoom switch on",
          "__x switch on",
          "_ switch on",
          "loop switch on",
@@ -350,25 +346,25 @@ mod tests {
    #[test]
    fn a_picked_value_counts_when_it_fits() {
       for (tag, picks) in [
-         ("speed number 1 0..4", [
+         ("zoom number 1 0..4", [
             (json!(9), "4.0"),
             (json!(2.5), "2.5"),
             (json!("fast"), "1.0"),
          ]),
-         ("glow color #ff7a3c", [
+         ("tint color #3c7aff", [
             (json!(" #ABC "), "#aabbcc"),
-            (json!("red"), "#ff7a3c"),
-            (json!(3), "#ff7a3c"),
+            (json!("red"), "#3c7aff"),
+            (json!(3), "#3c7aff"),
          ]),
-         ("trails switch off", [
+         ("ripple switch off", [
             (json!(true), "1"),
             (json!(false), "0"),
             (json!("on"), "0"),
          ]),
-         ("mood select calm|wild", [
-            (json!("wild"), "wild"),
-            (json!("gone"), "calm"),
-            (json!(null), "calm"),
+         ("tone select soft|loud", [
+            (json!("loud"), "loud"),
+            (json!("gone"), "soft"),
+            (json!(null), "soft"),
          ]),
       ] {
          let param = read(tag).unwrap();
@@ -389,11 +385,11 @@ mod tests {
    #[test]
    fn a_manifest_writes_settings_as_json() {
       let params: Vec<Knob> = serde_json::from_value(json!([
-         { "name": "glow", "label": "Glow", "kind": "color", "default": "#ff7a3c" },
-         { "name": "speed", "kind": "number", "default": 2, "max": 3.5 },
+         { "name": "tint", "label": "Tint", "kind": "color", "default": "#3c7aff" },
+         { "name": "zoom", "kind": "number", "default": 2, "max": 3.5 },
       ]))
       .unwrap();
-      assert_eq!(params[0], read("glow color #ff7a3c Glow").unwrap());
+      assert_eq!(params[0], read("tint color #3c7aff Tint").unwrap());
       assert_eq!(params[1].kind, KnobKind::Number {
          default: 2.0,
          min:     None,
@@ -401,7 +397,7 @@ mod tests {
       });
       assert!(
          serde_json::from_value::<Knob>(
-            json!({ "name": "glow", "kind": "color", "default": "red" })
+            json!({ "name": "tint", "kind": "color", "default": "red" })
          )
          .is_err()
       );

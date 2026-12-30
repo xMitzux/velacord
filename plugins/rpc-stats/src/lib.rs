@@ -1,21 +1,17 @@
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    ToJson as _,
    Trouble,
    app,
+   clock,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   presence,
    presence::{
-      self,
       Activity,
       Doing,
    },
@@ -23,8 +19,7 @@ use velacord_sdk::{
    store,
 };
 
-const DAY_MS: i64 = 86_400_000;
-const SETTLE_MS: u32 = 15_000;
+const CALM_DOWN: u32 = 15_000;
 const COUNT_KEY: &str = "count";
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -33,15 +28,10 @@ enum Hook {
    Show,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "application",
-      title = "Application ID",
-      about = "From discord.com/developers/applications. Its name becomes the activity name",
-      usual = ""
-   )]
-   application: String,
+velacord_sdk::options! {
+   application = line,
+      "Application ID",
+      "From discord.com/developers/applications. Its name becomes the activity name";
 }
 
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -51,27 +41,20 @@ struct Count {
    total: u64,
 }
 
-thread_local! {
-   static COUNT: RefCell<Option<Count>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static PENDING: Flag<bool> = const { Flag::new(false) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   COUNT: Option<Count>;
+   PENDING: Cell<bool>;
+   WARNED: Cell<bool>;
 }
 
 #[expect(
    clippy::cast_possible_wrap,
    reason = "milliseconds since 1970 fit in i64"
 )]
-fn today() -> i64 {
-   let at = app::clock();
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   (at as i64 + offset).div_euclid(DAY_MS)
-}
-
-fn with_count<R>(work: impl FnOnce(&mut Count) -> R) -> R {
+fn and_count<R>(work: impl FnOnce(&mut Count) -> R) -> R {
    COUNT.with_borrow_mut(|cached| {
       let count = cached.get_or_insert_with(|| store::load::<Count>(COUNT_KEY).unwrap_or_default());
-      let day = today();
+      let day = clock::today();
       if count.day != day {
          count.day = day;
          count.today = 0;
@@ -85,7 +68,7 @@ fn plural(count: u64) -> &'static str {
 }
 
 fn activity() -> Activity {
-   let (today, total) = with_count(|count| (count.today, count.total));
+   let (today, total) = and_count(|count| (count.today, count.total));
    Activity {
       doing:   Doing::Playing,
       details: Some(format!("Sent {today} {} today", plural(today))),
@@ -140,11 +123,7 @@ impl Plugin for RpcStats {
          guild:   None,
          author:  app::me(),
       };
-      HOOKS.set(vec![events::listen(
-         Hook::Sent,
-         Event::MessageCreate,
-         mine,
-      )?]);
+      events::listen(Hook::Sent, Event::MessageCreate, mine).hold()?;
       app::later(Hook::Show, 0);
       Ok(())
    }
@@ -156,7 +135,7 @@ impl Plugin for RpcStats {
       if payload.author() != Some(me) {
          return;
       }
-      let saved = with_count(|count| {
+      let saved = and_count(|count| {
          count.today += 1;
          count.total += 1;
          count.to_json()
@@ -171,7 +150,7 @@ impl Plugin for RpcStats {
 
    async fn later(_tag: Hook, id: u64) {
       if id == 1 {
-         app::sleep(SETTLE_MS).await;
+         app::sleep(CALM_DOWN).await;
          PENDING.set(false);
       }
       show().await;

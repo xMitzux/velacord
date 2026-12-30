@@ -14,19 +14,19 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ReadySource {
+pub struct SourceOfReady {
    pub handler: usize,
    pub text:    usize,
 }
 
-pub fn source(ix: &CodeMap<'_>, ready: usize) -> Found<ReadySource> {
+pub fn source(ix: &CodeMap<'_>, ready: usize) -> Found<SourceOfReady> {
    let parse = first_call(ix, ready)?;
    let (handler, text) = parsed_text(ix, &parse)
       .or_else(|err| size_checked_text(ix, &parse).map_err(|other| format!("{err}; {other}")))?;
-   Ok(ReadySource { handler, text })
+   Ok(SourceOfReady { handler, text })
 }
 
-pub fn supplemental_parse(ix: &CodeMap<'_>, handler: usize) -> Found<usize> {
+pub fn parses_supplement(ix: &CodeMap<'_>, handler: usize) -> Found<usize> {
    let parse = first_call(ix, handler)?.start;
    let elsewhere = fed_with(ix, parse)?
       .iter()
@@ -52,10 +52,10 @@ fn parsed_text(ix: &CodeMap<'_>, parse: &Func<'_>) -> Found<(usize, usize)> {
    let (ptr, len) = (ix.isa.takes_after_slot(0)?, ix.isa.takes_after_slot(1)?);
    let text = callers
       .filter(|func| keeps_text(func, ptr, len))
-      .one("READY text parse")?;
+      .one("reading the text of READY")?;
    fed_with(ix, text.start)?
       .into_iter()
-      .agreed("READY text source")
+      .agreed("where the text of READY comes from")
 }
 
 fn size_checked_text(ix: &CodeMap<'_>, parse: &Func<'_>) -> Found<(usize, usize)> {

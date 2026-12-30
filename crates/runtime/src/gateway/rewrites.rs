@@ -69,7 +69,7 @@ pub(super) fn tell_original(before: &str, after: &str) {
 #[cfg(test)]
 mod tests {
    use phoenix_sigs::{
-      REST_WORDS,
+      REST_SPACE,
       RawText,
    };
 
@@ -87,7 +87,7 @@ mod tests {
       let event = RawEvent {
          name: raw(name),
          data: raw(&data),
-         rest: [0; REST_WORDS],
+         rest: [0; REST_SPACE],
       };
       let changed = EventVerdict::Replace("[]".into());
       let seen = |name: &str| event_verdict(name.as_bytes(), data.as_ptr());

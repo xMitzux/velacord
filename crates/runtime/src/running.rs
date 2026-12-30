@@ -26,13 +26,13 @@ use phoenix_sigs::{
 use crate::{
    Error,
    Platform,
-   atomic_file,
    choices,
    gateway,
    manage,
    remote,
    seal,
    wasm,
+   whole_file,
 };
 
 pub struct State {
@@ -52,11 +52,11 @@ impl State {
       self.home.join(name)
    }
 
-   pub fn choices_path(&self) -> PathBuf {
+   pub fn file_of_choices(&self) -> PathBuf {
       self.at("plugins.json")
    }
 
-   pub fn plugins_dir(&self) -> PathBuf {
+   pub fn folder_for_plugins(&self) -> PathBuf {
       self.at("plugins")
    }
 
@@ -64,13 +64,13 @@ impl State {
       self.at("recordings-folder.txt")
    }
 
-   pub fn storage_path(&self, plugin: &str) -> PathBuf {
+   pub fn file_in_storage(&self, plugin: &str) -> PathBuf {
       let mut path = self.at("storage");
       path.push(format!("{plugin}.json"));
       path
    }
 
-   pub fn files_dir(&self) -> PathBuf {
+   pub fn folder_for_files(&self) -> PathBuf {
       let known = DISCORD_FILES.get().map(PathBuf::as_path);
       let around = || self.home.parent().unwrap_or(&self.home);
       known.unwrap_or_else(around).to_owned()
@@ -100,56 +100,61 @@ pub fn safe_mode() -> bool {
    SAFE_MODE.load(Ordering::Acquire)
 }
 
-pub fn set_safe_mode(on: bool) {
+pub fn turn_safe_mode(on: bool) {
    SAFE_MODE.store(on, Ordering::Release);
 }
 
 #[must_use]
-pub fn staff_enabled() -> bool {
+pub fn is_staff_allowed() -> bool {
    STAFF.load(Ordering::Acquire)
 }
 
-pub fn set_staff_enabled(on: bool) {
+pub fn allow_staff(on: bool) {
    STAFF.store(on, Ordering::Release);
    choices::save();
 }
 
 #[must_use]
-pub fn remote_shell_enabled() -> bool {
+pub fn is_shell_allowed() -> bool {
    remote::enabled()
 }
 
-pub fn set_remote_shell_flag(on: bool) {
+pub fn mark_shell(on: bool) {
    remote::set_flag(on);
 }
 
-pub fn set_remote_shell_enabled(on: bool) {
+pub fn allow_shell(on: bool) {
    remote::set_enabled(on);
    choices::save();
 }
 
 #[must_use]
-pub fn first_time(name: &str, value: &str) -> bool {
+pub fn only_once(name: &str) -> bool {
+   let note = state().map(|state| state.at(&format!("{name}.shown")));
+   note.is_some_and(|note| !note.exists() && whole_file::replace(&note, b"").is_ok())
+}
+
+pub fn never_ran(name: &str, value: &str) -> bool {
    let Some(state) = state() else {
       return false;
    };
    let note = state.at(&format!("{name}.shown"));
    let shown = fs::read(&note).is_ok_and(|shown| shown == value.as_bytes());
-   !shown && atomic_file::replace(&note, value.as_bytes()).is_ok()
+   !shown && whole_file::replace(&note, value.as_bytes()).is_ok()
 }
 
-pub fn refresh_settings() {
-   let Some(shown_on) = platform() else {
+pub fn redraw_settings() {
+   let Some(entries_for) = platform() else {
       return;
    };
-   shown_on.refresh();
+   entries_for.refresh();
 }
 
 pub fn toast(message: &str) {
-   let Some(shown_on) = platform() else {
+   let Some(entries_for) = platform() else {
       return;
    };
-   shown_on.toast(message);
+   entries_for.toast(message);
 }
 
 pub struct Plugin {
@@ -157,11 +162,11 @@ pub struct Plugin {
    pub name: String,
 }
 
-pub const WASM_MAGIC: &[u8] = b"\0asm";
+pub const WASM_START: &[u8] = b"\0asm";
 
 #[must_use]
 pub fn is_wasm(bytes: &[u8]) -> bool {
-   seal::is_sealed(bytes) || bytes.starts_with(WASM_MAGIC)
+   seal::is_sealed(bytes) || bytes.starts_with(WASM_START)
 }
 
 pub struct Started {
@@ -181,14 +186,15 @@ pub fn target() -> Result<Image<'static>, Error> {
    if cfg!(windows) && !images.is_empty() {
       found = found.or(Some(0));
    }
-   Ok(images.swap_remove(found.ok_or(Error::NoTarget)?))
+   let found = found.ok_or_else(|| format!("none of {LIBRARIES:?} is loaded"))?;
+   Ok(images.swap_remove(found))
 }
 
 pub fn hook_found(
    image: &Image<'static>,
    walked: EventTable,
 ) -> Result<&'static EventTable, Error> {
-   log::info!("gateway registry: {} events", walked.iter().count());
+   log::info!("events: Discord lists {}", walked.iter().count());
    gateway::swap(image, walked)
 }
 
@@ -197,7 +203,7 @@ pub fn hook(image: &Image<'static>) -> Result<&'static EventTable, Error> {
    hook_found(image, walked)
 }
 
-pub fn start_hooked(
+pub fn start_with_hooks(
    image: Image<'static>,
    home: PathBuf,
    platform: &'static dyn Platform,
@@ -208,8 +214,8 @@ pub fn start_hooked(
    RUNNING.set(started).map_err(|_| Error::AlreadyStarted)?;
    let state = state().ok_or(Error::NotStarted)?;
 
-   let first_run = !state.choices_path().exists();
-   platform.before_plugins(&state.home);
+   let first_run = !state.file_of_choices().exists();
+   platform.ahead_of_plugins(&state.home);
    let plugins = load(state, bundled)?;
    platform.started(first_run, &plugins);
    Ok(Started {
@@ -234,7 +240,7 @@ fn note_scripts(folder: &Path) {
 }
 
 fn load(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<String>, Error> {
-   let (folder, path) = (state.plugins_dir(), state.choices_path());
+   let (folder, path) = (state.folder_for_plugins(), state.file_of_choices());
    let saved = choices::load(&path)?;
    STAFF.store(saved.staff, Ordering::Release);
    remote::set_flag(saved.remote_shell);
@@ -247,9 +253,9 @@ fn load(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<String>, Erro
       .map(|Plugin { code, name }| (name, seal::open(code)))
       .collect::<BTreeMap<_, _>>();
    let running = match wasm::start(&state.home) {
-      Ok(host) => host.load_installed(&folder, &path, components),
+      Ok(host) => host.load_present(&folder, &path, components),
       Err(error) => {
-         log::error!("plugins are off: {error}");
+         log::error!("no plugins this time: {error}");
          Vec::new()
       },
    };

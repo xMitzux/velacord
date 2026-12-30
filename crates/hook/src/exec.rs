@@ -42,7 +42,7 @@ pub fn room_near(next: usize, below: usize, len: usize) -> Option<usize> {
       places.take_while(|at| reaches(*at)).find_map(|at| {
          let block = process::runnable(Some(at), len)?;
          if !reaches(block) {
-            process::give_back(block, len);
+            process::return_it(block, len);
             return None;
          }
          Some(block)

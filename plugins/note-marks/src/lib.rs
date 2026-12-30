@@ -1,23 +1,17 @@
-use std::{
-   cell::{
-      Cell as Counter,
-      RefCell,
-   },
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
@@ -32,29 +26,18 @@ const NOTE_YELLOW: u32 = 0xFFF5_C26B;
 const NOTE_UPDATE: &str = "USER_NOTE_UPDATE";
 const MOST_MARKS: usize = 5_000;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "preview",
-      title = "Show the start of the note",
-      about = "Adds the first few words of your note after the note symbol",
-      usual = true
-   )]
-   preview: bool,
-   #[option(
-      key = "directMessages",
-      title = "Mark in the DM list",
-      about = "Show the note symbol next to people in your DM list",
-      usual = true
-   )]
-   direct:  bool,
-   #[option(
-      key = "members",
-      title = "Mark in the member list",
-      about = "Show the note symbol next to people in server member lists",
-      usual = true
-   )]
-   members: bool,
+velacord_sdk::options! {
+   preview = switch(on),
+      "Show the start of the note",
+      "Adds the first few words of your note after the note symbol";
+
+   direct as "directMessages" = switch(on),
+      "Mark in the DM list",
+      "Show the note symbol next to people in your DM list";
+
+   members = switch(on),
+      "Mark people in the member list",
+      "Show the note symbol next to people in server member lists";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -76,19 +59,11 @@ struct State {
    direct:  bool,
    members: bool,
    shelves: Vec<Shelf>,
-   hooks:   Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static ROUND: Counter<u64> = const { Counter::new(0) };
-}
-
-fn id_of(value: &Tree) -> Option<u64> {
-   value
-      .as_text()
-      .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.as_id())
+velacord_sdk::memory! {
+   STATE: State;
+   ROUND: Cell<u64>;
 }
 
 fn read_notes(body: &Tree) -> BTreeMap<u64, String> {
@@ -107,7 +82,7 @@ fn read_notes(body: &Tree) -> BTreeMap<u64, String> {
             .iter()
             .filter_map(|entry| {
                let user = entry.at("note_user_id").or_else(|| entry.at("id"))?;
-               Some((id_of(&user)?, entry.text("note")?))
+               Some((user.as_id()?, entry.text("note")?))
             })
             .filter(|(_, note)| !note.trim().is_empty())
             .collect()
@@ -198,7 +173,7 @@ async fn reload() -> bool {
 
 fn note_changed(payload: &Heard) {
    let json = payload;
-   let Some(user) = json.at("id").as_ref().and_then(id_of) else {
+   let Some(user) = json.id("id") else {
       return;
    };
    let note = json.text("note").unwrap_or_default();
@@ -254,15 +229,11 @@ impl Plugin for NoteMarks {
          return Ok(());
       }
       let all = Only::ALL;
-      let hooks = events::listen(Hook::NoteChanged, NOTE_UPDATE, all)
-         .inspect_err(|err| app::note(&format!("no {NOTE_UPDATE} events: {err:?}")))
-         .ok()
-         .into_iter()
-         .collect();
+      events::listen(Hook::NoteChanged, NOTE_UPDATE, all)
+         .offer(&format!("no {NOTE_UPDATE} events"));
       take_options(&Options::load());
       STATE.with_borrow_mut(|state| {
          state.shelves = shelves;
-         state.hooks = hooks;
       });
       let round = ROUND.get() + 1;
       ROUND.set(round);

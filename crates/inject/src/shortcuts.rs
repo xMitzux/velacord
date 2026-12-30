@@ -19,7 +19,7 @@ use crate::{
       Shortcut,
    },
    discord,
-   process::same_path,
+   process::is_same_place,
    trouble::Result,
 };
 
@@ -43,7 +43,7 @@ impl Places {
 
    fn own(&self) -> [(PathBuf, &'static str, &'static str); 3] {
       let whole = "Discord with Velacord";
-      let bare = "Discord past the access gate, without plugins";
+      let bare = "Only opens Discord's access gate, no plugins";
       [
          (self.programs.join("Velacord.lnk"), "", whole),
          (self.desktop.join("Velacord.lnk"), "", whole),
@@ -110,10 +110,10 @@ impl Places {
          .filter(|(_, shortcut)| {
             shortcut
                .target()
-               .is_ok_and(|target| same_path(&target, launcher))
+               .is_ok_and(|target| is_same_place(&target, launcher))
          })
          .map(|(place, shortcut)| {
-            if own.iter().any(|(own, ..)| same_path(own, place)) {
+            if own.iter().any(|(own, ..)| is_same_place(own, place)) {
                drop(shortcut);
                return Ok(fs::remove_file(place)?);
             }
@@ -122,7 +122,7 @@ impl Places {
             }
             let icon = shortcut.icon()?;
             shortcut.set_target(&client)?;
-            if icon.as_os_str().is_empty() || same_path(&icon, launcher) {
+            if icon.as_os_str().is_empty() || is_same_place(&icon, launcher) {
                shortcut.set_icon(&client)?;
             }
             shortcut.save(None)
@@ -149,8 +149,8 @@ fn refresh(place: &Path, launcher: &Path) -> Result<()> {
    let icon = shortcut.icon()?;
    let from_discord = icon
       .parent()
-      .is_some_and(|folder| discord::is_client(folder, &icon));
-   if same_path(&shortcut.target()?, launcher) && (from_discord || is_gone(&icon)) {
+      .is_some_and(|folder| discord::looks_like_discord(folder, &icon));
+   if is_same_place(&shortcut.target()?, launcher) && (from_discord || is_gone(&icon)) {
       shortcut.set_icon(launcher)?;
       shortcut.save(None)?;
    }
@@ -162,8 +162,8 @@ fn lead_here(place: &Path, app: &Path, client: Option<&Path>, launcher: &Path) -
       return Ok(());
    };
    let (target, icon) = (shortcut.target()?, shortcut.icon()?);
-   let starts_discord = discord::is_client(app, &target);
-   if !starts_discord && !same_path(&target, launcher) {
+   let starts_discord = discord::looks_like_discord(app, &target);
+   if !starts_discord && !is_same_place(&target, launcher) {
       return Ok(());
    }
    let plain = icon.as_os_str().is_empty();
@@ -299,7 +299,7 @@ mod tests {
          let (target, found) = seen(place);
          assert_eq!(target, user.launcher, "{}", place.display());
          assert!(
-            same_path(&found, icon),
+            is_same_place(&found, icon),
             "{} {}",
             place.display(),
             found.display()
@@ -332,7 +332,7 @@ mod tests {
       ] {
          let place = user.link(r"desktop\Velacord.lnk", &user.launcher, icon);
          user.route();
-         assert!(same_path(&seen(&place).1, wanted), "{icon}");
+         assert!(is_same_place(&seen(&place).1, wanted), "{icon}");
       }
       let other = user.folder.put(r"other\velacord.exe", "");
       let place = user.link(r"desktop\Velacord.lnk", &other, gone);

@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    Verdict,
@@ -11,6 +9,7 @@ use velacord_sdk::{
       Route,
    },
    screen,
+   stay,
 };
 
 const RENAMES: &[(&str, &str)] = &[
@@ -35,20 +34,14 @@ enum Hook {
    Message,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "announce",
-      title = "Tell me when a file is renamed",
-      about = "Shows a short note each time a file gets a new ending",
-      usual = true
-   )]
-   announce: bool,
+velacord_sdk::options! {
+   announce = switch(on),
+      "Tell me when a file is renamed",
+      "Shows a short note each time a file gets a new ending";
 }
 
-thread_local! {
-   static HOOKS: RefCell<Vec<rest::Watch>> = const { RefCell::new(Vec::new()) };
-   static ANNOUNCE: RefCell<Option<bool>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   ANNOUNCE: Option<bool>;
 }
 
 fn announce() -> bool {
@@ -111,15 +104,14 @@ struct FixFileExtensions;
 )]
 impl Plugin for FixFileExtensions {
    async fn start() -> Result<(), String> {
-      let upload = rest::hold_requests(
+      stay(rest::hold_requests(
          Hook::Upload,
          &Route::to(Endpoint::Attachments).only(Method::Post),
-      );
-      let message = rest::hold_requests(
+      ));
+      stay(rest::hold_requests(
          Hook::Message,
          &Route::to(Endpoint::Messages).only(Method::Post),
-      );
-      HOOKS.set(vec![upload, message]);
+      ));
       Ok(())
    }
 

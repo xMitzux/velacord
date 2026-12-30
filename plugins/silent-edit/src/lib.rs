@@ -1,54 +1,42 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Spot,
+   ToJson,
    Tree,
    Trouble,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Takes,
+      Slash,
    },
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
-   rest::{
-      self,
-      Method,
-   },
+   past,
+   past::Cell,
+   rest,
+   rest::Method,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
    },
+   view,
    view::{
-      self,
       Align,
       Button,
       ButtonLook,
@@ -61,18 +49,13 @@ use velacord_sdk::{
    },
 };
 
-const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
+const WITHOUT_SOUND: u64 = 1 << 12;
 const DELETE_DELAY_MS: u32 = 400;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "silent",
-      title = "Send without a notification",
-      about = "The new message doesn't ping anyone again",
-      usual = true
-   )]
-   silent: bool,
+velacord_sdk::options! {
+   silent = switch(on),
+      "Send without a notification",
+      "The new message doesn't ping anyone again";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -104,44 +87,17 @@ struct Editing {
 
 #[derive(Default)]
 struct State {
-   last:    HashMap<u64, Original>,
-   hooks:   Vec<Listener>,
-   action:  Option<Entry>,
-   command: Option<Command>,
+   last: HashMap<u64, Original>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static EDITING: RefCell<Option<Editing>> = const { RefCell::new(None) };
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: State;
+   EDITING: Option<Editing>;
+   OPTIONS: Option<Options>;
 }
 
 fn silent_on() -> bool {
    OPTIONS.with_borrow_mut(|cached| cached.get_or_insert_with(Options::load).silent)
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value
-      .as_text()
-      .and_then(|text| text.parse().ok())
-      .or_else(|| value.as_id())
 }
 
 fn own(message: &Message) -> bool {
@@ -178,9 +134,9 @@ async fn last_in_store(channel: u64, me: u64) -> Option<Original> {
    };
    let message = Tree::parse(&text)?;
    let reference = message.at("message_reference");
-   let reply_to = reference.and_then(|reference| id_of(reference.at("message_id")));
+   let reply_to = reference.and_then(|reference| reference.id("message_id"));
    Some(Original {
-      id: id_of(message.at("id"))?,
+      id: message.id("id")?,
       channel,
       reply_to,
       reply_ping: false,
@@ -188,11 +144,7 @@ async fn last_in_store(channel: u64, me: u64) -> Option<Original> {
 }
 
 fn body(original: &Original, text: &str) -> String {
-   let flags = if silent_on() {
-      SUPPRESS_NOTIFICATIONS
-   } else {
-      0
-   };
+   let flags = if silent_on() { WITHOUT_SOUND } else { 0 };
    let reference = original
       .reply_to
       .map(|reply| {
@@ -204,7 +156,7 @@ fn body(original: &Original, text: &str) -> String {
       .unwrap_or_default();
    format!(
       r#"{{"content":{},"flags":{flags}{reference}}}"#,
-      quoted(text)
+      text.to_json()
    )
 }
 
@@ -283,26 +235,11 @@ fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
 }
 
 fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, style)))
 }
 
-fn open_editor(original: Original, current: String) -> Result<(), Trouble> {
-   let stack = |align| {
-      Stack {
-         gap: Gap::Small,
-         align,
-         wraps: false,
-      }
-   };
+fn show_editor(original: Original, current: String) -> Result<(), Trouble> {
+   let stack = |align| Stack::new(Gap::Small, align);
    let root = node(Hook::Part, &Part::Column(stack(Align::Stretch)))?;
    let field = node(
       Hook::Field,
@@ -351,15 +288,12 @@ async fn finish_editing() {
    replace_and_tell(editing.original, &text).await;
 }
 
-fn shape() -> Form {
-   Form::Fields(vec![Field {
-      name: "text".to_owned(),
-      about: "The new text for your last message here".to_owned(),
-      takes: Takes::Text,
-      needed: true,
-      longest: Some(2000),
-      ..Default::default()
-   }])
+fn shape() -> Vec<Field> {
+   vec![
+      Field::text("text", "The new text for your last message here")
+         .needed()
+         .up_to(2000),
+   ]
 }
 
 struct SilentEdit;
@@ -373,52 +307,25 @@ struct SilentEdit;
 )]
 impl Plugin for SilentEdit {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let hooks = [
+      events::watch([
          (Hook::Created, Event::MessageCreate),
          (Hook::Deleted, Event::MessageDelete),
-      ]
-      .into_iter()
-      .filter_map(|(hook, event)| {
-         events::listen(hook, event, all)
-            .inspect_err(|err| {
-               app::note(&format!(
-                  "silent-edit: {} not tracked: {err:?}",
-                  event.name()
-               ))
-            })
-            .ok()
-      })
-      .collect();
-      let command = commands::add(
-         Hook::Command,
+      ]);
+      let command = Slash::new(
          "silentedit",
          "Replaces your last message here without the edited tag",
-         None,
-         &shape(),
       )
-      .inspect_err(|err| app::note(&format!("silent-edit: no command: {err:?}")))
-      .ok();
-      let action = menus::add(Hook::Action, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Edit without edited tag".to_owned(),
-            icon:   Some(Icon::Named("Pencil".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .inspect_err(|err| app::note(&format!("silent-edit: no message action: {}", err.name())))
-      .ok();
-      if command.is_none() && action.is_none() {
+      .asks(shape())
+      .offer(Hook::Command);
+      let action = menus::add(
+         Hook::Action,
+         Menu::Message,
+         &Row::new("Edit without edited tag", "Pencil").asking(),
+      )
+      .offer("messages stay without the button");
+      if !command && !action {
          return Err("Silent Edit has no place to show up in this Discord version".to_owned());
       }
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
-         state.action = action;
-      });
       Ok(())
    }
 
@@ -503,7 +410,7 @@ impl Plugin for SilentEdit {
          return;
       };
       let current = message.content().unwrap_or_default();
-      if let Err(err) = open_editor(original, current) {
+      if let Err(err) = show_editor(original, current) {
          app::warn(&format!("silent-edit: no editor: {}", err.name()));
          screen::toast("Couldn't open the editor. Use /silentedit instead");
       }

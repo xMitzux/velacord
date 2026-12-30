@@ -1,32 +1,28 @@
-mod cache;
 mod friends;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   screen::{
-      self,
-      Note,
-   },
+   names,
+   past,
+   screen,
+   screen::Note,
 };
 
-const CALL_UPDATE: &str = "CALL_UPDATE";
+const CALL_CHANGED: &str = "CALL_UPDATE";
 const PRIVATE_PREFIX: &str = "00000000000000000000:%";
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -38,22 +34,14 @@ enum Hook {
    Missed,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "groups",
-      title = "Also group calls",
-      about = "Silence group calls too when nobody in the group is your friend",
-      usual = true
-   )]
-   groups: bool,
-   #[option(
-      key = "notify",
-      title = "Tell me quietly",
-      about = "Send a silent notification that someone who isn't your friend tried to call",
-      usual = true
-   )]
-   notify: bool,
+velacord_sdk::options! {
+   groups = switch(on),
+      "Also group calls",
+      "Silence group calls too when nobody in the group is your friend";
+
+   notify = switch(on),
+      "Tell me quietly",
+      "Send a silent notification that someone who isn't your friend tried to call";
 }
 
 #[derive(Clone)]
@@ -69,11 +57,10 @@ struct State {
    names:    HashMap<u64, String>,
    silenced: HashSet<u64>,
    pending:  Vec<u64>,
-   hooks:    Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn ids(list: Option<Tree>) -> Vec<u64> {
@@ -99,7 +86,7 @@ fn learn_channel(json: &Tree) {
       return;
    };
    let kind = json.whole("type");
-   if !matches!(kind, Some(cache::DM | cache::GROUP_DM)) {
+   if !matches!(kind, Some(names::DM | names::GROUP_CHAT)) {
       return;
    }
    let mut people = ids(json.at("recipient_ids"));
@@ -109,7 +96,7 @@ fn learn_channel(json: &Tree) {
    let mut names = Vec::new();
    if let Some(recipients) = json.at("recipients") {
       for person in recipients.items() {
-         if let (Some(user), Some(name)) = (person.id("id"), name_of(&person)) {
+         if let (Some(user), Some(name)) = (person.id("id"), its_name(&person)) {
             names.push((user, name));
          }
       }
@@ -117,7 +104,7 @@ fn learn_channel(json: &Tree) {
    let name = json.text("name").filter(|name| !name.is_empty());
    STATE.with_borrow_mut(|state| {
       state.chats.insert(id, Chat {
-         group: kind == Some(cache::GROUP_DM),
+         group: kind == Some(names::GROUP_CHAT),
          people,
          name,
       });
@@ -125,19 +112,19 @@ fn learn_channel(json: &Tree) {
    });
 }
 
-fn name_of(person: &Tree) -> Option<String> {
+fn its_name(person: &Tree) -> Option<String> {
    ["global_name", "username"]
       .into_iter()
-      .find_map(|key| person.field(key)?.as_text().filter(|name| !name.is_empty()))
+      .find_map(|key| person.text(key).filter(|name| !name.is_empty()))
 }
 
 async fn load_chats() {
-   let rows = cache::rows("SELECT CAST(v AS TEXT) FROM channels WHERE k LIKE ?", vec![
+   let rows = past::rows("SELECT CAST(v AS TEXT) FROM channels WHERE k LIKE ?", vec![
       PRIVATE_PREFIX.to_owned(),
    ])
    .await;
    for row in &rows {
-      if let Some(json) = cache::cell_text(row.first()).and_then(|text| Tree::parse(&text)) {
+      if let Some(json) = row.tree(0) {
          learn_channel(&json);
       }
    }
@@ -193,7 +180,7 @@ async fn tell(channel: u64) {
    {
       match names.get(person) {
          Some(name) => who.push(name.clone()),
-         None => who.push(cache::user_name(*person).await),
+         None => who.push(names::person(*person).await),
       }
    }
    let body = if chat.group {
@@ -223,40 +210,11 @@ struct StrangerCallGuard;
 impl Plugin for StrangerCallGuard {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![
-         events::listen_first(Hook::Calls, Event::CallCreate, all)?,
-         events::listen_first(Hook::Channels, Event::ChannelCreate, all)?,
-      ];
-      match events::listen_first(Hook::Calls, CALL_UPDATE, all) {
-         Ok(held) => hooks.push(held),
-         Err(err) => {
-            app::note(&format!(
-               "stranger-call-guard: no call updates: {}",
-               err.name()
-            ))
-         },
-      }
-      for event in friends::EVENTS {
-         match events::listen(Hook::Relations, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => {
-               app::note(&format!(
-                  "stranger-call-guard: no {event} events: {}",
-                  err.name()
-               ))
-            },
-         }
-      }
-      match events::listen(Hook::Ended, Event::CallDelete, all) {
-         Ok(held) => hooks.push(held),
-         Err(err) => {
-            app::note(&format!(
-               "stranger-call-guard: no call ends: {}",
-               err.name()
-            ))
-         },
-      }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
+      events::listen_first(Hook::Calls, Event::CallCreate, all).hold()?;
+      events::listen_first(Hook::Channels, Event::ChannelCreate, all).hold()?;
+      events::listen_first(Hook::Calls, CALL_CHANGED, all).offer("no call updates");
+      events::watch(friends::EVENTS.map(|event| (Hook::Relations, event)));
+      events::listen(Hook::Ended, Event::CallDelete, all).offer("no call ends");
       friends::load().await;
       load_chats().await;
       Ok(())
@@ -268,7 +226,7 @@ impl Plugin for StrangerCallGuard {
          learn_channel(&json);
          return true;
       }
-      let (Some(me), Some(channel)) = (app::me(), json.id("channel_id")) else {
+      let (Some(me), Some(channel)) = (app::me(), json.channel()) else {
          return true;
       };
       let options = Options::load();
@@ -286,9 +244,9 @@ impl Plugin for StrangerCallGuard {
    async fn heard(tag: Hook, payload: &Heard) {
       let json = payload;
       match tag {
-         Hook::Relations => friends::handle(&payload.name.clone(), &json),
+         Hook::Relations => friends::handle(&payload.name, &json),
          Hook::Ended => {
-            if let Some(channel) = json.id("channel_id") {
+            if let Some(channel) = json.channel() {
                STATE.with_borrow_mut(|state| state.silenced.remove(&channel));
             }
          },

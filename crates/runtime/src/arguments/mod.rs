@@ -11,18 +11,18 @@ pub use given::{
    parse,
 };
 pub use rules::{
+   check_branches,
    validate,
-   validate_subcommands,
 };
 pub use tree::{
    Leaf,
    leaves,
+   name_in_two,
    rules_at,
-   split_name,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ParameterKind {
+pub enum KindOfValue {
    #[default]
    Text,
    Integer,
@@ -36,14 +36,14 @@ pub enum ParameterKind {
 }
 
 struct Facts {
-   kind:   ParameterKind,
+   kind:   KindOfValue,
    number: u8,
    name:   &'static str,
    words:  &'static str,
 }
 
 impl Facts {
-   const fn new(kind: ParameterKind, number: u8, name: &'static str, words: &'static str) -> Self {
+   const fn new(kind: KindOfValue, number: u8, name: &'static str, words: &'static str) -> Self {
       Self {
          kind,
          number,
@@ -54,23 +54,23 @@ impl Facts {
 }
 
 const KINDS: [Facts; 9] = [
-   Facts::new(ParameterKind::Text, 3, "string", "text"),
-   Facts::new(ParameterKind::Integer, 4, "integer", "a whole number"),
-   Facts::new(ParameterKind::Number, 10, "number", "a number"),
-   Facts::new(ParameterKind::Boolean, 5, "boolean", "true or false"),
-   Facts::new(ParameterKind::User, 6, "user", "a user"),
-   Facts::new(ParameterKind::Channel, 7, "channel", "a channel"),
-   Facts::new(ParameterKind::Role, 8, "role", "a role"),
+   Facts::new(KindOfValue::Text, 3, "string", "text"),
+   Facts::new(KindOfValue::Integer, 4, "integer", "a whole number"),
+   Facts::new(KindOfValue::Number, 10, "number", "a number"),
+   Facts::new(KindOfValue::Boolean, 5, "boolean", "true or false"),
+   Facts::new(KindOfValue::User, 6, "user", "a user"),
+   Facts::new(KindOfValue::Channel, 7, "channel", "a channel"),
+   Facts::new(KindOfValue::Role, 8, "role", "a role"),
    Facts::new(
-      ParameterKind::Mentionable,
+      KindOfValue::Mentionable,
       9,
       "mentionable",
-      "a user or a role",
+      "someone, or one of the roles",
    ),
-   Facts::new(ParameterKind::Attachment, 11, "attachment", "a file"),
+   Facts::new(KindOfValue::Attachment, 11, "attachment", "a file"),
 ];
 
-impl ParameterKind {
+impl KindOfValue {
    const fn facts(self) -> &'static Facts {
       &KINDS[self as usize]
    }
@@ -115,17 +115,17 @@ pub enum Value {
 }
 
 impl Value {
-   const fn kind(&self) -> ParameterKind {
+   const fn kind(&self) -> KindOfValue {
       match self {
-         Self::Attachment(_) => ParameterKind::Attachment,
-         Self::Boolean(_) => ParameterKind::Boolean,
-         Self::Channel(_) => ParameterKind::Channel,
-         Self::Integer(_) => ParameterKind::Integer,
-         Self::Mentionable(_) => ParameterKind::Mentionable,
-         Self::Number(_) => ParameterKind::Number,
-         Self::Role(_) => ParameterKind::Role,
-         Self::Text(_) => ParameterKind::Text,
-         Self::User(_) => ParameterKind::User,
+         Self::Attachment(_) => KindOfValue::Attachment,
+         Self::Boolean(_) => KindOfValue::Boolean,
+         Self::Channel(_) => KindOfValue::Channel,
+         Self::Integer(_) => KindOfValue::Integer,
+         Self::Mentionable(_) => KindOfValue::Mentionable,
+         Self::Number(_) => KindOfValue::Number,
+         Self::Role(_) => KindOfValue::Role,
+         Self::Text(_) => KindOfValue::Text,
+         Self::User(_) => KindOfValue::User,
       }
    }
 }
@@ -144,7 +144,7 @@ pub struct Choice {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArgumentRule {
-   pub kind:          ParameterKind,
+   pub kind:          KindOfValue,
    pub name:          String,
    pub description:   String,
    pub required:      bool,
@@ -158,14 +158,14 @@ pub struct ArgumentRule {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum SubcommandKind {
+pub enum KindOfBranch {
    Group(Vec<Subcommand>),
    Leaf(Vec<ArgumentRule>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Subcommand {
-   pub kind:        SubcommandKind,
+   pub kind:        KindOfBranch,
    pub name:        String,
    pub description: String,
 }

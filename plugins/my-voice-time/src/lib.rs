@@ -1,37 +1,22 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod cache;
-mod clock;
-mod opts;
-mod page;
-mod voice;
-
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Spot,
+   ToJson as _,
    app,
+   build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   names,
    options,
+   options::OptionRow,
+   page,
    screen,
    store,
    view::{
@@ -41,6 +26,8 @@ use velacord_sdk::{
       Node,
       Touch,
    },
+   voice,
+   wording,
 };
 
 const HOOK_VOICE: u32 = 1;
@@ -52,7 +39,7 @@ const WIPE: u32 = 11;
 const EXPORT: u32 = 12;
 const KEY: &str = "time";
 const KEEP_DAYS: i64 = 60;
-const ROW_LIMIT: usize = 4000;
+const ROWS_AT_MOST: usize = 4000;
 const TICK_MS: u32 = 60_000;
 const SAVE_DELAY_MS: u32 = 10_000;
 const STALE_MS: u64 = 5 * 60_000;
@@ -90,18 +77,16 @@ struct Open {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
-   open:    Option<Open>,
+   open: Option<Open>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static SAVED: RefCell<Option<Saved>> = const { RefCell::new(None) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   SAVED: Option<Saved>;
+   SAVING: Cell<bool>;
 }
 
-fn with_saved<R>(work: impl FnOnce(&mut Saved) -> R) -> R {
+fn on_saved<R>(work: impl FnOnce(&mut Saved) -> R) -> R {
    SAVED.with_borrow_mut(|saved| {
       let saved = saved.get_or_insert_with(|| {
          store::load::<Saved>(KEY).unwrap_or_else(|| {
@@ -115,18 +100,18 @@ fn with_saved<R>(work: impl FnOnce(&mut Saved) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
 }
 
 fn save_now() {
-   let json = with_saved(|saved| {
+   let json = on_saved(|saved| {
       let oldest = clock::day(app::clock()) - KEEP_DAYS;
       saved.days.retain(|entry| entry.day > oldest);
-      if saved.days.len() > ROW_LIMIT {
-         let extra = saved.days.len() - ROW_LIMIT;
+      if saved.days.len() > ROWS_AT_MOST {
+         let extra = saved.days.len() - ROWS_AT_MOST;
          saved.days.drain(..extra);
       }
       saved.to_json()
@@ -144,7 +129,7 @@ fn add_time(open: &Open, until: u64) {
    }
    let mic = if open.mute { 0 } else { elapsed };
    let today = clock::day(until);
-   with_saved(|saved| {
+   on_saved(|saved| {
       match saved
          .days
          .iter_mut()
@@ -166,7 +151,7 @@ fn add_time(open: &Open, until: u64) {
       }
       saved.longest = saved.longest.max(until.saturating_sub(open.joined_at));
    });
-   save_soon();
+   write_shortly();
 }
 
 fn settle(next: Option<voice::Voice>) {
@@ -218,7 +203,7 @@ struct Totals {
 
 fn totals() -> Totals {
    let today = clock::day(app::clock());
-   with_saved(|saved| {
+   on_saved(|saved| {
       let within = |days: i64| {
          saved
             .days
@@ -297,13 +282,13 @@ fn span_or_dash(ms: u64) -> String {
 }
 
 fn days_word(count: u64) -> String {
-   cache::plural(count, "day", "days")
+   wording::count(count, "day", "days")
 }
 
 async fn build() -> Option<Node> {
    tick();
    let totals = totals();
-   let (since, longest) = with_saved(|saved| (saved.since, saved.longest));
+   let (since, longest) = on_saved(|saved| (saved.since, saved.longest));
    let column = build::column(0, Gap::Medium)?;
    let tiles = build::row(0, Gap::Small)?;
    build::add(
@@ -367,7 +352,7 @@ async fn build() -> Option<Node> {
       );
    }
    for (channel, guild, ms) in totals.channels.iter().take(SHOWN) {
-      let label = cache::place_label(*channel, *guild).await;
+      let label = names::place(*channel, *guild).await;
       build::add(
          &card,
          build::text(
@@ -381,7 +366,7 @@ async fn build() -> Option<Node> {
    for (guild, ms) in totals.servers.iter().take(SHOWN) {
       let label = match guild {
          Some(guild) => {
-            cache::server_name(*guild)
+            names::server(*guild)
                .await
                .unwrap_or_else(|| "A server".to_owned())
          },
@@ -401,7 +386,7 @@ async fn build() -> Option<Node> {
       build::text(
          &format!(
             "Counts your own time in voice while Discord is open, since {}. Keeps the last 60 days. A streak day needs at least 5 minutes.",
-            clock::date(since)
+            clock::short_date(since)
          ),
          Lettering::Quiet,
       ),
@@ -433,7 +418,7 @@ async fn wipe() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    SAVED.set(Some(Saved {
@@ -459,41 +444,21 @@ struct MyVoiceTime;
 impl Plugin for MyVoiceTime {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::button(
+         OptionRow::button([
             "open",
             "Open my voice time",
             "Shows how long you spent in voice",
-         ),
-         opts::button(
+         ]),
+         OptionRow::button([
             "wipe",
             "Delete my voice time",
             "Deletes every minute counted so far",
-         ),
+         ]),
       ]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in voice::EVENTS {
-         match events::listen(HOOK_VOICE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(voice::EVENTS.map(|event| (HOOK_VOICE, event))) {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
-      let command = commands::add(
-         COMMAND,
-         "voicetime",
-         "See how long you spent in voice",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /voicetime: {err:?}")))
-      .ok();
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
-      });
+      Slash::new("voicetime", "See how long you spent in voice").offer(COMMAND);
       if let Some(me) = app::me() {
          settle(voice::of(me));
       }
@@ -505,8 +470,8 @@ impl Plugin for MyVoiceTime {
       let Some(me) = app::me() else {
          return;
       };
-      let changes = voice::handle(&payload.name.clone(), payload);
-      if changes.contains(&me) {
+      let changes = voice::handle(&payload.name, payload);
+      if changes.iter().any(|change| change.user == me) {
          settle(voice::of(me));
       }
    }
@@ -534,10 +499,10 @@ impl Plugin for MyVoiceTime {
    }
 
    async fn pressed(key: String) {
-      match key.as_str() {
-         "open" => open().await,
-         "wipe" => wipe().await,
-         _ => {},
+      if key == "wipe" {
+         wipe().await;
+      } else {
+         open().await;
       }
    }
 
@@ -546,7 +511,7 @@ impl Plugin for MyVoiceTime {
          (PAGE_ROOT, Touch::Closed) => page::close(),
          (WIPE, Touch::Pressed) => wipe().await,
          (EXPORT, Touch::Pressed) => {
-            screen::copy(&with_saved(|saved| saved.to_json()));
+            screen::copy(&on_saved(|saved| saved.to_json()));
             screen::toast("Copied your voice time as JSON");
          },
          _ => {},

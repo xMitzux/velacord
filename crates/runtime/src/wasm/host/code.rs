@@ -94,11 +94,11 @@ impl Compiler {
       config.epoch_interruption(true);
       config.max_wasm_stack(STACK);
       config.memory_reservation(RESERVED_PER_MEMORY);
-      let engine = Engine::new(&config).map_err(|err| WasmError::start("engine", err))?;
+      let engine = Engine::new(&config).map_err(|err| WasmError::of("engine", err))?;
       let mut linker = Linker::new(&engine);
       let linked =
          bindings::Everything::add_to_linker::<Guest, HasSelf<Guest>>(&mut linker, |guest| guest);
-      linked.map_err(|err| WasmError::start("linker", err))?;
+      linked.map_err(|err| WasmError::of("linker", err))?;
       let mut version = DefaultHasher::new();
       engine.precompile_compatibility_hash().hash(&mut version);
       let folder = format!("{:016x}", version.finish());
@@ -115,28 +115,24 @@ impl Compiler {
 
    fn cached(&self, name: &str, at: &Path) -> Option<Component> {
       let loaded = unsafe { Component::deserialize_file(&self.engine, at) };
-      let loaded = loaded.inspect_err(|err| {
-         if at.exists() {
-            log::warn!("wasm: cached code for {name} did not load, compiling again: {err:#}");
-         }
-      });
+      if let Err(err) = &loaded
+         && at.exists()
+      {
+         log::warn!("plugins: the saved code of {name} didn't load, it's built again: {err:#}");
+      }
       loaded.ok()
    }
 
    fn compile(&self, name: &str, bytes: &[u8], keep_at: &Path) -> Result<Component, WasmError> {
       let began = Instant::now();
-      let compiled = Component::new(&self.engine, bytes).map_err(|err| {
-         WasmError::Compile {
-            name:    name.to_owned(),
-            message: format!("{err:#}"),
-         }
-      })?;
-      log::info!("wasm: compiled {name} in {:?}", began.elapsed());
+      let compiled = Component::new(&self.engine, bytes)
+         .map_err(|err| WasmError::not_compiled(name, format!("{err:#}")))?;
+      log::info!("plugins: building {name} took {:?}", began.elapsed());
       if let Ok(code) = compiled.serialize()
          && std::fs::create_dir_all(&self.cache).is_ok()
       {
-         let kept = crate::atomic_file::replace(keep_at, &code);
-         kept.unwrap_or_else(|err| log::warn!("wasm: could not cache {name}: {err}"));
+         let kept = crate::whole_file::replace(keep_at, &code);
+         kept.unwrap_or_else(|err| log::warn!("plugins: the code of {name} can't be saved: {err}"));
       }
       Ok(compiled)
    }
@@ -152,7 +148,9 @@ impl Compiler {
       }
       if let Err(err) = std::fs::create_dir_all(&self.cache) {
          let cache = self.cache.display();
-         log::warn!("wasm: no code cache at {cache}, compiling plugins one at a time: {err}");
+         log::warn!(
+            "plugins: no saved code at {cache}, so they are built one after another: {err}"
+         );
          return;
       }
       wanted.sort_by_key(|plugin| std::cmp::Reverse(plugin.size));
@@ -190,12 +188,10 @@ impl Compiler {
       };
       let grants = self.grants(name, &component)?;
       let code = self.linker.instantiate_pre(&component).map_err(|err| {
-         WasmError::TooNew {
-            name:   name.to_owned(),
-            detail: err.to_string(),
-         }
+         let why = format!("needs a newer Velacord ({err})");
+         WasmError::of(name, why)
       })?;
-      can_start(&code).map_err(|err| WasmError::start(name, format!("{err:#}")))?;
+      can_start(&code).map_err(|err| WasmError::of(name, format!("{err:#}")))?;
       Ok((code, grants))
    }
 
@@ -206,10 +202,8 @@ impl Compiler {
       });
       let needed = interfaces.filter_map(|import| {
          let needed = needs(import).ok_or_else(|| {
-            WasmError::UnknownImport {
-               name:   name.to_owned(),
-               import: import.to_owned(),
-            }
+            let why = format!("it wants {import}, no permission gives that");
+            WasmError::of(name, why)
          });
          needed.transpose()
       });
@@ -226,7 +220,7 @@ impl Compiler {
          }
       });
       if let Err(err) = started {
-         log::warn!("wasm: could not clean the code cache: {err}");
+         log::warn!("plugins: old saved code can't be cleared: {err}");
       }
    }
 }
@@ -268,22 +262,22 @@ mod tests {
    #[test]
    fn sweeping_keeps_what_is_used_and_what_is_not_ours() {
       let root = std::env::temp_dir().join(format!("velacord-sweep-{}", std::process::id()));
-      let (cache, old) = (root.join("now"), root.join("before"));
-      for folder in [&cache, &old] {
-         std::fs::create_dir_all(folder).unwrap();
-         for file in ["used.cwasm", "unused.cwasm", "notes.txt"] {
-            std::fs::write(folder.join(file), "x").unwrap();
-         }
+      let files = [
+         ("1.4/ada.cwasm", true),
+         ("1.4/ada.cwasm.tmp", true),
+         ("1.4/gone.cwasm", false),
+         ("1.3/ada.cwasm", false),
+         ("readme", true),
+      ];
+      for (file, _) in files {
+         crate::whole_file::replace(&root.join(file), file.as_bytes()).unwrap();
       }
-      std::fs::write(root.join("file"), "x").unwrap();
-      let removed = sweep(&cache, &BTreeSet::from([cache.join("used.cwasm")]));
-      assert_eq!(removed, 2);
-      let left = inside(&cache).collect::<BTreeSet<_>>();
-      assert_eq!(
-         left,
-         BTreeSet::from([cache.join("notes.txt"), cache.join("used.cwasm")])
-      );
-      assert!(!old.exists() && root.join("file").exists());
+      let cache = root.join("1.4");
+      let used = BTreeSet::from([cache.join("ada.cwasm")]);
+      assert_eq!(sweep(&cache, &used), 2);
+      for (file, stays) in files {
+         assert_eq!(root.join(file).exists(), stays, "{file}");
+      }
       std::fs::remove_dir_all(&root).unwrap();
    }
 }

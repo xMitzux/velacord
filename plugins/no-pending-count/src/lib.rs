@@ -1,23 +1,11 @@
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "friendRequests",
-      tweak = HideFriendRequestCount,
-      usual = true,
-      title = "Hide friend requests count",
-      about = "Leaves open friend requests out of the numbers on Home, on Friends and in the inbox"
-   )]
-   #[expect(dead_code, reason = "the switch itself holds the change")]
-   friend_requests:  bool,
-   #[option(
-      key = "messageRequests",
-      tweak = HideMessageRequestCount,
-      usual = true,
-      title = "Hide message requests count",
-      about = "Leaves message requests out of the number on Home and on their own row. The row itself stays"
-   )]
-   #[expect(dead_code, reason = "the switch itself holds the change")]
-   message_requests: bool,
+velacord_sdk::options! {
+   friend_requests = switch(on, tweak HideFriendRequestCount),
+      "No number for friend requests",
+      "Leaves open friend requests out of the numbers on Home, on Friends and in the inbox";
+
+   message_requests = switch(on, tweak HideMessageRequestCount),
+      "No number for message requests",
+      "Leaves message requests out of the number on Home and on their own row. The row itself stays";
 }
 
 struct NoPendingCount;

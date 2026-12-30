@@ -1,36 +1,31 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeMap,
+use std::collections::{
+   BTreeMap,
+   HashMap,
 };
 
 use velacord_sdk::{
+   Hold,
    Spot,
    ToJson as _,
-   Tree,
    Trouble,
    app,
    build,
+   clock::Moment,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
    menus::Choice,
-   past::{
-      self,
-      Cell,
-   },
-   screen::{
-      self,
-      Shown,
-   },
+   names,
+   past,
+   screen,
+   screen::Shown,
    store,
    view::{
       Align,
@@ -48,10 +43,6 @@ use velacord_sdk::{
 
 const PEOPLE_KEY: &str = "people";
 const SAVE_DELAY_MS: u32 = 5000;
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-const DAY_MS: u64 = 86_400_000;
 const VIOLET: u32 = 0x7C_5CF6;
 const GREEN: u32 = 0x57_F287;
 const BLUE: u32 = 0x5B_8DEF;
@@ -86,36 +77,16 @@ struct Page {
 
 #[derive(Default)]
 struct State {
-   people:   BTreeMap<String, Person>,
-   saving:   bool,
-   _command: Option<Command>,
-   _hooks:   Vec<Listener>,
+   people: BTreeMap<String, Person>,
+   saving: bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: State;
+   PAGE: Option<Page>;
 }
 
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
-fn id_text(key: &str) -> String {
-   let trimmed = key.trim_start_matches('0');
-   if trimmed.is_empty() {
-      "0".to_owned()
-   } else {
-      trimmed.to_owned()
-   }
-}
-
-fn load_saved() {
+fn read_storage() {
    let saved = store::load::<BTreeMap<String, Person>>(PEOPLE_KEY).unwrap_or_default();
    STATE.with_borrow_mut(|state| state.people = saved);
 }
@@ -127,7 +98,7 @@ fn save_now() {
    }
 }
 
-fn save_soon() {
+fn write_shortly() {
    let start = STATE.with_borrow_mut(|state| !std::mem::replace(&mut state.saving, true));
    if start {
       app::later(Hook::Save, 0);
@@ -163,28 +134,14 @@ fn remember(
 }
 
 async fn gather() -> Result<(), String> {
-   let friends = past::ask(
-      "SELECT r.k, json_extract(CAST(r.v AS TEXT), '$.type'), \
-       json_extract(CAST(u.v AS TEXT), '$.username'), json_extract(CAST(u.v AS TEXT), '$.global_name') \
-       FROM relationships r LEFT JOIN users u ON u.k = r.k"
-         .to_owned(),
-      Vec::new(),
-   )
-   .await?;
-   for row in &friends.rows {
-      let kind = text_of(row.get(1)).and_then(|kind| kind.parse::<i64>().ok());
-      if kind != Some(1) {
-         continue;
+   let friends = names::friends()
+      .await
+      .ok_or("your friends could not be read")?;
+   for person in names::people(&friends.into_iter().collect::<Vec<_>>()).await {
+      if let Some(id) = person.id {
+         let known = |person: &mut Person| person.friend = true;
+         remember(id.to_string(), person.username, person.global_name, known);
       }
-      let Some(key) = text_of(row.first()) else {
-         continue;
-      };
-      remember(
-         id_text(&key),
-         text_of(row.get(2)),
-         text_of(row.get(3)),
-         |person| person.friend = true,
-      );
    }
    let chats = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.recipient_ids') FROM channels \
@@ -193,34 +150,17 @@ async fn gather() -> Result<(), String> {
       Vec::new(),
    )
    .await?;
-   let mut ids = Vec::new();
-   for row in &chats.rows {
-      let Some(list) = text_of(row.first()).and_then(|text| Tree::parse(&text)) else {
-         continue;
-      };
-      for item in list.items() {
-         if let Some(id) = item
-            .as_id()
-            .map(|id| id.to_string())
-            .or_else(|| item.as_text())
-         {
-            ids.push(id);
-         }
-      }
-   }
+   let chats = chats.rows.iter().flat_map(|row| row.list(0));
+   let ids = chats.filter_map(|id| id.as_id()).collect::<Vec<_>>();
+   let mut found = names::people(&ids).await;
+   let mut found: HashMap<u64, names::Person> = found
+      .drain(..)
+      .filter_map(|person| Some((person.id?, person)))
+      .collect();
    for id in ids {
-      let names = past::ask(
-         "SELECT json_extract(CAST(v AS TEXT), '$.username'), json_extract(CAST(v AS TEXT), '$.global_name') \
-          FROM users WHERE k = ? LIMIT 1"
-            .to_owned(),
-         vec![format!("{:0>20}", id)],
-      )
-      .await
-      .ok();
-      let row = names.as_ref().and_then(|rows| rows.rows.first());
-      let username = row.and_then(|row| text_of(row.first()));
-      let name = row.and_then(|row| text_of(row.get(1)));
-      remember(id, username, name, |person| person.dm = true);
+      let person = found.remove(&id).unwrap_or_default();
+      let known = |person: &mut Person| person.dm = true;
+      remember(id.to_string(), person.username, person.global_name, known);
    }
    save_now();
    Ok(())
@@ -244,7 +184,7 @@ fn from_message(payload: &Heard) {
    let name = author.text("global_name");
    if payload.guild().is_none() && json.at("guild_id").is_none() {
       remember(id, username, name, |person| person.dm = true);
-      save_soon();
+      write_shortly();
       return;
    }
    let Some(me) = app::me().map(|me| me.to_string()) else {
@@ -261,38 +201,12 @@ fn from_message(payload: &Heard) {
       .is_some_and(|replied| replied == me);
    if mentions_me || replies_to_me {
       remember(id, username, name, |person| person.server = true);
-      save_soon();
+      write_shortly();
    }
-}
-
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn civil_from_days(days: i64) -> (i64, usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
 }
 
 fn day_text(at: u64) -> String {
-   let (year, month, day) = civil_from_days(i64::try_from(at / DAY_MS).unwrap_or(0));
-   format!("{day} {} {year}", MONTHS[month])
+   Moment::utc(at).date().short()
 }
 
 fn kinds(person: &Person) -> String {
@@ -352,16 +266,7 @@ fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
 }
 
 fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, style)))
 }
 
 fn shown_name(person: &Person) -> String {
@@ -401,15 +306,9 @@ fn count_or_dash(count: usize) -> String {
    }
 }
 
-fn show_page() -> Result<(), Trouble> {
+fn bring_page() -> Result<(), Trouble> {
    let people = sorted();
-   let stack = |gap, align| {
-      Stack {
-         gap,
-         align,
-         wraps: false,
-      }
-   };
+   let stack = |gap, align| Stack::new(gap, align);
    let root = node(
       Hook::Part,
       &Part::Column(stack(Gap::Medium, Align::Stretch)),
@@ -474,7 +373,7 @@ fn show_page() -> Result<(), Trouble> {
    }
    let actions = node(Hook::Part, &Part::Row(stack(Gap::Small, Align::Middle)))?;
    for (tag, label, style) in [
-      (Hook::CopyText, "Copy as text", ButtonLook::Main),
+      (Hook::CopyText, "Copy it as text", ButtonLook::Main),
       (Hook::CopyJson, "Copy as JSON", ButtonLook::Second),
       (Hook::Forget, "Forget everyone", ButtonLook::Danger),
    ] {
@@ -533,21 +432,13 @@ async fn forget_everyone() {
       Some("Forget everyone?".to_owned()),
       Some("This deletes the saved list on this device. It can't be undone.".to_owned()),
       vec![
-         Choice {
-            label:  "Forget everyone".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Keep the list".to_owned(),
-            icon:   None,
-            danger: false,
-         },
+         Choice::new("Forget everyone").risky(),
+         Choice::new("Keep the list"),
       ],
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    STATE.with_borrow_mut(|state| state.people.clear());
@@ -567,29 +458,15 @@ struct IRememberYou;
 )]
 impl Plugin for IRememberYou {
    async fn start() -> Result<(), String> {
-      load_saved();
-      let command = commands::add(
-         Hook::Command,
+      read_storage();
+      Slash::new(
          "remembered",
          "Shows the people you talked with, saved on this device",
-         None,
-         &Form::Words,
       )
-      .map_err(|err| format!("no /remembered: {err:?}"))?;
+      .needed(Hook::Command)?;
       let all = Only::ALL;
-      let hooks = match events::listen(Hook::Messages, events::Event::MessageCreate, all) {
-         Ok(subscription) => vec![subscription],
-         Err(err) => {
-            app::note(&format!(
-               "i-remember-you: new messages are not tracked: {err:?}"
-            ));
-            Vec::new()
-         },
-      };
-      STATE.with_borrow_mut(|state| {
-         state._command = Some(command);
-         state._hooks = hooks;
-      });
+      events::listen(Hook::Messages, events::Event::MessageCreate, all)
+         .offer("new messages are not tracked");
       if let Err(err) = gather().await {
          app::note(&format!("i-remember-you: {err}"));
       }
@@ -609,7 +486,7 @@ impl Plugin for IRememberYou {
    }
 
    async fn run(_tag: Hook, _call: Call) -> commands::Answer {
-      if let Err(err) = show_page() {
+      if let Err(err) = bring_page() {
          app::warn(&format!("i-remember-you: {}", err.name()));
          screen::toast("Couldn't open the list");
       }

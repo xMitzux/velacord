@@ -32,6 +32,7 @@ use crate::{
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
    redraw,
    switches::locked,
@@ -45,8 +46,6 @@ struct Known {
    ping:         Ping,
 }
 
-const COUNTED_VALUE: usize = 0x10;
-
 static DRAW: Original<Draw> = Original::new();
 static KNOWN: OnceLock<Known> = OnceLock::new();
 static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new());
@@ -54,9 +53,25 @@ static FORCED_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Window {
-   status:    usize,
-   ping:      usize,
-   requested: usize,
+   status:    Counted,
+   ping:      Counted,
+   requested: Counted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+struct Counted(usize);
+
+impl Counted {
+   unsafe fn hold(self) {
+      let count = ptr::with_exposed_provenance_mut(self.0);
+      unsafe { AtomicUsize::from_ptr(count) }.fetch_add(1, Relaxed);
+   }
+
+   const fn value<T>(self) -> *mut T {
+      const HEAD: usize = 0x10;
+      ptr::with_exposed_provenance_mut(self.0 + HEAD)
+   }
 }
 
 struct Status(&'static AtomicU8);
@@ -68,8 +83,7 @@ impl Status {
    const RESTING: u8 = 7;
 
    const unsafe fn of(window: Window) -> Self {
-      let status = ptr::with_exposed_provenance_mut(window.status + COUNTED_VALUE);
-      Self(unsafe { AtomicU8::from_ptr(status) })
+      Self(unsafe { AtomicU8::from_ptr(window.status.value()) })
    }
 
    fn go(&self, from: u8, to: u8) -> bool {
@@ -88,8 +102,7 @@ impl Window {
          return;
       }
       for counted in [self.status, self.ping, self.requested] {
-         let count = ptr::with_exposed_provenance_mut(counted);
-         unsafe { AtomicUsize::from_ptr(count) }.fetch_add(1, Relaxed);
+         unsafe { counted.hold() };
       }
       windows.push(self);
    }
@@ -104,13 +117,13 @@ impl Window {
          tv_sec:  0,
          tv_nsec: 0,
       };
-      let requested = self.requested + COUNTED_VALUE;
+      let requested = self.requested.value::<i64>();
       unsafe {
          libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now);
-         ptr::with_exposed_provenance_mut::<i64>(requested).write(now.tv_sec);
-         ptr::with_exposed_provenance_mut::<u32>(requested + 8)
-            .write(now.tv_nsec.try_into().unwrap_or(0));
-         ping(&raw const self.ping);
+         requested.write(now.tv_sec);
+         let nanoseconds = now.tv_nsec.try_into().unwrap_or(0);
+         requested.add(1).cast::<u32>().write(nanoseconds);
+         ping(&raw const self.ping.0);
       }
    }
 }
@@ -130,22 +143,22 @@ unsafe fn on_draw(window: *const usize, requested: usize, second: usize, third: 
       let forced = ptr::with_exposed_provenance_mut::<u8>(state + known.force_render);
       unsafe { forced.write(1) };
    }
+   let [status, ping, requested_at] = [status, ping, asked_at].map(Counted);
    let shown = Window {
       status,
       ping,
-      requested: asked_at,
+      requested: requested_at,
    };
    shown.keep();
    unsafe { draw(window, requested, second, third) }
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = match located::WAYLAND_FRAME.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("desktop redraw: {err}, plugin UI waits for the next frame");
-         return;
-      },
+   let Some(found) = located::WAYLAND_FRAME
+      .get(ix)
+      .or_warn("desktop redraw", "plugins are drawn with the next frame")
+   else {
+      return;
    };
    KNOWN.get_or_init(|| {
       Known {
@@ -154,7 +167,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
       }
    });
    if unsafe { DRAW.at_entry(image, found.frame, on_draw, "desktop redraw") } {
-      log::info!("desktop redraw: hooked Wayland frame @ {:#x}", found.frame);
+      log::info!("redraw: following Wayland frames at {:#x}", found.frame);
    }
 }
 
@@ -162,10 +175,10 @@ pub fn force_redraw(_: usize) {
    const LONG_ENOUGH: Duration = Duration::from_millis(100);
 
    FORCED_UNTIL.store(now() + millis(LONG_ENOUGH), Release);
-   request_frames();
+   ask_for_frames();
 }
 
-fn request_frames() {
+fn ask_for_frames() {
    let windows = locked(&WINDOWS).clone();
    if windows.is_empty() {
       redraw::invalidate_all();

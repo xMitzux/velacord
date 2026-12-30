@@ -19,7 +19,7 @@ use serde_json::{
 
 pub const ME: u64 = 1;
 
-const FIRST_ID: u64 = 1_000_000;
+const LOWEST_ID: u64 = 1_000_000;
 const FIRST_MESSAGE: u64 = 2_000_000;
 
 static WORLD: LazyLock<Mutex<World>> = LazyLock::new(Mutex::default);
@@ -84,7 +84,7 @@ pub struct World {
 impl World {
    const fn new_id(&mut self) -> u64 {
       self.ids += 1;
-      FIRST_ID + self.ids - 1
+      LOWEST_ID + self.ids - 1
    }
 
    pub fn add_person(&mut self) -> u64 {
@@ -102,7 +102,7 @@ impl World {
       found.unwrap_or_else(|| panic!("nobody here has the ID {id}"))
    }
 
-   pub fn add_server(&mut self) -> u64 {
+   pub fn with_new_server(&mut self) -> u64 {
       let id = self.new_id();
       self.servers.push(Server {
          id,
@@ -129,7 +129,7 @@ impl World {
       &mut members[last]
    }
 
-   pub fn add_channel(&mut self, server: u64) -> u64 {
+   pub fn with_new_channel(&mut self, server: u64) -> u64 {
       let id = self.new_id();
       self.server(server).channels.push(id);
       id
@@ -190,7 +190,7 @@ impl World {
       }
       match route {
          "GET /auth/sessions" => Some(self.sessions()),
-         "GET /users/@me/settings-proto/2" => Some(self.favorite_gifs()),
+         "GET /users/@me/settings-proto/2" => Some(self.gifs_kept()),
          _ => None,
       }
    }
@@ -205,7 +205,7 @@ impl World {
       json!({ "user_sessions": sessions })
    }
 
-   fn favorite_gifs(&self) -> Value {
+   fn gifs_kept(&self) -> Value {
       let mut list = Vec::new();
       for (link, order) in self.gifs.iter().zip(1_u8..) {
          let mut gif = part(2, link.as_bytes());
@@ -252,13 +252,13 @@ mod tests {
    #[test]
    fn ids_follow_each_other_whatever_is_added() {
       let mut world = World::default();
-      let server = world.add_server();
-      let channel = world.add_channel(server);
+      let server = world.with_new_server();
+      let channel = world.with_new_channel(server);
       let person = world.add_person();
       assert_eq!([server, channel, person], [
-         FIRST_ID,
-         FIRST_ID + 1,
-         FIRST_ID + 2
+         LOWEST_ID,
+         LOWEST_ID + 1,
+         LOWEST_ID + 2
       ]);
       assert_eq!(world.server_of(channel), Some(server));
       let dm = world.open_dm();

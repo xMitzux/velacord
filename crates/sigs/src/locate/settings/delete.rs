@@ -13,12 +13,12 @@ use crate::{
       Step,
       flow::Val,
    },
-   locate::stack_arg,
+   locate::argument_on_stack,
    pick::Pick,
 };
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct OptimisticDelete {
+pub struct EarlyDelete {
    pub sibling: DeleteHook,
    pub remover: DeleteHook,
 }
@@ -32,20 +32,19 @@ pub struct DeleteHook {
 
 impl DeleteHook {
    fn usable(&self) -> Option<(Vec<usize>, DeleteShape)> {
-      let is_usable = self.ids.takes_message() && !self.drops_local;
+      let is_usable = self.ids != DeleteShape::NoMessage && !self.drops_local;
       is_usable.then(|| (self.funcs.clone(), self.ids))
    }
 }
 
-impl OptimisticDelete {
+impl EarlyDelete {
    #[must_use]
    pub fn hooked(&self, sibling_first: bool) -> Option<(Vec<usize>, DeleteShape)> {
-      let (sibling, remover) = (self.sibling.usable(), self.remover.usable());
-      if sibling_first {
-         sibling.or(remover)
-      } else {
-         remover.or(sibling)
+      let mut hooks = [&self.sibling, &self.remover];
+      if !sibling_first {
+         hooks.reverse();
       }
+      hooks.into_iter().find_map(DeleteHook::usable)
    }
 }
 
@@ -61,16 +60,11 @@ pub enum DeleteShape {
 }
 
 impl DeleteShape {
-   #[must_use]
-   pub const fn takes_message(self) -> bool {
-      !matches!(self, Self::NoMessage)
-   }
-
    fn taken_by(ix: &CodeMap<'_>, func: &Func<'_>) -> Self {
       const MOST: usize = 16;
       const IN_ARRAY: usize = 3;
       let isa = ix.isa;
-      let body = Body::given(ix, func.flat_steps(), &[]);
+      let body = Body::given(ix, func.plain_steps(), &[]);
       let mut args = [Arg::default(); MOST];
       for (index, arg) in args.iter_mut().enumerate() {
          let Some(reg) = isa.arg(index) else {
@@ -92,7 +86,7 @@ impl DeleteShape {
             Val::Parked { slot, shift_by: 0 } if (from.disp, from.size) == (0, 8) => (slot, true),
             _ => continue,
          };
-         if let Some(arg) = stack_arg(ix, slot).and_then(|index| args.get_mut(index)) {
+         if let Some(arg) = argument_on_stack(ix, slot).and_then(|index| args.get_mut(index)) {
             arg.is_read = true;
             arg.is_pointer |= is_pointer;
          }
@@ -151,11 +145,11 @@ fn reads(step: &Step, held: RegSet) -> bool {
    through || stored || taken
 }
 
-fn dismisses_ephemeral(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
+fn clears_ephemeral(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const REFUSAL: &[u8] = b"not an ephemeral message";
    let callers = func.callers();
    let refuses = |caller: &Func<'_>| {
-      let mut loads = caller.loads().into_iter();
+      let mut loads = caller.loads();
       loads.any(|text| ix.image.read(text, REFUSAL.len()) == Some(REFUSAL))
    };
    !callers.is_empty() && callers.iter().all(refuses)
@@ -209,29 +203,22 @@ impl<'ix> Handler<'ix> {
       let known = calls
          .iter()
          .filter_map(|callee| Some((*callee, self.callers.get(callee)?)));
-      let (remove, removing) = known
-         .filter(|(_, callers)| callers.len() > 2)
-         .min_by_key(|(_, callers)| callers.len())?;
-      let just_before = |calls: &[usize]| {
-         let until = calls.iter().position(|&callee| callee == remove)?;
-         Some(calls[..until].to_vec())
-      };
-      let last = just_before(&calls)?.pop()?;
+      let often = known.filter(|(_, callers)| callers.len() > 2);
+      let (remove, removing) = often.min_by_key(|(_, callers)| callers.len())?;
+      let removal = |calls: &[usize]| calls.iter().position(|&callee| callee == remove);
+      let last = calls[..removal(&calls)?].last()?;
       let deletes = removing.iter().filter(|func| {
          let own = func.calls();
          ![self.start, sibling.start].contains(&func.start)
             && own.first() == calls.first()
-            && just_before(&own).is_some_and(|before| before.contains(&last))
+            && removal(&own).is_some_and(|at| own[..at].contains(last))
       });
       let deletes = deletes.map(|func| func.start).collect::<Vec<_>>();
       (!deletes.is_empty()).then_some(deletes)
    }
 }
 
-pub fn optimistic_delete<'ix>(
-   ix: &'ix CodeMap<'ix>,
-   handler: Func<'ix>,
-) -> Found<OptimisticDelete> {
+pub fn early_delete<'ix>(ix: &'ix CodeMap<'ix>, handler: Func<'ix>) -> Found<EarlyDelete> {
    let handler = Handler::new(ix, &handler);
    let with_deletes = |siblings: Vec<usize>| {
       let siblings = siblings.into_iter().filter_map(|start| ix.func(start).ok());
@@ -245,13 +232,13 @@ pub fn optimistic_delete<'ix>(
    }
    if found.is_empty() {
       found = with_deletes(handler.beside(3));
-      found.retain(|(sibling, _)| DeleteShape::taken_by(ix, sibling).takes_message());
+      found.retain(|(sibling, _)| DeleteShape::taken_by(ix, sibling) != DeleteShape::NoMessage);
    }
-   let (sibling, deletes) = found.into_iter().single("optimistic delete sibling")?;
+   let (sibling, deletes) = found.into_iter().single("the neighbor of deleting early")?;
    let delete = ix.func(deletes.into_iter().single("optimistic delete")?)?;
    let deletes = copies(ix, &delete)?;
-   let is_ephemeral = |func: &Func<'_>| dismisses_ephemeral(ix, func);
-   Ok(OptimisticDelete {
+   let is_ephemeral = |func: &Func<'_>| clears_ephemeral(ix, func);
+   Ok(EarlyDelete {
       sibling: DeleteHook {
          funcs:       vec![sibling.start],
          ids:         DeleteShape::taken_by(ix, &sibling),
@@ -267,22 +254,19 @@ pub fn optimistic_delete<'ix>(
 
 fn copies<'ix>(ix: &'ix CodeMap<'ix>, delete: &Func<'_>) -> Found<FuncList<'ix>> {
    let calls = delete.calls();
-   let rarest = calls
-      .iter()
-      .min_by_key(|&&callee| ix.call_sites(callee).len())
-      .ok_or("the optimistic delete calls nothing")?;
-   let is_copy = |func: &Func<'_>| {
+   let sites = |&callee: &usize| ix.calls_to(callee..callee + 1).count();
+   let rarest = calls.iter().copied().min_by_key(sites);
+   let users = ix.func(rarest.ok_or("deleting early makes no calls")?)?;
+   Ok(users.callers().filter(|func| {
       let own = func.calls();
       let differ = own.iter().zip(&calls).filter(|(own, call)| own != call);
       own.len() == calls.len() && differ.count() <= 1
-   };
-   Ok(ix.func(*rarest)?.callers().filter(is_copy))
+   }))
 }
 
-pub fn optimistic_delete_of<'ix>(ix: &'ix CodeMap<'ix>) -> Found<OptimisticDelete> {
-   let registry = ix.registry()?;
-   let id = registry
-      .id("MESSAGE_DELETE")
-      .ok_or("no MESSAGE_DELETE is registered")?;
-   optimistic_delete(ix, ix.func(registry.entry(id).handler)?)
+pub fn early_delete_in<'ix>(ix: &'ix CodeMap<'ix>) -> Found<EarlyDelete> {
+   let events = ix.registry()?;
+   let deleted = events.id("MESSAGE_DELETE").map(|id| events.entry(id));
+   let deleted = deleted.ok_or("nobody handles MESSAGE_DELETE")?;
+   early_delete(ix, ix.func(deleted.handler)?)
 }

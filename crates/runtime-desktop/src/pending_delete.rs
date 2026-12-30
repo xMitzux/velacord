@@ -1,27 +1,28 @@
 use std::{
    ffi::c_void,
-   panic,
    sync::OnceLock,
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::gateway::check_optimistic_delete;
+use phoenix_runtime::gateway::look_for_early_delete;
 use phoenix_sigs::locate::pending;
 
 use crate::{
    detour::{
       Original,
       function_at,
+      guarded,
    },
    located::{
       self,
       LazyMap,
+      OrWarn,
    },
 };
 
-type RecordFn = unsafe fn(*mut c_void, u64, u64, *mut u64) -> (u64, u64);
-type RemoveFn = unsafe extern "C" fn(*mut c_void, u64, u64);
-type TellFn = unsafe extern "C" fn(*mut c_void, *mut Told);
+type RecordCall = unsafe fn(*mut c_void, u64, u64, *mut u64) -> (u64, u64);
+type RemoveCall = unsafe extern "C" fn(*mut c_void, u64, u64);
+type TellCall = unsafe extern "C" fn(*mut c_void, *mut Told);
 
 const IS_DELETE: u64 = u64::MAX;
 
@@ -29,28 +30,27 @@ const IS_DELETE: u64 = u64::MAX;
 struct Told([u64; 64]);
 
 struct Tell {
-   function: TellFn,
+   function: TellCall,
    kind:     u64,
 }
 
-static RECORD: Original<RecordFn> = Original::new();
-static REMOVE: Original<RemoveFn> = Original::new();
-static REMOVE_AND_TELL: Original<RemoveFn> = Original::new();
+static RECORD: Original<RecordCall> = Original::new();
+static REMOVE: Original<RemoveCall> = Original::new();
+static REMOVE_AND_TELL: Original<RemoveCall> = Original::new();
 static TELL: OnceLock<Tell> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = match located::get("pending::pending_delete", || pending::pending_delete(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         return log::warn!("pending delete: {err}, your own deleted messages leave the screen");
-      },
+   let found = located::get("pending::pending_delete", || pending::pending_delete(ix));
+   let without = "messages you delete yourself aren't kept in view";
+   let Some(found) = found.or_warn("pending delete", without) else {
+      return;
    };
    let hooked = unsafe {
       [
-         RECORD.at_entry(image, found.record, record, "pending delete, record"),
+         RECORD.at_entry(image, found.record, record, "own deletions, noted"),
          found
             .remove
-            .is_some_and(|place| REMOVE.at_entry(image, place, remove, "pending delete, removal")),
+            .is_some_and(|place| REMOVE.at_entry(image, place, remove, "own deletions, taken out")),
          found.announced.is_some_and(|copy| {
             TELL.get_or_init(|| {
                Tell {
@@ -76,17 +76,18 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
 }
 
 fn stays(channel: u64, message: u64) -> bool {
-   let known = channel != 0 && message != 0;
-   known && panic::catch_unwind(|| check_optimistic_delete(channel, message)).unwrap_or(false)
+   channel != 0 && message != 0 && guarded(|| look_for_early_delete(channel, message)) == Some(true)
 }
 
 unsafe fn record(store: *mut c_void, channel: u64, message: u64, action: *mut u64) -> (u64, u64) {
-   let deletes = !action.is_null() && unsafe { action.read_unaligned() } == IS_DELETE;
-   if deletes && stays(channel, message) {
-      return (0, 0);
+   if !action.is_null()
+      && unsafe { action.read_unaligned() } == IS_DELETE
+      && stays(channel, message)
+   {
+      (0, 0)
+   } else {
+      unsafe { RECORD.function()(store, channel, message, action) }
    }
-   let record = RECORD.function();
-   unsafe { record(store, channel, message, action) }
 }
 
 unsafe extern "C" fn remove(store: *mut c_void, channel: u64, message: u64) {

@@ -1,7 +1,7 @@
 use phoenix_runtime::{
-   PageKind,
-   PageNode,
-   PageSpec,
+   KindOfPage,
+   NodeOnPage,
+   PagePlan,
    PageTouch,
 };
 
@@ -10,10 +10,10 @@ use crate::app::App;
 pub struct Page<'app> {
    app:  &'app App,
    id:   u64,
-   spec: PageSpec,
+   spec: PagePlan,
 }
 
-fn gather<'page>(node: &'page PageNode, into: &mut Vec<&'page PageNode>) {
+fn gather<'page>(node: &'page NodeOnPage, into: &mut Vec<&'page NodeOnPage>) {
    into.push(node);
    for child in &node.children {
       gather(child, into);
@@ -21,7 +21,7 @@ fn gather<'page>(node: &'page PageNode, into: &mut Vec<&'page PageNode>) {
 }
 
 impl<'app> Page<'app> {
-   pub(crate) const fn new(app: &'app App, id: u64, spec: PageSpec) -> Self {
+   pub(crate) const fn new(app: &'app App, id: u64, spec: PagePlan) -> Self {
       Self { app, id, spec }
    }
 
@@ -30,7 +30,7 @@ impl<'app> Page<'app> {
       &self.spec.title
    }
 
-   fn nodes(&self) -> Vec<&PageNode> {
+   fn nodes(&self) -> Vec<&NodeOnPage> {
       let mut nodes = Vec::new();
       gather(&self.spec.root, &mut nodes);
       let dialog = self.spec.dialog.as_ref();
@@ -40,7 +40,7 @@ impl<'app> Page<'app> {
       nodes
    }
 
-   fn all<'page, T>(&'page self, want: impl Fn(&'page PageNode) -> Option<T>) -> Vec<T> {
+   fn all<'page, T>(&'page self, want: impl Fn(&'page NodeOnPage) -> Option<T>) -> Vec<T> {
       self.nodes().into_iter().filter_map(want).collect()
    }
 
@@ -48,7 +48,7 @@ impl<'app> Page<'app> {
    pub fn texts(&self) -> Vec<&str> {
       self.all(|node| {
          match &node.kind {
-            PageKind::Text { text, .. } => Some(text.as_str()),
+            KindOfPage::Text { text, .. } => Some(text.as_str()),
             _ => None,
          }
       })
@@ -58,7 +58,7 @@ impl<'app> Page<'app> {
    pub fn images(&self) -> Vec<&str> {
       self.all(|node| {
          match &node.kind {
-            PageKind::Image { url, .. } => Some(url.as_str()),
+            KindOfPage::Image { url, .. } => Some(url.as_str()),
             _ => None,
          }
       })
@@ -77,7 +77,7 @@ impl<'app> Page<'app> {
    pub fn check(&self, label: &str, on: bool) {
       let key = self.key(label, |node| {
          match &node.kind {
-            PageKind::Checkbox { label, .. } => Some(label.as_str()),
+            KindOfPage::Checkbox { label, .. } => Some(label.as_str()),
             _ => None,
          }
       });
@@ -85,7 +85,8 @@ impl<'app> Page<'app> {
    }
 
    pub fn write(&self, text: &str) {
-      let fields = self.all(|node| matches!(node.kind, PageKind::Input { .. }).then_some(node.key));
+      let fields =
+         self.all(|node| matches!(node.kind, KindOfPage::Input { .. }).then_some(node.key));
       let [field] = fields[..] else {
          panic!("the page has {} fields to write in, not one", fields.len());
       };
@@ -95,7 +96,7 @@ impl<'app> Page<'app> {
    fn key<'page>(
       &'page self,
       label: &str,
-      shown: impl Fn(&'page PageNode) -> Option<&'page str>,
+      shown: impl Fn(&'page NodeOnPage) -> Option<&'page str>,
    ) -> u32 {
       let labels = self.all(&shown);
       let mut nodes = self.nodes().into_iter();
@@ -111,9 +112,9 @@ impl<'app> Page<'app> {
    }
 }
 
-const fn button(node: &PageNode) -> Option<&str> {
+const fn button(node: &NodeOnPage) -> Option<&str> {
    match &node.kind {
-      PageKind::Button { label, .. } => Some(label.as_str()),
+      KindOfPage::Button { label, .. } => Some(label.as_str()),
       _ => None,
    }
 }

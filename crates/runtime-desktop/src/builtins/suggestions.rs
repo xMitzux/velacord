@@ -178,18 +178,18 @@ mod tests {
 
    #[test]
    fn a_value_ends_where_the_next_option_starts() {
-      let names = ["text", "count", "who"];
+      let names = ["note", "size", "to"];
       for (line, name, value) in [
-         ("text:Alpha qq count:5 who:<@1> ", "text", "Alpha qq"),
-         ("text:Alpha qq count:5 who:<@1> ", "count", "5"),
-         ("text:Alpha qq count:5 who:<@1> ", "who", "<@1>"),
-         ("count:5", "text", ""),
-         ("text:a context:b", "text", "a context:b"),
-         ("text:", "text", ""),
-         ("text:é count:1", "text", "é"),
-         ("text:count:5", "text", "count:5"),
-         ("text:a text:b", "text", "b"),
-         ("text:a texts", "text", "a texts"),
+         ("note:Two words size:5 to:<@1> ", "note", "Two words"),
+         ("note:Two words size:5 to:<@1> ", "size", "5"),
+         ("note:Two words size:5 to:<@1> ", "to", "<@1>"),
+         ("size:5", "note", ""),
+         ("note:a footnote:b", "note", "a footnote:b"),
+         ("note:", "note", ""),
+         ("note:é size:1", "note", "é"),
+         ("note:size:5", "note", "size:5"),
+         ("note:a note:b", "note", "b"),
+         ("note:a notes", "note", "a notes"),
       ] {
          assert_eq!(written_for(line, name, &names), value, "{name} in {line:?}");
       }

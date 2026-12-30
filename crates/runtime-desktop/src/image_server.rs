@@ -41,24 +41,18 @@ fn start() -> Option<u16> {
 }
 
 fn allowed(name: &str) -> bool {
-   !name.is_empty()
-      && name.len() < 80
-      && name
-         .bytes()
-         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+   let is_plain = |byte: u8| matches!(byte, b'-' | b'.') || byte.is_ascii_alphanumeric();
+   (1..80).contains(&name.len())
+      && name.bytes().all(is_plain)
       && !name.starts_with('.')
       && !name.contains("..")
 }
 
-fn kind(name: &str) -> &'static str {
-   match name.rsplit('.').next().unwrap_or_default() {
-      "png" => "image/png",
-      "jpeg" | "jpg" => "image/jpeg",
-      "gif" => "image/gif",
-      "webp" => "image/webp",
-      "avif" => "image/avif",
-      "bmp" => "image/bmp",
-      _ => "application/octet-stream",
+fn kind(name: &str) -> String {
+   match name.rsplit('.').next() {
+      Some("jpg") => "image/jpeg".to_owned(),
+      Some(known @ ("png" | "jpeg" | "gif" | "webp" | "avif" | "bmp")) => format!("image/{known}"),
+      _ => "application/octet-stream".to_owned(),
    }
 }
 
@@ -80,14 +74,18 @@ fn serve(mut stream: TcpStream) {
    let _ = match body {
       Some(body) => {
          let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: max-age=31536000\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: \
+             max-age=31536000\r\nConnection: close\r\n\r\n",
             kind(name),
             body.len()
          );
-         stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body))
+         stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(&body))
       },
-      None => stream.write_all(
-         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-      ),
+      None => {
+         stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+      },
    };
 }

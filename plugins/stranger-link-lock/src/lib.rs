@@ -1,36 +1,27 @@
-mod cache;
 mod friends;
-mod links;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-      VecDeque,
-   },
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Tree,
    app,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   links,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
+   names,
+   recent::Recent,
    screen,
    store,
 };
@@ -48,55 +39,27 @@ enum Hook {
    Trust,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "groups",
-      title = "Also in group chats",
-      about = "Lock links from non-friends in group chats too, not only in direct messages",
-      usual = true
-   )]
-   groups: bool,
-   #[option(
-      key = "note",
-      title = "Explain under the message",
-      about = "Add a small line under a message whose links were locked",
-      usual = true
-   )]
-   note:   bool,
+velacord_sdk::options! {
+   groups = switch(on),
+      "Also in group chats",
+      "Lock links from non-friends in group chats too, not only in direct messages";
+
+   note = switch(on),
+      "Explain under the message",
+      "Add a small line under a message whose links were locked";
 }
 
-#[derive(Default)]
-struct State {
-   originals: HashMap<u64, (u64, String)>,
-   order:     VecDeque<u64>,
-   trusted:   BTreeSet<u64>,
-   hooks:     Vec<Listener>,
-   actions:   Vec<Entry>,
+velacord_sdk::memory! {
+   LOCKED: Recent<(u64, String)> = Recent::at_least(MOST_KEPT);
+   OPEN_FOR: BTreeSet<u64>;
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn load_trusted() -> BTreeSet<u64> {
-   store::load::<Tree>(TRUSTED)
-      .map(|list| list.items().iter().filter_map(Tree::as_id).collect())
-      .unwrap_or_default()
-}
-
-fn save_trusted() {
-   let list = STATE.with_borrow(|state| {
-      state
-         .trusted
-         .iter()
-         .map(|id| format!("\"{id}\""))
-         .collect::<Vec<_>>()
-         .join(",")
+fn trust(author: u64) {
+   OPEN_FOR.with_borrow_mut(|people| {
+      people.insert(author);
+      let list = people.iter().map(u64::to_string).collect::<Vec<_>>();
+      store::keep(TRUSTED, &list);
    });
-   if let Err(err) = store::write(TRUSTED, &format!("[{list}]")) {
-      app::warn(&format!("stranger-link-lock: saving: {}", err.name()));
-   }
 }
 
 fn masked_start(text: &str, link_start: usize) -> Option<usize> {
@@ -109,33 +72,34 @@ fn masked_start(text: &str, link_start: usize) -> Option<usize> {
 }
 
 fn lock(text: &str) -> Option<String> {
-   let found = links::links_in(text);
+   let found = links::find(text);
    if found.is_empty() {
       return None;
    }
    let mut out = String::with_capacity(text.len() + 16);
    let mut last = 0;
    for link in &found {
-      if link.start < last || link.url.contains('`') {
+      if link.place.start < last || link.url.contains('`') {
          continue;
       }
-      if let Some(open) = masked_start(text, link.start).filter(|open| *open >= last) {
-         let label = &text[open + 1..link.start - 2];
-         let close = if text[link.end..].starts_with(')') {
-            link.end + 1
+      if let Some(open) = masked_start(text, link.place.start).filter(|open| *open >= last) {
+         let label = &text[open + 1..link.place.start - 2];
+         let close = if text[link.place.end..].starts_with(')') {
+            link.place.end + 1
          } else {
-            link.end
+            link.place.end
          };
          out.push_str(&text[last..open]);
          out.push_str(&format!("{label} (`{}`)", link.url));
          last = close;
          continue;
       }
-      let (start, end) = if text[..link.start].ends_with('<') && text[link.end..].starts_with('>') {
-         (link.start - 1, link.end + 1)
-      } else {
-         (link.start, link.end)
-      };
+      let (start, end) =
+         if text[..link.place.start].ends_with('<') && text[link.place.end..].starts_with('>') {
+            (link.place.start - 1, link.place.end + 1)
+         } else {
+            (link.place.start, link.place.end)
+         };
       if start < last {
          continue;
       }
@@ -156,34 +120,21 @@ fn stranger_message(json: &Tree, groups: bool) -> Option<(u64, u64)> {
    {
       return None;
    }
-   if !groups && json.whole("channel_type") == Some(cache::GROUP_DM) {
+   if !groups && json.whole("channel_type") == Some(names::GROUP_CHAT) {
       return None;
    }
-   let author = json.id("author/id")?;
+   let author = json.author()?;
    if Some(author) == app::me() || !friends::loaded() || friends::is_friend(author) {
       return None;
    }
-   if STATE.with_borrow(|state| state.trusted.contains(&author)) {
+   if OPEN_FOR.with_borrow(|people| people.contains(&author)) {
       return None;
    }
    Some((json.id("id")?, author))
 }
 
-fn remember(id: u64, author: u64, original: String) {
-   STATE.with_borrow_mut(|state| {
-      if state.originals.insert(id, (author, original)).is_none() {
-         state.order.push_back(id);
-      }
-      while state.order.len() > MOST_KEPT {
-         if let Some(old) = state.order.pop_front() {
-            state.originals.remove(&old);
-         }
-      }
-   });
-}
-
 fn restore(message: &Message, id: u64) -> bool {
-   let Some((_, original)) = STATE.with_borrow(|state| state.originals.get(&id).cloned()) else {
+   let Some((_, original)) = LOCKED.with_borrow(|locked| locked.get(id).cloned()) else {
       return false;
    };
    let restored = message
@@ -197,7 +148,7 @@ fn restore(message: &Message, id: u64) -> bool {
       });
    match restored {
       Ok(()) => {
-         STATE.with_borrow_mut(|state| state.originals.remove(&id));
+         LOCKED.with_borrow_mut(|locked| locked.forget(id));
          true
       },
       Err(err) => {
@@ -208,16 +159,7 @@ fn restore(message: &Message, id: u64) -> bool {
 }
 
 fn row(label: &str, icon: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+   Row::new(label, icon).asking()
 }
 
 struct StrangerLinkLock;
@@ -234,34 +176,18 @@ struct StrangerLinkLock;
 impl Plugin for StrangerLinkLock {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![
-         events::listen_first(Hook::Messages, Event::MessageCreate, all)?,
-         events::listen_first(Hook::Messages, Event::MessageUpdate, all)?,
-      ];
-      for event in friends::EVENTS {
-         match events::listen(Hook::Relations, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => {
-               app::note(&format!(
-                  "stranger-link-lock: no {event} events: {}",
-                  err.name()
-               ))
-            },
-         }
-      }
-      let actions = vec![
-         menus::add(Hook::Unlock, Menu::Message, &row("Unlock links", "Link"))?,
-         menus::add(
-            Hook::Trust,
-            Menu::Message,
-            &row("Always trust their links", "Unblocked"),
-         )?,
-      ];
-      STATE.with_borrow_mut(|state| {
-         state.trusted = load_trusted();
-         state.hooks = hooks;
-         state.actions = actions;
-      });
+      events::listen_first(Hook::Messages, Event::MessageCreate, all).hold()?;
+      events::listen_first(Hook::Messages, Event::MessageUpdate, all).hold()?;
+      events::watch(friends::EVENTS.map(|event| (Hook::Relations, event)));
+      menus::add(Hook::Unlock, Menu::Message, &row("Unlock links", "Link")).hold()?;
+      menus::add(
+         Hook::Trust,
+         Menu::Message,
+         &row("Always trust their links", "Unblocked"),
+      )
+      .hold()?;
+      let trusted = store::load::<Tree>(TRUSTED);
+      OPEN_FOR.set(trusted.into_iter().flat_map(|list| list.ids("*")).collect());
       friends::load().await;
       Ok(())
    }
@@ -282,21 +208,21 @@ impl Plugin for StrangerLinkLock {
          locked.push_str(NOTE);
       }
       if payload.put_text("content", &locked).is_ok() {
-         remember(id, author, content);
+         LOCKED.with_borrow_mut(|locked| locked.keep(id, (author, content)));
       }
       true
    }
 
    async fn heard(tag: Hook, payload: &Heard) {
       if tag == Hook::Relations {
-         friends::handle(&payload.name.clone(), payload);
+         friends::handle(&payload.name, payload);
       }
    }
 
    fn message_fits(_tag: Hook, message: &Message) -> bool {
       message
          .id("id")
-         .is_some_and(|id| STATE.with_borrow(|state| state.originals.contains_key(&id)))
+         .is_some_and(|id| LOCKED.with_borrow(|locked| locked.has(id)))
    }
 
    async fn message_chosen(tag: Hook, _child: Option<u32>, message: &Message) {
@@ -304,11 +230,8 @@ impl Plugin for StrangerLinkLock {
          return;
       };
       if tag == Hook::Trust {
-         let author =
-            STATE.with_borrow(|state| state.originals.get(&id).map(|(author, _)| *author));
-         if let Some(author) = author {
-            STATE.with_borrow_mut(|state| state.trusted.insert(author));
-            save_trusted();
+         if let Some(author) = LOCKED.with_borrow(|locked| Some(locked.get(id)?.0)) {
+            trust(author);
          }
       }
       if restore(message, id) {

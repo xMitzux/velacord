@@ -2,9 +2,8 @@
 mod account;
 #[path = "../../secret-leak-guard/src/label.rs"] mod label;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
@@ -16,61 +15,37 @@ use velacord_sdk::{
 };
 
 const CONFIRM_MS: u64 = 60_000;
-const RESTORE_DELAY_MS: u32 = 300;
+const WAIT_BEFORE_RESTORE: u32 = 300;
 const RESTORE: u32 = 1;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "email",
-      title = "Email addresses",
-      about = "Hold back messages that contain an email address, or lines like email: …",
-      usual = true
-   )]
-   email:  bool,
-   #[option(
-      key = "paypal",
-      title = "PayPal",
-      about = "Hold back PayPal links and lines like PayPal: … or PP: …",
-      usual = true
-   )]
-   paypal: bool,
-   #[option(
-      key = "phone",
-      title = "Phone numbers",
-      about = "Hold back messages that contain a phone number",
-      usual = true
-   )]
-   phone:  bool,
-   #[option(
-      key = "bank",
-      title = "Bank account numbers (IBAN)",
-      about = "Hold back messages that contain a valid IBAN",
-      usual = true
-   )]
-   bank:   bool,
-   #[option(
-      key = "card",
-      title = "Card numbers",
-      about = "Hold back messages that contain a valid credit or debit card number",
-      usual = true
-   )]
-   card:   bool,
-   #[option(
-      key = "ip",
-      title = "IP addresses",
-      about = "Hold back messages that contain a public IP address. Off by default because version numbers can look like one",
-      usual = false
-   )]
-   ip:     bool,
-   #[option(
-      key = "words",
-      title = "My private words",
-      about = "Your own words to watch for, one per line, like your real name, street or school",
-      usual = "",
-      lines
-   )]
-   words:  String,
+velacord_sdk::options! {
+   email = switch(on),
+      "Email addresses",
+      "Hold back messages that contain an email address, or lines like email: …";
+
+   paypal = switch(on),
+      "PayPal",
+      "Hold back PayPal links and lines like PayPal: … or PP: …";
+
+   phone = switch(on),
+      "Phone numbers",
+      "Hold back messages that contain a phone number";
+
+   bank = switch(on),
+      "Bank account numbers (IBAN)",
+      "Hold back messages that contain a valid IBAN";
+
+   card = switch(on),
+      "Card numbers",
+      "Hold back messages that contain a valid credit or debit card number";
+
+   ip = switch(off),
+      "IP addresses",
+      "Hold back messages that contain a public IP address. Off by default because version numbers can look like one";
+
+   words = lines,
+      "My private words",
+      "Your own words to watch for, one per line, like your real name, street or school";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,11 +108,10 @@ struct Held {
    at:      u64,
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Cached>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static RESTORING: RefCell<Option<String>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Cached>;
+   HELD: Option<Held>;
+   RESTORING: Option<String>;
 }
 
 fn without_links(text: &str) -> String {
@@ -454,7 +428,7 @@ struct PersonalInfoGuard;
 impl Plugin for PersonalInfoGuard {
    async fn start() -> Result<(), String> {
       reload();
-      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
+      typing::follow(0u32, Moment::Send).hold()?;
       Ok(())
    }
 
@@ -485,7 +459,7 @@ impl Plugin for PersonalInfoGuard {
       if tag != RESTORE {
          return;
       }
-      app::sleep(RESTORE_DELAY_MS).await;
+      app::sleep(WAIT_BEFORE_RESTORE).await;
       let Some(text) = RESTORING.take() else {
          return;
       };

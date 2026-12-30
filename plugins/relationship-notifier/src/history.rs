@@ -1,5 +1,6 @@
 use velacord_sdk::{
    app,
+   clock::Moment,
    store,
 };
 
@@ -7,11 +8,6 @@ use crate::lists::Kind;
 
 const HISTORY: &str = "history:";
 const MOST_ENTRIES: usize = 50;
-const DAY: i64 = 86_400;
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
 #[derive(velacord_sdk::FromJson, velacord_sdk::ToJson)]
 pub struct Note {
    #[json(usual)]
@@ -23,29 +19,15 @@ pub struct Note {
    pub offline: bool,
 }
 
-fn date(days: i64) -> (i64, usize, i64) {
-   let shifted = days + 719_468;
-   let era = shifted.div_euclid(146_097);
-   let day_of_era = shifted.rem_euclid(146_097);
-   let year_of_era =
-      (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-   let from_march = (5 * day_of_year + 2) / 153;
-   let day = day_of_year - (153 * from_march + 2) / 5 + 1;
-   let month = (from_march + 2) % 12;
-   let year = era * 400 + year_of_era + i64::from(month < 2);
-   (year, usize::try_from(month).unwrap_or(0), day)
-}
-
-fn stamp(at: u64, offset: i64) -> String {
-   let seconds = i64::try_from(at / 1000).unwrap_or(0) + offset;
-   let (year, month, day) = date(seconds.div_euclid(DAY));
-   let minutes = seconds.rem_euclid(DAY) / 60;
+fn stamp(at: u64, offset: i32) -> String {
+   let moment = Moment::at(at, offset);
+   let date = moment.date();
    format!(
-      "{} {day}, {year}, {:02}:{:02}",
-      MONTHS[month],
-      minutes / 60,
-      minutes % 60
+      "{} {}, {}, {}",
+      &date.month_name()[..3],
+      date.day,
+      date.year,
+      moment.time()
    )
 }
 
@@ -64,7 +46,7 @@ impl Note {
          "Request" => "Friend request",
          other => other,
       };
-      let offset = app::utc_offset(self.at).map_or(0, i64::from);
+      let offset = app::utc_offset(self.at).unwrap_or(0);
       let noticed = if self.offline {
          ", noticed at start"
       } else {

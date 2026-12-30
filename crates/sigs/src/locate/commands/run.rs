@@ -24,11 +24,11 @@ use crate::{
       Op,
       Reg,
    },
-   locate::stack_arity,
+   locate::arguments_on_stack,
    pick::Pick,
 };
 
-pub const OK_TAG: u64 = u64::MAX - 1;
+pub const TAG_FOR_OK: u64 = u64::MAX - 1;
 
 const PICKERS: u64 = 10;
 
@@ -44,8 +44,8 @@ pub enum Clear {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResultShape {
-   pub size:   usize,
-   pub ok_tag: Option<u64>,
+   pub size:       usize,
+   pub tag_for_ok: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -60,12 +60,14 @@ pub fn command_runner(ix: &CodeMap<'_>, code: &CommandCode) -> Found<CommandRunn
    const JUMP: usize = 4;
    const ARGS: Option<usize> = Some(7);
    let executor = executor(ix, code)?;
-   if ix.isa != Isa::Aarch64 && stack_arity(ix, &executor) != ARGS {
+   if ix.isa != Isa::Aarch64 && arguments_on_stack(ix, &executor) != ARGS {
       return Err(format!("{executor:?} takes other arguments than before"));
    }
-   let resolver = executor.callers().one("resolver of built-in commands")?;
+   let resolver = executor
+      .callers()
+      .one("finding out which command was meant")?;
    let execute = Callee::of(ix, &executor);
-   let result = ResultLayout::of(ix, &executor, execute.slot(ix)?)?;
+   let result = ShapeOfResult::of(ix, &executor, execute.slot(ix)?)?;
    let action_at = action_at(ix, &resolver)?;
    if action_at != if result.wrapped { 8 } else { 0 } {
       return Err(format!(
@@ -83,7 +85,7 @@ pub fn command_runner(ix: &CodeMap<'_>, code: &CommandCode) -> Found<CommandRunn
          Some((Callee::of(ix, &caller), clear))
       })
    });
-   let (runner, clear) = runners.single("runner of built-in commands")?;
+   let (runner, clear) = runners.single("running what Discord brings")?;
    at_most(ix, runner.at, 6, "runner")?;
    if let Clear::Direct(clear) = clear {
       at_most(ix, clear, 3, "draft clearing")?;
@@ -93,8 +95,8 @@ pub fn command_runner(ix: &CodeMap<'_>, code: &CommandCode) -> Found<CommandRunn
       runner,
       clear,
       result: ResultShape {
-         size:   result.size,
-         ok_tag: result.wrapped.then_some(OK_TAG),
+         size:       result.size,
+         tag_for_ok: result.wrapped.then_some(TAG_FOR_OK),
       },
    })
 }
@@ -114,7 +116,7 @@ fn executor<'ix>(ix: &'ix CodeMap<'_>, code: &CommandCode) -> Found<Func<'ix>> {
       let resolvers = func.callers();
       func.size() >= SMALLEST && resolvers.len() == 1 && resolvers.iter().all(looks_up)
    });
-   executors.one("executor of built-in commands")
+   executors.one("what a command does in the end")
 }
 
 fn clears_draft(ix: &CodeMap<'_>, body: &Body, resolver: &[usize]) -> Option<Clear> {
@@ -191,16 +193,16 @@ fn clear_handler(ix: &CodeMap<'_>, body: &Body, pickers: usize, leave: usize) ->
    })
 }
 
-struct ResultLayout {
+struct ShapeOfResult {
    size:    usize,
    wrapped: bool,
 }
 
-impl ResultLayout {
+impl ShapeOfResult {
    fn of(ix: &CodeMap<'_>, executor: &Func<'_>, slot: Reg) -> Found<Self> {
       const ERROR_TAG: u64 = u64::MAX;
       const FEWEST: usize = 5;
-      let steps = executor.flat_steps();
+      let steps = executor.plain_steps();
       let outs = ever_copies(&steps, slot);
       let stored = constants(ix, &steps);
       let tags = |wanted: u64| {
@@ -208,7 +210,7 @@ impl ResultLayout {
             stored.value == wanted && stored.place.disp == 0 && outs.has(stored.place.base)
          })
       };
-      let (fails, wrapped) = (tags(ERROR_TAG), tags(OK_TAG));
+      let (fails, wrapped) = (tags(ERROR_TAG), tags(TAG_FOR_OK));
       let mut longest = 0;
       let mut filled = HashMap::<Reg, BTreeSet<isize>>::new();
       for step in &steps {
@@ -241,13 +243,13 @@ fn action_at(ix: &CodeMap<'_>, resolver: &Func<'_>) -> Found<isize> {
    const NEAR: usize = 3;
    const ACTIONS: std::ops::RangeInclusive<u64> = PICKERS..=PICKERS + 1;
    let slot = Callee::of(ix, resolver).slot(ix)?;
-   let steps = resolver.flat_steps();
+   let steps = resolver.plain_steps();
    let outs = ever_copies(&steps, slot);
    let mut stored = constants(ix, &steps);
    stored.retain(|stored| outs.has(stored.place.base));
    let is_wrapped = |action: &Constant| {
       stored.iter().any(|tag| {
-         tag.place.disp == 0 && tag.value == OK_TAG && tag.at.abs_diff(action.at) <= NEAR
+         tag.place.disp == 0 && tag.value == TAG_FOR_OK && tag.at.abs_diff(action.at) <= NEAR
       })
    };
    let actions = stored

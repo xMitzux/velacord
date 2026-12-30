@@ -11,8 +11,12 @@ use super::{
    FuncList,
    Isa,
 };
+use crate::{
+   Found,
+   pick::Pick,
+};
 
-pub const LITERAL_REACH: usize = 512;
+pub const LITERAL_SPAN: usize = 512;
 
 const LONGEST: usize = 4096;
 
@@ -34,26 +38,30 @@ pub struct Location {
 impl CodeMap<'_> {
    #[must_use]
    pub fn text(&self, needle: &[u8]) -> Vec<usize> {
-      self.image.find_data(needle)
+      self.image.search_data(needle)
    }
 
-   #[must_use]
+   pub fn only_text(&self, needle: &[u8], what: &str) -> Found<usize> {
+      self.text(needle).into_iter().single(what)
+   }
+
    pub fn literal(&self, needle: &[u8]) -> FuncList<'_> {
       let texts = self.text(needle).into_iter();
-      let sites = texts.flat_map(|text| {
-         let loads = self.loads_of(text.saturating_sub(LITERAL_REACH)..text + 1);
-         let closest = loads.iter().map(|&(_, target)| target).max();
-         let loads = loads.into_iter();
-         loads.filter(move |&(_, target)| Some(target) == closest)
-      });
-      self.funcs(sites.map(|(site, _)| site))
+      self.funcs(texts.flat_map(|text| self.loads_up_to(text)))
+   }
+
+   pub(crate) fn loads_up_to(&self, text: usize) -> impl Iterator<Item = usize> {
+      let near = self.reads_of(text.saturating_sub(LITERAL_SPAN)..text + 1);
+      let closest = near.last().map(|&(_, target)| target);
+      let near = near.into_iter();
+      near.filter_map(move |(site, target)| (Some(target) == closest).then_some(site))
    }
 
    #[must_use]
    pub fn loading_every(&self, texts: &[&[u8]]) -> Vec<usize> {
       let loading = |text: &&[u8]| {
          let hits = self.text(text).into_iter();
-         let sites = hits.flat_map(|hit| self.loads_of(hit..hit + 1));
+         let sites = hits.flat_map(|hit| self.reads_of(hit..hit + 1));
          let funcs = sites.filter_map(|(site, _)| self.function(site));
          funcs.map(|func| func.start).collect::<BTreeSet<_>>()
       };
@@ -62,7 +70,6 @@ impl CodeMap<'_> {
       shared.unwrap_or_default().into_iter().collect()
    }
 
-   #[must_use]
    pub fn spelled(&self, needle: &[u8]) -> FuncList<'_> {
       let loaded = self.literal(needle);
       let (words, _) = needle.as_chunks::<8>();
@@ -73,7 +80,6 @@ impl CodeMap<'_> {
       }
    }
 
-   #[must_use]
    pub fn holding(&self, words: &[[u8; 8]]) -> FuncList<'_> {
       let code = self
          .image
@@ -94,8 +100,8 @@ impl CodeMap<'_> {
    }
 
    fn str_at(&self, slot: usize) -> Option<TextSlot> {
-      let len = self.image.read_usize(slot + WORD)?;
-      let ptr = self.image.read_usize(slot)?;
+      let len = self.image.one_word_from(slot + WORD)?;
+      let ptr = self.image.one_word_from(slot)?;
       (len <= LONGEST).then_some(TextSlot { slot, ptr, len })
    }
 
@@ -133,15 +139,16 @@ impl CodeMap<'_> {
       strs.collect()
    }
 
-   pub fn strs_over(&self, addr: usize) -> impl Iterator<Item = TextSlot> + '_ {
+   pub fn words_above(&self, addr: usize) -> impl Iterator<Item = TextSlot> + '_ {
       let strs = self.strs();
-      let from = strs.partition_point(|text| text.ptr + LONGEST <= addr);
-      let near = strs[from..].iter().take_while(move |text| text.ptr <= addr);
-      near.copied().filter(move |text| addr < text.ptr + text.len)
+      let first = strs.partition_point(|text| text.ptr + LONGEST <= addr);
+      let behind = strs.partition_point(|text| text.ptr <= addr);
+      let near = strs[first..behind].iter().copied();
+      near.filter(move |text| text.ptr + text.len > addr)
    }
 
    #[must_use]
-   pub fn str_of(&self, text: TextSlot) -> &str {
+   pub fn words_behind(&self, text: TextSlot) -> &str {
       let bytes = self.image.read(text.ptr, text.len).unwrap_or_default();
       str::from_utf8(bytes).unwrap_or_default()
    }
@@ -169,18 +176,17 @@ impl CodeMap<'_> {
    }
 
    #[must_use]
-   pub fn location_at(&self, addr: usize) -> Option<Location> {
+   pub fn source_place(&self, addr: usize) -> Option<Location> {
       self.location(self.str_at(addr)?)
    }
 
    fn loading_paths(&self, wanted: impl Fn(&str) -> bool) -> FuncList<'_> {
       let places = self
          .locations()
-         .filter(|place| wanted(self.str_of(place.file)));
+         .filter(|place| wanted(self.words_behind(place.file)));
       self.funcs(places.flat_map(|place| self.uses(place.file.slot)))
    }
 
-   #[must_use]
    pub fn source(&self, suffix: &str) -> FuncList<'_> {
       let whole = self.loading_paths(|path| ends_with(path, suffix));
       if whole.is_empty() {
@@ -190,29 +196,28 @@ impl CodeMap<'_> {
       }
    }
 
-   #[must_use]
    pub fn module(&self, suffix: &str) -> FuncList<'_> {
       self.loading_paths(|path| ends_with(path, suffix) || is_under(path, suffix))
    }
 
-   #[must_use]
    pub fn tracing(&self, target: &str) -> FuncList<'_> {
       const NAME_AT: usize = 2;
       const FIELDS: usize = 6;
       const NEAR: usize = 14;
       let width = WORD;
       let texts = self.text(target.as_bytes()).into_iter();
-      let texts = texts.flat_map(|text| self.strs_over(text).filter(move |slot| slot.ptr == text));
+      let texts =
+         texts.flat_map(|text| self.words_above(text).filter(move |slot| slot.ptr == text));
       let named = texts.filter(|text| text.len == target.len());
       let sites = named.flat_map(|text| {
          let name = text.slot.saturating_sub(NAME_AT * width);
          let metadata = name.saturating_sub(FIELDS * width)..name + 1;
          let words = (name..name + NEAR * width).step_by(width);
-         let callsites = words.filter_map(|word| self.image.read_usize(word));
+         let callsites = words.filter_map(|word| self.image.one_word_from(word));
          let callsites = callsites.filter(move |callsite| {
             let mut fields = (0..FIELDS).map(|field| callsite + field * width);
             fields.any(|field| {
-               let field = self.image.read_usize(field);
+               let field = self.image.one_word_from(field);
                field.is_some_and(|field| metadata.contains(&field))
             })
          });

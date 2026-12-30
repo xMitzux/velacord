@@ -8,7 +8,7 @@ use self::{
    },
 };
 use crate::{
-   accessories::RenderedAccessory,
+   accessories::DrawnExtra,
    gpui::Piece,
 };
 
@@ -25,8 +25,8 @@ pub use calls::{
    locate,
 };
 pub use people::{
-   has_header,
    rendered,
+   shows_name,
 };
 
 const ICON_SIZE: f32 = 24.0;
@@ -42,12 +42,7 @@ pub fn can_append() -> bool {
    nodes().is_some()
 }
 
-pub fn append_to_node(
-   node: *mut c_void,
-   items: &[RenderedAccessory],
-   size: f32,
-   key: u64,
-) -> *mut c_void {
+pub fn attach_to_node(node: *mut c_void, items: &[DrawnExtra], size: f32, key: u64) -> *mut c_void {
    nodes().map_or(node, |nodes| {
       let mut row = Row::new(nodes, node, size, key);
       row.items(items, DOT);
@@ -55,7 +50,7 @@ pub fn append_to_node(
    })
 }
 
-pub fn append_pieces(
+pub fn attach_parts(
    node: *mut c_void,
    pieces: &[Piece],
    size: f32,

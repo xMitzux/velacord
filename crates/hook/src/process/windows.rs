@@ -110,14 +110,14 @@ impl Image<'static> {
    pub unsafe fn loaded() -> Vec<Self> {
       let mut path = vec![0; LONGEST_PATH];
       let named = |module: Handle| {
-         let path = path_of(module, &mut path);
-         unsafe { read_headers(path, module.addr()) }
+         let path = path_behind(module, &mut path);
+         unsafe { load_headers(path, module.addr()) }
       };
       modules().into_iter().filter_map(named).collect()
    }
 }
 
-fn path_of(module: Handle, path: &mut [u16]) -> String {
+fn path_behind(module: Handle, path: &mut [u16]) -> String {
    let letters = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), LONGEST_PATH as u32) };
    OsString::from_wide(&path[..letters as usize]).to_string_lossy().into_owned()
 }
@@ -126,11 +126,11 @@ pub fn image_at(addr: usize) -> Option<Image<'static>> {
    const INSIDE_AND_UNCOUNTED: u32 = 6;
    let mut module = ptr::null_mut();
    let found = unsafe { GetModuleHandleExW(INSIDE_AND_UNCOUNTED, addr, &raw mut module) } != 0;
-   let path = found.then(|| path_of(module, &mut vec![0; LONGEST_PATH]))?;
-   unsafe { read_headers(path, module.addr()) }.filter(|image| image.is_code(addr))
+   let path = found.then(|| path_behind(module, &mut vec![0; LONGEST_PATH]))?;
+   unsafe { load_headers(path, module.addr()) }.filter(|image| image.is_made_of_code(addr))
 }
 
-unsafe fn read_headers(path: String, base: usize) -> Option<Image<'static>> {
+unsafe fn load_headers(path: String, base: usize) -> Option<Image<'static>> {
    const NEW_HEADER_AT: usize = 0x3C;
    const WIDE: u16 = 0x20B;
    const EXCEPTIONS_AT: usize = 0x88;
@@ -178,10 +178,8 @@ pub const fn page_size() -> usize {
 
 fn protect(page: usize, protection: u32) -> io::Result<u32> {
    let mut before = 0;
-   if unsafe { VirtualProtect(page, PAGE, protection, &raw mut before) } == 0 {
-      return Err(io::Error::last_os_error());
-   }
-   Ok(before)
+   let changed = unsafe { VirtualProtect(page, PAGE, protection, &raw mut before) } != 0;
+   changed.then_some(before).ok_or_else(io::Error::last_os_error)
 }
 
 pub struct Writable(Vec<(usize, u32)>);
@@ -339,7 +337,7 @@ pub fn runnable(near: Option<usize>, len: usize) -> Option<usize> {
 }
 
 #[cfg(x86_desktop)]
-pub fn give_back(block: usize, _: usize) {
+pub fn return_it(block: usize, _: usize) {
    unsafe { VirtualFree(block, 0, RELEASE) };
 }
 
@@ -357,11 +355,33 @@ pub fn code_changed(at: usize, len: usize) {
 pub const fn code_changed(_: usize, _: usize) {}
 
 #[must_use]
-pub fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
+pub fn copy_from_process(addr: usize, len: usize) -> Option<Vec<u8>> {
    let mut bytes = Vec::with_capacity(len);
    let mut read = MaybeUninit::zeroed();
    let whole = unsafe { ReadProcessMemory(GetCurrentProcess(), addr, bytes.as_mut_ptr(), len, read.as_mut_ptr()) };
    let read = unsafe { read.assume_init() };
    unsafe { bytes.set_len(read) };
    (whole != 0 || read > 0).then_some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn every_page_gets_its_own_protection_back() {
+      const RIGHTS: [u32; 2] = [0x02, 0x20];
+      let block = unsafe { VirtualAlloc(0, 2 * PAGE, RESERVE_AND_COMMIT, RIGHTS[0]) }.addr();
+      assert_ne!(block, 0);
+      let pages = [block, block + PAGE];
+      protect(pages[1], RIGHTS[1]).unwrap();
+
+      let open = Writable::open(&pages, PAGE).unwrap();
+      pages.iter().for_each(|page| unsafe { (*page as *mut u8).write(0xC3) });
+      drop(open);
+      assert_eq!(pages.map(|page| protect(page, RIGHTS[0]).unwrap()), RIGHTS);
+      assert_ne!(unsafe { VirtualFree(block, 0, RELEASE) }, 0);
+
+      assert!(matches!(Writable::open(&[PAGE], PAGE), Err(Error::Protect { addr: PAGE, .. })));
+   }
 }

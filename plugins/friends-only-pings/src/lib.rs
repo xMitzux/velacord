@@ -1,31 +1,29 @@
-mod cache;
 mod notice;
 mod opts;
 
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
+   Hold,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   names,
+   options,
    options::{
-      self,
       IdKind,
+      OptionRow,
    },
    store,
+   wording,
 };
 
 const MESSAGES: u32 = 1;
@@ -43,8 +41,6 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:    Vec<Listener>,
-   command:  Option<Command>,
    options:  Options,
    friends:  HashSet<u64>,
    loaded:   bool,
@@ -52,21 +48,21 @@ struct State {
    silenced: u64,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_options() -> Options {
    Options {
-      allowed_people:  cache::id_list(&opts::words("people", "")),
-      allowed_servers: cache::id_list(&opts::words("servers", "")),
+      allowed_people:  wording::ids(&opts::words("people", "")),
+      allowed_servers: wording::ids(&opts::words("servers", "")),
       dms:             opts::flag("dms", true),
       bots:            opts::flag("bots", false),
    }
 }
 
 async fn load_friends() {
-   if let Some(friends) = cache::friends().await {
+   if let Some(friends) = names::friends().await {
       STATE.with_borrow_mut(|state| {
          state.friends = friends;
          state.loaded = true;
@@ -96,7 +92,7 @@ fn should_silence(payload: &Heard) -> bool {
       if notice::from_bot(&json) && options.bots {
          return false;
       }
-      match notice::guild_of(&json) {
+      match json.guild() {
          Some(guild) => !options.allowed_servers.contains(&guild),
          None => options.dms,
       }
@@ -114,53 +110,49 @@ struct FriendsOnlyPings;
 impl Plugin for FriendsOnlyPings {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::switch(
-            "dms",
-            "Also direct messages",
-            "Direct messages and group chats from people who aren't your friends stay quiet too",
+         OptionRow::switch(
+            [
+               "dms",
+               "Also direct messages",
+               "Direct messages and group chats from people who aren't your friends stay quiet too",
+            ],
             true,
          ),
-         opts::switch(
-            "bots",
-            "Let bots through",
-            "Bots and webhooks can still notify you",
+         OptionRow::switch(
+            [
+               "bots",
+               "Let bots through",
+               "Bots and webhooks can still notify you",
+            ],
             false,
          ),
-         opts::text(
-            "people",
-            "People who still notify you",
-            "People who aren't your friends but may still notify you",
+         OptionRow::line(
+            [
+               "people",
+               "People who still notify you",
+               "People who aren't your friends but may still notify you",
+            ],
             "",
          ),
-         opts::text(
-            "servers",
-            "Servers that still notify you",
-            "In these servers everyone can still notify you",
+         OptionRow::line(
+            [
+               "servers",
+               "Servers that still notify you",
+               "In these servers everyone can still notify you",
+            ],
             "",
          ),
       ]);
       opts::id_lists(&[("people", IdKind::People), ("servers", IdKind::Servers)]);
       let all = Only::ALL;
-      let mut hooks = vec![events::listen_first(MESSAGES, "MESSAGE_CREATE", all)?];
-      for event in ["RELATIONSHIP_ADD", "RELATIONSHIP_REMOVE"] {
-         match events::listen(FRIENDS, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("no {event}: {err:?}")),
-         }
-      }
-      let command = commands::add(
-         COMMAND,
-         "friendsonly",
-         "Pause or resume friends-only notifications",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /friendsonly: {err:?}")))
-      .ok();
+      events::listen_first(MESSAGES, "MESSAGE_CREATE", all).hold()?;
+      events::watch([
+         (FRIENDS, "RELATIONSHIP_ADD"),
+         (FRIENDS, "RELATIONSHIP_REMOVE"),
+      ]);
+      Slash::new("friendsonly", "Pause or resume friends-only notifications").offer(COMMAND);
       let paused = store::read(PAUSED_KEY).is_some_and(|text| text == "true");
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
          state.options = load_options();
          state.paused = paused;
       });
@@ -180,10 +172,10 @@ impl Plugin for FriendsOnlyPings {
 
    async fn heard(_tag: u32, payload: &Heard) {
       let json = payload;
-      let Some(user) = cache::id(&json, "id") else {
+      let Some(user) = json.id("id") else {
          return;
       };
-      let friend = json.whole("type") == Some(cache::FRIEND);
+      let friend = json.whole("type") == Some(names::FRIEND);
       STATE.with_borrow_mut(|state| {
          if payload.name.clone() == "RELATIONSHIP_ADD" && friend {
             state.friends.insert(user);
@@ -213,7 +205,7 @@ impl Plugin for FriendsOnlyPings {
       commands::Answer::Reply(if paused {
          format!(
             "Friends-only notifications are paused, everyone can notify you again. {} stayed quiet while it was on.",
-            cache::plural(silenced, "message", "messages")
+            wording::count(silenced, "message", "messages")
          )
       } else {
          "Friends-only notifications are on again. Only your friends can notify you now.".to_owned()

@@ -1,16 +1,10 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    Trouble,
    app,
    data::Kind,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
@@ -22,10 +16,6 @@ enum Verdict {
    Blocked,
    NotBlocked,
    Unknown(&'static str),
-}
-
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
 }
 
 async fn check(user: u64) -> Verdict {
@@ -75,22 +65,8 @@ struct DetectBlock;
 )]
 impl Plugin for DetectBlock {
    async fn start() -> Result<(), String> {
-      let row = Row {
-         face:       Choice {
-            label:  "Check if they blocked you".to_owned(),
-            icon:   Some(Icon::Named("EyeSlash".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      };
-      let action = match menus::add(0u32, On::Person, &row) {
-         Err(Trouble::OtherSystem) => menus::add(0u32, Menu::Message, &row),
-         placed => placed,
-      }
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      let row = Row::new("Check if they blocked you", "EyeSlash").asking();
+      menus::keep(0u32, On::Person, row)?;
       Ok(())
    }
 

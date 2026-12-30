@@ -24,7 +24,7 @@ pub const fn halfway(_: usize, _: [u8; JUMP]) -> Vec<(usize, usize)> {
 }
 
 pub fn moved(image: Option<&Image<'_>>, target: usize, detour: usize) -> Result<Moved, String> {
-   let code = process::read_memory(target, JUMP + LONGEST).ok_or("nothing is mapped there")?;
+   let code = process::copy_from_process(target, JUMP + LONGEST).ok_or("nothing is mapped there")?;
    if let Some(from) = image.and_then(|image| x86::jumps_back(image, target)) {
       return Err(format!("{from:#x} jumps back into its first instructions"));
    }

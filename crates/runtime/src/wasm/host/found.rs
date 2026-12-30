@@ -11,7 +11,7 @@ use super::{
    },
    manifest::{
       Manifest,
-      grants_of,
+      rights_in,
    },
 };
 use crate::permissions::Permissions;
@@ -32,13 +32,13 @@ impl Found {
          print: Print::of(bytes),
          size: bytes.len(),
          manifest: Manifest::checked(name, bytes),
-         grants: grants_of(name, bytes),
+         grants: rights_in(name, bytes),
          file,
       }
    }
 
    pub(super) const fn is_outdated(&self) -> bool {
-      matches!(self.grants, Err(WasmError::Outdated { .. }))
+      matches!(self.grants, Err(WasmError::Outdated(_)))
    }
 }
 

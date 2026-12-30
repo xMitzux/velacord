@@ -9,14 +9,14 @@ use std::{
 use crate::{
    channel,
    json::Json,
-   process::same_path,
+   process::is_same_place,
    version_info,
 };
 
 const KINDS: [&str; 4] = ["", "Development", "Canary", "PTB"];
 const PACKAGING: &str = "discord-packaging.json";
 
-pub fn default_app(local: &Path) -> PathBuf {
+pub fn usual_discord(local: &Path) -> PathBuf {
    local.join("DiscordPhoenix").join("app")
 }
 
@@ -55,13 +55,13 @@ pub fn phoenix(app: &Path) -> Option<PathBuf> {
    }
 }
 
-pub fn is_client(app: &Path, program: &Path) -> bool {
+pub fn looks_like_discord(app: &Path, program: &Path) -> bool {
    let (Some(folder), Some(name)) = (program.parent(), program.file_name()) else {
       return false;
    };
-   same_path(folder, app)
+   is_same_place(folder, app)
       && (programs().any(|known| name.eq_ignore_ascii_case(known))
-         || client(app).is_some_and(|client| same_path(&client, program)))
+         || client(app).is_some_and(|client| is_same_place(&client, program)))
 }
 
 pub fn opener(app: &Path) -> Option<PathBuf> {
@@ -70,7 +70,7 @@ pub fn opener(app: &Path) -> Option<PathBuf> {
    Some(if starter.is_file() { starter } else { client })
 }
 
-pub fn app_in(folder: &Path) -> Option<PathBuf> {
+pub fn discord_inside(folder: &Path) -> Option<PathBuf> {
    [folder.join("app"), folder.to_owned()]
       .into_iter()
       .find(|app| phoenix(app).is_some())
@@ -97,9 +97,9 @@ fn folders(parent: &Path) -> impl Iterator<Item = PathBuf> {
 
 pub fn installs(local: &Path) -> Vec<PathBuf> {
    let own = local.join("DiscordPhoenix");
-   let mut found = Vec::from_iter(app_in(&own));
+   let mut found = Vec::from_iter(discord_inside(&own));
    for folder in folders(local).chain(folders(&local.join("Programs"))) {
-      for app in [app_in(&folder), newest_build(&folder)]
+      for app in [discord_inside(&folder), newest_build(&folder)]
          .into_iter()
          .flatten()
       {
@@ -115,8 +115,8 @@ pub fn install_folder(app: &Path) -> &Path {
    channel::root(app).unwrap_or(app)
 }
 
-pub fn data_dir(local: &Path, app: &Path) -> PathBuf {
-   channel::data_dir(app).unwrap_or_else(|| local.join("DiscordPhoenix"))
+pub fn folder_for_data(local: &Path, app: &Path) -> PathBuf {
+   channel::folder_for_data(app).unwrap_or_else(|| local.join("DiscordPhoenix"))
 }
 
 pub fn version(app: &Path) -> Option<Vec<u32>> {
@@ -139,7 +139,7 @@ pub fn kind(app: &Path) -> &'static str {
 
 pub fn title(app: &Path) -> String {
    let version = version(app).map_or_else(
-      || "of an unknown version".to_owned(),
+      || "(unknown version)".to_owned(),
       |version| version_info::display(&version),
    );
    format!("{} {version}", kind(app))
@@ -179,7 +179,7 @@ mod tests {
          local.put(file, "");
       }
       let mut found = installs(local.path());
-      assert_eq!(found[0], default_app(local.path()));
+      assert_eq!(found[0], usual_discord(local.path()));
       found.sort();
       let mut wanted = [
          r"DiscordPhoenix\app",
@@ -196,13 +196,13 @@ mod tests {
 
       let canary = local.at("DiscordCanary");
       let build = local.at(r"DiscordCanary\phoenix-2.0.101333");
-      assert_eq!(app_in(&canary), Some(build.clone()));
-      assert_eq!(app_in(&build), Some(build.clone()));
-      assert_eq!(app_in(&local.at("Electron")), None);
+      assert_eq!(discord_inside(&canary), Some(build.clone()));
+      assert_eq!(discord_inside(&build), Some(build.clone()));
+      assert_eq!(discord_inside(&local.at("Electron")), None);
       assert_eq!(install_folder(&build), canary);
       assert_eq!(opener(&build), Some(canary.join("DiscordCanary.exe")));
-      assert_eq!(title(&build), "Discord Canary of an unknown version");
-      let app = default_app(local.path());
+      assert_eq!(title(&build), "Discord Canary (unknown version)");
+      let app = usual_discord(local.path());
       assert_eq!(install_folder(&app), app);
       assert_eq!(opener(&app), Some(app.join("Discord.exe")));
    }
@@ -212,12 +212,18 @@ mod tests {
       let local = Folder::new();
       let build = local.at(r"Discord\phoenix-2.0.1");
       local.put(r"Discord\phoenix-2.0.1\Discord.exe", "");
-      assert_eq!(data_dir(local.path(), &build), local.at("DiscordPhoenix"));
+      assert_eq!(
+         folder_for_data(local.path(), &build),
+         local.at("DiscordPhoenix")
+      );
       local.put(r"Discord\Update.exe", "");
-      assert_eq!(data_dir(local.path(), &build), local.at(r"Discord\phoenix"));
+      assert_eq!(
+         folder_for_data(local.path(), &build),
+         local.at(r"Discord\phoenix")
+      );
       local.put(r"Discord-PhoenixData\x", "");
       assert_eq!(
-         data_dir(local.path(), &build),
+         folder_for_data(local.path(), &build),
          local.at("Discord-PhoenixData")
       );
    }
@@ -251,11 +257,14 @@ mod tests {
 
       app.put(PACKAGING, r#"{"runtime_executable": "Special.exe"}"#);
       for program in ["special.EXE", "DISCORDptb.exe", "Discord.exe"] {
-         assert!(is_client(app.path(), &app.at(program)), "{program}");
+         assert!(
+            looks_like_discord(app.path(), &app.at(program)),
+            "{program}"
+         );
       }
-      assert!(!is_client(app.path(), &app.at("Other.exe")));
-      assert!(!is_client(app.path(), &app.at(r"sub\Discord.exe")));
-      assert!(!is_client(app.path(), Path::new("")));
+      assert!(!looks_like_discord(app.path(), &app.at("Other.exe")));
+      assert!(!looks_like_discord(app.path(), &app.at(r"sub\Discord.exe")));
+      assert!(!looks_like_discord(app.path(), Path::new("")));
       app.put("Update.exe", "");
       assert_eq!(phoenix(app.path()), None);
       assert!(old.is_file());

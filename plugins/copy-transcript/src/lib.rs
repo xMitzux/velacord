@@ -1,70 +1,48 @@
-mod clock;
-mod history;
-
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    Tree,
-   app,
+   clock,
    data::Kind,
+   history,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
-   rest,
+   names,
    screen,
 };
 
-const PLUGIN: &str = "copy-transcript";
 const ACTION: u32 = 1;
 const FROM_HERE: u32 = 0;
 const BEFORE_HERE: u32 = 1;
 const MOST_AFTER: usize = 300;
 const BEFORE_COUNT: usize = 50;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "fileLinks",
-      title = "Include links to files",
-      about = "Adds the link of each picture or file after its name",
-      usual = false
-   )]
-   file_links: bool,
-   #[option(
-      key = "dates",
-      title = "Add a line for each new day",
-      about = "Writes the date above the first message of every day",
-      usual = true
-   )]
-   dates:      bool,
+velacord_sdk::options! {
+   file_links = switch(off),
+      "Include links to files",
+      "Adds the link of each picture or file after its name";
+
+   dates = switch(on),
+      "Add a line for each new day",
+      "Writes the date above the first message of every day";
 }
 
-thread_local! {
-   static ACTION_ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
-}
-
-fn child(label: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   None,
-      danger: false,
-   }
+velacord_sdk::memory! {
+   BUSY: bool;
 }
 
 fn line_for(message: &Tree, options: &Options) -> Option<(u64, String)> {
-   let id = history::message_id(message)?;
-   let at = clock::snowflake_ms(id);
+   let id = message.id("id")?;
+   let at = clock::made(id);
    let mut text = message.text("content").unwrap_or_default();
    for attachment in message.list("attachments") {
-      let name = history::text_of(&attachment, "filename").unwrap_or_else(|| "file".to_owned());
-      let piece = match history::text_of(&attachment, "url") {
+      let name = attachment
+         .word("filename")
+         .unwrap_or_else(|| "file".to_owned());
+      let piece = match attachment.word("url") {
          Some(url) if options.file_links => format!("[{name}: {url}]"),
          _ => format!("[{name}]"),
       };
@@ -75,10 +53,7 @@ fn line_for(message: &Tree, options: &Options) -> Option<(u64, String)> {
    }
    if text.is_empty() {
       let stickers = message.list("sticker_items");
-      if let Some(name) = stickers
-         .first()
-         .and_then(|sticker| history::text_of(sticker, "name"))
-      {
+      if let Some(name) = stickers.first().and_then(|sticker| sticker.word("name")) {
          text = format!("[sticker: {name}]");
       } else if message
          .at("embeds")
@@ -92,14 +67,14 @@ fn line_for(message: &Tree, options: &Options) -> Option<(u64, String)> {
    let reply = message
       .at("referenced_message")
       .filter(|reference| reference.sort() == Kind::Object)
-      .map(|reference| format!(" (replying to {})", history::author_name(&reference)))
+      .map(|reference| format!(" (replying to {})", names::author(&reference)))
       .unwrap_or_default();
    Some((
       at,
       format!(
          "[{}] {}{reply}: {}",
          clock::time(at),
-         history::author_name(message),
+         names::author(message),
          text
       ),
    ))
@@ -113,45 +88,18 @@ fn transcript(messages: &[Tree], options: &Options) -> (String, usize) {
       let Some((at, line)) = line_for(message, options) else {
          continue;
       };
-      let today = clock::day_key(at);
+      let today = clock::day(at);
       if options.dates && day != Some(today) {
          if day.is_some() {
             out.push(String::new());
          }
-         out.push(format!("- {} -", clock::date(at)));
+         out.push(format!("- {} -", clock::long_date(at)));
          day = Some(today);
       }
       out.push(line);
       count += 1;
    }
    (out.join("\n"), count)
-}
-
-async fn before(channel: u64, id: u64) -> Result<Vec<Tree>, history::Failure> {
-   let response = rest::get(format!(
-      "/channels/{channel}/messages?before={id}&limit={BEFORE_COUNT}"
-   ))
-   .await
-   .map_err(|err| {
-      app::warn(&format!("{PLUGIN}: reading: {err:?}"));
-      history::Failure::Offline
-   })?;
-   if !(200..300).contains(&response.status) {
-      app::warn(&format!("{PLUGIN}: HTTP {}", response.status));
-      return Err(if matches!(response.status, 401 | 403 | 404) {
-         history::Failure::NoAccess
-      } else {
-         history::Failure::Offline
-      });
-   }
-   let mut list = response
-      .body
-      .tree()
-      .filter(|list| list.sort() == Kind::List)
-      .map(|list| list.items())
-      .unwrap_or_default();
-   list.sort_by_key(|message| history::message_id(message).unwrap_or(0));
-   Ok(list)
 }
 
 async fn run(child: u32, message: &Message) {
@@ -169,18 +117,17 @@ async fn run(child: u32, message: &Message) {
       return;
    };
    let result = if child == BEFORE_HERE {
-      before(channel, id).await.map(|mut list| {
-         list.push(this);
-         list
+      let earlier = history::before(channel, id, BEFORE_COUNT).await;
+      earlier.map(|mut all| {
+         all.push(this);
+         all
       })
    } else {
-      history::after(PLUGIN, channel, id, MOST_AFTER)
-         .await
-         .map(|list| {
-            let mut all = vec![this];
-            all.extend(list);
-            all
-         })
+      let later = history::after(channel, id, MOST_AFTER).await;
+      later.map(|mut all| {
+         all.insert(0, this);
+         all
+      })
    };
    BUSY.set(false);
    let messages = match result {
@@ -219,21 +166,14 @@ struct CopyTranscript;
 )]
 impl Plugin for CopyTranscript {
    async fn start() -> Result<(), String> {
-      let action = menus::add(ACTION, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Copy conversation".to_owned(),
-            icon:   Some(Icon::Named("Transcript".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   vec![
-            child("From here to the newest message"),
-            child("This and the 50 messages before it"),
-         ],
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION_ROW.set(Some(action));
+      menus::keep(
+         ACTION,
+         Menu::Message,
+         Row::new("Copy conversation", "Transcript").with(vec![
+            Choice::new("From here to the newest message"),
+            Choice::new("This and the 50 messages before it"),
+         ]),
+      )?;
       Ok(())
    }
 

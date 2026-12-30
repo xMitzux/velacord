@@ -1,31 +1,22 @@
-mod cache;
-mod clock;
 mod opts;
-mod voice;
-
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
 
 use velacord_sdk::{
    app,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   clock,
+   events,
+   events::Heard,
+   names,
    options,
+   options::OptionRow,
    screen,
-   sound::{
-      self,
-      Clip,
-   },
+   sound,
+   sound::Clip,
    tone::{
       Note,
       melody,
    },
+   voice,
+   wording,
 };
 
 const HOOK_VOICE: u32 = 1;
@@ -51,14 +42,13 @@ struct Sharing {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
    options: Option<Options>,
    sharing: Option<Sharing>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static TICKING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   TICKING: Cell<bool>;
 }
 
 fn load_options() -> Options {
@@ -120,14 +110,14 @@ async fn remind() {
       (true, false) => "sharing your screen",
       _ => "showing your camera",
    };
-   let place = cache::place_label(sharing.channel, sharing.guild).await;
+   let place = names::place(sharing.channel, sharing.guild).await;
    let others = voice::count_in(sharing.channel).saturating_sub(1);
    let audience = if others == 0 {
       "Nobody else is in the channel right now.".to_owned()
    } else {
       format!(
          "{} in the channel can see it.",
-         cache::plural(others as u64, "person", "people")
+         wording::count(others as u64, "person", "people")
       )
    };
    screen::notify(&screen::Note::new(
@@ -163,44 +153,41 @@ struct LiveReminder;
 impl Plugin for LiveReminder {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::picker(
-            "every",
-            "Remind me every",
-            "How often to remind you while you are live",
-            &[
-               ("10", "10 minutes"),
-               ("15", "15 minutes"),
-               ("30", "30 minutes"),
-               ("60", "1 hour"),
+         OptionRow::one_of(
+            [
+               "every",
+               "Remind me every",
+               "How often to remind you while you are live",
             ],
             "30",
+            &[
+               ["10", "10 minutes"],
+               ["15", "15 minutes"],
+               ["30", "30 minutes"],
+               ["60", "1 hour"],
+            ],
          ),
-         opts::switch(
-            "camera",
-            "Also my camera",
-            "Remind me while my camera is on, not only my screen",
+         OptionRow::switch(
+            [
+               "camera",
+               "Also my camera",
+               "Remind me while my camera is on, not only my screen",
+            ],
             true,
          ),
-         opts::switch(
-            "sound",
-            "Play a soft tone",
-            "Play a short tone with each reminder",
+         OptionRow::switch(
+            [
+               "sound",
+               "Play a soft tone",
+               "Play a short tone with each reminder",
+            ],
             false,
          ),
       ]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in voice::EVENTS {
-         match events::listen(HOOK_VOICE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(voice::EVENTS.map(|event| (HOOK_VOICE, event))) {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.options = Some(load_options());
       });
       if !TICKING.replace(true) {
@@ -213,7 +200,7 @@ impl Plugin for LiveReminder {
       let Some(me) = app::me() else {
          return;
       };
-      let changes = voice::net(voice::handle(&payload.name.clone(), payload));
+      let changes = voice::net(voice::handle(&payload.name, payload));
       if changes.iter().any(|change| change.user == me) {
          update(voice::of(me));
       }

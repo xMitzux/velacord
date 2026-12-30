@@ -15,8 +15,8 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_themes::{
    Color,
+   LightOrDark,
    ThemeChoice,
-   ThemeMode,
 };
 use serde::Serialize;
 
@@ -33,8 +33,7 @@ pub use colors::{
    VelacordPalette,
    bare_buttons,
    card_colors,
-   color_to_argb,
-   color_to_hsla,
+   color_as_hsla,
    over_gradient,
    page_colors,
    soundboard_color,
@@ -48,19 +47,19 @@ use raw::{
    Theme,
 };
 pub use saved::{
-   active_file,
-   apply_file,
-   forget_saved,
-   load_persisted,
+   drop_saved,
+   file_in_use,
+   keep_own_css,
+   keep_theme_values,
    quick_css,
-   reload_active,
+   read_again,
+   read_saved,
    reload_choice,
    restore_choice,
-   saved_shown,
-   set_css,
-   set_quick_css,
-   set_theme_settings,
-   theme_settings,
+   shows_saved,
+   use_css,
+   use_file,
+   values_of_theme,
 };
 
 use crate::{
@@ -81,14 +80,14 @@ use crate::{
    },
 };
 
-type SetGlobalFn = unsafe extern "C" fn(*mut c_void, *mut u8);
-type SetWindowFn = unsafe extern "C" fn(usize, *mut u8, *mut c_void);
-type SyncThemeFn = unsafe extern "C" fn(*mut c_void);
-type SyncWindowsFn = unsafe extern "C" fn(*const c_void, *mut c_void) -> bool;
+type SetGlobalCall = unsafe extern "C" fn(*mut c_void, *mut u8);
+type SetWindowCall = unsafe extern "C" fn(usize, *mut u8, *mut c_void);
+type SyncThemeCall = unsafe extern "C" fn(*mut c_void);
+type SyncWindowsCall = unsafe extern "C" fn(*const c_void, *mut c_void) -> bool;
 
 static PLACES: OnceLock<Places> = OnceLock::new();
-static SET_GLOBAL: Original<SetGlobalFn> = Original::new();
-static SET_WINDOW: Original<SetWindowFn> = Original::new();
+static PUT_GLOBAL: Original<SetGlobalCall> = Original::new();
+static SET_WINDOW: Original<SetWindowCall> = Original::new();
 static WAITING: Flag = Flag::off();
 static RADIUS: Number = Number::new(f32::NAN);
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
@@ -100,7 +99,7 @@ thread_local! {
 struct Base {
    theme:    Theme,
    table:    Table,
-   mode:     ThemeMode,
+   mode:     LightOrDark,
    gradient: u8,
    colors:   Option<usize>,
 }
@@ -127,7 +126,7 @@ struct State {
    base:    Option<Base>,
    worn:    bool,
    table:   Option<Table>,
-   mode:    ThemeMode,
+   mode:    LightOrDark,
    ring:    Ring,
    radius:  Option<f32>,
 }
@@ -144,7 +143,7 @@ impl Default for State {
          base:    None,
          worn:    false,
          table:   None,
-         mode:    ThemeMode::Dark,
+         mode:    LightOrDark::Dark,
          ring:    Ring::default(),
          radius:  None,
       }
@@ -154,7 +153,7 @@ impl Default for State {
 impl State {
    fn wear(&mut self, look: Option<Look>) {
       let mode = self.base.as_ref().map_or(self.mode, |base| base.mode);
-      set_radius(look.as_ref().and_then(|look| look.radius(mode)));
+      use_radius(look.as_ref().and_then(|look| look.radius(mode)));
       self.look = look;
    }
 
@@ -166,7 +165,7 @@ impl State {
    }
 }
 
-fn set_radius(scale: Option<f32>) -> Option<f32> {
+fn use_radius(scale: Option<f32>) -> Option<f32> {
    let scale = scale.filter(|scale| scale.is_finite());
    RADIUS.set(scale.unwrap_or(f32::NAN));
    scale
@@ -195,16 +194,16 @@ fn hook(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), String> {
       ));
    }
    PLACES.get_or_init(|| places);
-   if !unsafe { SET_GLOBAL.at_entry(image, found.set.global, global_set, "mana theme") } {
+   if !unsafe { PUT_GLOBAL.at_entry(image, found.set.global, global_set, "mana theme") } {
       return Ok(());
    }
    if let Some(set_window) = found.set.window {
       unsafe { SET_WINDOW.at_entry(image, set_window, window_set, "mana theme of a window") };
    } else {
-      log::warn!("mana theme: windows with their own theme keep Discord's colors");
+      log::warn!("theme colors: windows with a theme of their own stay as Discord drew them");
    }
    log::info!(
-      "mana theme: hooked set_global @ {:#x} (size {:#x}, colors {:#x}, get_mut {:#x})",
+      "theme colors: following set_global at {:#x} (size {:#x}, colors {:#x}, get_mut {:#x})",
       found.set.global,
       found.theme.size,
       found.colors.size,
@@ -214,7 +213,7 @@ fn hook(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), String> {
 }
 
 fn hooked() -> Option<&'static Places> {
-   PLACES.get().filter(|_| SET_GLOBAL.is_hooked())
+   PLACES.get().filter(|_| PUT_GLOBAL.is_hooked())
 }
 
 #[must_use]
@@ -229,19 +228,19 @@ fn redraw_with_theme() {
    }
 }
 
-fn request_apply() {
+fn ask_to_apply() {
    redraw_with_theme();
-   if background_shader() {
+   if ground_shader() {
       log::info!("themes: a background shader is not drawn, the surfaces stay opaque");
    }
 }
 
-fn background_shader() -> bool {
+fn ground_shader() -> bool {
    locked(&STATE).look.as_ref().is_some_and(|look| look.shader)
 }
 
 #[must_use]
-pub fn read_token(name: &str) -> Option<Color> {
+pub fn token_value(name: &str) -> Option<Color> {
    locked(&STATE).table.as_ref()?.color(name)
 }
 
@@ -254,7 +253,7 @@ pub struct ShownTokens {
 }
 
 #[must_use]
-pub fn debug_tokens(requested: Option<&[String]>) -> ShownTokens {
+pub fn list_tokens(requested: Option<&[String]>) -> ShownTokens {
    const USUAL: [&str; 15] = [
       "background-brand",
       "background-base-low",
@@ -285,8 +284,8 @@ pub fn debug_tokens(requested: Option<&[String]>) -> ShownTokens {
    ShownTokens {
       supported: is_supported(),
       mode: match state.mode {
-         ThemeMode::Dark => "dark",
-         ThemeMode::Light => "light",
+         LightOrDark::Dark => "dark",
+         LightOrDark::Light => "light",
       },
       active: state.config.active.clone(),
       tokens,
@@ -295,7 +294,7 @@ pub fn debug_tokens(requested: Option<&[String]>) -> ShownTokens {
 
 unsafe fn give_to_discord(app: *mut c_void, theme: *mut u8) {
    let outer = OWN_CALL.replace(true);
-   unsafe { SET_GLOBAL.function()(app, theme) };
+   unsafe { PUT_GLOBAL.function()(app, theme) };
    OWN_CALL.set(outer);
 }
 
@@ -317,8 +316,8 @@ pub(crate) unsafe fn flush_pending(app: *mut c_void) {
 }
 
 unsafe fn give_everywhere(places: &Places, app: *mut c_void, theme: Theme) {
-   let sync_theme: SyncThemeFn = function_at(places.found.sync.theme);
-   let sync_windows: SyncWindowsFn = function_at(places.found.sync.pool);
+   let sync_theme: SyncThemeCall = function_at(places.found.sync.theme);
+   let sync_windows: SyncWindowsCall = function_at(places.found.sync.pool);
    let outer = OWN_CALL.replace(true);
    unsafe {
       give_to_discord(app, theme.given_away().start());
@@ -344,7 +343,7 @@ fn restyle() -> Option<Theme> {
    let painted = colors::paint(look.as_ref(), &base.table, base.mode);
    let gradient = colors::keep_gradient(look.as_ref(), base.mode, gradient);
    let extras_changed = colors::remember_extras(look.as_ref(), base.mode);
-   let new_radius = set_radius(painted.radius);
+   let new_radius = use_radius(painted.radius);
    let radius_changed = *radius != new_radius;
    *radius = new_radius;
 
@@ -376,7 +375,7 @@ unsafe fn dress(places: &'static Places, incoming: Incoming<'_>) -> Option<(Them
       state.table = None;
       state.worn = false;
       colors::forget();
-      set_radius(None);
+      use_radius(None);
       let old = state.base.take();
       drop(state);
       drop(old);
@@ -409,7 +408,7 @@ unsafe fn dress(places: &'static Places, incoming: Incoming<'_>) -> Option<(Them
    };
    let base = base.as_ref()?;
    let painted = colors::paint(look.as_ref(), &base.table, base.mode);
-   set_radius(painted.radius);
+   use_radius(painted.radius);
    let gradient = colors::keep_gradient(look.as_ref(), base.mode, base.own_gradient());
    colors::remember_extras(look.as_ref(), base.mode);
    let dressed = if painted.own {
@@ -440,7 +439,7 @@ unsafe extern "C" fn global_set(app: *mut c_void, incoming: *mut u8) {
          places.drop_theme(incoming);
          give_to_discord(app, theme.given_away().start());
          if switched {
-            request_apply();
+            ask_to_apply();
          }
       } else {
          give_to_discord(app, incoming);
@@ -500,7 +499,7 @@ mod tests {
 
    use phoenix_themes::{
       Picked,
-      ThemeSpec,
+      ThemePlan,
       load_choice,
       save_choice,
    };
@@ -512,7 +511,7 @@ mod tests {
          places,
       },
       saved::{
-         look_again,
+         try_again_after,
          worn_file,
       },
       *,
@@ -525,8 +524,8 @@ mod tests {
 
    impl Home {
       fn new(name: &str) -> Self {
-         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-         let turn = locked(&ONE_AT_A_TIME);
+         static TAKE_TURNS: Mutex<()> = Mutex::new(());
+         let turn = locked(&TAKE_TURNS);
          let folder = format!("velacord-{name}-{}", std::process::id());
          let own = Self {
             path:  std::env::temp_dir().join(folder),
@@ -546,7 +545,7 @@ mod tests {
       }
 
       fn apply(&self, file: &str) {
-         assert_eq!(apply_file(&self.themes(), file), Ok(true));
+         assert_eq!(use_file(&self.themes(), file), Ok(true));
       }
 
       fn choose(&self, file: &str) {
@@ -569,7 +568,7 @@ mod tests {
          };
          drop(mem::replace(&mut *locked(&STATE), fresh));
          reload_choice(true);
-         set_radius(None);
+         use_radius(None);
          if self.path.exists() {
             fs::remove_dir_all(&self.path).expect("empty test folder");
          }
@@ -602,11 +601,11 @@ mod tests {
       assert_eq!(radius_scale(), Some(1.25));
 
       home.write("live.theme.json", &theme("1.75", "#222222"));
-      assert_eq!(reload_active(), Ok(Some(true)));
+      assert_eq!(read_again(), Ok(Some(true)));
       assert_eq!(radius_scale(), Some(1.75));
 
       home.write("live.theme.json", "{ not finished");
-      assert!(reload_active().is_err());
+      assert!(read_again().is_err());
       assert_eq!(radius_scale(), Some(1.75));
 
       home.write("live.theme.css", &radius("1.3"));
@@ -614,12 +613,12 @@ mod tests {
       assert_eq!(radius_scale(), Some(1.3));
       for nothing in ["", " \n"] {
          home.write("live.theme.css", nothing);
-         assert!(reload_active().is_err());
+         assert!(read_again().is_err());
          assert_eq!(radius_scale(), Some(1.3));
       }
 
-      assert!(set_css(&radius("1.4")));
-      assert_eq!(reload_active(), Ok(None));
+      assert!(use_css(&radius("1.4")));
+      assert_eq!(read_again(), Ok(None));
       assert_eq!(radius_scale(), Some(1.4));
    }
 
@@ -628,7 +627,7 @@ mod tests {
       let home = Home::new("watch");
       let look = || {
          let (watched, round) = worn_file().expect("a watched theme");
-         look_again(&watched, round);
+         try_again_after(&watched, round);
          radius_scale()
       };
       home.write("auto.theme.css", &radius("1.1"));
@@ -642,7 +641,7 @@ mod tests {
       assert_eq!(look(), Some(1.9));
       assert_eq!(look(), Some(1.9));
       let (watched, round) = worn_file().expect("still watched");
-      look_again(&watched, round - 1);
+      try_again_after(&watched, round - 1);
       assert_eq!(radius_scale(), Some(1.9));
 
       home.write(
@@ -651,7 +650,7 @@ mod tests {
       );
       assert_eq!(look(), Some(1.9));
       let (watched, round) = worn_file().expect("a changed theme");
-      look_again(&watched, round - 1);
+      try_again_after(&watched, round - 1);
       assert_eq!(radius_scale(), Some(1.9));
       assert_eq!(look(), Some(1.5));
    }
@@ -664,44 +663,43 @@ mod tests {
          ":root { --bg-primary: #10141e; --radius-scale: 1.2; }",
       );
       home.choose("base.theme.css");
-      load_persisted(&home.path);
+      read_saved(&home.path);
       assert_eq!(radius_scale(), Some(1.2));
 
       let quick = radius("1.8");
-      assert_eq!(set_quick_css(&quick), Ok(()));
+      assert_eq!(keep_own_css(&quick), Ok(()));
       assert_eq!((quick_css(), radius_scale()), (quick.clone(), Some(1.8)));
       let saved = home.saved();
       assert_eq!(saved.active.as_deref(), Some("base.theme.css"));
       assert_eq!(saved.quick_css, quick);
 
-      assert!(set_css(&radius("0.7")));
-      assert_eq!(set_quick_css(&radius("2.0")), Ok(()));
+      assert!(use_css(&radius("0.7")));
+      assert_eq!(keep_own_css(&radius("2.0")), Ok(()));
       assert_eq!(radius_scale(), Some(0.7));
       assert_eq!(home.saved().quick_css, radius("2.0"));
    }
 
    #[test]
-   fn a_hidden_theme_stays_saved_and_comes_back() {
-      let home = Home::new("hidden");
-      home.write("base.theme.css", &radius("1.2"));
-      home.choose("base.theme.css");
-
-      assert!(reload_choice(false));
-      assert!(!reload_choice(false));
-      load_persisted(&home.path);
+   fn hiding_themes_only_changes_what_is_seen() {
+      const FILE: &str = "night.theme.css";
+      let home = Home::new("curtain");
+      home.write(FILE, &radius("0.6"));
+      home.choose(FILE);
+      reload_choice(false);
+      read_saved(&home.path);
       assert_eq!(radius_scale(), None);
-      assert_eq!(set_quick_css(&radius("1.6")), Ok(()));
+      for (shown, seen) in [(true, 0.6), (false, 0.0), (true, 0.6), (false, 0.0)] {
+         let news = [reload_choice(shown), reload_choice(shown)];
+         restore_choice();
+         let seen = Some(seen).filter(|_| shown);
+         assert_eq!((news, radius_scale()), ([true, false], seen));
+         assert_eq!(home.saved().active.as_deref(), Some(FILE));
+      }
+      assert_eq!(keep_own_css(&radius("1.1")), Ok(()));
       assert_eq!(radius_scale(), None);
-      assert_eq!(home.saved().active.as_deref(), Some("base.theme.css"));
-
-      assert!(reload_choice(true));
+      reload_choice(true);
       restore_choice();
-      assert_eq!(radius_scale(), Some(1.6));
-
-      assert!(reload_choice(false));
-      restore_choice();
-      assert_eq!(radius_scale(), None);
-      assert_eq!(home.saved().active.as_deref(), Some("base.theme.css"));
+      assert_eq!(radius_scale(), Some(1.1));
    }
 
    #[test]
@@ -709,23 +707,23 @@ mod tests {
       let home = Home::new("forget");
       home.write("base.theme.css", &radius("1.2"));
       home.choose("base.theme.css");
-      load_persisted(&home.path);
-      assert_eq!(active_file().as_deref(), Some("base.theme.css"));
-      forget_saved();
-      assert_eq!(active_file(), None);
+      read_saved(&home.path);
+      assert_eq!(file_in_use().as_deref(), Some("base.theme.css"));
+      drop_saved();
+      assert_eq!(file_in_use(), None);
       assert_eq!(home.saved().active, None);
    }
 
    #[test]
    fn changes_made_together_are_all_saved() {
       let home = Home::new("together");
-      load_persisted(&home.path);
+      read_saved(&home.path);
       for round in 0..20 {
          let css = radius(&format!("1.{round}"));
          let picked = Picked::from([("speed".to_owned(), json!(round))]);
          thread::scope(|scope| {
-            scope.spawn(|| set_quick_css(&css).expect("quick css"));
-            scope.spawn(|| set_theme_settings("a.theme.css", picked.clone()).expect("settings"));
+            scope.spawn(|| keep_own_css(&css).expect("quick css"));
+            scope.spawn(|| keep_theme_values("a.theme.css", picked.clone()).expect("settings"));
          });
          let saved = home.saved();
          assert_eq!(
@@ -738,17 +736,17 @@ mod tests {
    #[test]
    fn nothing_is_saved_without_a_home() {
       let _home = Home::new("homeless");
-      assert!(set_quick_css("").is_err());
-      assert!(set_theme_settings("a.theme.css", Picked::new()).is_err());
+      assert!(keep_own_css("").is_err());
+      assert!(keep_theme_values("a.theme.css", Picked::new()).is_err());
    }
 
    #[test]
    fn a_change_of_the_extra_colors_is_told_once() {
       let _home = Home::new("extras");
-      let look = Look::of(&ThemeSpec::parse_css(
+      let look = Look::of(&ThemePlan::read_css(
          ":root { --velacord-soundboard: #102030; }",
       ));
-      let is_new = |look: Option<&Look>| colors::remember_extras(look, ThemeMode::Dark);
+      let is_new = |look: Option<&Look>| colors::remember_extras(look, LightOrDark::Dark);
       is_new(None);
       assert!(is_new(look.as_ref()));
       assert!(!is_new(look.as_ref()));
@@ -777,22 +775,22 @@ mod tests {
 
       assert!(set().is_none());
       assert_eq!(discord.held(), [2, 2]);
-      assert_eq!(read_token("background-base-low"), Some(PLAIN));
+      assert_eq!(token_value("background-base-low"), Some(PLAIN));
       assert_eq!(page_colors()[2], 0xFF11_1111);
       assert!(restyle().is_none());
 
-      assert!(set_css(":root { --background-base-low: #010203; }"));
+      assert!(use_css(":root { --background-base-low: #010203; }"));
       assert_eq!(restyle().and_then(low), Some(OWN));
       assert_eq!(page_colors()[2], 0xFF01_0203);
       let (theme, switched) = set().expect("painted at once");
       assert!(switched);
       assert_eq!(low(theme), Some(OWN));
 
-      assert!(!set_css(""));
+      assert!(!use_css(""));
       assert_eq!(restyle().and_then(low), Some(PLAIN));
       assert!(restyle().is_none());
 
-      assert!(set_css(&radius("1.5")));
+      assert!(use_css(&radius("1.5")));
       WAITING.turn(false);
       let nudged = restyle().and_then(low).expect("a nudge");
       assert!(nudged != PLAIN && WAITING.is_on());
@@ -811,12 +809,12 @@ mod tests {
       let _home = Home::new("again");
       let places = places();
       let mut discord = Discord::theme();
-      assert!(set_css(":root { --background-base-low: #010203; }"));
+      assert!(use_css(":root { --background-base-low: #010203; }"));
       let (theme, switched) =
          unsafe { dress(places, places.incoming(discord.start())) }.expect("painted");
       assert!(!switched);
       let mut again = theme.given_away();
-      assert!(!set_css(""));
+      assert!(!use_css(""));
       let (back, switched) =
          unsafe { dress(places, places.incoming(again.start())) }.expect("unpainted");
       assert!(!switched);
@@ -839,7 +837,7 @@ mod tests {
       unsafe { dress_window(places, start) };
       assert_eq!(shown(), Some(Color::rgb(0x11, 0x11, 0x11)));
       assert_eq!(discord.held(), [1, 1]);
-      assert!(set_css(":root { --background-base-low: #010203; }"));
+      assert!(use_css(":root { --background-base-low: #010203; }"));
       unsafe { dress_window(places, start) };
       assert_eq!(shown(), Some(Color::rgb(1, 2, 3)));
       assert_eq!(discord.held(), [1, 0]);

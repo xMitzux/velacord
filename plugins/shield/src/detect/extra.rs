@@ -115,7 +115,7 @@ const PERMISSIONS: &[(u128, &str)] = &[
    (8, "administrator (full control of the server)"),
    (4, "ban members"),
    (2, "kick members"),
-   (32, "manage the server"),
+   (32, "run the server"),
    (16, "manage channels"),
    (268_435_456, "manage roles"),
    (536_870_912, "manage webhooks"),
@@ -151,14 +151,14 @@ const USER_SCOPES: &[(&str, Severity, &str)] = &[
    ("relationships.read", Severity::Medium, "see your friends"),
 ];
 
-static DISCORD_HOST: LazyLock<Pattern> =
+static HOST_OF_DISCORD: LazyLock<Pattern> =
    LazyLock::new(|| Pattern::caseless(r"(?:^|\.)discord(?:app)?\.com$"));
 static AUTHORIZE_PATH: LazyLock<Pattern> =
    LazyLock::new(|| Pattern::caseless(r"\/oauth2\/authorize"));
 
 pub fn authorization_risk(url: &str) -> Option<Finding> {
    let parsed = Url::parse(url)?;
-   if !DISCORD_HOST.test(&parsed.host) || !AUTHORIZE_PATH.test(&parsed.path) {
+   if !HOST_OF_DISCORD.test(&parsed.host) || !AUTHORIZE_PATH.test(&parsed.path) {
       return None;
    }
    let scope = parsed.param("scope").unwrap_or_default();

@@ -1,20 +1,15 @@
 mod sha256;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   coding,
+   commands,
    commands::{
-      self,
       Branch,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Literal,
-      Offered,
-      Step,
-      Takes,
+      Slash,
+      step,
    },
    screen,
 };
@@ -48,10 +43,6 @@ const FORMATS: [(Format, &str, &str); 9] = [
    (Format::Unicode, "unicode", "Unicode escapes (\\u)"),
    (Format::Sha256, "sha256", "SHA-256 fingerprint"),
 ];
-
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
 
 fn base64_encode(bytes: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -133,42 +124,6 @@ fn binary_decode(text: &str) -> Option<Vec<u8>> {
       .collect()
 }
 
-fn url_encode(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() * 3);
-   for byte in text.bytes() {
-      if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-         out.push(char::from(byte));
-      } else {
-         out.push_str(&format!("%{byte:02X}"));
-      }
-   }
-   out
-}
-
-fn url_decode(text: &str) -> Option<Vec<u8>> {
-   let bytes = text.as_bytes();
-   let mut out = Vec::with_capacity(bytes.len());
-   let mut index = 0;
-   while index < bytes.len() {
-      match bytes[index] {
-         b'%' => {
-            let pair = text.get(index + 1..index + 3)?;
-            out.push(u8::from_str_radix(pair, 16).ok()?);
-            index += 3;
-         },
-         b'+' => {
-            out.push(b' ');
-            index += 1;
-         },
-         other => {
-            out.push(other);
-            index += 1;
-         },
-      }
-   }
-   Some(out)
-}
-
 fn rot13(text: &str) -> String {
    text
       .chars()
@@ -232,7 +187,7 @@ fn encode(text: &str, format: Format) -> String {
             .collect::<Vec<_>>()
             .join(" ")
       },
-      Format::Url => url_encode(text),
+      Format::Url => coding::percent(text),
       Format::Rot13 => rot13(text),
       Format::Reverse => text.chars().rev().collect(),
       Format::Unicode => unicode_encode(text),
@@ -254,7 +209,7 @@ fn decode(text: &str, format: Format) -> Result<String, &'static str> {
       Format::Base64 | Format::Base64Url => as_text(base64_decode(text)),
       Format::Hex => as_text(hex_decode(text)),
       Format::Binary => as_text(binary_decode(text)),
-      Format::Url => as_text(url_decode(text)),
+      Format::Url => as_text(coding::form_bytes(text)),
       Format::Rot13 => Ok(rot13(text)),
       Format::Reverse => Ok(text.chars().rev().collect()),
       Format::Unicode => unicode_decode(text).ok_or("bad"),
@@ -308,7 +263,7 @@ fn label_of(format: Format) -> &'static str {
       .map_or("Text", |(_, _, label)| label)
 }
 
-fn text_of(invocation: &Call, name: &str) -> Option<String> {
+fn its_text(invocation: &Call, name: &str) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
          Given::Text(text) if argument.0 == name => Some(text.clone()),
@@ -335,64 +290,46 @@ fn deliver(title: &str, result: &str) -> commands::Answer {
 }
 
 fn format_option(with_auto: bool, encoding: bool) -> Field {
-   let mut choices: Vec<Offered> = Vec::new();
+   let mut choices: Vec<(&str, &str)> = Vec::new();
    if with_auto {
-      choices.push(Offered {
-         name:  "Find out by itself".to_owned(),
-         value: Literal::Text("auto".to_owned()),
-      });
+      choices.push(("Find out by itself", "auto"));
    }
    choices.extend(
       FORMATS
          .iter()
          .filter(|(format, ..)| encoding || *format != Format::Sha256)
-         .map(|(_, value, label)| {
-            Offered {
-               name:  (*label).to_owned(),
-               value: Literal::Text((*value).to_owned()),
-            }
-         }),
+         .map(|(_, value, label)| (*label, *value)),
    );
-   Field {
-      name: "format".to_owned(),
-      about: "Which format to use".to_owned(),
-      takes: Takes::Text,
-      needed: !with_auto,
-      offers: choices,
-      ..Default::default()
-   }
+   Field::text("format", "Which format to use")
+      .needed_if(!with_auto)
+      .one_of(choices)
 }
 
 fn text_option(description: &str) -> Field {
-   Field {
-      name: "text".to_owned(),
-      about: description.to_owned(),
-      takes: Takes::Text,
-      needed: true,
-      longest: Some(LONGEST_INPUT),
-      ..Default::default()
-   }
+   Field::text("text", description)
+      .needed()
+      .up_to(LONGEST_INPUT)
 }
 
-fn shape() -> Form {
-   Form::Branches(vec![
-      Branch::Step(Step {
-         name:   "encode".to_owned(),
-         about:  "Turns text into Base64, hex, binary and other formats".to_owned(),
-         fields: vec![
+fn shape() -> Vec<Branch> {
+   vec![
+      step(
+         "encode",
+         "Turns text into Base64, hex, binary and other formats",
+         [
             text_option("The text to encode"),
             format_option(false, true),
          ],
-      }),
-      Branch::Step(Step {
-         name:   "decode".to_owned(),
-         about:  "Turns Base64, hex, binary and other formats back into text".to_owned(),
-         fields: vec![
+      ),
+      step(
+         "decode",
+         "Turns Base64, hex, binary and other formats back into text",
+         [
             text_option("The text to decode"),
             format_option(true, false),
          ],
-      }),
-   ])
+      ),
+   ]
 }
 
 fn run_decode(text: &str, picked: &str) -> commands::Answer {
@@ -435,18 +372,18 @@ struct TextEncoder;
 )]
 impl Plugin for TextEncoder {
    async fn start() -> Result<(), String> {
-      let command = commands::add(0u32, "codec", "Encode or decode text", None, &shape())
-         .map_err(|err| format!("no /codec: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("codec", "Encode or decode text")
+         .splits(shape())
+         .needed(0u32)?;
       Ok(())
    }
 
    async fn run(_tag: u32, invocation: Call) -> commands::Answer {
-      let Some(text) = text_of(&invocation, "text").filter(|text| !text.is_empty()) else {
+      let Some(text) = its_text(&invocation, "text").filter(|text| !text.is_empty()) else {
          screen::toast("Type the text first");
          return commands::Answer::Nothing;
       };
-      let picked = text_of(&invocation, "format").unwrap_or_else(|| "auto".to_owned());
+      let picked = its_text(&invocation, "format").unwrap_or_else(|| "auto".to_owned());
       match invocation.path.last().map(String::as_str) {
          Some("encode") => {
             match FORMATS.iter().find(|(_, value, _)| *value == picked) {

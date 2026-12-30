@@ -3,10 +3,7 @@ use std::collections::BTreeMap;
 use velacord_sdk::{
    Tree,
    app,
-   past::{
-      self,
-      Cell,
-   },
+   past,
    store,
 };
 
@@ -134,18 +131,9 @@ pub fn server(id: u64, name: Option<String>, icon: Option<String>) -> Entry {
 pub fn group(id: u64, name: Option<String>, icon: Option<String>, people: Option<String>) -> Entry {
    Entry {
       name:    filled(name)
-         .or_else(|| filled(people).map(|people| format!("group with {people}")))
+         .or_else(|| filled(people).map(|people| format!("the group of {people}")))
          .unwrap_or_else(|| Kind::Group.unnamed(id)),
       picture: filled(icon).map(|icon| format!("{CDN}/channel-icons/{id}/{icon}.png?size=80")),
-   }
-}
-
-fn text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Nothing | Cell::Number(_) => None,
    }
 }
 
@@ -156,7 +144,7 @@ async fn rows(query: &str) -> Option<Vec<Vec<Option<String>>>> {
             found
                .rows
                .iter()
-               .map(|row| row.iter().map(|cell| text(Some(cell))).collect())
+               .map(|row| row.iter().map(|cell| cell.any_text()).collect())
                .collect(),
          )
       },

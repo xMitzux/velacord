@@ -2,14 +2,13 @@ use velacord_sdk::{
    FromJson as _,
    ToJson as _,
    build,
+   commands::Slash,
 };
 mod color;
 mod design;
 mod layout;
 #[path = "../../desktop-themes/src/on_light.rs"]
 mod on_light;
-
-use std::cell::RefCell;
 
 use design::{
    Area,
@@ -33,14 +32,10 @@ use velacord_sdk::{
    Tree,
    Trouble,
    app,
-   commands::{
-      self,
-      Call,
-      Command,
-      Form,
-   },
+   commands,
+   commands::Call,
+   looks,
    looks::{
-      self,
       Backdrop,
       Docked,
       Edge,
@@ -55,20 +50,17 @@ use velacord_sdk::{
       Surfaces,
       Tile,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   options,
+   options::OptionRow,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
    },
    store,
+   view,
    view::{
-      self,
       ButtonLook,
       Gap,
       Input,
@@ -104,7 +96,7 @@ const SATURATION: u32 = 6;
 const LIGHTNESS: u32 = 7;
 const HEX: u32 = 8;
 const ROUND: u32 = 9;
-const FIX_TEXT: u32 = 10;
+const MEND_TEXT: u32 = 10;
 const UNDO: u32 = 11;
 const NAME: u32 = 12;
 const SAVE: u32 = 13;
@@ -112,7 +104,7 @@ const DELETE: u32 = 14;
 const COPY: u32 = 15;
 const CODE: u32 = 16;
 const USE_CODE: u32 = 17;
-const TURN_OFF: u32 = 18;
+const SWITCH_OFF: u32 = 18;
 const SOLID: u32 = 19;
 const SERVERS_SIDE: u32 = 20;
 const CHANNELS_SIDE: u32 = 21;
@@ -156,7 +148,7 @@ const DOWN: u32 = 33;
 
 const CURRENT_KEY: &str = "current";
 const SAVED_KEY: &str = "saved";
-const OPEN_KEY: &str = "open";
+const KEY_TO_OPEN: &str = "open";
 const PRESET: &str = "preset:";
 const OWN: &str = "own:";
 const NOTHING: &str = "none";
@@ -238,14 +230,13 @@ struct State {
    pictured: Option<Part>,
    editing:  bool,
    studio:   Option<Studio>,
-   command:  Option<Command>,
    drawing:  bool,
    waiting:  bool,
    moving:   u32,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State {
+velacord_sdk::memory! {
+   STATE: State = State {
       design:  Design::stock(),
       on:      false,
       before:  None,
@@ -262,18 +253,17 @@ thread_local! {
       pictured: None,
       editing: false,
       studio:  None,
-      command: None,
       drawing: false,
       waiting: false,
       moving:  0,
-   });
+   };
 }
 
 fn warn(what: &str, why: &str) {
    app::warn(&format!("theme-studio: {what}: {why}"));
 }
 
-fn load_saved() -> Vec<Saved> {
+fn read_storage() -> Vec<Saved> {
    store::load::<Tree>(SAVED_KEY)
       .map(|list| {
          list
@@ -874,7 +864,7 @@ fn font_picker(state: &State) -> Pick {
    if !font.is_empty() && !state.families.contains(font) {
       entries.push(Offer {
          value: font.clone(),
-         label: format!("{font} (not on this PC)"),
+         label: format!("{font} (this PC doesn't have it)"),
       });
    }
    entries.extend(state.families.iter().map(|family| {
@@ -1130,7 +1120,7 @@ fn build(state: &State) -> Option<Studio> {
    build::add(&quick, build::button(UNDO, "Undo", ButtonLook::Second));
    build::add(
       &quick,
-      build::button(TURN_OFF, "Turn theme off", ButtonLook::Second),
+      build::button(SWITCH_OFF, "Switch the Theme Off", ButtonLook::Second),
    );
    look.put(&quick, None);
    page.put(&look, None);
@@ -1172,7 +1162,7 @@ fn build(state: &State) -> Option<Studio> {
    let fixing = build::row(0, Gap::Small)?;
    build::add(
       &fixing,
-      build::button(FIX_TEXT, "Make text readable", ButtonLook::Second),
+      build::button(MEND_TEXT, "Make text readable", ButtonLook::Second),
    );
    colors.put(&fixing, None);
    page.put(&colors, None);
@@ -1204,7 +1194,7 @@ fn build(state: &State) -> Option<Studio> {
       "Background of the compass button",
       COMPASS_BUTTON,
    )?;
-   builder.slider(state, &servers, "Space between icons", SPACING)?;
+   builder.slider(state, &servers, "Room between icons", SPACING)?;
    builder.side(state, &servers, "Where the icons sit", ALIGN)?;
    builder.side(
       state,
@@ -1224,7 +1214,7 @@ fn build(state: &State) -> Option<Studio> {
       "Width of the channel list, 100 is your own",
       WIDTH,
    )?;
-   builder.slider(state, &places, "Space between areas", GAP)?;
+   builder.slider(state, &places, "Room between areas", GAP)?;
    builder.slider(state, &places, "Round corners of the areas", EDGES)?;
    page.put(&places, None);
 
@@ -1359,7 +1349,7 @@ fn open() {
 
 async fn start_from(choice: String) {
    if choice == NOTHING {
-      turn_off();
+      make_inactive();
       return;
    }
    if choice == UNSAVED {
@@ -1441,7 +1431,7 @@ fn delete() {
 }
 
 async fn make_readable() {
-   change(|state| state.design.fix_text()).await;
+   change(|state| state.design.mend_text()).await;
    let left = STATE.with_borrow(|state| state.design.hard_to_read());
    if let Some(area) = left {
       screen::toast(&format!(
@@ -1631,13 +1621,16 @@ async fn edit_by_hand() {
       },
       Err(LookTrouble::Failed(why)) => {
          warn("editing with the mouse", &why);
-         screen::toast("The editor couldn't be opened");
+         screen::toast(&format!(
+            "{why} /theme brings Theme Studio back in any chat."
+         ));
+         return;
       },
    }
    open();
 }
 
-fn file_name(state: &State) -> String {
+fn name_of_file(state: &State) -> String {
    let typed = state.name.trim();
    if !typed.is_empty() {
       return typed.chars().take(NAME_LENGTH).collect();
@@ -1648,7 +1641,7 @@ fn file_name(state: &State) -> String {
 async fn save_file() {
    let (name, code, pictures) = STATE.with_borrow(|state| {
       (
-         file_name(state),
+         name_of_file(state),
          state.design.code_with_background(),
          state.design.picture_files(),
       )
@@ -1727,14 +1720,14 @@ async fn undo() {
       true
    });
    if !back {
-      screen::toast("Nothing to undo yet");
+      screen::toast("There's nothing to take back");
       return;
    }
    refresh(true);
    draw_soon().await;
 }
 
-fn turn_off() {
+fn make_inactive() {
    let was_on = STATE.with_borrow_mut(|state| {
       let was_on = state.on;
       if was_on {
@@ -1749,9 +1742,9 @@ fn turn_off() {
    draw();
    store_current();
    screen::toast(if was_on {
-      "Theme turned off"
+      "The theme is off"
    } else {
-      "No theme is on"
+      "No theme is in use"
    });
 }
 
@@ -1777,7 +1770,7 @@ async fn slide(tag: u32, text: &str) {
          GAP => state.design.set_gap(value),
          EDGES => state.design.set_edges(value),
          WIDTH => state.design.set_width(value),
-         ICONS => state.design.servers.set_icons(value),
+         ICONS => state.design.servers.use_icons(value),
          SPACING => state.design.servers.set_spacing(value),
          PART_SIZE | PART_LENGTH | PART_ACROSS | PART_DOWN | PART_WIDE | PART_TALL | PART_ROUND => {
             state
@@ -1829,19 +1822,15 @@ struct ThemeStudio;
 )]
 impl Plugin for ThemeStudio {
    async fn start() -> Result<(), String> {
-      options::show(&[OptionRow {
-         key:     OPEN_KEY.to_owned(),
-         title:   "Open Theme Studio".to_owned(),
-         about:   Some("Change colors, pictures, font and where things go".to_owned()),
-         control: Control::Button(None),
-      }]);
-      let command = commands::add(COMMAND, "theme", "Open Theme Studio", None, &Form::Words)
-         .inspect_err(|err| warn("adding /theme", err.name()))
-         .ok();
+      options::show(&[OptionRow::button([
+         KEY_TO_OPEN,
+         "Open Theme Studio",
+         "Change colors, pictures, font and where things go",
+      ])]);
+      Slash::new("theme", "Open Theme Studio").offer(COMMAND);
       let current = store::load::<String>(CURRENT_KEY).and_then(|code| Design::from_code(&code));
       STATE.with_borrow_mut(|state| {
-         state.saved = load_saved();
-         state.command = command;
+         state.saved = read_storage();
          if let Some(design) = current {
             state.design = design;
             state.on = true;
@@ -1855,7 +1844,7 @@ impl Plugin for ThemeStudio {
    }
 
    async fn pressed(key: String) {
-      if key == OPEN_KEY {
+      if key == KEY_TO_OPEN {
          open();
       }
    }
@@ -1962,7 +1951,7 @@ impl Plugin for ThemeStudio {
             STATE.with_borrow_mut(|state| state.code = text);
             use_code().await;
          },
-         (FIX_TEXT, Touch::Pressed) => make_readable().await,
+         (MEND_TEXT, Touch::Pressed) => make_readable().await,
          (UNDO, Touch::Pressed) => undo().await,
          (SAVE, Touch::Pressed) => save(),
          (DELETE, Touch::Pressed) => delete(),
@@ -1971,7 +1960,7 @@ impl Plugin for ThemeStudio {
             screen::copy(&STATE.with_borrow(|state| state.design.code()));
             screen::toast("Copied your theme code");
          },
-         (TURN_OFF, Touch::Pressed) => turn_off(),
+         (SWITCH_OFF, Touch::Pressed) => make_inactive(),
          _ => {},
       }
    }

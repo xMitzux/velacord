@@ -1,58 +1,41 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
    Spot,
    Tree,
    app,
+   clock,
+   coding,
+   commands,
    commands::{
-      self,
       Branch,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Step,
+      Slash,
       Takes,
+      step,
    },
    menus::Choice,
-   rest::{
-      self,
-      Method,
-   },
-   screen::{
-      self,
-      Note,
-   },
+   rest,
+   rest::Method,
+   screen,
+   screen::Note,
 };
 
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const MOST: i64 = 500;
 const HISTORY_PAGES: usize = 60;
 const PROGRESS_EVERY: u32 = 25;
-const SEARCH_GAP_MS: u32 = 1_500;
+const BETWEEN_SEARCHES: u32 = 1_500;
 const MOST_TRIES: u32 = 5;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "pauseSeconds",
-      title = "Pause between deletes (seconds)",
-      about = "Longer pauses are slower but safer. At least 0.5",
-      usual = 1.5
-   )]
-   pause_seconds: f64,
-   #[option(
-      key = "skipPinned",
-      title = "Keep pinned messages",
-      about = "Pinned messages of yours are left alone",
-      usual = true
-   )]
-   skip_pinned:   bool,
+velacord_sdk::options! {
+   pause_seconds = number(1.5),
+      "Pause between deletes (seconds)",
+      "Longer pauses are slower but safer. At least 0.5";
+
+   skip_pinned = switch(on),
+      "Keep pinned messages",
+      "Pinned messages of yours are left alone";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -71,12 +54,11 @@ struct Job {
    contains: Option<String>,
 }
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static PENDING: RefCell<Option<Job>> = const { RefCell::new(None) };
-   static RUNNING: Cell<bool> = const { Cell::new(false) };
-   static STOPPING: Cell<bool> = const { Cell::new(false) };
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PENDING: Option<Job>;
+   RUNNING: Cell<bool>;
+   STOPPING: Cell<bool>;
+   OPTIONS: Option<Options>;
 }
 
 fn with_options<T>(read: impl FnOnce(&Options) -> T) -> T {
@@ -93,30 +75,6 @@ fn pause_ms() -> u32 {
    (seconds * 1000.0).round() as u32
 }
 
-fn snowflake_at(ms: u64) -> u64 {
-   ms.saturating_sub(DISCORD_EPOCH) << 22
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value
-      .as_text()
-      .and_then(|text| text.parse().ok())
-      .or_else(|| value.as_id())
-}
-
-fn encode(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() * 3);
-   for byte in text.bytes() {
-      if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-         out.push(char::from(byte));
-      } else {
-         out.push_str(&format!("%{byte:02X}"));
-      }
-   }
-   out
-}
-
 struct Found {
    id:      u64,
    content: String,
@@ -125,7 +83,7 @@ struct Found {
 
 fn found_from(message: &Tree) -> Option<Found> {
    Some(Found {
-      id:      id_of(message.at("id"))?,
+      id:      message.id("id")?,
       content: message.text("content").unwrap_or_default(),
       pinned:  message.truth("pinned").unwrap_or(false),
    })
@@ -152,7 +110,7 @@ fn wanted(job: &Job, found: &Found, author: Option<u64>) -> bool {
    }
 }
 
-fn retry_ms(body: &str) -> u32 {
+fn next_try(body: &str) -> u32 {
    let seconds = Tree::parse(body)
       .and_then(|body| body.at("retry_after"))
       .and_then(|value| value.as_number())
@@ -170,7 +128,7 @@ enum Page {
    Unavailable,
 }
 
-async fn search_page(job: &Job, below: Option<u64>) -> Page {
+async fn page_of_search(job: &Job, below: Option<u64>) -> Page {
    let mut path = match job.guild {
       Some(guild) => {
          format!(
@@ -189,7 +147,7 @@ async fn search_page(job: &Job, below: Option<u64>) -> Page {
       path.push_str(&format!("&max_id={below}"));
    }
    if let Some(needle) = &job.contains {
-      path.push_str(&format!("&content={}", encode(needle)));
+      path.push_str(&format!("&content={}", coding::percent(needle)));
    }
    for _ in 0..MOST_TRIES {
       let Ok(response) = rest::get(path.clone()).await else {
@@ -205,9 +163,7 @@ async fn search_page(job: &Job, below: Option<u64>) -> Page {
                .into_iter()
                .filter_map(|hit| hit.items().into_iter().next())
                .filter_map(|message| {
-                  let author = message
-                     .at("author")
-                     .and_then(|author| id_of(author.at("id")));
+                  let author = message.author();
                   let found = found_from(&message)?;
                   Some((found, author))
                })
@@ -216,7 +172,7 @@ async fn search_page(job: &Job, below: Option<u64>) -> Page {
                .collect();
             return Page::Hits(hits);
          },
-         202 | 429 => app::sleep(retry_ms(&response.body.text())).await,
+         202 | 429 => app::sleep(next_try(&response.body.text())).await,
          _ => return Page::Unavailable,
       }
    }
@@ -233,23 +189,18 @@ async fn history_page(job: &Job, before: Option<u64>) -> Option<(Vec<Found>, Opt
       match response.status {
          200 => {
             let list = response.body.tree()?.items();
-            let oldest = list
-               .iter()
-               .filter_map(|message| id_of(message.at("id")))
-               .min();
+            let oldest = list.iter().filter_map(|message| message.id("id")).min();
             let hits = list
                .iter()
                .filter_map(|message| {
-                  let author = message
-                     .at("author")
-                     .and_then(|author| id_of(author.at("id")));
+                  let author = message.author();
                   let found = found_from(message)?;
                   wanted(job, &found, author).then_some(found)
                })
                .collect();
             return Some((hits, oldest));
          },
-         429 => app::sleep(retry_ms(&response.body.text())).await,
+         429 => app::sleep(next_try(&response.body.text())).await,
          _ => return None,
       }
    }
@@ -272,7 +223,7 @@ async fn delete(channel: u64, id: u64) -> Deleted {
                200..300 => return Deleted::Yes,
                404 => return Deleted::Gone,
                429 => {
-                  app::sleep(retry_ms(&answer.body.text())).await;
+                  app::sleep(next_try(&answer.body.text())).await;
                   continue;
                },
                status => format!("answered HTTP {status}"),
@@ -330,7 +281,7 @@ async fn run(job: Job) {
       if tally.done(&job) {
          break;
       }
-      match search_page(&job, below).await {
+      match page_of_search(&job, below).await {
          Page::Hits(hits) => {
             searched = true;
             if hits.is_empty() {
@@ -338,7 +289,7 @@ async fn run(job: Job) {
             }
             below = hits.iter().map(|hit| hit.id).min();
             delete_all(&job, hits, &mut tally).await;
-            app::sleep(SEARCH_GAP_MS).await;
+            app::sleep(BETWEEN_SEARCHES).await;
          },
          Page::Unavailable => break,
       }
@@ -385,54 +336,34 @@ async fn run(job: Job) {
    }
 }
 
-fn shape() -> Form {
-   Form::Branches(vec![
-      Branch::Step(Step {
-         name:   "start".to_owned(),
-         about:  "Deletes your own messages in this chat, newest first".to_owned(),
-         fields: vec![
-            Field {
-               name: "count".to_owned(),
-               about: "How many of your messages to delete, up to 500".to_owned(),
-               takes: Takes::Whole,
-               needed: true,
-               least: Some(1.0),
-               most: Some(500.0),
-               ..Default::default()
-            },
-            Field {
-               name: "older-than-days".to_owned(),
-               about: "Only messages older than this many days".to_owned(),
-               takes: Takes::Whole,
-               needed: false,
-               least: Some(0.0),
-               most: Some(10_000.0),
-               ..Default::default()
-            },
-            Field {
-               name: "contains".to_owned(),
-               about: "Only messages that contain this text".to_owned(),
-               takes: Takes::Text,
-               needed: false,
-               longest: Some(200),
-               ..Default::default()
-            },
+fn shape() -> Vec<Branch> {
+   vec![
+      step(
+         "start",
+         "Deletes your own messages in this chat, newest first",
+         [
+            Field::new(
+               Takes::Whole,
+               "count",
+               "How many of your messages to delete, up to 500",
+            )
+            .needed()
+            .within(1.0, 500.0),
+            Field::new(
+               Takes::Whole,
+               "older-than-days",
+               "Only messages older than this many days",
+            )
+            .within(0.0, 10_000.0),
+            Field::text("contains", "Only messages that contain this text").up_to(200),
          ],
-      }),
-      Branch::Step(Step {
-         name:   "stop".to_owned(),
-         about:  "Stops a cleanup that is running".to_owned(),
-         fields: Vec::new(),
-      }),
-   ])
+      ),
+      step("stop", "Stops a cleanup that is running", Vec::new()),
+   ]
 }
 
 fn choice(label: &str, danger: bool) -> Choice {
-   Choice {
-      label: label.to_owned(),
-      icon: None,
-      danger,
-   }
+   Choice::new(label).risky_if(danger)
 }
 
 async fn start(invocation: Call, place: Spot) -> commands::Answer {
@@ -464,7 +395,7 @@ async fn start(invocation: Call, place: Spot) -> commands::Answer {
    let count = count.clamp(1, MOST) as u32;
    let before = days
       .filter(|days| *days > 0)
-      .map(|days| snowflake_at(app::clock().saturating_sub(days * DAY_MS)));
+      .map(|days| clock::first_id(app::clock().saturating_sub(days * ONE_DAY)));
    let mut details = Vec::new();
    if let Some(days) = days.filter(|days| *days > 0) {
       details.push(format!("older than {days} days"));
@@ -517,15 +448,9 @@ struct MessageCleaner;
 )]
 impl Plugin for MessageCleaner {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         Hook::Cleanup,
-         "cleanup",
-         "Deletes your own messages in this chat in bulk",
-         None,
-         &shape(),
-      )
-      .map_err(|_| "Couldn't add the /cleanup command".to_owned())?;
-      COMMAND.set(Some(command));
+      Slash::new("cleanup", "Deletes your own messages in this chat in bulk")
+         .splits(shape())
+         .needed(Hook::Cleanup)?;
       Ok(())
    }
 

@@ -1,32 +1,24 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
-   Icon,
    Spot,
    Tree,
    app,
    build,
    data,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
    rest,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -79,41 +71,17 @@ struct App {
    role:     Option<Role>,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-fn word(value: &Tree, key: &str) -> Option<String> {
-   value
-      .field(key)
-      .and_then(|found| found.as_text())
-      .filter(|text| !text.trim().is_empty())
-}
-
-async fn guild_row(guild: u64) -> Vec<Cell> {
-   past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
-       json_extract(CAST(v AS TEXT), '$.name'), \
-       json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{guild:020}")],
+async fn stored_roles(guild: u64) -> Vec<Role> {
+   let query = "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1";
+   read_roles(
+      past::first(query, vec![format!("{guild:020}")])
+         .await
+         .text(0),
    )
-   .await
-   .inspect_err(|err| app::note(&format!("bot-audit: reading the server: {err}")))
-   .ok()
-   .and_then(|rows| rows.rows.into_iter().next())
-   .unwrap_or_default()
 }
 
 fn read_roles(text: Option<String>) -> Vec<Role> {
@@ -131,7 +99,9 @@ fn read_roles(text: Option<String>) -> Vec<Role> {
          let tags = role.at("tags");
          Some(Role {
             id:          role.id("id")?,
-            name:        word(role, "name").unwrap_or_else(|| "Unnamed role".to_owned()),
+            name:        role
+               .word("name")
+               .unwrap_or_else(|| "Unnamed role".to_owned()),
             permissions: role.id("permissions").unwrap_or(0),
             bot:         tags.and_then(|tags| {
                tags
@@ -146,8 +116,9 @@ fn read_roles(text: Option<String>) -> Vec<Role> {
 
 fn person(user: &Tree) -> Option<(u64, String)> {
    let id = user.id("id")?;
-   let name = word(user, "global_name")
-      .or_else(|| word(user, "username"))
+   let name = user
+      .word("global_name")
+      .or_else(|| user.word("username"))
       .unwrap_or_else(|| format!("User {id}"));
    Some((id, name))
 }
@@ -171,13 +142,13 @@ fn read_app(item: &Tree, roles: &[Role]) -> App {
          let id = bot.id("id")?;
          Some((
             id,
-            word(&bot, "username").unwrap_or_else(|| format!("Bot {id}")),
+            bot.word("username").unwrap_or_else(|| format!("Bot {id}")),
          ))
       });
    let name = application
       .as_ref()
-      .and_then(|application| word(application, "name"))
-      .or_else(|| word(item, "name"))
+      .and_then(|application| application.word("name"))
+      .or_else(|| item.word("name"))
       .unwrap_or_else(|| "Unnamed app".to_owned());
    let role_id = item.id("role_id");
    let role = roles
@@ -194,7 +165,7 @@ fn read_app(item: &Tree, roles: &[Role]) -> App {
          .at("scopes")
          .map(|list| list.items().iter().filter_map(Tree::as_text).collect())
          .unwrap_or_default(),
-      kind: kind_label(&word(item, "type").unwrap_or_default()),
+      kind: kind_label(&item.word("type").unwrap_or_default()),
       role,
    }
 }
@@ -279,7 +250,7 @@ fn app_card(app: &App, full: bool) -> Option<Node> {
       card.put(&badges, None);
    } else if app.role.is_some() {
       let badges = build::row(0, Gap::Tiny)?;
-      build::add(&badges, build::badge("No risky permissions", GREY));
+      build::add(&badges, build::badge("Has no risky permissions", GREY));
       card.put(&badges, None);
    }
    Some(card)
@@ -413,11 +384,9 @@ fn rank(apps: &mut [App]) {
 
 async fn open(guild: u64) {
    screen::toast("Loading bots and apps");
-   let row = guild_row(guild).await;
-   let server = cell_text(row.first())
-      .or_else(|| cell_text(row.get(1)))
-      .unwrap_or_else(|| "this server".to_owned());
-   let roles = read_roles(cell_text(row.get(2)));
+   let server = names::server(guild).await;
+   let server = server.unwrap_or_else(|| "this server".to_owned());
+   let roles = stored_roles(guild).await;
    let fetched = fetch(guild).await;
    let full = matches!(fetched, Fetched::Apps(_));
    let refused = matches!(fetched, Fetched::Refused);
@@ -501,18 +470,7 @@ struct BotAudit;
 )]
 impl Plugin for BotAudit {
    async fn start() -> Result<(), String> {
-      let action = menus::add(MENU, On::Guild, &Row {
-         face:       Choice {
-            label:  "Bots and apps".to_owned(),
-            icon:   Some(Icon::Named("Robot".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      menus::keep(MENU, On::Guild, Row::new("Bots and apps", "Robot"))?;
       Ok(())
    }
 

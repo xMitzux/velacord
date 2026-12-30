@@ -8,7 +8,7 @@ use std::{
    },
 };
 
-use phoenix_sigs::locate::http::arc_inner_size;
+use phoenix_sigs::locate::http::bytes_in_arc;
 
 use crate::discord::memory::{
    self,
@@ -57,7 +57,7 @@ impl Shared {
       self.inner + data_offset(self.table().align)
    }
 
-   pub const fn hand_over(self) {
+   pub const fn pass_along(self) {
       mem::forget(self);
    }
 }
@@ -78,7 +78,7 @@ impl Drop for Shared {
       let table = self.table();
       unsafe { table.end(ptr::with_exposed_provenance_mut(self.data())) };
       if was_last(self.inner + WORD)
-         && let Some(bytes) = arc_inner_size(table.size, table.align)
+         && let Some(bytes) = bytes_in_arc(table.size, table.align)
       {
          let block = ptr::with_exposed_provenance_mut(self.inner);
          unsafe { memory::free(block, bytes, table.align.max(WORD)) };

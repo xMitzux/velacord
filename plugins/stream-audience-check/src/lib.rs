@@ -1,25 +1,18 @@
-mod cache;
 mod opts;
-mod voice;
 
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
    app,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   names,
    options,
-   screen::{
-      self,
-      Note,
-   },
+   options::OptionRow,
+   screen,
+   screen::Note,
+   voice,
+   wording,
 };
 
 const HOOK_VOICE: u32 = 1;
@@ -34,14 +27,13 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
    options: Option<Options>,
    friends: HashSet<u64>,
    warned:  HashSet<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_options() -> Options {
@@ -58,7 +50,7 @@ fn options() -> Options {
 async fn names(users: &[u64]) -> String {
    let mut names = Vec::new();
    for user in users.iter().take(NAMES_SHOWN) {
-      names.push(cache::user_name(*user).await);
+      names.push(names::person(*user).await);
    }
    let more = users.len().saturating_sub(NAMES_SHOWN);
    let mut text = names.join(", ");
@@ -84,18 +76,18 @@ async fn went_live(me: u64, mine: voice::Voice) {
    if !options().summary {
       return;
    }
-   let place = cache::place_label(mine.channel, mine.guild).await;
+   let place = names::place(mine.channel, mine.guild).await;
    let body = if others.is_empty() {
       "Nobody else is in the channel yet.".to_owned()
    } else if strangers.is_empty() {
       format!(
          "{} can watch, all of them your friends.",
-         cache::plural(others.len() as u64, "person", "people")
+         wording::count(others.len() as u64, "person", "people")
       )
    } else {
       format!(
          "{} can watch. Not your friends: {}.",
-         cache::plural(others.len() as u64, "person", "people"),
+         wording::count(others.len() as u64, "person", "people"),
          names(&strangers).await
       )
    };
@@ -111,8 +103,8 @@ async fn stranger_joined(user: u64, mine: voice::Voice) {
    if !fresh {
       return;
    }
-   let name = cache::user_name(user).await;
-   let place = cache::place_label(mine.channel, mine.guild).await;
+   let name = names::person(user).await;
+   let place = names::place(mine.channel, mine.guild).await;
    screen::notify(&Note::new(
       &format!("{name} joined while you are live"),
       &format!("{name} isn't your friend and can now see what you share in {place}."),
@@ -150,38 +142,32 @@ struct StreamAudienceCheck;
 impl Plugin for StreamAudienceCheck {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::switch(
-            "summary",
-            "Who can watch when I go live",
-            "Tell me who is in the channel the moment I start sharing my screen",
+         OptionRow::switch(
+            [
+               "summary",
+               "Who can watch when I go live",
+               "Tell me who is in the channel the moment I start sharing my screen",
+            ],
             true,
          ),
-         opts::switch(
-            "strangers",
-            "Warn about strangers",
-            "Tell me when someone who isn't my friend joins while I share my screen",
+         OptionRow::switch(
+            [
+               "strangers",
+               "Warn about strangers",
+               "Tell me when someone who isn't my friend joins while I share my screen",
+            ],
             true,
          ),
       ]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in voice::EVENTS {
-         match events::listen(HOOK_VOICE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(voice::EVENTS.map(|event| (HOOK_VOICE, event))) {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
-      for event in ["RELATIONSHIP_ADD", "RELATIONSHIP_REMOVE"] {
-         if let Ok(hook) = events::listen(HOOK_FRIENDS, event, all) {
-            hooks.push(hook);
-         }
-      }
-      let friends = cache::friends().await.unwrap_or_default();
+      events::watch([
+         (HOOK_FRIENDS, "RELATIONSHIP_ADD"),
+         (HOOK_FRIENDS, "RELATIONSHIP_REMOVE"),
+      ]);
+      let friends = names::friends().await.unwrap_or_default();
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.options = Some(load_options());
          state.friends = friends;
       });
@@ -190,7 +176,7 @@ impl Plugin for StreamAudienceCheck {
 
    async fn heard(tag: u32, payload: &Heard) {
       if tag == HOOK_FRIENDS {
-         if let Some(friends) = cache::friends().await {
+         if let Some(friends) = names::friends().await {
             STATE.with_borrow_mut(|state| state.friends = friends);
          }
          return;
@@ -198,7 +184,7 @@ impl Plugin for StreamAudienceCheck {
       let Some(me) = app::me() else {
          return;
       };
-      let changes = voice::net(voice::handle(&payload.name.clone(), payload));
+      let changes = voice::net(voice::handle(&payload.name, payload));
       if !changes.is_empty() {
          on_changes(changes, me).await;
       }

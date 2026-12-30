@@ -1,30 +1,21 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Tree,
    Trouble,
    app,
+   clock,
+   clock::Moment,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-      Table,
-   },
+   past,
    rest,
-   screen::{
-      self,
-      Shown,
-   },
+   screen,
+   screen::Shown,
    view::{
       Align,
       Badge,
@@ -56,21 +47,6 @@ const DETAIL_LABELS: [&str; 6] = [
    "Language",
 ];
 const SAFETY_LABELS: [&str; 2] = ["Verification", "Media filter"];
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-const MONTHS: [&str; 12] = [
-   "January",
-   "February",
-   "March",
-   "April",
-   "May",
-   "June",
-   "July",
-   "August",
-   "September",
-   "October",
-   "November",
-   "December",
-];
 const VERIFICATION: [&str; 5] = [
    "None",
    "Low: verified email",
@@ -99,68 +75,24 @@ struct Page {
    summary:  String,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn civil_from_days(days: i64) -> (i64, usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
-}
-
-fn civil_date(millis: u64) -> String {
-   let (year, month, day) = civil_from_days(i64::try_from(millis / 86_400_000).unwrap_or(0));
-   let name = MONTHS.get(month).copied().unwrap_or("");
-   format!("{day} {name} {year}")
+fn civil_date(at: u64) -> String {
+   Moment::utc(at).date().long()
 }
 
 fn created_on(id: u64) -> String {
-   civil_date((id >> 22) + DISCORD_EPOCH_MS)
+   civil_date(clock::made(id))
 }
 
 fn iso_date(text: &str) -> Option<String> {
-   let year = text.get(0..4)?;
-   let month: usize = text.get(5..7)?.parse().ok()?;
-   let day: u32 = text.get(8..10)?.parse().ok()?;
-   Some(format!(
-      "{day} {} {year}",
-      MONTHS.get(month.checked_sub(1)?)?
-   ))
-}
-
-fn first_text(rows: &Table) -> Option<String> {
-   match rows.rows.first()?.first()? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
+   clock::read(text).map(civil_date)
 }
 
 async fn stored(query: &str, key: String) -> Option<String> {
-   let rows = past::ask(query.to_owned(), vec![key]).await.ok()?;
-   first_text(&rows).filter(|text| !text.is_empty())
+   past::first(query, vec![key]).await.text(0)
 }
 
 async fn person(id: u64) -> String {
@@ -211,17 +143,6 @@ fn count(value: Option<Tree>) -> usize {
    value.map(|list| list.items().len()).unwrap_or(0)
 }
 
-fn number(guild: &Tree, key: &str) -> Option<u64> {
-   guild.field(key).and_then(|value| value.as_id())
-}
-
-fn word(guild: &Tree, key: &str) -> Option<String> {
-   guild
-      .field(key)
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.trim().is_empty())
-}
-
 fn pick(list: &[&str], index: Option<u64>) -> Option<String> {
    let index = usize::try_from(index?).ok()?;
    list.get(index).map(|text| (*text).to_owned())
@@ -253,8 +174,8 @@ struct Info {
 
 async fn gather(id: u64) -> Result<Info, String> {
    let guild = fetch(format!("/guilds/{id}?with_counts=true")).await?;
-   let name = word(&guild, "name").unwrap_or_else(|| "Server".to_owned());
-   let icon = word(&guild, "icon").map(|hash| {
+   let name = guild.word("name").unwrap_or_else(|| "Server".to_owned());
+   let icon = guild.word("icon").map(|hash| {
       let kind = if hash.starts_with("a_") { "gif" } else { "png" };
       format!("https://cdn.discordapp.com/icons/{id}/{hash}.{kind}?size=128")
    });
@@ -262,11 +183,11 @@ async fn gather(id: u64) -> Result<Info, String> {
    let mut glance = Vec::new();
    let mut add = |label: &str, value: String| facts.push((label.to_owned(), value));
    add("Server ID", id.to_string());
-   let description = word(&guild, "description");
+   let description = guild.word("description");
    if let Some(description) = &description {
       add("Description", description.clone());
    }
-   if let Some(owner) = number(&guild, "owner_id") {
+   if let Some(owner) = guild.id("owner_id") {
       add("Owner", person(owner).await);
    }
    add("Created", created_on(id));
@@ -280,8 +201,8 @@ async fn gather(id: u64) -> Result<Info, String> {
    {
       add("You joined", joined);
    }
-   if let Some(members) = number(&guild, "approximate_member_count") {
-      let present = number(&guild, "approximate_presence_count");
+   if let Some(members) = guild.id("approximate_member_count") {
+      let present = guild.id("approximate_presence_count");
       let online = present
          .map(|online| format!(", {online} online"))
          .unwrap_or_default();
@@ -329,7 +250,7 @@ async fn gather(id: u64) -> Result<Info, String> {
    });
    let (emojis, stickers) = (count(guild.at("emojis")), count(guild.at("stickers")));
    add(
-      "Emojis and stickers",
+      "Emojis, and stickers too",
       format!("{emojis} emojis, {stickers} stickers"),
    );
    glance.push(Glance {
@@ -342,8 +263,8 @@ async fn gather(id: u64) -> Result<Info, String> {
       }),
       accent: None,
    });
-   let boosts = number(&guild, "premium_subscription_count").unwrap_or(0);
-   let tier = number(&guild, "premium_tier").unwrap_or(0);
+   let boosts = guild.id("premium_subscription_count").unwrap_or(0);
+   let tier = guild.id("premium_tier").unwrap_or(0);
    add("Boosts", format!("{boosts} boosts, level {tier}"));
    glance.push(Glance {
       label:  "Boosts",
@@ -359,16 +280,16 @@ async fn gather(id: u64) -> Result<Info, String> {
       }),
       accent: Some(GOLD),
    });
-   if let Some(level) = pick(&VERIFICATION, number(&guild, "verification_level")) {
+   if let Some(level) = pick(&VERIFICATION, guild.id("verification_level")) {
       add("Verification", level);
    }
-   if let Some(filter) = pick(&CONTENT_FILTER, number(&guild, "explicit_content_filter")) {
+   if let Some(filter) = pick(&CONTENT_FILTER, guild.id("explicit_content_filter")) {
       add("Media filter", filter);
    }
-   if let Some(vanity) = word(&guild, "vanity_url_code") {
+   if let Some(vanity) = guild.word("vanity_url_code") {
       add("Invite link", format!("discord.gg/{vanity}"));
    }
-   if let Some(locale) = word(&guild, "preferred_locale") {
+   if let Some(locale) = guild.word("preferred_locale") {
       add("Language", locale);
    }
    let mut features = guild
@@ -396,35 +317,15 @@ fn node(tag: Hook, component: &Part) -> Result<Node, String> {
 }
 
 fn text(value: &str, style: Lettering) -> Result<Node, String> {
-   node(
-      Hook::Part,
-      &Part::Words(Words {
-         text:      value.to_owned(),
-         lettering: style,
-         color:     None,
-      }),
-   )
+   node(Hook::Part, &Part::from(Words::new(value, style)))
 }
 
 fn button(tag: Hook, label: &str) -> Result<Node, String> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     ButtonLook::Second,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, ButtonLook::Second)))
 }
 
 fn stack(gap: Gap, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wraps: true,
-   }
+   Stack::new(gap, align).wrapping()
 }
 
 struct Parts(Vec<Node>);
@@ -436,14 +337,7 @@ impl Parts {
    }
 
    fn column(&mut self, parent: &Node, gap: Gap) -> Result<Node, String> {
-      let made = node(
-         Hook::Part,
-         &Part::Column(Stack {
-            gap,
-            align: Align::Stretch,
-            wraps: false,
-         }),
-      )?;
+      let made = node(Hook::Part, &Part::Column(Stack::new(gap, Align::Stretch)))?;
       parent.put(&made, None);
       Ok(made)
    }
@@ -464,11 +358,7 @@ impl Parts {
       .or_else(|_| {
          let fallback = node(
             Hook::Part,
-            &Part::Column(Stack {
-               gap:   Gap::Small,
-               align: Align::Stretch,
-               wraps: false,
-            }),
+            &Part::Column(Stack::new(Gap::Small, Align::Stretch)),
          )?;
          if let Some(title) = title {
             let heading = text(title, Lettering::Title)?;
@@ -595,7 +485,7 @@ fn show(id: u64, info: &Info) -> Result<(), String> {
    }
    let buttons = node(Hook::Part, &Part::Row(stack(Gap::Small, Align::Middle)))?;
    for (tag, label) in [
-      (Hook::CopyId, "Copy server ID"),
+      (Hook::CopyId, "Copy the Server's ID"),
       (Hook::CopyAll, "Copy all info"),
    ] {
       parts.put(&buttons, button(tag, label)?);
@@ -624,7 +514,7 @@ fn show(id: u64, info: &Info) -> Result<(), String> {
 }
 
 async fn open(id: u64) {
-   screen::toast("Loading server info");
+   screen::toast("Reading the server...");
    match gather(id).await {
       Ok(info) => {
          if let Err(err) = show(id, &info) {
@@ -637,11 +527,7 @@ async fn open(id: u64) {
 }
 
 fn row() -> Choice {
-   Choice {
-      label:  "Server info".to_owned(),
-      icon:   Some(Icon::Named("CircleInformation".to_owned())),
-      danger: false,
-   }
+   Choice::new("Server info").icon("CircleInformation")
 }
 
 struct ServerInfo;
@@ -654,23 +540,8 @@ struct ServerInfo;
 )]
 impl Plugin for ServerInfo {
    async fn start() -> Result<(), String> {
-      let entry = Row {
-         face:       row(),
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      };
-      let action = match menus::add(Hook::Open, On::Guild, &entry) {
-         Err(Trouble::OtherSystem) => {
-            menus::add(Hook::Open, Menu::Message, &Row {
-               asks_first: true,
-               ..entry
-            })
-         },
-         placed => placed,
-      }
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      let entry = Row::of(row());
+      menus::keep(Hook::Open, On::Guild, entry)?;
       Ok(())
    }
 
@@ -704,7 +575,7 @@ impl Plugin for ServerInfo {
             },
             Hook::CopyAll => {
                screen::copy(&page.summary);
-               screen::toast("Server info copied");
+               screen::toast("It's copied");
             },
             _ => {},
          }

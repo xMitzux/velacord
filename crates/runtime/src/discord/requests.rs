@@ -7,7 +7,8 @@ use crate::{
       self,
       Trace,
    },
-   wasm::rest::intercept_request,
+   shared::until,
+   wasm::rest::look_into_request,
 };
 
 pub enum RequestVerdict {
@@ -25,17 +26,17 @@ pub fn watch_request(
    body: &[u8],
 ) -> RequestVerdict {
    sessions::remember(url, headers);
-   let Some(path) = super::api_path(url) else {
+   let Some(path) = super::path_in_api(url) else {
       return RequestVerdict::Pass;
    };
    remote::record(&Trace::Http {
       method,
-      path: path.split('?').next().unwrap_or(path),
+      path: until(path, &['?']),
       bytes: body.len(),
    });
    let hooks = REQUESTS.matching(method, path);
    if hooks.is_empty() {
       return RequestVerdict::Pass;
    }
-   intercept_request(&hooks, method, path, body)
+   look_into_request(&hooks, method, path, body)
 }

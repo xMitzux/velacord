@@ -1,5 +1,5 @@
 use phoenix_hook::image::Image;
-use phoenix_runtime::MenuTarget;
+use phoenix_runtime::WhereInMenu;
 
 mod answers;
 mod entries;
@@ -18,37 +18,40 @@ pub use answers::{
    thaw,
 };
 pub use entries::{
-   tab_added,
-   tab_removed,
-   wasm_added,
-   wasm_removed,
+   plugin_row_came,
+   plugin_row_left,
+   plugin_tab_came,
+   plugin_tab_left,
 };
 pub use icons::{
-   mana_name,
-   map_icon,
+   discords_name_for,
+   match_icon,
 };
-pub use message::menu_message;
+pub use message::message_of_menu;
 
 use crate::located::LazyMap;
 
-pub fn supports(menu: MenuTarget) -> bool {
+pub fn supports(menu: WhereInMenu) -> bool {
    match menu {
-      MenuTarget::Message => opened::is_hooked(),
-      MenuTarget::User | MenuTarget::Channel | MenuTarget::Guild | MenuTarget::Camera => {
+      WhereInMenu::Message => opened::is_hooked(),
+      WhereInMenu::User | WhereInMenu::Channel | WhereInMenu::Guild | WhereInMenu::Camera => {
          targets::is_hooked(menu)
       },
-      MenuTarget::Role
-      | MenuTarget::StreamQuality
-      | MenuTarget::WatchedStream
-      | MenuTarget::Folder => places::is_hooked(menu),
+      WhereInMenu::Role
+      | WhereInMenu::StreamQuality
+      | WhereInMenu::WatchedStream
+      | WhereInMenu::Folder => places::is_hooked(menu),
    }
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    icons::install(image);
-   let is_known = crate::X86_CODE || cfg!(arm64_desktop);
-   if is_known && opened::install(image, ix) && crate::X86_CODE {
-      targets::install(image, ix);
+   let is_known = crate::X86_STUB || cfg!(arm64_desktop);
+   if !is_known || !opened::install(image, ix) {
+      return;
+   }
+   targets::install(image, ix);
+   if crate::X86_STUB {
       places::install_roles(image, ix);
       places::install_streams(image, ix);
       places::install_folders(image, ix);

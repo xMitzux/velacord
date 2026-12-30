@@ -1,45 +1,10 @@
-use velacord_sdk::options::{
-   self,
-   Control,
-   IdKind,
-   IdRow,
-   OptionRow,
+use velacord_sdk::{
+   options,
+   options::{
+      IdKind,
+      IdRow,
+   },
 };
-
-pub fn picker(
-   key: &str,
-   title: &str,
-   description: &str,
-   choices: &[(&str, &str)],
-   default: &str,
-) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Choice(options::Choice {
-         offers: choices
-            .iter()
-            .map(|&(value, label)| {
-               options::Offer {
-                  value: value.to_owned(),
-                  label: label.to_owned(),
-               }
-            })
-            .collect(),
-         usual:  default.to_owned(),
-      }),
-   }
-}
-
-pub fn text(key: &str, title: &str, description: &str, default: &str) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Line(default.to_owned()),
-   }
-}
 
 pub fn id_lists(lists: &[(&str, IdKind)]) {
    options::show_ids(

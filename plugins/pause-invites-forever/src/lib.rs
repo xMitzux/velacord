@@ -1,27 +1,17 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
    Tree,
    app,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
-   rest::{
-      self,
-      Method,
-   },
+   past,
+   rest,
+   rest::Method,
    screen,
 };
 
@@ -29,34 +19,9 @@ const ADMINISTRATOR: u64 = 1 << 3;
 const MANAGE_GUILD: u64 = 1 << 5;
 const PAUSED: &str = "INVITES_DISABLED";
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static ALLOWED: RefCell<HashMap<u64, bool>> = RefCell::new(HashMap::new());
-   static LEARNING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
-fn id_of(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
-}
-
-fn bits(value: Option<Tree>) -> u64 {
-   value
-      .and_then(|value| {
-         value
-            .as_text()
-            .and_then(|text| text.parse().ok())
-            .or_else(|| value.as_id())
-      })
-      .unwrap_or(0)
+velacord_sdk::memory! {
+   ALLOWED: HashMap<u64, bool>;
+   LEARNING: bool;
 }
 
 async fn can_manage(guild: &Tree, guild_id: u64, me: u64) -> bool {
@@ -65,7 +30,7 @@ async fn can_manage(guild: &Tree, guild_id: u64, me: u64) -> bool {
       .and_then(|properties| properties.at("owner_id"))
       .or_else(|| guild.at("owner_id"))
       .as_ref()
-      .and_then(id_of);
+      .and_then(Tree::as_id);
    if owner == Some(me) {
       return true;
    }
@@ -75,23 +40,27 @@ async fn can_manage(guild: &Tree, guild_id: u64, me: u64) -> bool {
    )
    .await
    .ok()
-   .and_then(|rows| text_of(rows.rows.first()?.first()))
+   .and_then(|rows| rows.rows.first()?.any_text(0))
    .and_then(|text| Tree::parse(&text));
    let held = member
       .and_then(|member| member.at("roles"))
-      .map(|roles| roles.items().iter().filter_map(id_of).collect::<Vec<_>>())
+      .map(|roles| {
+         roles
+            .items()
+            .iter()
+            .filter_map(Tree::as_id)
+            .collect::<Vec<_>>()
+      })
       .unwrap_or_default();
    let perms = guild
       .list("roles")
       .iter()
       .filter(|role| {
          role
-            .at("id")
-            .as_ref()
-            .and_then(id_of)
+            .id("id")
             .is_some_and(|id| id == guild_id || held.contains(&id))
       })
-      .fold(0, |perms, role| perms | bits(role.at("permissions")));
+      .fold(0, |perms, role| perms | role.id("permissions").unwrap_or(0));
    perms & (ADMINISTRATOR | MANAGE_GUILD) != 0
 }
 
@@ -107,10 +76,10 @@ async fn learn_permissions() -> Result<(), String> {
    .await?;
    let mut allowed = HashMap::new();
    for row in &rows.rows {
-      let Some(id) = text_of(row.first()).and_then(|key| key.parse::<u64>().ok()) else {
+      let Some(id) = row.number::<u64>(0) else {
          continue;
       };
-      let Some(guild) = text_of(row.get(1)).and_then(|text| Tree::parse(&text)) else {
+      let Some(guild) = row.tree(1) else {
          continue;
       };
       allowed.insert(id, can_manage(&guild, id, me).await);
@@ -145,11 +114,7 @@ async fn features(guild: u64) -> Result<Vec<String>, &'static str> {
 }
 
 fn option(label: &str, danger: bool) -> Choice {
-   Choice {
-      label: label.to_owned(),
-      icon: None,
-      danger,
-   }
+   Choice::new(label).risky_if(danger)
 }
 
 async fn toggle(guild: u64) {
@@ -225,18 +190,11 @@ struct PauseInvitesForever;
 )]
 impl Plugin for PauseInvitesForever {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, On::Guild, &Row {
-         face:       Choice {
-            label:  "Pause or resume invites".to_owned(),
-            icon:   Some(Icon::Named("PaperLock".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         0u32,
+         On::Guild,
+         Row::new("Pause or resume invites", "PaperLock").asking(),
+      )?;
       if let Err(err) = learn_permissions().await {
          app::note(&format!("pause-invites-forever: {err}"));
       }

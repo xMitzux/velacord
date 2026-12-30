@@ -90,7 +90,7 @@ pub fn reaction_pill(ix: &CodeMap<'_>) -> Found<ReactionPill> {
             .find(|step| step.op == Op::Ret)
             .map_or(render.end, |step| step.at);
          let calls = render
-            .calls_at()
+            .calls_near()
             .into_iter()
             .filter(|&(at, _)| at < returned)
             .collect::<Vec<_>>();

@@ -1,7 +1,7 @@
 use std::path::Path;
 #[cfg(windows)] use std::process::Command;
 
-use phoenix_runtime::RowLook;
+use phoenix_runtime::LookOfRow;
 
 use crate::managed::Loader;
 
@@ -23,9 +23,9 @@ pub fn ask() {
           themes and everything plugins saved.",
       ),
       &[
-         RowLook::new("Uninstall and delete my settings", true),
-         RowLook::new("Uninstall, keep my settings", true),
-         RowLook::new("Cancel", false),
+         LookOfRow::new("Uninstall and delete my settings", true),
+         LookOfRow::new("Uninstall, keep my settings", true),
+         LookOfRow::new("Cancel", false),
       ],
    );
    let delete_settings = match picked {
@@ -64,7 +64,7 @@ fn start(settings: Option<&Path>) -> Result<(), String> {
    let launcher = crate::managed::managed()
       .map(|loader| loader.with_file_name("velacord.exe"))
       .filter(|launcher| launcher.is_file())
-      .ok_or("the Velacord launcher is not installed")?;
+      .ok_or("there's no Velacord launcher here")?;
    let mut command = Command::new(&launcher);
    command
       .arg("--wait-pid")

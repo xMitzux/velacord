@@ -1,53 +1,45 @@
-use std::{
-   cell::RefCell,
-   collections::VecDeque,
-};
+use std::collections::VecDeque;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Tree,
-   Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   options::{
-      self,
-      Value,
-   },
-   past::{
-      self,
-      Cell,
-   },
+   options,
+   options::Value,
+   past,
+   past::Cell,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
       Target,
    },
+   screen,
    screen::{
-      self,
-      Shown,
+      Fixed,
+      Fixture,
       Slot,
    },
+   stay,
    store,
+   tweaks,
    tweaks::{
-      self,
       Kept,
       Tweak,
    },
+   view,
    view::{
-      self,
       Button,
       ButtonLook,
-      Node,
       Part,
    },
 };
@@ -68,93 +60,47 @@ const SPARKLES: &str = concat!(
    "</svg>"
 );
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "enabled",
-      title = "Always super",
-      about = "Every reaction you add goes out as a super reaction",
-      usual = true
-   )]
-   enabled:     bool,
-   #[option(
-      key = "fallback",
-      title = "Fall back to normal",
-      about = "Adds a normal reaction when Discord doesn't accept the super one",
-      usual = true
-   )]
-   fallback:    bool,
-   #[option(
-      key = "show_button",
-      title = "Chat bar button",
-      about = "A sparkle button in the chat bar switches Always super on and off. Only with Nitro",
-      usual = true
-   )]
-   show_button: bool,
-}
+velacord_sdk::options! {
+   enabled = switch(on),
+      "Always super",
+      "Turns each reaction you give into a super reaction";
 
-struct SparkleButton {
-   node:     Node,
-   _mounted: Shown,
-}
+   fallback = switch(on),
+      "Give a normal one if that fails",
+      "Adds a normal reaction when Discord doesn't accept the super one";
 
-impl SparkleButton {
-   fn place(on: bool) -> Result<Self, Trouble> {
-      let node = Node::new(SWITCH, &face(on))?;
-      let mounted = screen::place(Slot::ComposerActions, &node)?;
-      Ok(Self {
-         node,
-         _mounted: mounted,
-      })
-   }
+   show_button as "show_button" = switch(on),
+      "Button at the message box",
+      "A sparkle button in the chat bar switches Always super on and off. Only with Nitro";
 }
 
 #[derive(Default)]
 struct State {
    nitro:   Option<bool>,
    held:    Option<Kept>,
-   button:  Option<SparkleButton>,
    refused: VecDeque<String>,
-   account: Vec<Listener>,
-   answers: Vec<rest::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   static BUTTON: Fixture = Fixture::new(Slot::ComposerActions, SWITCH);
+   STATE: State;
 }
 
 fn face(on: bool) -> Part {
-   Part::Button(Button {
-      label:    format!("Always super ({})", if on { "on" } else { "off" }),
-      icon:     Some(Icon::Drawn(SPARKLES.to_owned())),
-      look:     ButtonLook::Symbol,
-      active:   on,
-      disabled: false,
-   })
-}
-
-fn show_button(state: &mut State, options: &Options) {
-   if !options.show_button || state.nitro == Some(false) {
-      state.button = None;
-      return;
-   }
-   if let Some(button) = &state.button {
-      if let Err(err) = button.node.change(&face(options.enabled)) {
-         app::warn(&format!("the chat bar button can't change: {}", err.name()));
-      }
-      return;
-   }
-   match SparkleButton::place(options.enabled) {
-      Ok(button) => state.button = Some(button),
-      Err(err) => {
-         app::note(&format!("no button in the chat bar here: {}", err.name()));
-      },
-   }
+   Part::from(
+      Button::new(
+         format!("Super reactions: {}", if on { "on" } else { "off" }),
+         ButtonLook::Symbol,
+      )
+      .drawn(SPARKLES)
+      .lit(on),
+   )
 }
 
 fn apply(options: &Options) -> Result<(), String> {
    STATE.with_borrow_mut(|state| {
-      show_button(state, options);
+      let wanted = options.show_button && state.nitro != Some(false);
+      BUTTON.show(wanted, || face(options.enabled));
       if !options.enabled || state.nitro == Some(false) {
          state.held = None;
          return Ok(());
@@ -219,7 +165,7 @@ fn learn_from(user: &Tree) {
    }
 }
 
-async fn read_account() {
+async fn account_from() {
    let query = "SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me'";
    let found = match past::ask(query.to_owned(), Vec::new()).await {
       Ok(found) => found.rows,
@@ -258,23 +204,17 @@ impl Plugin for AlwaysSuper {
    async fn start() -> Result<(), String> {
       move_saved_choice();
       let everywhere = Only::ALL;
-      let account = vec![
-         events::listen(ACCOUNT, Event::Ready, everywhere)?,
-         events::listen(ACCOUNT, Event::UserUpdate, everywhere)?,
-      ];
-      let answers = vec![
-         rest::hold_answers(REACTION, &Route::to(Endpoint::Reaction).only(Method::Put)),
-         rest::hold_answers(
-            PROFILE,
-            &Route::to(Target::Around(("/users/@me".to_owned(), "/@me".to_owned())))
-               .only(Method::Get),
-         ),
-      ];
-      STATE.with_borrow_mut(|state| {
-         state.account = account;
-         state.answers = answers;
-      });
-      read_account().await;
+      events::listen(ACCOUNT, Event::Ready, everywhere).hold()?;
+      events::listen(ACCOUNT, Event::UserUpdate, everywhere).hold()?;
+      stay(rest::hold_answers(
+         REACTION,
+         &Route::to(Endpoint::Reaction).only(Method::Put),
+      ));
+      stay(rest::hold_answers(
+         PROFILE,
+         &Route::to(Target::Around(("/users/@me".to_owned(), "/@me".to_owned()))).only(Method::Get),
+      ));
+      account_from().await;
       apply(&Options::load())
    }
 
@@ -346,7 +286,7 @@ impl Plugin for AlwaysSuper {
 
    async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| state.nitro = None);
-      read_account().await;
+      account_from().await;
       apply_or_tell(&Options::load());
    }
 }

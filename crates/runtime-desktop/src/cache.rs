@@ -1,8 +1,8 @@
 use std::{
    collections::{
-      BTreeMap,
       HashMap,
       HashSet,
+      VecDeque,
    },
    iter,
    mem,
@@ -14,35 +14,35 @@ use std::{
 };
 
 struct Kept<V> {
-   place:    u64,
    revision: u64,
    value:    V,
 }
 
-pub struct BoundedCache<V> {
-   kept:    HashMap<u64, Kept<V>>,
-   by_age:  BTreeMap<u64, u64>,
+pub struct SmallStore<V> {
    most:    usize,
-   counter: u64,
+   changes: u64,
+   ages:    VecDeque<u64>,
+   kept:    HashMap<u64, Kept<V>>,
 }
 
-impl<V> BoundedCache<V> {
+impl<V> SmallStore<V> {
    pub fn new(most: usize) -> Self {
+      let (ages, kept) = Default::default();
       Self {
-         kept:    HashMap::new(),
-         by_age:  BTreeMap::new(),
-         most:    most.max(1),
-         counter: 0,
+         most: most.max(1),
+         changes: 0,
+         ages,
+         kept,
       }
    }
 
    const fn count(&mut self) -> u64 {
-      self.counter += 1;
-      self.counter
+      self.changes += 1;
+      self.changes
    }
 
    pub fn keys(&self) -> impl Iterator<Item = u64> {
-      self.by_age.values().copied()
+      self.ages.iter().copied()
    }
 
    pub fn contains_key(&self, key: u64) -> bool {
@@ -73,30 +73,26 @@ impl<V> BoundedCache<V> {
       if let Some(before) = self.renew(key) {
          return Some(mem::replace(before, value));
       }
-      while self.kept.len() >= self.most
-         && let Some((_, oldest)) = self.by_age.pop_first()
+      while self.ages.len() >= self.most
+         && let Some(oldest) = self.ages.pop_front()
       {
          self.kept.remove(&oldest);
       }
-      let place = self.count();
-      self.by_age.insert(place, key);
-      self.kept.insert(key, Kept {
-         place,
-         revision: place,
-         value,
-      });
+      let revision = self.count();
+      self.ages.push_back(key);
+      self.kept.insert(key, Kept { revision, value });
       None
    }
 
    pub fn remove(&mut self, key: u64) -> Option<V> {
       let gone = self.kept.remove(&key)?;
-      self.by_age.remove(&gone.place);
+      self.ages.retain(|&known| known != key);
       Some(gone.value)
    }
 
    pub fn clear(&mut self) {
       self.kept.clear();
-      self.by_age.clear();
+      self.ages.clear();
    }
 
    pub fn renew_all(&mut self, change: impl Fn(&mut V)) {
@@ -146,15 +142,15 @@ mod tests {
 
    use super::*;
 
-   fn full(most: u64) -> BoundedCache<u64> {
-      let mut cache = BoundedCache::new(usize::try_from(most).unwrap());
+   fn full(most: u64) -> SmallStore<u64> {
+      let mut cache = SmallStore::new(usize::try_from(most).unwrap());
       for id in 1..=most {
          assert_eq!(cache.insert(id, id), None);
       }
       cache
    }
 
-   fn values<const N: usize>(cache: &BoundedCache<u64>, ids: [u64; N]) -> [Option<u64>; N] {
+   fn values<const N: usize>(cache: &SmallStore<u64>, ids: [u64; N]) -> [Option<u64>; N] {
       ids.map(|id| cache.get(id).copied())
    }
 

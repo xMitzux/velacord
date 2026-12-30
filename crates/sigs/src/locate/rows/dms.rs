@@ -2,14 +2,14 @@ use phoenix_hook::arm64::Insn;
 
 use super::{
    ARM_FRAME,
-   CHILD_REACH,
+   CHILD_SPAN,
    Code,
    NEAR,
+   has_same_code,
    hookable,
    names,
-   returned_into,
-   same_code,
    users,
+   where_it_returns,
    x86_frame,
 };
 use crate::{
@@ -31,11 +31,11 @@ use crate::{
    },
 };
 
-const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
-const DM_STATUS: &[u8] = b"dm-status";
+const NAME_IN_DIRECT: &[u8] = b"dm-name-bounds";
+const STATUS_IN_DIRECT: &[u8] = b"dm-status";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct DmRow {
+pub struct RowOfDirect {
    pub draw:   usize,
    pub call:   usize,
    pub user:   UserSlot,
@@ -64,14 +64,14 @@ struct Render<'ix> {
 
 impl<'ix> Render<'ix> {
    fn find(ix: &'ix CodeMap<'ix>) -> Found<Self> {
-      let boxes = ix.text(DM_NAME_BOX);
-      let name_frame = users(ix, &boxes).one("DM name box")?;
-      let status = ix.text_uses(DM_STATUS).collect::<Vec<_>>();
+      let boxes = ix.text(NAME_IN_DIRECT);
+      let name_frame = users(ix, &boxes).one("what holds the name in a DM row")?;
+      let status = ix.text_uses(STATUS_IN_DIRECT).collect::<Vec<_>>();
       let shows_status = |func: &Func<'_>| status.iter().any(|&site| func.holds(site));
       let row = if shows_status(&name_frame) {
          name_frame
       } else {
-         name_frame.flat_callers().one("DM row")?
+         name_frame.plain_callers().one("DM row")?
       };
       if !shows_status(&row) {
          return Err(format!("the DM row {:#x} shows no status", row.start));
@@ -98,33 +98,33 @@ impl<'ix> Render<'ix> {
          }
       });
       let anchor = anchor.ok_or("the DM row holds no name box")?.at;
-      let box_steps = self.name_frame.flat_steps();
-      let mut next = code.body.after(anchor).take(CHILD_REACH);
+      let box_steps = self.name_frame.plain_steps();
+      let mut next = code.body.after(anchor).take(CHILD_SPAN);
       let child = next.find_map(|line| {
          let child = line.op().callee()?;
-         returned_into(ix, code, anchor..line.at, code.passed(line, element)?)?;
+         where_it_returns(ix, code, anchor..line.at, code.passed(line, element)?)?;
          let in_box = if self.is_inlined() {
             &code.body.steps[anchor..line.at]
          } else {
             &box_steps
          };
          let mut others = in_box.iter().filter_map(|step| step.op.callee());
-         let is_shared = others.any(|other| other == child || same_code(ix, other, child));
+         let is_shared = others.any(|other| other == child || has_same_code(ix, other, child));
          (is_shared && is_child(ix, child)).then_some((line.at, child))
       });
       child.ok_or_else(|| "the DM row adds no name".to_owned())
    }
 }
 
-pub fn dm_app_accessor(ix: &CodeMap<'_>) -> Option<usize> {
-   gpui::context_app_accessor(ix, &Render::find(ix).ok()?.row)
+pub fn app_in_direct(ix: &CodeMap<'_>) -> Option<usize> {
+   gpui::app_from_context(ix, &Render::find(ix).ok()?.row)
 }
 
-pub fn dm_row(ix: &CodeMap<'_>) -> Found<DmRow> {
+pub fn row_of_direct(ix: &CodeMap<'_>) -> Found<RowOfDirect> {
    const BL: usize = 4;
    let render = Render::find(ix)?;
    let row = &render.row;
-   let code = Code::new(ix, row.flat_steps());
+   let code = Code::new(ix, row.plain_steps());
    let steps = &code.body.steps;
    let (call, child) = render.child_call(ix, &code)?;
    let site = if row.holds(steps[call].at) {
@@ -135,9 +135,9 @@ pub fn dm_row(ix: &CodeMap<'_>) -> Found<DmRow> {
       outlined.ok_or("the DM row adds its name elsewhere")?.at + BL
    };
    let undecoded = || format!("no recipient is decoded in the DM row {:#x}", row.start);
-   let Isa::X86_64 { win64 } = ix.isa else {
+   let Some((base, frame)) = x86_frame(ix.isa) else {
       let (some, user) = passed_user(ix.isa, &code).ok_or_else(undecoded)?;
-      return Ok(DmRow {
+      return Ok(RowOfDirect {
          draw:   row.start,
          call:   site,
          user:   UserSlot {
@@ -149,9 +149,11 @@ pub fn dm_row(ix: &CodeMap<'_>) -> Found<DmRow> {
       });
    };
    if !hookable(ix, &steps[call]) {
-      return Err(format!("the DM name child call {site:#x} cannot be hooked"));
+      return Err(format!(
+         "nothing fits over the name of a DM row at {site:#x}"
+      ));
    }
-   let (base, frame) = x86_frame(win64);
+
    let shown = steps
       .iter()
       .position(|step| render.status.contains(&step.at));
@@ -159,10 +161,10 @@ pub fn dm_row(ix: &CodeMap<'_>) -> Found<DmRow> {
       .and_then(|shown| framed_user(steps, shown, base))
       .ok_or_else(undecoded)?;
    let window = || {
-      gpui::context_app_accessor(ix, row)?;
-      gpui::argument_spill(ix, steps, call, base, ix.isa.slot_arg(2)?)
+      gpui::app_from_context(ix, row)?;
+      gpui::spill_of_argument(ix, steps, call, base, ix.isa.slot_arg(2)?)
    };
-   Ok(DmRow {
+   Ok(RowOfDirect {
       draw:   row.start,
       call:   site,
       user:   UserSlot {
@@ -262,11 +264,11 @@ fn passed_user(isa: Isa, code: &Code) -> Option<(usize, usize)> {
          return None;
       };
       let some_at = usize::try_from(disp).ok()?;
-      (held.has(base) && is_tested(isa, code, line.at, some)).then_some((some_at, some_at + 8))
+      (held.has(base) && was_tested(isa, code, line.at, some)).then_some((some_at, some_at + 8))
    })
 }
 
-fn is_tested(isa: Isa, code: &Code, at: usize, tag: Reg) -> bool {
+fn was_tested(isa: Isa, code: &Code, at: usize, tag: Reg) -> bool {
    const KEPT: usize = 0x200;
    const NEXT: usize = 4;
    let steps = &code.body.steps;

@@ -1,28 +1,24 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   clock,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
    rest,
+   screen,
    screen::{
-      self,
       Note,
       PictureShape,
    },
@@ -38,18 +34,6 @@ const WARNED_LIMIT: usize = 500;
 const FRIENDS_TAG: u32 = 1;
 const MESSAGES_TAG: u32 = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Window {
-   #[offer(value = "1", label = "1 hour")]
-   Hour,
-   #[offer(value = "6", label = "6 hours")]
-   Six,
-   #[offer(value = "24", label = "1 day")]
-   Day,
-   #[offer(value = "72", label = "3 days")]
-   ThreeDays,
-}
-
 impl Window {
    const fn ms(self) -> u64 {
       HOUR_MS
@@ -62,15 +46,15 @@ impl Window {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "window",
-      title = "Joined within",
-      about = "Warn when the person joined a shared server this recently",
-      usual = Window::Day
-   )]
-   window: Window,
+velacord_sdk::options! {
+   window = one_of Window {
+      Hour as "1" "1 hour",
+      Six as "6" "6 hours",
+      *Day as "24" "1 day",
+      ThreeDays as "72" "3 days",
+   },
+      "Joined within",
+      "Warn when the person joined a shared server this recently";
 }
 
 #[derive(Default)]
@@ -80,11 +64,10 @@ struct State {
    friends: HashSet<u64>,
    warned:  Vec<u64>,
    loaded:  bool,
-   hooks:   Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn window_ms() -> u64 {
@@ -95,88 +78,13 @@ fn window_ms() -> u64 {
    })
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()).filter(|text| !text.is_empty()),
-      Cell::Bytes(bytes) => {
-         String::from_utf8(bytes.clone())
-            .ok()
-            .filter(|text| !text.is_empty())
-      },
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
-fn text_of(value: Option<Tree>) -> Option<String> {
-   value
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.is_empty())
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   value.and_then(|value| value.as_id())
-}
-
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn unix_days(year: i64, month: i64, day: i64) -> i64 {
-   let earlier_months = month_lengths(year)
-      .into_iter()
-      .zip(1..month)
-      .map(|(length, _)| length)
-      .sum::<i64>();
-   new_year(year) + earlier_months + day - 1
-}
-
-fn iso_ms(text: &str) -> Option<u64> {
-   let number = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
-   let days = unix_days(number(0, 4)?, number(5, 7)?, number(8, 10)?);
-   let seconds = days * 86_400 + number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
-   let offset = match text
-      .get(19..)
-      .and_then(|rest| rest.rfind(['+', '-']).map(|at| at + 19))
-   {
-      Some(at) => {
-         let sign = if text.as_bytes()[at] == b'-' { -1 } else { 1 };
-         sign * (number(at + 1, at + 3)? * 3600 + number(at + 4, at + 6)? * 60)
-      },
-      None => 0,
-   };
-   u64::try_from((seconds - offset) * 1000).ok()
-}
-
 async fn load_friends() {
-   let rows = match past::ask(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships".to_owned(),
-      Vec::new(),
-   )
-   .await
-   {
-      Ok(rows) => rows,
-      Err(err) => {
-         app::warn(&format!("join-then-dm-alert: reading friends: {err}"));
-         return;
-      },
-   };
-   let friends = rows
-      .rows
-      .iter()
-      .filter(|row| cell_text(row.get(1)).and_then(|kind| kind.parse::<u64>().ok()) == Some(FRIEND))
-      .filter_map(|row| cell_text(row.first())?.parse::<u64>().ok())
-      .collect::<HashSet<_>>();
-   STATE.with_borrow_mut(|state| {
-      state.friends = friends;
-      state.loaded = true;
-   });
+   if let Some(friends) = names::friends().await {
+      STATE.with_borrow_mut(|state| {
+         state.friends = friends;
+         state.loaded = true;
+      });
+   }
 }
 
 fn load_warned() -> Vec<u64> {
@@ -227,31 +135,12 @@ async fn cached_join(user: u64, since: u64) -> Option<(u64, u64)> {
       .rows
       .iter()
       .filter_map(|row| {
-         let guild = cell_text(row.first())?
-            .split(':')
-            .next()?
-            .parse::<u64>()
-            .ok()?;
-         let joined = iso_ms(&cell_text(row.get(1))?)?;
+         let guild = row.text(0)?.split(':').next()?.parse::<u64>().ok()?;
+         let joined = clock::read(&row.text(1)?)?;
          Some((guild, joined))
       })
       .filter(|(_, joined)| *joined >= since)
       .max_by_key(|(_, joined)| *joined)
-}
-
-async fn server_name(guild: u64) -> String {
-   let rows = past::ask(
-      "SELECT coalesce(json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name')) \
-       FROM guilds WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{guild:020}")],
-   )
-   .await
-   .ok();
-   rows
-      .as_ref()
-      .and_then(|rows| cell_text(rows.rows.first()?.first()))
-      .unwrap_or_else(|| "a server you share".to_owned())
 }
 
 async fn earlier_message(channel: u64, message: u64) -> bool {
@@ -314,11 +203,9 @@ async fn on_direct(json: &Tree) {
    let Some(author) = json.at("author") else {
       return;
    };
-   let (Some(user), Some(channel), Some(message)) = (
-      id_of(author.at("id")),
-      id_of(json.at("channel_id")),
-      id_of(json.at("id")),
-   ) else {
+   let (Some(user), Some(channel), Some(message)) =
+      (author.id("id"), json.channel(), json.id("id"))
+   else {
       return;
    };
    if user == me || author.truth("bot").unwrap_or(false) {
@@ -363,16 +250,19 @@ async fn on_direct(json: &Tree) {
       return;
    };
    save_warned(&warned);
-   let name = text_of(author.at("global_name"))
-      .or_else(|| text_of(author.at("username")))
+   let name = author
+      .word("global_name")
+      .or_else(|| author.word("username"))
       .unwrap_or_else(|| "Someone".to_owned());
-   let server = server_name(guild).await;
+   let server = names::server(guild)
+      .await
+      .unwrap_or_else(|| "a server you share".to_owned());
    let title = format!("First message from {name}");
    let body = format!(
       "{name} just wrote to you for the first time and joined {server} {}. People who join a server only to message its members are often scammers. Be careful with links, files, downloads and offers.",
       ago(at.saturating_sub(joined))
    );
-   match text_of(author.at("avatar")) {
+   match author.word("avatar") {
       Some(hash) => {
          screen::notify(&Note::new(&title, &body).with(
             &format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=128"),
@@ -385,9 +275,12 @@ async fn on_direct(json: &Tree) {
 
 async fn on_message(json: &Tree) {
    let kind = json.id("type").unwrap_or(0);
-   if let Some(guild) = id_of(json.at("guild_id")) {
+   if let Some(guild) = json.guild() {
       if kind == JOIN_MESSAGE
-         && let Some(user) = id_of(json.at("author").and_then(|author| author.at("id")))
+         && let Some(user) = json
+            .at("author")
+            .and_then(|author| author.at("id"))
+            .and_then(|value| value.id(""))
       {
          remember_join(user, guild, app::clock());
       }
@@ -399,7 +292,7 @@ async fn on_message(json: &Tree) {
 }
 
 fn on_relationship(json: &Tree, event: &str) {
-   let Some(user) = id_of(json.at("id")) else {
+   let Some(user) = json.id("id") else {
       return;
    };
    let friend = event == "RELATIONSHIP_ADD" && json.id("type") == Some(FRIEND);
@@ -424,16 +317,13 @@ struct JoinThenDmAlert;
 impl Plugin for JoinThenDmAlert {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(MESSAGES_TAG, Event::MessageCreate, all)?];
-      for event in ["RELATIONSHIP_ADD", "RELATIONSHIP_REMOVE"] {
-         match events::listen(FRIENDS_TAG, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("join-then-dm-alert: no {event}: {err:?}")),
-         }
-      }
+      events::listen(MESSAGES_TAG, Event::MessageCreate, all).hold()?;
+      events::watch([
+         (FRIENDS_TAG, "RELATIONSHIP_ADD"),
+         (FRIENDS_TAG, "RELATIONSHIP_REMOVE"),
+      ]);
       let warned = load_warned();
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.warned = warned;
       });
       load_friends().await;
@@ -443,7 +333,7 @@ impl Plugin for JoinThenDmAlert {
    async fn heard(tag: u32, payload: &Heard) {
       let json = payload;
       if tag == FRIENDS_TAG {
-         on_relationship(&json, &payload.name.clone());
+         on_relationship(&json, &payload.name);
       } else {
          on_message(&json).await;
       }

@@ -5,6 +5,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 
+import { changesFrom } from "./changes.mjs";
+
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const target = process.env.CARGO_TARGET_DIR ?? join(repo, "target");
 
@@ -73,7 +75,7 @@ if (!trusted.some((key) => key.equals(ownKey))) fail(`${keyFile} is not one of t
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 const LIMIT = Number(readFileSync(join(repo, "crates/runtime/src/fetch.rs"), "utf8").match(/pub const LIMIT: usize = (\d+) << 20;/)?.[1]) * 2 ** 20;
-if (!(LIMIT > 0)) fail("no LIMIT in crates/runtime/src/fetch.rs");
+if (!(LIMIT > 0)) fail("crates/runtime/src/fetch.rs has no LIMIT any more");
 
 const mask = readFileSync(join(repo, "crates/runtime/src/seal.mask"));
 const lock = readFileSync(join(repo, "crates/runtime/src/seal.lock"));
@@ -157,7 +159,7 @@ if (options.linux) {
    if (!linux) fail(`${options.linux} holds no libphoenix-linux-*.so`);
 }
 for (const [name, bytes] of binaries) {
-   if (bytes.length > LIMIT) fail(`${name} is ${bytes.length} bytes, over the ${LIMIT} byte download limit`);
+   if (bytes.length > LIMIT) fail(`${name} has ${bytes.length} bytes, Velacord only downloads up to ${LIMIT}`);
 }
 
 const index = JSON.parse(need(join(options.plugins, "index.json"), "plugins/index.json").toString("utf8"));
@@ -183,6 +185,10 @@ for (const entry of index) {
    listed.push(entry);
 }
 writeFileSync(join(site, "plugins", "index.json"), JSON.stringify(listed, null, 2) + "\n");
+
+const changes = Buffer.from(JSON.stringify(changesFrom(need(join(repo, "CHANGELOG.md"), "CHANGELOG.md").toString("utf8"))) + "\n");
+writeFileSync(join(site, "changes.json"), changes);
+sha256["changes.json"] = sha(changes);
 
 const launcher_crcs = { "velacord-windows-x86_64.exe": crc32(exe) };
 sha256["velacord-windows-x86_64.exe"] = sha(exe);

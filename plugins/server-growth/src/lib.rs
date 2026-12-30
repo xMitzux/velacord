@@ -1,23 +1,15 @@
 use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-use std::cell::RefCell;
-
-use velacord_sdk::{
    Spot,
+   ToJson as _,
    app,
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   build,
+   clock,
+   clock::Date,
+   options,
+   options::OptionRow,
    rest,
-   screen::{
-      self,
-      Shown,
-   },
+   screen,
+   screen::Shown,
    store,
    view::{
       Gap,
@@ -29,7 +21,7 @@ use velacord_sdk::{
 
 const SERVERS_KEY: &str = "servers";
 const LAST_KEY: &str = "lastSnapshot";
-const PAGE_SIZE: usize = 200;
+const PER_PAGE: usize = 200;
 const MOST_PAGES: usize = 10;
 const DAYS_KEPT: i64 = 120;
 const FIRST_DELAY_MS: u32 = 90_000;
@@ -66,9 +58,9 @@ struct Change {
    full:   bool,
 }
 
-thread_local! {
-   static SERVERS: RefCell<Option<Vec<Server>>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<(Shown, Node)>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SERVERS: Option<Vec<Server>>;
+   PAGE: Option<(Shown, Node)>;
 }
 
 fn with_servers<R>(work: impl FnOnce(&mut Vec<Server>) -> R) -> R {
@@ -90,7 +82,7 @@ async fn fetch_counts() -> Result<Vec<(u64, String, u64, u64)>, String> {
    let mut after = String::new();
    for _ in 0..MOST_PAGES {
       let response = rest::get(format!(
-         "/users/@me/guilds?with_counts=true&limit={PAGE_SIZE}{after}"
+         "/users/@me/guilds?with_counts=true&limit={PER_PAGE}{after}"
       ))
       .await
       .map_err(|err| err.name().to_owned())?;
@@ -112,7 +104,7 @@ async fn fetch_counts() -> Result<Vec<(u64, String, u64, u64)>, String> {
       let page = response
          .body
          .tree()
-         .ok_or("server list is not JSON")?
+         .ok_or("the servers aren't JSON")?
          .items();
       let mut last = None;
       for guild in &page {
@@ -130,7 +122,7 @@ async fn fetch_counts() -> Result<Vec<(u64, String, u64, u64)>, String> {
          found.push((id, name, members, online));
       }
       match last {
-         Some(last) if page.len() == PAGE_SIZE => after = format!("&after={last}"),
+         Some(last) if page.len() == PER_PAGE => after = format!("&after={last}"),
          _ => return Ok(found),
       }
    }
@@ -227,14 +219,10 @@ fn grouped(n: u64) -> String {
 }
 
 fn day_date(day: i64) -> String {
-   let (year, month, day_of_month) = clock::civil(day);
-   const MONTHS: [&str; 12] = [
-      "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-   ];
-   format!("{day_of_month} {} {year}", MONTHS[month.min(11)])
+   Date::of(day).short()
 }
 
-fn change_text(change: Option<Change>, days: i64) -> (String, String) {
+fn words_for_change(change: Option<Change>, days: i64) -> (String, String) {
    match change {
       Some(change) if change.full => (signed(change.amount), format!("in {days} days")),
       Some(change) => {
@@ -268,7 +256,7 @@ fn server_card(server: &Server) -> Option<Node> {
    let head = build::row(0, Gap::Small)?;
    build::add(&head, build::text(&server.name, Lettering::Normal));
    if let Some(color) = color_for(week) {
-      let (value, _) = change_text(week, 7);
+      let (value, _) = words_for_change(week, 7);
       build::add(&head, build::badge(&format!("{value} this week"), color));
    }
    card.put(&head, None);
@@ -277,8 +265,8 @@ fn server_card(server: &Server) -> Option<Node> {
    } else {
       latest.online * 100 / latest.members
    };
-   let (week_value, week_hint) = change_text(week, 7);
-   let (month_value, month_hint) = change_text(month, 30);
+   let (week_value, week_hint) = words_for_change(week, 7);
+   let (month_value, month_hint) = words_for_change(month, 30);
    build::add(
       &card,
       build::text(
@@ -315,7 +303,7 @@ fn content() -> Option<Node> {
             if last == 0 {
                "unknown".to_owned()
             } else {
-               clock::stamp(last)
+               clock::short_recent(last)
             }
          ),
          Lettering::Quiet,
@@ -393,7 +381,7 @@ fn open() {
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => screen::toast("Couldn't open server growth"),
+      None => screen::toast("The growth of the server didn't open"),
    }
 }
 
@@ -408,12 +396,7 @@ struct ServerGrowth;
 )]
 impl Plugin for ServerGrowth {
    async fn start() -> Result<(), String> {
-      options::show(&[OptionRow {
-         key:     "open".to_owned(),
-         title:   "Open server growth".to_owned(),
-         about:   None,
-         control: Control::Button(None),
-      }]);
+      options::show(&[OptionRow::button(["open", "Open server growth", ""])]);
       app::later(TICK, 0);
       Ok(())
    }

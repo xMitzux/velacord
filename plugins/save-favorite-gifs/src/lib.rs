@@ -1,29 +1,20 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Trouble,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
+      Slash,
       Takes,
    },
-   rest::{
-      self,
-      SavedGif,
-   },
+   rest,
+   rest::SavedGif,
    screen,
    web,
 };
 
 const WORKING_OPTION: &str = "only_working";
-
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
 
 async fn still_works(gif: &SavedGif) -> bool {
    let url = if gif.src.is_empty() {
@@ -48,7 +39,7 @@ fn failure_text(err: Trouble) -> &'static str {
    match err {
       Trouble::NotReady => "Discord is still starting up. Try again in a moment",
       Trouble::Offline => "Couldn't reach Discord to load your favorite GIFs",
-      _ => "Couldn't read your favorite GIFs",
+      _ => "Your favorite GIFs can't be read",
    }
 }
 
@@ -62,21 +53,13 @@ struct SaveFavoriteGifs;
 )]
 impl Plugin for SaveFavoriteGifs {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
-         "savegifs",
-         "Copies the links of all your favorite GIFs",
-         None,
-         &Form::Fields(vec![Field {
-            name: WORKING_OPTION.to_owned(),
-            about: "Skip GIFs whose link no longer works. Takes a while with many GIFs".to_owned(),
-            takes: Takes::Truth,
-            needed: false,
-            ..Field::default()
-         }]),
-      )
-      .map_err(|err| format!("no /savegifs: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("savegifs", "Copies the links of all your favorite GIFs")
+         .asks([Field::new(
+            Takes::Truth,
+            WORKING_OPTION,
+            "Skip GIFs whose link no longer works. Takes a while with many GIFs",
+         )])
+         .needed(0u32)?;
       Ok(())
    }
 
@@ -98,7 +81,7 @@ impl Plugin for SaveFavoriteGifs {
          },
       };
       if gifs.is_empty() {
-         screen::toast("You have no favorite GIFs yet");
+         screen::toast("There are no GIFs in your favorites so far");
          return commands::Answer::Nothing;
       }
       let total = gifs.len();

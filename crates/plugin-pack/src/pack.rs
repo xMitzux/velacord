@@ -54,6 +54,8 @@ struct Manifest {
    description: String,
    #[serde(skip_serializing_if = "Option::is_none")]
    warning:     Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   risk:        Option<String>,
    #[serde(default, skip_serializing_if = "is_listed")]
    unlisted:    bool,
 }
@@ -88,7 +90,7 @@ fn run(command: &mut Command) -> misstep::Result<()> {
    if status.success() {
       Ok(())
    } else {
-      Err(Report::msg(format!("{program} failed with {status}")))
+      Err(Report::msg(format!("{program} ended with {status}")))
    }
 }
 
@@ -103,7 +105,7 @@ impl Packer {
             folder.file_name().and_then(|name| name.to_str()),
          ) else {
             return Err(Report::msg(format!(
-               "{} is not a plugin folder",
+               "{} doesn't hold a plugin",
                folder.display()
             )));
          };
@@ -219,7 +221,7 @@ fn manifest(wasm: &[u8]) -> misstep::Result<Manifest> {
          && section.name() == SECTION
       {
          let manifest = serde_json::from_slice(section.data())
-            .context("velacord_sdk::plugin! needs a description, a version and an author")?;
+            .context("velacord_sdk::plugin! can't do without description, version and author")?;
          return Ok(manifest);
       }
    }

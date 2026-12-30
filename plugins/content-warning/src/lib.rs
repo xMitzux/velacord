@@ -1,65 +1,47 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
+   ToJson,
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    pattern::{
       Matcher,
       Mode,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
    screen,
+   stay,
 };
 
 const SPOILER_FLAG: u64 = 1 << 3;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Cover {
-   #[default]
-   #[offer(value = "message", label = "The whole message")]
-   Message,
-   #[offer(value = "words", label = "Only the trigger words")]
-   Words,
-}
+velacord_sdk::options! {
+   words as "flagged" = lines,
+      "Trigger words",
+      "Words or phrases, one per line or separated by commas. Upper and lower case don't matter";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "flagged",
-      title = "Trigger words",
-      about = "Words or phrases, one per line or separated by commas. Upper and lower case don't matter",
-      usual = "",
-      lines
-   )]
-   words:      String,
-   #[option(
-      key = "cover",
-      title = "What to blur",
-      about = "Blur the whole message or only the words that matched",
-      usual = Cover::Message
-   )]
-   cover:      Cover,
-   #[option(
-      key = "blurMedia",
-      title = "Also blur pictures and files",
-      about = "Mark the attachments of a matching message as spoilers too",
-      usual = true
-   )]
-   blur_media: bool,
+   cover = one_of Cover {
+      *Message "The whole message",
+      Words "Only the trigger words",
+   },
+      "What to blur",
+      "Blur the whole message or only the words that matched";
+
+   blur_media = switch(on),
+      "Also blur pictures and files",
+      "Mark the attachments of a matching message as spoilers too";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -71,30 +53,18 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   pattern:      Option<Matcher>,
-   hooks:        Vec<Listener>,
-   interceptors: Vec<rest::Watch>,
+   pattern: Option<Matcher>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
+const SPECIAL: &str = "\\^$.|?*+()[]{}/-";
 
-fn escape(word: &str) -> String {
-   let mut out = String::with_capacity(word.len() * 2);
-   for letter in word.chars() {
-      if "\\^$.|?*+()[]{}/-".contains(letter) {
-         out.push('\\');
-      }
-      out.push(letter);
-   }
-   out
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn words_in(text: &str) -> Vec<String> {
-   text
-      .split(|letter: char| letter == ',' || letter == '\n')
-      .map(str::trim)
+   let words = text.split([',', '\n']).map(str::trim);
+   words
       .filter(|word| !word.is_empty())
       .map(str::to_owned)
       .collect()
@@ -105,11 +75,16 @@ fn build(options: &Options) -> Option<Matcher> {
    if words.is_empty() {
       return None;
    }
-   let source = words
-      .iter()
-      .map(|word| escape(word))
-      .collect::<Vec<_>>()
-      .join("|");
+   let mut source = String::new();
+   for word in &words {
+      if !source.is_empty() {
+         source.push('|');
+      }
+      for letter in word.chars() {
+         source.extend(SPECIAL.contains(letter).then_some('\\'));
+         source.push(letter);
+      }
+   }
    match Matcher::new(&source, Mode::EVERY | Mode::ANY_CASE | Mode::UNICODE) {
       Ok(pattern) => Some(pattern),
       Err(err) => {
@@ -168,22 +143,6 @@ fn covered(content: &str, found: &[(usize, usize)], cover: Cover) -> String {
    }
 }
 
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
 fn blur_attachments(message: &Tree) {
    let Some(attachments) = message.at("attachments") else {
       return;
@@ -208,7 +167,7 @@ fn blur_attachments(message: &Tree) {
 }
 
 fn warn(message: &Tree) -> bool {
-   let author = message.id("author/id");
+   let author = message.author();
    if author.is_some() && author == app::me() {
       return false;
    }
@@ -225,7 +184,7 @@ fn warn(message: &Tree) -> bool {
    let options = Options::load();
    message.change(
       "content",
-      &quoted(&covered(&content, &found, options.cover)),
+      &covered(&content, &found, options.cover).to_json(),
    );
    if options.blur_media {
       blur_attachments(message);
@@ -246,20 +205,12 @@ struct ContentWarning;
 impl Plugin for ContentWarning {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hooks = vec![
-         events::listen_first(Hook::Created, Event::MessageCreate, all)
-            .map_err(|err| format!("no message events: {err:?}"))?,
-         events::listen_first(Hook::Updated, Event::MessageUpdate, all)
-            .map_err(|err| format!("no message events: {err:?}"))?,
-      ];
-      let interceptors = vec![rest::hold_answers(
+      events::listen_first(Hook::Created, Event::MessageCreate, all).needed("no message events")?;
+      events::listen_first(Hook::Updated, Event::MessageUpdate, all).needed("no message events")?;
+      stay(rest::hold_answers(
          Hook::MessagesGet,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      )];
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.interceptors = interceptors;
-      });
+      ));
       reload();
       Ok(())
    }

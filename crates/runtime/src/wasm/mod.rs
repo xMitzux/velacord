@@ -61,10 +61,10 @@ pub use host::{
    Host,
    WasmError,
    choices,
-   grants_of,
    host,
+   rights_in,
    start,
-   version_of,
+   version_in,
 };
 use limits::Limits;
 pub use limits::MEMORY_CAP;

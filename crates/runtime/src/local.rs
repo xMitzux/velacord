@@ -6,7 +6,6 @@ use std::{
    time::Duration,
 };
 
-use serde::Serialize;
 use serde_json::{
    json,
    value::RawValue,
@@ -31,41 +30,6 @@ pub struct Options<'a> {
    pub author:   &'a str,
 }
 
-#[derive(Serialize)]
-struct Sender<'a> {
-   username:      &'a str,
-   global_name:   &'a str,
-   id:            &'a str,
-   discriminator: &'a str,
-   public_flags:  u32,
-   bot:           bool,
-   avatar:        (),
-}
-
-#[derive(Serialize)]
-struct Posted<'a> {
-   author:           Sender<'a>,
-   channel_id:       &'a str,
-   content:          &'a str,
-   embeds:           &'a RawValue,
-   flags:            u32,
-   #[serde(skip_serializing_if = "Option::is_none")]
-   guild_id:         Option<&'a str>,
-   id:               &'a str,
-   nonce:            &'a str,
-   timestamp:        &'a str,
-   #[serde(rename = "type")]
-   kind:             u8,
-   attachments:      [(); 0],
-   components:       [(); 0],
-   mention_roles:    [(); 0],
-   mentions:         [(); 0],
-   edited_timestamp: (),
-   mention_everyone: bool,
-   pinned:           bool,
-   tts:              bool,
-}
-
 fn posted(
    id: &str,
    time: Duration,
@@ -74,34 +38,37 @@ fn posted(
    options: &Options<'_>,
 ) -> serde_json::Result<String> {
    let second = Moment::at(time.as_secs().try_into().unwrap_or(0)).iso();
-   serde_json::to_string(&Posted {
-      author: Sender {
-         username:      options.author,
-         global_name:   options.author,
-         id:            "0",
-         discriminator: "0000",
-         public_flags:  0,
-         bot:           true,
-         avatar:        (),
+   let mut message = json!({
+      "id": id,
+      "nonce": id,
+      "channel_id": channel_id,
+      "type": 0,
+      "flags": ONLY_YOU_CAN_SEE_THIS,
+      "content": content,
+      "embeds": serde_json::to_value(options.embeds)?,
+      "timestamp": format!("{second}.{:03}Z", time.subsec_millis()),
+      "edited_timestamp": null,
+      "author": {
+         "id": "0",
+         "username": options.author,
+         "global_name": options.author,
+         "discriminator": "0000",
+         "avatar": null,
+         "bot": true,
+         "public_flags": 0,
       },
-      channel_id,
-      content,
-      embeds: options.embeds,
-      flags: ONLY_YOU_CAN_SEE_THIS,
-      guild_id: options.guild_id,
-      id,
-      nonce: id,
-      timestamp: &format!("{second}.{:03}Z", time.subsec_millis()),
-      kind: 0,
-      attachments: [],
-      components: [],
-      mention_roles: [],
-      mentions: [],
-      edited_timestamp: (),
-      mention_everyone: false,
-      pinned: false,
-      tts: false,
-   })
+      "attachments": [],
+      "components": [],
+      "mentions": [],
+      "mention_roles": [],
+      "mention_everyone": false,
+      "pinned": false,
+      "tts": false,
+   });
+   if let Some(guild_id) = options.guild_id {
+      message["guild_id"] = guild_id.into();
+   }
+   Ok(message.to_string())
 }
 
 fn send(event: &str, data: String) -> bool {

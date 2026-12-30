@@ -60,7 +60,7 @@ impl Host for Guest {
 impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
    async fn begin(accessor: &Accessor<T, Self>, source: String) -> Result<(), Trouble> {
       share(&owner(accessor), move |platform| {
-         platform.share_screen(&source)
+         platform.start_sharing(&source)
       })
       .await
    }

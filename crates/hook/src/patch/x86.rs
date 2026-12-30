@@ -17,7 +17,7 @@ use crate::{
 
 const CALL: u8 = 0xE8;
 const JUMP: u8 = 0xE9;
-const JUMP_LEN: usize = 5;
+const JUMP_BYTES: usize = 5;
 const NOP: u8 = 0x90;
 
 const RAX: u8 = 0;
@@ -99,12 +99,12 @@ use convention::{
 pub type Observer = extern "C" fn(ctx: usize, regs: &HeldRegs);
 
 #[must_use]
-pub const fn sret_caller(_: usize) -> Option<usize> {
+pub const fn calls_by_place(_: usize) -> Option<usize> {
    None
 }
 
 #[must_use]
-pub const fn sret_callee(_: usize) -> Option<usize> {
+pub const fn answers_by_place(_: usize) -> Option<usize> {
    None
 }
 
@@ -192,7 +192,7 @@ impl Image<'static> {
       size: usize,
       code: impl FnOnce(usize) -> Option<Vec<u8>>,
    ) -> Result<(), Error> {
-      let next = site + JUMP_LEN;
+      let next = site + JUMP_BYTES;
       let lowest = self.segments.iter().map(|segment| segment.addr).min();
       let room = exec::room_near(next, lowest.unwrap_or(next), size);
       let at = room.ok_or_else(|| refused(site, "there is no free memory close enough"))?;
@@ -205,10 +205,10 @@ impl Image<'static> {
       unsafe { self.write_code(site, &patch) }
    }
 
-   pub unsafe fn hook_call(&self, site: usize, prefix: &[u8], detour: usize) -> Result<usize, Error> {
-      let mut lens = [6, JUMP_LEN].into_iter();
+   pub unsafe fn redirect_call(&self, site: usize, prefix: &[u8], detour: usize) -> Result<usize, Error> {
+      let mut lens = [6, JUMP_BYTES].into_iter();
       let code = lens.find_map(|len| self.read(site, len)).ok_or(Error::Unmapped { addr: site })?;
-      let call = x86::call_target(self, code, site);
+      let call = x86::where_call_leads(self, code, site);
       let (len, callee) = call.ok_or_else(|| refused(site, "there is no call here"))?;
       let island = [prefix, &far_jump(detour)].concat();
       unsafe { self.divert(site, len, CALL, island.len(), |_| Some(island)) }?;
@@ -222,7 +222,7 @@ impl Image<'static> {
       code: &[u8],
       exits: &[(usize, usize)],
    ) -> Result<(), Error> {
-      if len < JUMP_LEN {
+      if len < JUMP_BYTES {
          return Err(refused(site, "there are too few bytes for a jump"));
       }
       if exits.iter().any(|(at, _)| at + 4 > code.len()) {
@@ -296,9 +296,9 @@ mod tests {
       let at = image.segments[0].addr;
       let run: extern "C" fn() -> u32 = unsafe { std::mem::transmute(ptr::with_exposed_provenance::<()>(at)) };
       assert_eq!(run(), 5);
-      let callee = unsafe { image.hook_call(at + SITE, &[NOP, NOP], nine as *const () as usize) }.unwrap();
+      let callee = unsafe { image.redirect_call(at + SITE, &[NOP, NOP], nine as *const () as usize) }.unwrap();
       assert_eq!((callee, run()), (at + 15, 9));
-      let not_a_call = unsafe { image.hook_call(at, &[], callee) };
+      let not_a_call = unsafe { image.redirect_call(at, &[], callee) };
       assert!(matches!(not_a_call, Err(Error::Attach { .. })));
    }
 

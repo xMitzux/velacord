@@ -5,7 +5,7 @@ use plugin_harness::{
 };
 
 fn server_with(app: &App, members: u64, online: u64) -> u64 {
-   let server = app.world().add_server();
+   let server = app.world().with_new_server();
    app.world().server(server).counted = (members, online);
    server
 }

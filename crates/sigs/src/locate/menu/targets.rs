@@ -1,4 +1,7 @@
-use super::push::inlined_push;
+use super::push::{
+   inlined_growth,
+   inlined_push,
+};
 use crate::{
    Found,
    index::{
@@ -12,17 +15,22 @@ use crate::{
       RegSet,
       Step,
       Value,
-      flow,
+      flow::{
+         self,
+         Val,
+      },
+      passes,
    },
    layout::SCRATCH_BYTES,
    locate::{
+      arguments_on_stack,
       hookable,
-      stack_arity,
    },
    pick::Pick,
 };
 
 const HEAD: usize = 64;
+const ZERO: Reg = 31;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct TargetMenu {
@@ -33,9 +41,15 @@ pub struct TargetMenu {
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum AddRow {
+   Push(usize),
+   Grow(usize),
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ItemMenu {
    pub bytes: usize,
-   pub add:   usize,
+   pub add:   AddRow,
    pub make:  usize,
    pub label: usize,
    pub pick:  RowPick,
@@ -54,10 +68,7 @@ pub struct TargetMenus {
    pub guild:   Found<TargetMenu>,
 }
 
-pub fn target_menus(ix: &CodeMap<'_>, item_size: usize) -> Found<TargetMenus> {
-   if !matches!(ix.isa, Isa::X86_64 { .. }) {
-      return Err("target context menus are x86-64 only".to_owned());
-   }
+pub fn menus_on_target(ix: &CodeMap<'_>, item_size: usize) -> Found<TargetMenus> {
    let menu = |what: &str, ids: &[&[u8]]| {
       let found = builder(ix, ids).and_then(|build| target_menu(ix, build, item_size));
       found.map_err(|err| format!("{what} menu: {err}"))
@@ -141,7 +152,7 @@ fn through_helpers<'ix>(
 
 fn few_args(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const MOST: usize = 8;
-   stack_arity(ix, func).is_none_or(|args| args <= MOST)
+   arguments_on_stack(ix, func).is_none_or(|args| args <= MOST)
 }
 
 fn check_entry(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<()> {
@@ -152,7 +163,7 @@ fn check_entry(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<()> {
          "{build:?} has more arguments than a hook passes on"
       ));
    }
-   let mut head = build.flat_steps();
+   let mut head = build.plain_steps();
    head.truncate(HEAD);
    let holds = RegSet::along(ix.isa, &head, id);
    let reads = head.iter().zip(holds).any(|(step, holds)| {
@@ -168,14 +179,20 @@ fn check_entry(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<()> {
 fn wrapper<'ix>(ix: &'ix CodeMap<'ix>, build: &Func<'ix>) -> Found<Func<'ix>> {
    let id = ix.isa.takes_after_slot(0)?;
    let outer = build.callers().one("menu wrapper")?;
-   let steps = outer.flat_steps();
-   let holds = RegSet::along(ix.isa, &steps, id);
-   let mut calls = steps.iter().zip(holds);
-   if !calls.any(|(step, holds)| step.op == Op::Call(build.start) && holds.has(id)) {
+   if !passes(ix.isa, &outer.plain_steps(), id, build.start, id) {
       return Err(format!("{outer:?} keeps its id from {build:?}"));
    }
    check_entry(ix, &outer)?;
    Ok(outer)
+}
+
+fn changes_len(ix: &CodeMap<'_>, func: &Func<'_>, list: Reg, len: isize) -> bool {
+   let steps = func.plain_steps();
+   let holds = RegSet::along(ix.isa, &steps, list);
+   steps.iter().zip(holds).any(|(step, holds)| {
+      let stored = ix.stored(step);
+      stored.is_some_and(|(_, into)| into.disp == len && holds.has(into.base))
+   })
 }
 
 fn rows_step(ix: &CodeMap<'_>, build: &Func<'_>, item_size: usize) -> Found<usize> {
@@ -201,6 +218,7 @@ fn rows_step(ix: &CodeMap<'_>, build: &Func<'_>, item_size: usize) -> Found<usiz
       };
       head.iter().any(reads_len)
          && head.iter().any(strides)
+         && !changes_len(ix, &func, vec, LEN)
          && few_args(ix, &func)
          && hookable(ix, callee).is_ok()
    };
@@ -217,22 +235,38 @@ fn rows_step(ix: &CodeMap<'_>, build: &Func<'_>, item_size: usize) -> Found<usiz
    inner.filter(|&callee| walks(callee)).agreed(WHAT)
 }
 
-fn item_menu(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<TargetMenu> {
-   const ROWS: usize = 8;
+fn called_push(ix: &CodeMap<'_>, build: &Func<'_>, least: usize) -> Found<(usize, usize)> {
    const SMALLEST: usize = 0x100;
+   let push = build.calls().into_iter().commonest(least);
+   let push = push.ok_or("no row goes into the menu")?;
+   let head = ix.func(push)?.head(HEAD);
+   let numbers = head.iter().filter_map(|step| step.op.constant());
+   let mut sizes = numbers.filter_map(|(_, value)| usize::try_from(value).ok());
+   let size = sizes.find(|size| (SMALLEST..=SCRATCH_BYTES).contains(size));
+   Ok((push, size.ok_or("the push of rows copies no item")?))
+}
+
+fn add_row(ix: &CodeMap<'_>, build: &Func<'_>, body: &Body) -> Found<(AddRow, usize)> {
+   const ROWS: usize = 8;
+   if let Some(push) = inlined_push(ix, body, None, ROWS) {
+      return Ok((AddRow::Push(push.start), push.item));
+   }
+   match called_push(ix, build, ROWS) {
+      Ok((push, size)) => Ok((AddRow::Push(push), size)),
+      Err(err) => {
+         let grown = inlined_growth(ix, body, None, ROWS);
+         let (grow, size) = grown
+            .filter(|&(_, size)| size <= SCRATCH_BYTES)
+            .ok_or(err)?;
+         Ok((AddRow::Grow(grow), size))
+      },
+   }
+}
+
+fn item_menu(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<TargetMenu> {
    const TEXT: usize = 16;
    let body = build.flat_body();
-   let (push, size) = if let Some(push) = inlined_push(ix, &body, None, ROWS) {
-      (push.start, push.item)
-   } else {
-      let push = build.calls().into_iter().commonest(ROWS);
-      let push = push.ok_or("the menu pushes no rows")?;
-      let head = ix.func(push)?.head(HEAD);
-      let numbers = head.iter().filter_map(|step| step.op.constant());
-      let mut sizes = numbers.filter_map(|(_, value)| usize::try_from(value).ok());
-      let size = sizes.find(|size| (SMALLEST..=SCRATCH_BYTES).contains(size));
-      (push, size.ok_or("the push of rows copies no item")?)
-   };
+   let (add, size) = add_row(ix, build, &body)?;
    let rows = rows_step(ix, build, size)?;
    let new = item_new(ix, &body.steps, b"privacy")?;
    let head = ix.func(new)?.head(TEXT);
@@ -245,10 +279,10 @@ fn item_menu(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<TargetMenu> {
       id_from: id_arg,
       plain: Some(ItemMenu {
          bytes: size,
-         add:   push,
-         make:  new,
+         add,
+         make: new,
          label: text.ok_or("the constructor of a row makes no text")?,
-         pick:  RowPick {
+         pick: RowPick {
             func:   select,
             action: action_tag,
          },
@@ -292,15 +326,19 @@ fn id_arg(ix: &CodeMap<'_>, build: &Func<'_>) -> Option<usize> {
       return None;
    }
    for line in body.lines() {
-      if flow::calls(line.step) && !flow::probes_stack(ix.isa, &body.steps, line.at) {
+      if flow::calls(line.step) && !flow::checks_stack(ix.isa, &body.steps, line.at) {
          return None;
       }
-      let kept = line.op().stores_word();
-      let kept = kept.filter(|&(_, into)| line.on_stack(into).is_some());
-      if let Some((value, _)) = kept
-         && let Some(arg) = live.iter().position(|&arg| arg == Some(value))
-      {
-         return Some(arg);
+      let on_stack = |into| line.on_stack(into).is_some();
+      let kept = line.op().stores().find_map(|(value, into)| {
+         let Value::Reg(value) = value else {
+            return None;
+         };
+         let arg = live.iter().position(|&arg| arg == Some(value))?;
+         (into.size == 8 && on_stack(into)).then_some(arg)
+      });
+      if kept.is_some() {
+         return kept;
       }
       for arg in &mut live {
          arg.take_if(|reg: &mut Reg| line.step.sets(*reg));
@@ -316,11 +354,11 @@ pub(in crate::locate) fn item_select(ix: &CodeMap<'_>, build: &Func<'_>) -> Foun
    let steps = build
       .callers()
       .iter()
-      .flat_map(Func::flat_steps)
+      .flat_map(Func::plain_steps)
       .collect::<Vec<_>>();
    let addresses = steps.iter().filter_map(|step| step.op.address());
    let handlers = addresses.filter_map(|(_, at)| {
-      let call = ix.image.read_usize(at.checked_add(CALL)?)?;
+      let call = ix.image.one_word_from(at.checked_add(CALL)?)?;
       ix.vtable(at).filter(|vtable| vtable.size <= LARGEST)?;
       Some((call, action_tag(ix, &ix.func(call).ok()?, out)?))
    });
@@ -329,18 +367,26 @@ pub(in crate::locate) fn item_select(ix: &CodeMap<'_>, build: &Func<'_>) -> Foun
 
 fn action_tag(ix: &CodeMap<'_>, handler: &Func<'_>, out: Reg) -> Option<u64> {
    const VTABLE: isize = 16;
-   let head = handler.head(HEAD);
-   let holds = RegSet::along(ix.isa, &head, out);
-   let words = head.iter().zip(holds).filter_map(|(step, holds)| {
-      let (value, into) = ix.stored(step)?;
-      (into.size == 8 && holds.has(into.base)).then_some((value, into.disp))
-   });
-   let words = words.collect::<Vec<_>>();
-   let tag = words.iter().rev().find_map(|word| {
-      match word {
-         (Value::Imm(tag), 0) => Some(*tag),
-         _ => None,
+   let body = Body::new(ix, handler.head(HEAD));
+   let holds = RegSet::along(ix.isa, &body.steps, out);
+   let mut tag = None;
+   let mut has_vtable = false;
+   for (line, holds) in body.lines().zip(holds) {
+      let stored = line.op().stores().chain(ix.stored(line.step));
+      for (value, into) in stored.filter(|(_, into)| into.size == 8 && holds.has(into.base)) {
+         has_vtable |= into.disp == VTABLE;
+         let number = match value {
+            Value::Imm(number) => Some(number),
+            Value::Reg(ZERO) if ix.isa == Isa::Aarch64 => Some(0),
+            Value::Reg(reg) => {
+               match line.reg(reg) {
+                  Val::Imm(number) => Some(number),
+                  _ => None,
+               }
+            },
+         };
+         tag = number.filter(|_| into.disp == 0).or(tag);
       }
-   });
-   tag.filter(|_| words.iter().any(|&(_, at)| at == VTABLE))
+   }
+   tag.filter(|_| has_vtable)
 }

@@ -1,34 +1,23 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      VecDeque,
-   },
-};
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Spot,
    Trouble,
    app,
+   coding,
    marks::{
-      self,
       Drawing,
-      Marker,
-      Piece,
+      Notes,
       Place,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
    past,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -51,7 +40,6 @@ const SHORTEST: usize = 12;
 const SHORTEST_INLINE: usize = 16;
 const LONGEST_INLINE: usize = 160;
 const MOST_INLINE: usize = 2;
-const MAX_REMEMBERED: usize = 2000;
 const MUTED: u32 = 0xFF80_848E;
 const LONGEST_SHOWN: usize = 4000;
 const RED: u32 = 0xED_4245;
@@ -72,60 +60,9 @@ struct Shown {
    _mounted: screen::Shown,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static NOTES: RefCell<Notes> = RefCell::new(Notes::default());
-}
-
-#[derive(Default)]
-struct Notes {
-   found: HashMap<u64, Option<String>>,
-   order: VecDeque<u64>,
-}
-
-impl Notes {
-   fn remember(&mut self, id: u64, note: Option<String>) {
-      if self.found.insert(id, note).is_none() {
-         self.order.push_back(id);
-      }
-      while self.order.len() > MAX_REMEMBERED {
-         if let Some(old) = self.order.pop_front() {
-            self.found.remove(&old);
-         }
-      }
-   }
-}
-
-fn sextet(byte: u8) -> Option<u32> {
-   match byte {
-      b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-      b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-      b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-      b'+' | b'-' => Some(62),
-      b'/' | b'_' => Some(63),
-      _ => None,
-   }
-}
-
-fn decode(token: &str) -> Option<Vec<u8>> {
-   let body = token.trim_end_matches('=');
-   if body.len() % 4 == 1 {
-      return None;
-   }
-   let mut out = Vec::with_capacity(body.len() * 3 / 4);
-   let mut buffer = 0u32;
-   let mut bits = 0;
-   for byte in body.bytes() {
-      buffer = (buffer << 6) | sextet(byte)?;
-      bits += 6;
-      if bits >= 8 {
-         bits -= 8;
-         out.push(u8::try_from((buffer >> bits) & 0xFF).ok()?);
-      }
-   }
-   Some(out)
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   NOTES: Notes<String>;
 }
 
 fn readable(text: &str) -> bool {
@@ -147,9 +84,9 @@ fn candidates(content: &str) -> Vec<String> {
       .filter(|token| {
          token
             .bytes()
-            .all(|byte| sextet(byte).is_some() || byte == b'=')
+            .all(|byte| coding::six_bits(byte).is_some() || byte == b'=')
       })
-      .filter_map(|token| String::from_utf8(decode(token)?).ok())
+      .filter_map(|token| String::from_utf8(coding::from_base64(token)?).ok())
       .filter(|text| readable(text))
       .collect()
 }
@@ -168,25 +105,12 @@ fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
 fn text(value: &str, style: Lettering, color: Option<u32>) -> Result<Node, Trouble> {
    node(
       Hook::Part,
-      &Part::Words(Words {
-         text: value.to_owned(),
-         lettering: style,
-         color,
-      }),
+      &Part::from(Words::new(value, style).tinted(color)),
    )
 }
 
 fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, style)))
 }
 
 fn card(title: Option<String>, accent: Option<u32>) -> Result<Node, Trouble> {
@@ -200,11 +124,7 @@ fn card(title: Option<String>, accent: Option<u32>) -> Result<Node, Trouble> {
    .or_else(|_| {
       let fallback = node(
          Hook::Part,
-         &Part::Column(Stack {
-            gap:   Gap::Small,
-            align: Align::Stretch,
-            wraps: false,
-         }),
+         &Part::Column(Stack::new(Gap::Small, Align::Stretch)),
       )?;
       if let Some(title) = title {
          fallback.put(&text(&title, Lettering::Title, None)?, None);
@@ -222,20 +142,10 @@ fn shortened(value: &str) -> String {
 }
 
 fn show(decoded: Vec<String>) -> Result<(), Trouble> {
-   let stack = |align| {
-      Stack {
-         gap: Gap::Small,
-         align,
-         wraps: false,
-      }
-   };
+   let stack = |align| Stack::new(Gap::Small, align);
    let root = node(
       Hook::Part,
-      &Part::Column(Stack {
-         gap:   Gap::Medium,
-         align: Align::Stretch,
-         wraps: false,
-      }),
+      &Part::Column(Stack::new(Gap::Medium, Align::Stretch)),
    )?;
    let mut nodes = Vec::new();
    let joined = decoded.join("\n\n");
@@ -261,7 +171,7 @@ fn show(decoded: Vec<String>) -> Result<(), Trouble> {
    }
    let footer = node(Hook::Part, &Part::Row(stack(Align::End)))?;
    let close = button(Hook::Close, "Close", ButtonLook::Second)?;
-   let copy_button = button(Hook::Copy, "Copy decoded text", ButtonLook::Main)?;
+   let copy_button = button(Hook::Copy, "Copy the Decoded Message", ButtonLook::Main)?;
    footer.put(&close, None);
    footer.put(&copy_button, None);
    let subtitle = if decoded.len() == 1 {
@@ -308,9 +218,9 @@ fn inline_note(content: &str) -> Option<String> {
       .filter(|token| {
          token
             .bytes()
-            .all(|byte| sextet(byte).is_some() || byte == b'=')
+            .all(|byte| coding::six_bits(byte).is_some() || byte == b'=')
       })
-      .filter_map(|token| String::from_utf8(decode(token)?).ok())
+      .filter_map(|token| String::from_utf8(coding::from_base64(token)?).ok())
       .filter(|text| readable(text) && plain_enough(text))
       .take(MOST_INLINE)
       .map(|text| {
@@ -333,19 +243,10 @@ fn inline_note(content: &str) -> Option<String> {
    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-async fn look_up(id: u64) {
-   let note = past::message(id)
-      .await
-      .and_then(|message| inline_note(&message.content().unwrap_or_default()));
-   let shown = note.is_some();
-   NOTES.with_borrow_mut(|notes| notes.remember(id, note));
-   if shown {
-      DECORATOR.with_borrow(|decorator| {
-         if let Some(decorator) = decorator {
-            decorator.refresh(Some(id));
-         }
-      });
-   }
+async fn search_for(id: u64) {
+   let message = past::message(id).await;
+   let note = message.and_then(|message| inline_note(&message.content()?));
+   NOTES.with_borrow_mut(|notes| notes.set(id, note));
 }
 
 struct DecodeBase64;
@@ -359,47 +260,24 @@ struct DecodeBase64;
 )]
 impl Plugin for DecodeBase64 {
    async fn start() -> Result<(), String> {
-      let action = menus::add(Hook::Row, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Decode Base64".to_owned(),
-            icon:   Some(Icon::Named("AngleBrackets".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
-      if let Ok(decorator) = marks::add(Hook::Inline, Place::MessageContent, 0) {
-         DECORATOR.set(Some(decorator));
-      }
+      menus::keep(
+         Hook::Row,
+         Menu::Message,
+         Row::new("Decode Base64", "AngleBrackets").asking(),
+      )?;
+      NOTES
+         .with_borrow_mut(|notes| notes.draws_at(Hook::Inline, Place::MessageContent, 0))
+         .offer("no line under messages");
       Ok(())
    }
 
    fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
-      let text = NOTES.with_borrow_mut(|notes| {
-         match notes.found.get(&id) {
-            Some(note) => note.clone(),
-            None => {
-               notes.remember(id, None);
-               app::later(Hook::Inline, id);
-               None
-            },
-         }
-      })?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: Some(MUTED),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      let text = NOTES.with_borrow_mut(|notes| notes.of(id, Hook::Inline).cloned())?;
+      Some(Drawing::words(text, MUTED))
    }
 
    async fn later(_tag: Hook, id: u64) {
-      look_up(id).await;
+      search_for(id).await;
    }
 
    fn message_fits(_tag: Hook, message: &Message) -> bool {

@@ -1,8 +1,9 @@
 mod attributes;
 mod exports;
 mod json;
+mod memory;
 mod names;
-mod offers;
+mod options;
 mod plugin;
 
 use proc_macro::TokenStream;
@@ -30,10 +31,18 @@ macro_rules! derives {
 derives! {
    FromJson(json) from_json = json::read;
    Named(named) named = names::named;
-   Offers(offer) offers = offers::offers;
-   Options(option) options = offers::options;
    Tag tag = names::tag;
    ToJson(json) to_json = json::write;
+}
+
+#[proc_macro]
+pub fn memory(list: TokenStream) -> TokenStream {
+   memory::expand(&parse_macro_input!(list as memory::Memory)).into()
+}
+
+#[proc_macro]
+pub fn options(list: TokenStream) -> TokenStream {
+   options::expand(&parse_macro_input!(list as options::List)).into()
 }
 
 #[proc_macro_attribute]

@@ -1,17 +1,15 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
+   commands,
    commands::{
-      self,
       Branch,
       Call,
       Command,
       Field,
-      Form,
       Given,
-      Step,
+      Slash,
       Takes,
+      step,
    },
    store,
 };
@@ -28,13 +26,12 @@ struct Saved {
 
 #[derive(Default)]
 struct State {
-   manage:   Option<Command>,
    tags:     Vec<Saved>,
    commands: Vec<Command>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 struct Placeholder {
@@ -87,22 +84,15 @@ fn parameters(message: &str) -> Vec<Field> {
    let mut parameters: Vec<Field> = found
       .into_iter()
       .map(|placeholder| {
-         Field {
-            about: placeholder.name.clone(),
-            name: placeholder.name,
-            takes: Takes::Text,
-            needed: placeholder.default.is_none(),
-            ..Field::default()
-         }
+         Field::text(placeholder.name.clone(), placeholder.name)
+            .needed_if(placeholder.default.is_none())
       })
       .collect();
-   parameters.push(Field {
-      name: EPHEMERAL.to_owned(),
-      about: "Show the text only to you instead of sending it".to_owned(),
-      takes: Takes::Truth,
-      needed: false,
-      ..Field::default()
-   });
+   parameters.push(Field::new(
+      Takes::Truth,
+      EPHEMERAL,
+      "Show the text only to you instead of sending it",
+   ));
    parameters
 }
 
@@ -137,37 +127,20 @@ fn declare_tags(state: &mut State) {
    let mut tagged = MANAGE;
    for tag in &state.tags {
       tagged += 1;
-      match commands::add(
-         tagged,
-         &tag.name,
-         &tag.name,
-         None,
-         &Form::Fields(parameters(&tag.message)),
-      ) {
+      match Slash::new(tag.name.clone(), &tag.name)
+         .asks(parameters(&tag.message))
+         .add(tagged)
+      {
          Ok(command) => state.commands.push(command),
          Err(err) => app::warn(&format!("/{} was not declared: {err:?}", tag.name)),
       }
    }
 }
 
-fn manage_shape() -> Form {
-   let text = |name: &str, description: &str| {
-      Field {
-         name: name.to_owned(),
-         about: description.to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         ..Default::default()
-      }
-   };
-   let leaf = |name: &str, description: &str, options| {
-      Branch::Step(Step {
-         name:   name.to_owned(),
-         about:  description.to_owned(),
-         fields: options,
-      })
-   };
-   Form::Branches(vec![
+fn manage_shape() -> Vec<Branch> {
+   let text = |name: &str, description: &str| Field::text(name, description).needed();
+   let leaf = |name: &str, description: &str, options| step(name, description, options);
+   vec![
       leaf("create", "Save a text as your own command", vec![
          text("tag-name", "What you type after the slash"),
          text(
@@ -176,11 +149,11 @@ fn manage_shape() -> Form {
          ),
       ]),
       leaf("list", "Show the commands you made", Vec::new()),
-      leaf("delete", "Delete one of your commands", vec![text(
+      leaf("delete", "Remove a command you made", vec![text(
          "tag-name",
-         "The command to delete",
+         "Which command to remove",
       )]),
-   ])
+   ]
 }
 
 fn option(invocation: &Call, name: &str) -> Option<String> {
@@ -271,17 +244,11 @@ struct CustomCommands;
 )]
 impl Plugin for CustomCommands {
    async fn start() -> Result<(), String> {
-      let manage = commands::add(
-         MANAGE,
-         "tags",
-         "Make, list and delete your own commands",
-         None,
-         &manage_shape(),
-      )
-      .map_err(|err| format!("/tags was not declared: {err:?}"))?;
+      Slash::new("tags", "Make, list and delete your own commands")
+         .splits(manage_shape())
+         .needed(MANAGE)?;
       let tags = store::load::<Vec<Saved>>(TAGS_KEY).unwrap_or_default();
       STATE.with_borrow_mut(|state| {
-         state.manage = Some(manage);
          state.tags = tags;
          declare_tags(state);
       });

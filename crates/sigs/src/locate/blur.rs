@@ -14,7 +14,6 @@ use crate::{
    index::{
       CodeMap,
       Isa,
-      Op,
       flow,
    },
    layout,
@@ -72,7 +71,7 @@ pub fn blur(ix: &CodeMap<'_>) -> Found<Blur> {
    let name = crate::one("Effected type name", &ix.text(TYPE_NAME))?;
    let users = ix.loaders(name..name + 1);
    if users.is_empty() {
-      return Err("Effected type name user matched 0 times".to_owned());
+      return Err("Effected type name user fits 0 times".to_owned());
    }
    let mut tables = Vec::new();
    let mut missed = None;
@@ -80,7 +79,7 @@ pub fn blur(ix: &CodeMap<'_>) -> Found<Blur> {
       match user
          .callers()
          .one("Drawable<Effected>::request_layout")
-         .and_then(|request_layout| vtable(ix, request_layout.start, name))
+         .and_then(|shape_of_request| vtable(ix, shape_of_request.start, name))
       {
          Ok(table) => tables.push(table),
          Err(err) => missed = Some(err),
@@ -90,13 +89,11 @@ pub fn blur(ix: &CodeMap<'_>) -> Found<Blur> {
    let vtable = match tables[..] {
       [table] => table,
       [] => {
-         return Err(
-            missed.unwrap_or_else(|| "Drawable<Effected> vtable matched 0 times".to_owned()),
-         );
+         return Err(missed.unwrap_or_else(|| "Drawable<Effected> vtable fits 0 times".to_owned()));
       },
       _ => {
          return Err(format!(
-            "Drawable<Effected> vtable matched {} times",
+            "Drawable<Effected> vtable fits {} times",
             tables.len()
          ));
       },
@@ -161,7 +158,7 @@ pub fn blur(ix: &CodeMap<'_>) -> Found<Blur> {
    })
 }
 
-fn vtable(ix: &CodeMap<'_>, request_layout: usize, name: usize) -> Found<usize> {
+fn vtable(ix: &CodeMap<'_>, shape_of_request: usize, name: usize) -> Found<usize> {
    if !ix
       .image
       .segments
@@ -171,14 +168,14 @@ fn vtable(ix: &CodeMap<'_>, request_layout: usize, name: usize) -> Found<usize> 
       return Err("Effected type name is outside every segment".to_owned());
    }
    let reaches = |entry: usize| {
-      entry == request_layout
+      entry == shape_of_request
          || ix.image.read(entry, 5).is_some_and(|bytes| {
             bytes[0] == 0xE9
                && i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]])
                   .try_into()
                   .ok()
                   .and_then(|rel: isize| (entry + 5).checked_add_signed(rel))
-                  == Some(request_layout)
+                  == Some(shape_of_request)
          })
          || ix.image.read(entry, 6).is_some_and(|bytes| {
             bytes[..2] == [0xFF, 0x25]
@@ -186,8 +183,8 @@ fn vtable(ix: &CodeMap<'_>, request_layout: usize, name: usize) -> Found<usize> 
                   .try_into()
                   .ok()
                   .and_then(|rel: isize| (entry + 6).checked_add_signed(rel))
-                  .and_then(|slot| ix.image.read_usize(slot))
-                  == Some(request_layout)
+                  .and_then(|slot| ix.image.one_word_from(slot))
+                  == Some(shape_of_request)
          })
    };
    let mut previous = None;
@@ -196,20 +193,20 @@ fn vtable(ix: &CodeMap<'_>, request_layout: usize, name: usize) -> Found<usize> 
       .image
       .segments
       .iter()
-      .filter(|segment| !ix.image.is_code(segment.addr))
+      .filter(|segment| !ix.image.is_made_of_code(segment.addr))
       .flat_map(|segment| ix.each_load(segment.addr..segment.addr + segment.bytes.len()));
    for (_, table) in tables {
       if previous.replace(table) == Some(table) || table % 8 != 0 {
          continue;
       }
-      let entry = ix.image.read_usize(table + REQUEST_LAYOUT_SLOT);
+      let entry = ix.image.one_word_from(table + REQUEST_LAYOUT_SLOT);
       if !entry.is_some_and(reaches) {
          continue;
       }
-      let drop = ix.image.read_usize(table);
-      let size = ix.image.read_usize(table + 8);
-      let align = ix.image.read_usize(table + 0x10);
-      if drop.is_some_and(|drop| ix.image.is_code(drop))
+      let drop = ix.image.one_word_from(table);
+      let size = ix.image.one_word_from(table + 8);
+      let align = ix.image.one_word_from(table + 0x10);
+      if drop.is_some_and(|drop| ix.image.is_made_of_code(drop))
          && size.is_some_and(|size| (0x40..=0x400).contains(&size))
          && align.is_some_and(|align| align.is_power_of_two() && align <= 16)
       {
@@ -242,20 +239,15 @@ fn into_any(ix: &CodeMap<'_>, vtable: usize) -> Found<usize> {
 }
 
 fn moved_size(ix: &CodeMap<'_>, into_any: usize) -> Found<usize> {
-   let third = ix.isa.arg(2).ok_or("no third argument register")?;
+   let third = ix.isa.takes(2)?;
    let steps = ix.func(into_any)?.steps();
-   steps
-      .iter()
-      .enumerate()
-      .find_map(|(at, step)| {
-         let Op::Imm { reg, value } = step.op else {
-            return None;
-         };
-         (reg == third && steps[at + 1..].iter().take(3).any(flow::calls))
-            .then(|| usize::try_from(value).ok())
-            .flatten()
-      })
-      .ok_or_else(|| format!("Effected::into_any_element {into_any:#x} copies no sized value"))
+   let before_call = |next: usize| steps[next..].iter().take(3).any(flow::calls);
+   let mut sizes = steps.iter().zip(1..).filter_map(|(step, next)| {
+      let (reg, size) = step.op.constant()?;
+      (reg == third && before_call(next)).then_some(size)
+   });
+   let size = sizes.next().and_then(|size| usize::try_from(size).ok());
+   size.ok_or_else(|| format!("Effected::into_any_element {into_any:#x} copies no sized value"))
 }
 
 fn is_scope_getter(ix: &CodeMap<'_>, target: usize) -> bool {
@@ -526,7 +518,11 @@ pub fn constructor(
    let backdrop = match floats[..] {
       [a, b] if a == blur => b,
       [a, b] if b == blur => a,
-      _ => return Err(format!("Effected expected 2 float stores, got {floats:x?}")),
+      _ => {
+         return Err(format!(
+            "Effected should store 2 floats, it stores {floats:x?}"
+         ));
+      },
    };
    let (tint, ones) = tint.ok_or("Effected tint pair not stored")?;
    if ones != ONES {
@@ -537,7 +533,7 @@ pub fn constructor(
          size: 0,
          scope: scope.ok_or("Effected scope copy not found")?,
          mask: mask.ok_or("Effected mask None not found")?,
-         child: child.ok_or("Effected child copy not found")?,
+         child: child.ok_or("nothing copies the child of Effected")?,
          opacity,
          blur,
          tint,
@@ -590,7 +586,7 @@ fn presets_of(layout: &EffectedLayout, found: &[Preset]) -> Found<[Option<Preset
    let known = [
       (layout.scope, 16),
       (layout.mask, 8),
-      (layout.child, layout::ANY_ELEMENT),
+      (layout.child, layout::ELEMENT_SPACE),
       (layout.opacity, 4),
       (layout.blur, 4),
       (layout.tint, 8),
@@ -625,7 +621,7 @@ fn presets_of(layout: &EffectedLayout, found: &[Preset]) -> Found<[Option<Preset
 
 fn validate(layout: EffectedLayout) -> Found<EffectedLayout> {
    if !(0x40..=layout::EFFECTED_CAP).contains(&layout.size) {
-      return Err(format!("Effected size {:#x} out of bounds", layout.size));
+      return Err(format!("Effected can't be {:#x} bytes", layout.size));
    }
    if layout.tint != layout.opacity + 8
       || layout.backdrop != layout.opacity + 0x10
@@ -636,7 +632,7 @@ fn validate(layout: EffectedLayout) -> Found<EffectedLayout> {
    let spans = [
       (layout.scope, 16),
       (layout.mask, 8),
-      (layout.child, layout::ANY_ELEMENT),
+      (layout.child, layout::ELEMENT_SPACE),
       (layout.opacity, 4),
       (layout.blur, 4),
       (layout.tint, 8),
@@ -647,13 +643,15 @@ fn validate(layout: EffectedLayout) -> Found<EffectedLayout> {
       let end = off + len;
       if end > layout.size {
          return Err(format!(
-            "Effected field +{off:#x} exceeds {:#x}",
+            "Effected ends at {:#x}, before its field at +{off:#x}",
             layout.size
          ));
       }
       for &(other, other_len) in &spans[i + 1..] {
          if off < other + other_len && other < end {
-            return Err(format!("Effected fields +{off:#x} and +{other:#x} overlap"));
+            return Err(format!(
+               "two fields of Effected share bytes, +{off:#x} and +{other:#x}"
+            ));
          }
       }
    }
@@ -689,66 +687,57 @@ mod tests {
       0xC4, 0x00, 0x01, 0x00, 0x00, 0x5F, 0x5E, 0x5D, 0xC3,
    ];
 
-   fn read(ones: u64) -> impl Fn(usize) -> Option<u64> {
-      move |addr| (addr == PAIR_AT).then_some(ones)
+   const LAYOUT: EffectedLayout = EffectedLayout {
+      size:     0x98,
+      scope:    0,
+      mask:     0x10,
+      child:    0x40,
+      opacity:  0x80,
+      blur:     0x84,
+      tint:     0x88,
+      backdrop: 0x90,
+      bleed:    0x94,
+   };
+
+   fn parsed(getter: usize, pair: (usize, u64)) -> Found<(EffectedLayout, Scope, Vec<Preset>)> {
+      let is_getter = |target| target == getter;
+      let word = |at| (at == pair.0).then_some(pair.1);
+      constructor(NEW_FROM_EFFECTED, IP, Register::RCX, is_getter, word)
    }
 
    #[test]
-   fn reads_the_effected_fields_from_its_constructor() {
-      let (layout, getter, presets) = constructor(
-         NEW_FROM_EFFECTED,
-         IP,
-         Register::RCX,
-         |target| target == GETTER,
-         read(ONES),
-      )
-      .unwrap();
-      assert_eq!(getter, Scope::Getter(GETTER));
-      let layout = validate(EffectedLayout {
-         size: 0x98,
-         ..layout
-      })
-      .unwrap();
-      assert_eq!(presets_of(&layout, &presets).unwrap(), [None; PRESETS]);
-      assert_eq!(layout, EffectedLayout {
-         size:     0x98,
-         scope:    0,
-         mask:     0x10,
-         child:    0x40,
-         opacity:  0x80,
-         blur:     0x84,
-         tint:     0x88,
-         backdrop: 0x90,
-         bleed:    0x94,
-      });
+   fn the_shipped_constructor_gives_every_field() {
+      let (fields, scope, presets) = parsed(GETTER, (PAIR_AT, ONES)).unwrap();
+      let sized = EffectedLayout {
+         size: LAYOUT.size,
+         ..fields
+      };
+      assert_eq!((sized, scope), (LAYOUT, Scope::Getter(GETTER)));
+      assert_eq!(presets_of(&LAYOUT, &presets), Ok([None; PRESETS]));
+      for (getter, pair) in [
+         (GETTER + 1, (PAIR_AT, ONES)),
+         (GETTER, (PAIR_AT, ONES - 1)),
+         (GETTER, (PAIR_AT + 8, ONES)),
+      ] {
+         assert!(parsed(getter, pair).is_err(), "{getter:#x} {pair:x?}");
+      }
    }
 
    #[test]
-   fn refuses_a_constructor_it_cannot_read() {
-      assert!(constructor(NEW_FROM_EFFECTED, IP, Register::RCX, |_| false, read(ONES)).is_err());
-      assert!(
-         constructor(
-            NEW_FROM_EFFECTED,
-            IP,
-            Register::RCX,
-            |t| t == GETTER,
-            read(0)
-         )
-         .is_err()
-      );
-      assert!(
-         validate(EffectedLayout {
-            size:     0x90,
-            scope:    0,
-            mask:     0x10,
-            child:    0x40,
-            opacity:  0x80,
-            blur:     0x84,
-            tint:     0x88,
-            backdrop: 0x90,
-            bleed:    0x94,
-         })
-         .is_err()
-      );
+   fn fields_neither_overlap_nor_leave_the_element() {
+      let broken: [fn(&mut EffectedLayout); 6] = [
+         |layout| layout.size = 0x94,
+         |layout| layout.mask = 0,
+         |layout| layout.scope = 8,
+         |layout| layout.child = 0x78,
+         |layout| layout.blur = 0x82,
+         |layout| layout.bleed = 0x95,
+      ];
+      assert_eq!(validate(LAYOUT), Ok(LAYOUT));
+      for (index, change) in broken.iter().enumerate() {
+         let mut layout = LAYOUT;
+         change(&mut layout);
+         assert!(validate(layout).is_err(), "{index}");
+      }
    }
 }

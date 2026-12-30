@@ -19,8 +19,8 @@ use std::{
 
 use super::{
    answer::Answer,
-   api_path,
    hooks::RESPONSES,
+   path_in_api,
 };
 use crate::{
    shared::held,
@@ -63,8 +63,8 @@ impl PendingCall {
 }
 
 #[must_use]
-pub fn watch_response(method: &str, url: &str) -> Option<PendingCall> {
-   let path = api_path(url)?;
+pub fn expect_response(method: &str, url: &str) -> Option<PendingCall> {
+   let path = path_in_api(url)?;
    let watched = PendingCall::new(method, path, RESPONSES.matching(method, path));
    watched.waits_for_plugins().then_some(watched)
 }
@@ -77,7 +77,7 @@ pub fn watch_call(
    body: &[u8],
    watched: Option<PendingCall>,
 ) -> Option<PendingCall> {
-   let path = api_path(url);
+   let path = path_in_api(url);
    let logged = path.and_then(|path| Some((path, traffic::start(method, path, headers, body)?)));
    let Some((path, id)) = logged else {
       return watched;
@@ -87,7 +87,7 @@ pub fn watch_call(
    Some(watched)
 }
 
-pub fn log_response_headers(in_flight: &PendingCall, headers: &[(String, String)]) {
+pub fn note_response_headers(in_flight: &PendingCall, headers: &[(String, String)]) {
    if let Some(id) = in_flight.logged {
       traffic::response_headers(id, headers);
    }
@@ -103,7 +103,7 @@ fn change<T>(change: impl FnOnce(&mut BTreeMap<u64, PendingCall>) -> T) -> T {
    changed
 }
 
-pub fn track_response(id: u64, in_flight: PendingCall) {
+pub fn follow_response(id: u64, in_flight: PendingCall) {
    change(|tracked| {
       if tracked.len() >= MANY {
          tracked.retain(|_, waiting| waiting.since.elapsed() < FORGOTTEN_AFTER);
@@ -112,13 +112,17 @@ pub fn track_response(id: u64, in_flight: PendingCall) {
    });
 }
 
-pub fn take_response(id: u64) -> Option<PendingCall> {
+pub fn claim_response(id: u64) -> Option<PendingCall> {
    let any = ANY_TRACKED.load(Ordering::Relaxed);
    any.then(|| change(|tracked| tracked.remove(&id))).flatten()
 }
 
 #[must_use]
-pub fn run_response_hooks(in_flight: PendingCall, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
+pub fn tell_response_watchers(
+   in_flight: PendingCall,
+   status: i32,
+   body: Vec<u8>,
+) -> (i32, Vec<u8>) {
    if let Some(id) = in_flight.logged {
       traffic::finish(id, status, &body, in_flight.since.elapsed());
    }
@@ -141,7 +145,7 @@ pub fn run_response_hooks(in_flight: PendingCall, status: i32, body: Vec<u8>) ->
       }
    });
    reply.recv_timeout(PLUGINS_TAKE).unwrap_or_else(|_| {
-      log::warn!("discord onResponse: {what} timed out, delivering original");
+      log::warn!("answers: {what} took too long, Discord gets the original");
       (status, body)
    })
 }
@@ -177,7 +181,7 @@ pub fn check_response(in_flight: PendingCall, status: i32, body: Vec<u8>) -> Che
       let body = original.reply.1.clone();
       original
          .checked
-         .settle(run_response_hooks(in_flight, status, body));
+         .settle(tell_response_watchers(in_flight, status, body));
    });
    Checked(checked)
 }
@@ -208,17 +212,20 @@ mod tests {
       for id in 0..=MANY as u64 {
          let mut waiting = PendingCall::new("GET", "/", Vec::new());
          waiting.since = if id == 1 { old } else { waiting.since };
-         track_response(id, waiting);
+         follow_response(id, waiting);
       }
-      assert!(take_response(1).is_none());
-      assert!(take_response(2).is_some());
-      assert!(take_response(2).is_none());
+      assert!(claim_response(1).is_none());
+      assert!(claim_response(2).is_some());
+      assert!(claim_response(2).is_none());
    }
 
    #[test]
    fn a_response_nobody_waits_for_stays_as_it_is() {
       let watched = PendingCall::new("GET", "/", Vec::new());
-      assert_eq!(run_response_hooks(watched, 204, vec![1]), (204, vec![1]));
-      assert!(watch_response("GET", "https://discord.com/api/v9/gateway").is_none());
+      assert_eq!(
+         tell_response_watchers(watched, 204, vec![1]),
+         (204, vec![1])
+      );
+      assert!(expect_response("GET", "https://discord.com/api/v9/gateway").is_none());
    }
 }

@@ -40,14 +40,21 @@ mod tests {
    use super::plain;
 
    #[test]
-   fn marks_disappear() {
-      assert_eq!(
-         plain("**Bold**, __line__, ~~gone~~ and `code`"),
-         "Bold, line, gone and code"
-      );
-      assert_eq!(plain("*slanted* text"), "slanted text");
-      assert_eq!(plain("a *b* c *d*"), "a b c d");
-      assert_eq!(plain("(*ä ö*)!"), "(ä ö)!");
+   fn only_the_words_stay() {
+      for (marked, words) in [
+         (
+            "__New__: **three ~~old~~ `cargo` ways**",
+            "New: three old cargo ways",
+         ),
+         (
+            "one *short* and *a longer* piece",
+            "one short and a longer piece",
+         ),
+         ("[*Caf\u{e9}*], done", "[Caf\u{e9}], done"),
+         ("*first*\nsecond *line*", "first\nsecond line"),
+      ] {
+         assert_eq!(plain(marked), words);
+      }
    }
 
    #[test]

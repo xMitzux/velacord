@@ -3,19 +3,19 @@
 
 #[cfg(unix)] use curl as backend;
 use phoenix_runtime::fetch::{
-   FetchError,
+   FetchTrouble,
    Request,
    Response,
 };
 #[cfg(windows)] use winhttp as backend;
 
-pub fn send(request: &Request) -> Result<Response, FetchError> {
+pub fn send(request: &Request) -> Result<Response, FetchTrouble> {
    let breaks_out = |text: &str| text.contains(['\r', '\n', '\0']);
    let mut headers = request.headers.iter();
    if let Some((name, _)) = headers.find(|(name, value)| breaks_out(name) || breaks_out(value)) {
-      return Err(FetchError::Platform {
+      return Err(FetchTrouble::Platform {
          url:     request.url.clone(),
-         message: format!("header {name} has a line break or NUL"),
+         message: format!("no line breaks or zero bytes allowed in header {name}"),
       });
    }
    backend::exchange(request).map_err(|trouble| trouble.at(&request.url))
@@ -28,12 +28,12 @@ enum Trouble {
 }
 
 impl Trouble {
-   fn at(self, url: &str) -> FetchError {
+   fn at(self, url: &str) -> FetchTrouble {
       let url = url.to_owned();
       match self {
-         Self::NotHttp => FetchError::NotHttp { url },
-         Self::TooLarge => FetchError::TooLarge { url },
-         Self::Other(message) => FetchError::Platform { url, message },
+         Self::NotHttp => FetchTrouble::NotHttp { url },
+         Self::TooLarge => FetchTrouble::TooLarge { url },
+         Self::Other(message) => FetchTrouble::Platform { url, message },
       }
    }
 }
@@ -129,7 +129,10 @@ mod tests {
    fn what_is_no_web_address_is_refused() {
       for url in ["ftp://example.com/", "file:///a", "nothing"] {
          let refused = send(&request("GET", url.to_owned()));
-         assert!(matches!(refused, Err(FetchError::NotHttp { .. })), "{url}");
+         assert!(
+            matches!(refused, Err(FetchTrouble::NotHttp { .. })),
+            "{url}"
+         );
       }
    }
 
@@ -140,7 +143,7 @@ mod tests {
          sent.headers[0].1 = text.to_owned();
          let err = send(&sent).err().unwrap().to_string();
          assert!(
-            err.contains("header X-Own has a line break or NUL"),
+            err.contains("no line breaks or zero bytes allowed in header X-Own"),
             "{text:?}: {err}"
          );
       }

@@ -55,21 +55,23 @@ pub struct KnownNames {
 impl KnownNames {
    #[must_use]
    pub fn label(&self, mention: Mention) -> String {
-      let (sign, name) = match mention {
-         Mention::Everyone => ('@', Some("everyone")),
-         Mention::Here => ('@', Some("here")),
-         Mention::User(id) => {
-            let name = self.users.get(&id).map(String::as_str);
-            ('@', name.or(Some("unknown-user")))
+      let name = match mention {
+         Mention::Channel(id) => {
+            let name = self.channels.get(&id).map_or("unknown", String::as_str);
+            return format!("#{name}");
          },
-         Mention::Channel(id) => ('#', self.channels.get(&id).map(String::as_str)),
+         Mention::Everyone => "everyone",
+         Mention::Here => "here",
+         Mention::User(id) => self.users.get(&id).map_or("unknown-user", String::as_str),
          Mention::Role(id) => {
-            let role = self.roles.get(&id).map(|role| role.name.as_str());
-            let name = role.unwrap_or("deleted-role");
-            ('@', name.strip_prefix('@').or(Some(name)))
+            let name = self
+               .roles
+               .get(&id)
+               .map_or("deleted-role", |role| &role.name);
+            name.strip_prefix('@').unwrap_or(name)
          },
       };
-      format!("{sign}{}", name.unwrap_or("unknown"))
+      format!("@{name}")
    }
 
    #[must_use]
@@ -129,7 +131,7 @@ fn key(id: u64) -> String {
    format!("{id:020}")
 }
 
-fn last_part(key: &str) -> Option<u64> {
+fn ending_of(key: &str) -> Option<u64> {
    key.rsplit(':').next()?.parse().ok()
 }
 
@@ -152,7 +154,7 @@ impl Cache<'_> {
    fn named(&self, sql: &str, keys: &[String]) -> HashMap<u64, String> {
       let mut names = HashMap::new();
       for row in self.rows(sql, keys) {
-         let id = row.first().and_then(words).and_then(last_part);
+         let id = row.first().and_then(words).and_then(ending_of);
          let name = row.iter().skip(1).find_map(words);
          if let (Some(id), Some(name)) = (id, name) {
             names.entry(id).or_insert_with(|| name.to_owned());
@@ -210,33 +212,33 @@ impl Cache<'_> {
 }
 
 #[must_use]
-pub fn channel_guild(database: &Path, channel: u64) -> Option<u64> {
+pub fn server_of_channel(database: &Path, channel: u64) -> Option<u64> {
    Cache(database)
       .place_of("channels", channel)
       .filter(|&guild| guild != 0)
 }
 
 #[must_use]
-pub fn message_place(database: &Path, id: u64) -> Option<(u64, Option<u64>)> {
+pub fn place_of_message(database: &Path, id: u64) -> Option<(u64, Option<u64>)> {
    let channel = Cache(database).place_of("messages", id)?;
-   Some((channel, channel_guild(database, channel)))
+   Some((channel, server_of_channel(database, channel)))
 }
 
 #[must_use]
-pub fn names_for(markup: &Markup, id: u64, server: Server) -> KnownNames {
+pub fn names_around(markup: &Markup, id: u64, server: Server) -> KnownNames {
    let mut mentions = markup.mentions();
    mentions.retain(|mention| !matches!(mention, Mention::Everyone | Mention::Here));
    if mentions.is_empty() {
       return KnownNames::default();
    }
-   let files = crate::state().map(crate::State::files_dir);
+   let files = crate::state().map(crate::State::folder_for_files);
    let Some(database) = files.and_then(|files| store::database(&files).ok()) else {
       return KnownNames::default();
    };
    let guild = match server {
       Server::In(guild) => Some(guild),
       Server::Direct => None,
-      Server::Unknown => message_place(&database, id).and_then(|(_, guild)| guild),
+      Server::Unknown => place_of_message(&database, id).and_then(|(_, guild)| guild),
    };
    KnownNames::read(&database, &mentions, guild)
 }

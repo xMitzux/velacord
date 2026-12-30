@@ -1,33 +1,30 @@
-mod cache;
-mod clock;
 mod notice;
 mod opts;
-mod presence;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
+   Hold,
    app,
+   clock,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   friends,
+   names,
+   options,
    options::{
-      self,
       IdKind,
+      OptionRow,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
+   wording,
 };
 
 const MESSAGES: u32 = 1;
@@ -45,7 +42,6 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
    options: Options,
    playing: Option<(String, u64)>,
    friends: HashSet<u64>,
@@ -53,15 +49,15 @@ struct State {
    roles:   HashMap<u64, HashSet<u64>>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_options() -> Options {
    Options {
       friend_dms: opts::flag("friendDms", true),
       summary:    opts::flag("summary", true),
-      allowed:    cache::id_list(&opts::words("allowed", "")),
+      allowed:    wording::ids(&opts::words("allowed", "")),
       games:      opts::words("games", "")
          .split(',')
          .map(|game| game.trim().to_lowercase())
@@ -81,7 +77,7 @@ fn counts(options: &Options, game: &str) -> bool {
 
 fn update_game() {
    let options = STATE.with_borrow(|state| state.options.clone());
-   let game = presence::mine()
+   let game = friends::mine()
       .and_then(|mine| mine.game().map(|game| game.name.clone()))
       .filter(|game| counts(&options, game));
    let ended = STATE.with_borrow_mut(|state| {
@@ -114,7 +110,7 @@ fn update_game() {
          screen::notify(&Note::new(
             &format!(
                "While you played {game}: {}",
-               cache::plural(tally.total, "notification", "notifications")
+               wording::count(tally.total, "notification", "notifications")
             ),
             &format!(
                "{} You played for {}.",
@@ -148,7 +144,7 @@ async fn my_roles(guild: u64, me: u64) -> HashSet<u64> {
    if let Some(roles) = STATE.with_borrow(|state| state.roles.get(&guild).cloned()) {
       return roles;
    }
-   let roles = cache::my_roles(guild, me).await;
+   let roles = names::roles(guild, me).await;
    STATE.with_borrow_mut(|state| state.roles.insert(guild, roles.clone()));
    roles
 }
@@ -167,15 +163,15 @@ async fn count(payload: &Heard) {
    }
    match ping {
       notice::Ping::Direct | notice::Ping::Group => {
-         let name = notice::author_name(&json);
+         let name = names::speaker(&json);
          STATE.with_borrow_mut(|state| state.tally.add_person(&name));
       },
       notice::Ping::Mention | notice::Ping::Reply | notice::Ping::Everyone => {
-         let place = cache::place_label(channel, notice::guild_of(&json)).await;
+         let place = names::place(channel, json.guild()).await;
          STATE.with_borrow_mut(|state| state.tally.add_place(&place));
       },
       notice::Ping::Role => {
-         let Some(guild) = notice::guild_of(&json) else {
+         let Some(guild) = json.guild() else {
             return;
          };
          let mine = my_roles(guild, me).await;
@@ -183,7 +179,7 @@ async fn count(payload: &Heard) {
             .iter()
             .any(|role| mine.contains(role))
          {
-            let place = cache::place_label(channel, Some(guild)).await;
+            let place = names::place(channel, Some(guild)).await;
             STATE.with_borrow_mut(|state| state.tally.add_place(&place));
          }
       },
@@ -202,49 +198,51 @@ struct GameQuiet;
 impl Plugin for GameQuiet {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::switch(
-            "friendDms",
-            "Friends' direct messages still notify",
-            "Direct messages from friends still ping you while you play",
+         OptionRow::switch(
+            [
+               "friendDms",
+               "Friends' direct messages still notify",
+               "Direct messages from friends still ping you while you play",
+            ],
             true,
          ),
-         opts::switch(
-            "summary",
-            "Tell me what I missed",
-            "Show a short summary when you stop playing",
+         OptionRow::switch(
+            [
+               "summary",
+               "Tell me what I missed",
+               "Show a short summary when you stop playing",
+            ],
             true,
          ),
-         opts::text(
-            "allowed",
-            "People who always notify you",
-            "These people can always notify you while you play",
+         OptionRow::line(
+            [
+               "allowed",
+               "People who always notify you",
+               "These people can always notify you while you play",
+            ],
             "",
          ),
-         opts::text(
-            "games",
-            "Only for these games",
-            "Game names separated by commas. Leave empty for every game",
+         OptionRow::line(
+            [
+               "games",
+               "Only for these games",
+               "Game names separated by commas. Leave empty for every game",
+            ],
             "",
          ),
       ]);
       opts::id_lists(&[("allowed", IdKind::People)]);
       let all = Only::ALL;
-      let mut hooks = vec![events::listen_first(MESSAGES, "MESSAGE_CREATE", all)?];
-      for (tag, event) in [
+      events::listen_first(MESSAGES, "MESSAGE_CREATE", all).hold()?;
+      events::watch([
          (COUNT, "MESSAGE_CREATE"),
          (MINE, "SESSIONS_REPLACE"),
          (MINE, "READY"),
          (MINE, "RELATIONSHIP_ADD"),
          (MINE, "RELATIONSHIP_REMOVE"),
-      ] {
-         match events::listen(tag, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      let friends = cache::friends().await.unwrap_or_default();
+      ]);
+      let friends = names::friends().await.unwrap_or_default();
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.options = load_options();
          state.friends = friends;
       });
@@ -265,13 +263,13 @@ impl Plugin for GameQuiet {
          MINE => {
             let event = payload.name.clone();
             let json = payload;
-            presence::handle(&event, &json);
-            let user = cache::id(&json, "id");
-            let friend = json.whole("type") == Some(cache::FRIEND);
+            friends::handle(&event, &json);
+            let user = json.id("id");
+            let friend = json.whole("type") == Some(names::FRIEND);
             STATE.with_borrow_mut(|state| {
                match (event.as_str(), user) {
-                  ("READY", _) if presence::friends_loaded() => {
-                     state.friends = presence::friends().into_iter().collect();
+                  ("READY", _) if friends::loaded() => {
+                     state.friends = friends::all().into_iter().collect();
                   },
                   ("RELATIONSHIP_ADD", Some(user)) if friend => {
                      state.friends.insert(user);

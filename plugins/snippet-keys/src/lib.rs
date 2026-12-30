@@ -1,21 +1,16 @@
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    screen,
+   typing,
    typing::{
-      self,
       Moment,
       Stroke,
    },
@@ -25,17 +20,6 @@ const INSERT: u32 = 1;
 const INSERT_DELAY_MS: u32 = 40;
 const ARMED_FOR_MS: u64 = 15_000;
 const MOST_NAME_CHARS: usize = 32;
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Trigger {
-   #[default]
-   #[offer(value = "ctrl-space", label = "Ctrl+Space")]
-   CtrlSpace,
-   #[offer(value = "ctrl-shift-space", label = "Ctrl+Shift+Space")]
-   CtrlShiftSpace,
-   #[offer(value = "alt-space", label = "Alt+Space")]
-   AltSpace,
-}
 
 impl Trigger {
    fn pressed(self, key: &Stroke) -> bool {
@@ -58,23 +42,18 @@ impl Trigger {
    }
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "snippets",
-      title = "Snippets",
-      about = "One per line as name = text. Write \\n for a line break, like: sig = Best wishes,\\nAlex",
-      usual = "",
-      lines
-   )]
-   snippets: String,
-   #[option(
-      key = "trigger",
-      title = "Snippet key",
-      about = "Press it in the message box, type a snippet name, then Enter, Tab or Space",
-      usual = Trigger::CtrlSpace
-   )]
-   trigger:  Trigger,
+velacord_sdk::options! {
+   snippets = lines,
+      "Snippets",
+      "One per line as name = text. Write \\n for a line break, like: sig = Best wishes,\\nAlex";
+
+   trigger = one_of Trigger {
+      *CtrlSpace "Ctrl+Space",
+      CtrlShiftSpace "Ctrl+Shift+Space",
+      AltSpace "Alt+Space",
+   },
+      "Snippet key",
+      "Press it in the message box, type a snippet name, then Enter, Tab or Space";
 }
 
 #[derive(Clone)]
@@ -89,13 +68,11 @@ struct Armed {
    typed: String,
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<(Trigger, Vec<Snippet>)>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
-   static PENDING: RefCell<Option<String>> = const { RefCell::new(None) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   OPTIONS: Option<(Trigger, Vec<Snippet>)>;
+   ARMED: Option<Armed>;
+   PENDING: Option<String>;
+   WARNED: Cell<bool>;
 }
 
 fn parse(list: &str) -> Vec<Snippet> {
@@ -230,25 +207,8 @@ struct SnippetKeys;
 )]
 impl Plugin for SnippetKeys {
    async fn start() -> Result<(), String> {
-      match typing::follow(0u32, Moment::Key) {
-         Ok(hook) => HOOK.set(Some(hook)),
-         Err(err) => {
-            app::note(&format!(
-               "snippet-keys: no key hook in this build: {}",
-               err.name()
-            ));
-         },
-      }
-      match commands::add(
-         0u32,
-         "snippets",
-         "List your text snippets",
-         None,
-         &Form::Words,
-      ) {
-         Ok(command) => COMMAND.set(Some(command)),
-         Err(err) => app::note(&format!("snippet-keys: no command: {}", err.name())),
-      }
+      typing::follow(0u32, Moment::Key).offer("keys can't be followed here");
+      Slash::new("snippets", "List your text snippets").offer(0u32);
       Ok(())
    }
 

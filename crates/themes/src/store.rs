@@ -2,10 +2,7 @@ use std::{
    collections::BTreeMap,
    fs,
    io,
-   path::{
-      Path,
-      PathBuf,
-   },
+   path::Path,
 };
 
 use serde::{
@@ -16,7 +13,7 @@ use serde::{
 use crate::{
    Picked,
    ThemeAbout,
-   ThemeSpec,
+   ThemePlan,
    files,
 };
 
@@ -59,19 +56,23 @@ pub fn is_theme_file(file: &str) -> bool {
    stays_in_its_folder && !file.starts_with('.') && stem(file).is_some()
 }
 
-fn find_in(home: &Path, file: &str) -> Option<PathBuf> {
-   fs::canonicalize(home.join(file))
-      .ok()
-      .filter(|path| path.starts_with(home) && path.is_file())
+fn read_in(home: &Path, file: &str) -> Option<io::Result<String>> {
+   let path = fs::canonicalize(home.join(file)).ok()?;
+   (path.starts_with(home) && path.is_file()).then(|| fs::read_to_string(path))
 }
 
-pub fn read_theme(folder: &Path, file: &str) -> Result<String, String> {
+pub fn load_theme(folder: &Path, file: &str) -> Result<String, String> {
    if !is_theme_file(file) {
-      return Err(format!("invalid theme file {file}"));
+      return Err(format!("{file} can't be used as a theme"));
    }
-   let home = fs::canonicalize(folder).map_err(|err| format!("reading themes dir: {err}"))?;
-   let path = find_in(&home, file).ok_or_else(|| format!("no theme {file}"))?;
-   fs::read_to_string(path).map_err(|err| format!("reading {file}: {err}"))
+   Err(
+      match fs::canonicalize(folder).map(|home| read_in(&home, file)) {
+         Ok(Some(Ok(text))) => return Ok(text),
+         Ok(Some(Err(err))) => format!("reading {file}: {err}"),
+         Ok(None) => format!("{file} isn't a theme here"),
+         Err(err) => format!("the themes folder can't be read: {err}"),
+      },
+   )
 }
 
 #[must_use]
@@ -87,8 +88,8 @@ pub fn installed_themes(folder: &Path) -> Vec<ThemeEntry> {
    let mut themes: Vec<ThemeEntry> = names
       .filter(|file| is_theme_file(file))
       .filter_map(|file| {
-         let text = fs::read_to_string(find_in(&home, &file)?).unwrap_or_default();
-         let mut meta = ThemeSpec::parse_file(&file, &text).unwrap_or_default().meta;
+         let text = read_in(&home, &file)?.unwrap_or_default();
+         let mut meta = ThemePlan::parse_file(&file, &text).unwrap_or_default().meta;
          if meta.name.is_empty() {
             stem(&file)?.clone_into(&mut meta.name);
          }
@@ -112,14 +113,14 @@ pub fn save_choice(path: &Path, config: &ThemeChoice) -> io::Result<()> {
 }
 
 #[must_use]
-pub fn active_spec(folder: &Path, config: &ThemeChoice) -> Option<ThemeSpec> {
+pub fn active_spec(folder: &Path, config: &ThemeChoice) -> Option<ThemePlan> {
    let chosen = config.active.as_ref().and_then(|file| {
-      let theme = ThemeSpec::parse_file(file, &read_theme(folder, file).ok()?).ok()?;
-      Some(theme.with_picked(config.picked(file)))
+      let theme = ThemePlan::parse_file(file, &load_theme(folder, file).ok()?).ok()?;
+      Some(theme.using_picked(config.picked(file)))
    });
    let quick = Some(config.quick_css.as_str())
       .filter(|css| !css.trim().is_empty())
-      .map(ThemeSpec::parse_css);
+      .map(ThemePlan::read_css);
    let theme = match (chosen, quick) {
       (Some(chosen), Some(quick)) => chosen.merge(&quick),
       (chosen, quick) => chosen.or(quick)?,
@@ -139,7 +140,7 @@ mod tests {
    use super::*;
    use crate::{
       Color,
-      ThemeMode,
+      LightOrDark,
       import,
    };
 
@@ -152,26 +153,26 @@ mod tests {
 
    #[test]
    fn a_theme_file_is_a_plain_name() {
-      for file in [
-         "a.theme.css",
-         "Nord 2.theme.json",
-         "UPPER.THEME.CSS",
-         "日本.theme.css",
-      ] {
-         assert!(is_theme_file(file), "{file}");
-      }
-      for file in [
-         "",
-         ".theme.css",
-         "a.css",
-         "../a.theme.css",
-         "b/a.theme.css",
-         "c:a.theme.css",
-         "a..theme.css",
-         "日.css",
-      ] {
-         assert!(!is_theme_file(file), "{file}");
-      }
+      let wrong = [
+         ("mint.theme.css", true),
+         ("Two Words 3.Theme.Json", true),
+         ("été.theme.css", true),
+         ("mint.css", false),
+         ("mint.theme.txt", false),
+         ("é.css", false),
+         ("", false),
+         (".theme.json", false),
+         (".mint.theme.css", false),
+         ("mint..theme.css", false),
+         ("../mint.theme.css", false),
+         ("deep/mint.theme.css", false),
+         (r"deep\mint.theme.css", false),
+         ("mint.theme.css:x.theme.css", false),
+         ("mint\0.theme.css", false),
+      ]
+      .into_iter()
+      .find(|&(file, fine)| is_theme_file(file) != fine);
+      assert_eq!(wrong, None);
    }
 
    #[test]
@@ -193,14 +194,17 @@ mod tests {
             .collect();
          assert_eq!(names, [("a.theme.json", "a"), ("b.theme.css", "Bee")]);
          assert_eq!(installed_themes(&folder.join("nowhere")), []);
-         let read = |file| read_theme(&themes, file);
+         let read = |file| load_theme(&themes, file);
          assert_eq!(read("b.theme.css").unwrap(), "/* @name Bee */");
-         assert_eq!(read("c.theme.css").unwrap_err(), "no theme c.theme.css");
+         assert_eq!(
+            read("c.theme.css").unwrap_err(),
+            "c.theme.css isn't a theme here"
+         );
          assert_eq!(
             read("folder.theme.css").unwrap_err(),
-            "no theme folder.theme.css"
+            "folder.theme.css isn't a theme here"
          );
-         assert_eq!(read("../a").unwrap_err(), "invalid theme file ../a");
+         assert_eq!(read("../a").unwrap_err(), "../a can't be used as a theme");
       });
    }
 
@@ -224,7 +228,7 @@ mod tests {
          assert_eq!(load_choice(&file), config);
          let tokens = active_spec(&themes, &config)
             .unwrap()
-            .resolve(ThemeMode::Dark)
+            .resolve(LightOrDark::Dark)
             .tokens;
          assert_eq!(
             (tokens["background-base-low"], tokens["a"]),
@@ -234,7 +238,7 @@ mod tests {
          assert_eq!(
             active_spec(&themes, &config)
                .unwrap()
-               .resolve(ThemeMode::Dark)
+               .resolve(LightOrDark::Dark)
                .tokens
                .len(),
             1
@@ -257,9 +261,12 @@ mod tests {
          assert_eq!(theme.file, "dracula.theme.css");
          assert!(!import::save(&themes, &theme).unwrap());
          assert!(import::save(&themes, &theme).unwrap());
-         assert_eq!(read_theme(&themes, &theme.file).unwrap(), "--a: red");
+         assert_eq!(load_theme(&themes, &theme.file).unwrap(), "--a: red");
          let bad = import::delete(&themes, "../themes.json").unwrap_err();
-         assert_eq!(bad.to_string(), "../themes.json is not a theme file name");
+         assert_eq!(
+            bad.to_string(),
+            "../themes.json can't be the file of a theme"
+         );
          import::delete(&themes, &theme.file).unwrap();
          assert_eq!(installed_themes(&themes), []);
          let gone = import::delete(&themes, &theme.file)

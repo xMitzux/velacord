@@ -4,7 +4,7 @@ use super::files::{
 };
 
 pub const TAIL_BYTES: u64 = 65_557;
-pub const MAX_ENTRIES: usize = 5000;
+pub const ENTRIES_AT_MOST: usize = 5000;
 
 const END_SIGNATURE: u32 = 0x0605_4b50;
 const END64_LOCATOR: u32 = 0x0706_4b50;
@@ -12,11 +12,11 @@ const END64_SIGNATURE: u32 = 0x0606_4b50;
 const CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
 const LOCAL_SIGNATURE: u32 = 0x0403_4b50;
 
-fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+fn two_bytes_at(bytes: &[u8], at: usize) -> Option<u16> {
    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+fn four_bytes_at(bytes: &[u8], at: usize) -> Option<u32> {
    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
@@ -37,22 +37,22 @@ pub fn find_directory(tail: &[u8], tail_start: u64) -> Option<Directory> {
    }
    let end = (0..=tail.len() - 22)
       .rev()
-      .find(|&at| u32_at(tail, at) == Some(END_SIGNATURE))?;
+      .find(|&at| four_bytes_at(tail, at) == Some(END_SIGNATURE))?;
    let mut directory = Directory {
-      entries: u64::from(u16_at(tail, end + 10)?),
-      size:    u64::from(u32_at(tail, end + 12)?),
-      offset:  u64::from(u32_at(tail, end + 16)?),
+      entries: u64::from(two_bytes_at(tail, end + 10)?),
+      size:    u64::from(four_bytes_at(tail, end + 12)?),
+      offset:  u64::from(four_bytes_at(tail, end + 16)?),
    };
    let zip64 = directory.entries == 0xFFFF
       || directory.size == 0xFFFF_FFFF
       || directory.offset == 0xFFFF_FFFF;
    if zip64
       && end >= 20
-      && u32_at(tail, end - 20) == Some(END64_LOCATOR)
+      && four_bytes_at(tail, end - 20) == Some(END64_LOCATOR)
       && let Some(record) = u64_at(tail, end - 12)
       && let Some(local) = record.checked_sub(tail_start)
       && let Ok(local) = usize::try_from(local)
-      && u32_at(tail, local) == Some(END64_SIGNATURE)
+      && four_bytes_at(tail, local) == Some(END64_SIGNATURE)
    {
       directory = Directory {
          entries: u64_at(tail, local + 32)?,
@@ -81,7 +81,7 @@ fn zip64_sizes(
 ) {
    let mut at = 0;
    while at + 4 <= extra.len() {
-      let (Some(id), Some(length)) = (u16_at(extra, at), u16_at(extra, at + 2)) else {
+      let (Some(id), Some(length)) = (two_bytes_at(extra, at), two_bytes_at(extra, at + 2)) else {
          return;
       };
       let body = at + 4;
@@ -114,23 +114,23 @@ pub fn read_directory(bytes: &[u8], expected: u64) -> (Vec<ZipEntry>, bool) {
    let mut entries = Vec::new();
    let mut at = 0;
    let wanted = usize::try_from(expected).unwrap_or(usize::MAX);
-   while entries.len() < wanted.min(MAX_ENTRIES) {
-      if u32_at(bytes, at) != Some(CENTRAL_SIGNATURE) {
+   while entries.len() < wanted.min(ENTRIES_AT_MOST) {
+      if four_bytes_at(bytes, at) != Some(CENTRAL_SIGNATURE) {
          break;
       }
       let (Some(flags), Some(method), Some(raw_packed), Some(raw_size)) = (
-         u16_at(bytes, at + 8),
-         u16_at(bytes, at + 10),
-         u32_at(bytes, at + 20),
-         u32_at(bytes, at + 24),
+         two_bytes_at(bytes, at + 8),
+         two_bytes_at(bytes, at + 10),
+         four_bytes_at(bytes, at + 20),
+         four_bytes_at(bytes, at + 24),
       ) else {
          break;
       };
       let (Some(name_length), Some(extra_length), Some(comment_length), Some(raw_offset)) = (
-         u16_at(bytes, at + 28),
-         u16_at(bytes, at + 30),
-         u16_at(bytes, at + 32),
-         u32_at(bytes, at + 42),
+         two_bytes_at(bytes, at + 28),
+         two_bytes_at(bytes, at + 30),
+         two_bytes_at(bytes, at + 32),
+         four_bytes_at(bytes, at + 42),
       ) else {
          break;
       };
@@ -188,13 +188,13 @@ pub fn read_entry(whole: &[u8], entry: &ZipEntry, limit: usize) -> Option<Vec<u8
       return None;
    }
    let local = usize::try_from(entry.local_offset).ok()?;
-   if u32_at(whole, local) != Some(LOCAL_SIGNATURE) {
+   if four_bytes_at(whole, local) != Some(LOCAL_SIGNATURE) {
       return None;
    }
    let data = local
       + 30
-      + usize::from(u16_at(whole, local + 26)?)
-      + usize::from(u16_at(whole, local + 28)?);
+      + usize::from(two_bytes_at(whole, local + 26)?)
+      + usize::from(two_bytes_at(whole, local + 28)?);
    let packed = whole.get(data..data.checked_add(usize::try_from(entry.packed_size).ok()?)?)?;
    match entry.method {
       0 => Some(packed.to_vec()),

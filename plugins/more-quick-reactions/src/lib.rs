@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Trouble,
    app,
@@ -13,19 +11,14 @@ use velacord_sdk::{
 const FEWEST: u8 = 1;
 const MOST: u8 = 20;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "count",
-      title = "Quick reactions",
-      about = "How many emojis you can click right away when you point at a message, from 1 to 20",
-      usual = 5.0
-   )]
-   count: f64,
+velacord_sdk::options! {
+   count = number(5.0),
+      "Quick reactions",
+      "How many emojis you can click right away when you point at a message, from 1 to 20";
 }
 
-thread_local! {
-   static ROW: RefCell<Option<Kept>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   ROW: Option<Kept>;
 }
 
 fn apply(options: &Options) -> Result<(), Trouble> {

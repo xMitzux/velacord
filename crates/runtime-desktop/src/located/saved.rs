@@ -127,7 +127,7 @@ pub fn remember<T: Serialize>(name: &str, found: &Found<T>) {
    let place = match serde_json::to_value(found) {
       Ok(place) => place,
       Err(err) => {
-         log::warn!("locators: could not keep {name}: {err}");
+         log::warn!("places: {name} couldn't be stored: {err}");
          return;
       },
    };
@@ -143,14 +143,14 @@ pub fn save() {
       return;
    };
    log::info!(
-      "locators: {} reused, {} found on this build",
+      "places: {} known from before, {} looked up",
       notes.reused,
       notes.found
    );
    if notes.changed
       && let Err(err) = located::save(&notes.file, &notes.list)
    {
-      log::warn!("locators: could not save {}: {err}", notes.file.display());
+      log::warn!("places: writing {} failed: {err}", notes.file.display());
    }
 }
 

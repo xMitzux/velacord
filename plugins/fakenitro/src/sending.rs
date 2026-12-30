@@ -61,12 +61,12 @@ fn link(name: &str, address: String, options: &Options) -> String {
    }
 }
 
-fn emoji_link(emoji: &Emoji, options: &Options) -> String {
+fn link_of_emoji(emoji: &Emoji, options: &Options) -> String {
    let address = links::emoji_address(emoji, options.emoji_size.name());
    link(&emoji.name, address, options)
 }
 
-fn sticker_link(id: u64, sticker: &Sticker, options: &Options) -> String {
+fn link_of_sticker(id: u64, sticker: &Sticker, options: &Options) -> String {
    let address = links::sticker_address(id, sticker, options.sticker_size.name());
    link(&sticker.name, address, options)
 }
@@ -115,10 +115,10 @@ fn swap_emojis(
    })
 }
 
-pub fn link_emojis(text: &str, guild: Option<u64>, everything: bool) -> Option<String> {
+pub fn turn_emojis_to_links(text: &str, guild: Option<u64>, everything: bool) -> Option<String> {
    swap_emojis(text, guild, everything, |emoji, options, gap| {
       let mut out = String::from(if gap.0 { " " } else { "" });
-      out.push_str(&emoji_link(emoji, options));
+      out.push_str(&link_of_emoji(emoji, options));
       out.push_str(if gap.1 { " " } else { "" });
       out
    })
@@ -149,7 +149,7 @@ pub fn send_as_files(
    if pictures.is_empty() || pictures.len() + attached > files::MOST_FILES {
       return false;
    }
-   let Some(linked) = link_emojis(content, guild, true) else {
+   let Some(linked) = turn_emojis_to_links(content, guild, true) else {
       return false;
    };
    let Some(job) = files::queue(files::Job {
@@ -173,7 +173,7 @@ pub fn before_sending(text: &str) -> Option<String> {
    if Options::load().send_as == SendAs::File || !text.contains(':') {
       return None;
    }
-   let linked = link_emojis(text, None, false);
+   let linked = turn_emojis_to_links(text, None, false);
    forget_picks();
    linked
 }
@@ -200,7 +200,7 @@ pub fn change_message(channel: Option<u64>, guild: Option<u64>, is_new: bool, bo
          )
       });
    if !as_files
-      && let Some(linked) = link_emojis(&content, guild, true)
+      && let Some(linked) = turn_emojis_to_links(&content, guild, true)
       && let Err(err) = message.put_text("content", &linked)
    {
       app::warn(&format!("sending your emojis as links: {}", err.name()));
@@ -209,24 +209,24 @@ pub fn change_message(channel: Option<u64>, guild: Option<u64>, is_new: bool, bo
    as_files
 }
 
-pub fn emoji_picked(id: u64, place: Spot) -> Option<String> {
+pub fn emoji_was_chosen(id: u64, place: Spot) -> Option<String> {
    let sender = sender_at(place, Options::load().force_fake);
    LIBRARY.with_borrow_mut(|library| library.pick(id, sender))
 }
 
-pub fn sticker_picked(id: u64, place: Spot) -> bool {
+pub fn sticker_was_chosen(id: u64, place: Spot) -> bool {
    let Some(channel) = place.channel else {
       return false;
    };
    let sender = sender_at(place, false);
-   let ours = LIBRARY.with_borrow_mut(|library| library.pick_sticker(id, channel, sender));
+   let ours = LIBRARY.with_borrow_mut(|library| library.choose_sticker(id, channel, sender));
    if ours {
       app::later(Hook::Sticker, id);
    }
    ours
 }
 
-pub async fn send_sticker() {
+pub async fn post_sticker() {
    let Some((id, channel, sticker)) = LIBRARY.with_borrow_mut(library::Library::next_sticker)
    else {
       return;
@@ -240,7 +240,7 @@ pub async fn send_sticker() {
       }
    }
    let message = Outgoing {
-      content: sticker_link(id, &sticker, &options),
+      content: link_of_sticker(id, &sticker, &options),
    };
    let answer = rest::send(
       Method::Post,
@@ -250,7 +250,7 @@ pub async fn send_sticker() {
    .await;
    let problem = match answer {
       Ok(response) if (200..300).contains(&response.status) => return,
-      Ok(response) => format!("Discord answered {}", response.status),
+      Ok(response) => format!("Discord's answer was {}", response.status),
       Err(err) => {
          app::warn(&format!("sending {name}: {}", err.name()));
          "Discord couldn't be reached".to_owned()

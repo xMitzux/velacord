@@ -48,11 +48,13 @@ fn prepared(request: Request) -> (fetch::Request, bool) {
    (request, stays)
 }
 
-impl From<fetch::FetchError> for WebTrouble {
-   fn from(err: fetch::FetchError) -> Self {
+impl From<fetch::FetchTrouble> for WebTrouble {
+   fn from(err: fetch::FetchTrouble) -> Self {
       match err {
-         fetch::FetchError::TooLarge { .. } => Self::TooBig,
-         fetch::FetchError::NotHttp { .. } | fetch::FetchError::Redirected { .. } => Self::BadUrl,
+         fetch::FetchTrouble::TooLarge { .. } => Self::TooBig,
+         fetch::FetchTrouble::NotHttp { .. } | fetch::FetchTrouble::Redirected { .. } => {
+            Self::BadUrl
+         },
          other => Self::Broken(other.to_string()),
       }
    }

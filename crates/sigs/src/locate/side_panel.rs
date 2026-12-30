@@ -51,12 +51,14 @@ pub fn page(ix: &CodeMap<'_>, div_new: usize) -> Found<usize> {
 
 fn divs(ix: &CodeMap<'_>, file: &str, div_new: usize) -> Vec<(usize, Vec<usize>)> {
    let mut found = BTreeMap::<usize, Vec<(u32, usize)>>::new();
-   let wanted = ix
-      .locations()
-      .filter(|location| ix.str_of(location.file).replace('\\', "/").ends_with(file));
+   let wanted = ix.locations().filter(|location| {
+      ix.words_behind(location.file)
+         .replace('\\', "/")
+         .ends_with(file)
+   });
    for location in wanted {
       let slot = location.file.slot;
-      for (site, _) in ix.loads_of(slot..slot + 1) {
+      for (site, _) in ix.reads_of(slot..slot + 1) {
          let Some(func) = ix.function(site) else {
             continue;
          };

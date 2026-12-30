@@ -3,8 +3,6 @@ use std::{
    sync::{
       Mutex,
       MutexGuard,
-      OnceLock,
-      PoisonError,
       atomic::{
          AtomicU64,
          Ordering,
@@ -24,10 +22,19 @@ use phoenix_sigs::locate::voice_request::{
    VoiceRequest,
 };
 
-use crate::gpui::ClosureTable;
+use crate::{
+   detour::Original,
+   gpui::ClosureTable,
+   located::{
+      self,
+      LazyMap,
+      OrWarn,
+   },
+   switches::locked,
+};
 
 const NAME: &str = "Workspace";
-const ANSWER_WAIT: Duration = Duration::from_secs(5);
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 const ASK_FIRST: bool = false;
 
 #[repr(C, align(8))]
@@ -48,12 +55,12 @@ struct Context {
 struct Env {
    channel:   u64,
    workspace: Workspace,
-   request:   RequestFn,
+   request:   RequestCall,
 }
 
-type RequestFn = unsafe extern "C" fn(*mut c_void, u64, u64, bool, *mut Context);
-type SessionFn = unsafe extern "C" fn(*const Context) -> usize;
-type UpdateFn = unsafe extern "C" fn(
+type RequestCall = unsafe extern "C" fn(*mut c_void, u64, u64, bool, *mut Context);
+type SessionCall = unsafe extern "C" fn(*const Context) -> usize;
+type UpdateCall = unsafe extern "C" fn(
    *mut c_void,
    *const Workspace,
    *const u8,
@@ -62,90 +69,56 @@ type UpdateFn = unsafe extern "C" fn(
    *const ClosureTable,
 );
 
-struct Calls {
-   request: RequestFn,
-   update:  UpdateFn,
-}
-
 struct Asked {
    id:      u64,
    channel: u64,
    answer:  Sender<Result<(), VoiceRefusal>>,
 }
 
-static CALLS: OnceLock<Calls> = OnceLock::new();
-static SESSION: OnceLock<SessionFn> = OnceLock::new();
-static SEEN: AtomicU64 = AtomicU64::new(0);
+static REQUEST: Original<RequestCall> = Original::new();
+static UPDATE: Original<UpdateCall> = Original::new();
+static SESSION: Original<SessionCall> = Original::new();
 static WORKSPACE: Mutex<Option<Workspace>> = Mutex::new(None);
 static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
-static NEXT: AtomicU64 = AtomicU64::new(1);
-static JOIN_VTBL: ClosureTable = ClosureTable::sized(
-   join_in as *const c_void,
-   size_of::<Env>(),
-   align_of::<Env>(),
-);
+static JOIN_VTBL: ClosureTable = ClosureTable::holding::<Env>(join_in as *const c_void);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = crate::located::get("voice_request::voice_request", || {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let without = "plugins can't join voice channels";
+   let found = located::get("voice_request::voice_request", || {
       voice_request::voice_request(ix)
    });
-   let VoiceRequest { request, session } = match found {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("voice request: {err}, plugins can't join voice channels");
-         return;
-      },
-   };
-   let update = match crate::located::TEXT_FIELDS.get(ix) {
-      Ok(fields) => fields.write.update,
-      Err(err) => {
-         log::warn!("voice request: {err}, plugins can't join voice channels");
-         return;
-      },
-   };
-   let Some(original) = (unsafe {
-      crate::hook::<SessionFn>(
-         image,
-         session,
-         seen_session as *const () as usize,
-         "voice request",
-      )
-   }) else {
-      return;
-   };
-   let _ = SESSION.set(original);
-   let calls = unsafe {
-      Calls {
-         request: std::mem::transmute::<usize, RequestFn>(request),
-         update:  std::mem::transmute::<usize, UpdateFn>(update),
-      }
-   };
-   if CALLS.set(calls).is_ok() {
+   if let Some(VoiceRequest { request, session }) = found.or_warn("voice request", without)
+      && let Some(fields) = located::TEXT_FIELDS
+         .get(ix)
+         .or_warn("voice request", without)
+      && unsafe { SESSION.at_entry(image, session, session_seen, "voice request") }
+   {
+      UPDATE.point_at(fields.write.update);
+      REQUEST.point_at(request);
       log::info!("voice request: join @ {request:#x}, workspace seen @ {session:#x}");
    }
 }
 
-unsafe extern "C" fn seen_session(context: *const Context) -> usize {
+unsafe extern "C" fn session_seen(context: *const Context) -> usize {
    if !context.is_null() {
       let workspace = unsafe { (*context).workspace };
-      if SEEN.load(Ordering::Relaxed) != workspace.id {
-         *WORKSPACE.lock().unwrap_or_else(PoisonError::into_inner) = Some(workspace);
-         SEEN.store(workspace.id, Ordering::Relaxed);
+      let mut seen = locked(&WORKSPACE);
+      if seen.is_none_or(|seen| seen.id != workspace.id) {
+         *seen = Some(workspace);
       }
    }
-   let original = *SESSION.wait();
-   unsafe { original(context) }
+   unsafe { SESSION.function()(context) }
 }
 
 fn asked() -> MutexGuard<'static, Vec<Asked>> {
-   ASKED.lock().unwrap_or_else(PoisonError::into_inner)
+   locked(&ASKED)
 }
 
 pub fn waiting() -> bool {
    !asked().is_empty()
 }
 
-pub fn give_up() {
+pub fn stop_trying() {
    for Asked {
       channel, answer, ..
    } in std::mem::take(&mut *asked())
@@ -158,13 +131,15 @@ pub fn give_up() {
 }
 
 pub fn join(channel: u64) -> Result<(), VoiceRefusal> {
-   if CALLS.get().is_none() {
+   static NEXT: AtomicU64 = AtomicU64::new(1);
+
+   if !REQUEST.is_hooked() {
       return Err(VoiceRefusal::NotOnThisPlatform);
    }
    if phoenix_runtime::own_voice::placed_in(channel) {
       return Ok(());
    }
-   if SEEN.load(Ordering::Relaxed) == 0 {
+   if locked(&WORKSPACE).is_none() {
       return Err(VoiceRefusal::NotReady);
    }
    let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -178,7 +153,7 @@ pub fn join(channel: u64) -> Result<(), VoiceRefusal> {
       asked().retain(|ask| ask.id != id);
       return Err(VoiceRefusal::NotReady);
    }
-   told.recv_timeout(ANSWER_WAIT).unwrap_or_else(|_| {
+   told.recv_timeout(ANSWER_LIMIT).unwrap_or_else(|_| {
       asked().retain(|ask| ask.id != id);
       log::warn!("voice request: Discord's window did not answer for channel {channel}");
       Err(VoiceRefusal::Failed)
@@ -197,20 +172,20 @@ pub unsafe fn run(app: *mut c_void) {
 }
 
 unsafe fn ask(app: *mut c_void, channel: u64) -> Result<(), VoiceRefusal> {
-   let calls = CALLS.get().ok_or(VoiceRefusal::NotOnThisPlatform)?;
-   let workspace = WORKSPACE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
+   let (Some(request), Some(update)) = (REQUEST.known(), UPDATE.known()) else {
+      return Err(VoiceRefusal::NotOnThisPlatform);
+   };
+   let workspace = locked(&WORKSPACE)
       .filter(|workspace| unsafe { crate::redraw::entity_is_live(app, workspace.id) })
       .ok_or(VoiceRefusal::NotReady)?;
    let mut env = Env {
       channel,
       workspace,
-      request: calls.request,
+      request,
    };
    log::info!("voice request: asking Discord to join channel {channel}");
    unsafe {
-      (calls.update)(
+      update(
          app,
          &raw const workspace,
          NAME.as_ptr(),
@@ -268,7 +243,7 @@ mod tests {
          answer,
       });
       assert!(waiting());
-      give_up();
+      stop_trying();
       assert!(!waiting());
       assert_eq!(told.recv(), Ok(Err(VoiceRefusal::Failed)));
    }

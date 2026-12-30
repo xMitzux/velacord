@@ -1,28 +1,20 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
    Spot,
    Tree,
    app,
    build,
    data,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -71,41 +63,17 @@ struct Role {
    managed:     bool,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-fn cell_number(cell: Option<&Cell>) -> Option<u64> {
-   match cell? {
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      other => cell_text(Some(other))?.parse().ok(),
-   }
-}
-
-async fn guild_row(guild: u64) -> Vec<Cell> {
-   past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
-       json_extract(CAST(v AS TEXT), '$.name'), \
-       json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{guild:020}")],
+async fn stored_roles(guild: u64) -> Vec<Role> {
+   let query = "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1";
+   read_roles(
+      past::first(query, vec![format!("{guild:020}")])
+         .await
+         .text(0),
    )
-   .await
-   .inspect_err(|err| app::note(&format!("role-risk-check: reading the server: {err}")))
-   .ok()
-   .and_then(|rows| rows.rows.into_iter().next())
-   .unwrap_or_default()
 }
 
 fn read_roles(text: Option<String>) -> Vec<Role> {
@@ -149,7 +117,7 @@ async fn member_counts(guild: u64) -> HashMap<u64, u64> {
          rows
             .rows
             .iter()
-            .filter_map(|row| Some((cell_number(row.first())?, cell_number(row.get(1))?)))
+            .filter_map(|row| Some((row.id(0)?, row.id(1)?)))
             .collect()
       },
       Err(err) => {
@@ -166,7 +134,7 @@ async fn member_counts(guild: u64) -> HashMap<u64, u64> {
          .unwrap_or_default();
          let mut counts = HashMap::new();
          for row in &rows {
-            let Some(list) = cell_text(row.first()).and_then(|text| Tree::parse(&text)) else {
+            let Some(list) = row.tree(0) else {
                continue;
             };
             for id in list.items().iter().filter_map(Tree::as_id) {
@@ -324,11 +292,9 @@ fn build(guild: u64, roles: &[Role], counts: &HashMap<u64, u64>) -> Option<(Node
 }
 
 async fn open(guild: u64) {
-   let row = guild_row(guild).await;
-   let server = cell_text(row.first())
-      .or_else(|| cell_text(row.get(1)))
-      .unwrap_or_else(|| "this server".to_owned());
-   let roles = read_roles(cell_text(row.get(2)));
+   let server = names::server(guild).await;
+   let server = server.unwrap_or_else(|| "this server".to_owned());
+   let roles = stored_roles(guild).await;
    if roles.is_empty() {
       screen::toast("This server's roles aren't loaded yet. Open the server and try again");
       return;
@@ -368,18 +334,7 @@ struct RoleRiskCheck;
 )]
 impl Plugin for RoleRiskCheck {
    async fn start() -> Result<(), String> {
-      let action = menus::add(MENU, On::Guild, &Row {
-         face:       Choice {
-            label:  "Role risks".to_owned(),
-            icon:   Some(Icon::Named("ShieldUser".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      menus::keep(MENU, On::Guild, Row::new("Role risks", "ShieldUser"))?;
       Ok(())
    }
 

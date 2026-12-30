@@ -51,7 +51,7 @@ pub fn main_screen(ix: &CodeMap<'_>) -> Found<MainScreen> {
 
 fn method_before(ix: &CodeMap<'_>, method: usize) -> Option<usize> {
    const SLOT: usize = 8;
-   let slots = ix.image.pointers_to(method).into_iter();
+   let slots = ix.image.words_leading_to(method).into_iter();
    let methods = slots.filter_map(|slot| {
       ix.code_at(slot + SLOT)?;
       ix.code_at(slot.checked_sub(SLOT)?)
@@ -155,7 +155,7 @@ pub struct FrameLoop {
 
 const STATUS: isize = 0x10;
 
-pub fn wayland_frame(ix: &CodeMap<'_>) -> Found<FrameLoop> {
+pub fn frame_on_wayland(ix: &CodeMap<'_>) -> Found<FrameLoop> {
    const HEAD: usize = 80;
    let this = ix.isa.takes(0)?;
    let source = ix.source("linux/wayland/window.rs");
@@ -170,7 +170,7 @@ pub fn wayland_frame(ix: &CodeMap<'_>) -> Found<FrameLoop> {
             load.is_some_and(|(_, from)| line.in_given(from) == Some(disp))
          })
       };
-      let marked = marks_in_flight(&body)?;
+      let marked = notes_open_frame(&body)?;
       (loads(0) && loads(isize::from(WORD))).then_some((func, body, marked))
    });
    let (func, body, marked) = frames.single("the frame of a Wayland window")?;
@@ -192,7 +192,7 @@ pub fn wayland_frame(ix: &CodeMap<'_>) -> Found<FrameLoop> {
    })
 }
 
-fn marks_in_flight(body: &Body) -> Option<usize> {
+fn notes_open_frame(body: &Body) -> Option<usize> {
    let holds_one = |value: Value| {
       match value {
          Value::Imm(number) => number == 1,
@@ -258,7 +258,7 @@ fn ping(ix: &CodeMap<'_>, this: Reg) -> Found<usize> {
          return None;
       };
       let passes = last.reg(this).given() == Some(SURFACE);
-      (requested && passes && ix.image.is_code(ping)).then_some(ping)
+      (requested && passes && ix.image.is_made_of_code(ping)).then_some(ping)
    });
    pings.single("the request for a Wayland frame")
 }

@@ -1,33 +1,26 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    app,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   rest::{
-      self,
-      Method,
-   },
-   screen::{
-      self,
-      Note,
-   },
+   rest,
+   rest::Method,
+   screen,
+   screen::Note,
    store,
 };
 
-const DAY_MS: u64 = 86_400_000;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const INCOMING: i64 = 3;
 const LOG: &str = "log";
 const MOST_KEPT: usize = 100;
@@ -38,54 +31,29 @@ enum Hook {
    List,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Rule {
-   #[offer(value = "both", label = "New account and nothing in common")]
-   Both,
-   #[offer(value = "young", label = "Any new account")]
-   Young,
-   #[offer(value = "stranger", label = "Nothing in common, any age")]
-   Stranger,
-}
+velacord_sdk::options! {
+   rule = one_of Rule {
+      *Both "New account and nothing in common",
+      Young "Any new account",
+      Stranger "Nothing in common, any age",
+   },
+      "Filter requests from",
+      "Nothing in common means no shared server and no shared friend";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Act {
-   #[offer(value = "decline", label = "Decline the request")]
-   Decline,
-   #[offer(value = "tell", label = "Only tell me")]
-   Tell,
-}
+   days = number(30.0),
+      "New account means younger than (days)",
+      "Anything from 1 to 365 days";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "rule",
-      title = "Filter requests from",
-      about = "Nothing in common means no shared server and no shared friend",
-      usual = Rule::Both
-   )]
-   rule:   Rule,
-   #[option(
-      key = "days",
-      title = "New account means younger than (days)",
-      about = "From 1 to 365 days",
-      usual = 30.0
-   )]
-   days:   f64,
-   #[option(
-      key = "act",
-      title = "What to do",
-      about = "Declined requests are listed with /filteredrequests, so you can still add someone by hand",
-      usual = Act::Decline
-   )]
-   act:    Act,
-   #[option(
-      key = "notify",
-      title = "Notify me each time",
-      about = "Send a notification for every filtered request",
-      usual = false
-   )]
-   notify: bool,
+   act = one_of Act {
+      *Decline "Decline the request",
+      Tell "Only tell me",
+   },
+      "What to do",
+      "Declined requests are listed with /filteredrequests, so you can still add someone by hand";
+
+   notify = switch(off),
+      "Notify me each time",
+      "Send a notification for every filtered request";
 }
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -95,16 +63,6 @@ struct Entry {
    reason:   String,
    at:       u64,
    declined: bool,
-}
-
-#[derive(Default)]
-struct State {
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
-}
-
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
 }
 
 fn load_log() -> Vec<Entry> {
@@ -124,7 +82,7 @@ fn add_log(entry: Entry) {
 }
 
 fn age_days(user: u64) -> u64 {
-   app::clock().saturating_sub((user >> 22) + DISCORD_EPOCH) / DAY_MS
+   app::clock().saturating_sub(clock::made(user)) / ONE_DAY
 }
 
 #[expect(
@@ -254,27 +212,12 @@ struct FriendRequestFilter;
 impl Plugin for FriendRequestFilter {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hook = events::listen(Hook::Requests, Event::RelationshipAdd, all)?;
-      let command = match commands::add(
-         Hook::List,
+      events::listen(Hook::Requests, Event::RelationshipAdd, all).hold()?;
+      Slash::new(
          "filteredrequests",
          "List the friend requests that were filtered",
-         None,
-         &Form::Words,
-      ) {
-         Ok(command) => Some(command),
-         Err(err) => {
-            app::note(&format!(
-               "friend-request-filter: no /filteredrequests: {}",
-               err.name()
-            ));
-            None
-         },
-      };
-      STATE.with_borrow_mut(|state| {
-         state.hooks = vec![hook];
-         state.command = command;
-      });
+      )
+      .offer(Hook::List);
       Ok(())
    }
 
@@ -294,12 +237,7 @@ impl Plugin for FriendRequestFilter {
       }
       let name = ["global_name", "username"]
          .into_iter()
-         .find_map(|key| {
-            person
-               .field(key)?
-               .as_text()
-               .filter(|name| !name.trim().is_empty())
-         })
+         .find_map(|key| person.text(key).filter(|name| !name.trim().is_empty()))
          .unwrap_or_else(|| "Someone".to_owned());
       judge(user, name).await;
    }

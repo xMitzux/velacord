@@ -22,37 +22,37 @@ use phoenix_runtime::{
    Holding,
    ImportedDesign,
    Look,
-   LookError,
+   LookDenied,
+   LookOfRow,
    MemoryUse,
    NavigationRefusal,
    Notice,
-   PageControl,
-   PageSpec,
-   PanelSpec,
+   PageCommand,
+   PagePlan,
+   PanelPlan,
    Picker,
    Platform,
+   PluginAction,
    PluginCommand,
    PluginTab,
    PresenceRefusal,
-   RowLook,
    ScreenPiece,
-   ShortcutSpec,
-   SoundSource,
+   ShortcutPlan,
    StreamRefusal,
-   ThemeInfo,
+   ThemeFacts,
    Tweak,
-   WasmAction,
    WasmEmojiAction,
    WasmHints,
    WasmMark,
    WasmStickerAction,
-   account::FrontAccount,
+   WhereSoundIs,
+   account::AccountInFront,
    discord::{
       ApiFault,
       AppConsent,
    },
    fetch::{
-      FetchError,
+      FetchTrouble,
       Request,
       Response,
    },
@@ -64,10 +64,10 @@ use phoenix_runtime::{
    store::{
       self,
       Rows,
-      StoreError,
+      StoreTrouble,
    },
    update::{
-      LoaderUpdates,
+      CoreUpdates,
       Slot,
       Update,
    },
@@ -141,7 +141,7 @@ fn redecorate(decoration: Decoration, only: Option<u64>) {
       Decoration::MessageContent
       | Decoration::MessageContentAbove
       | Decoration::MessageContentMarkup
-      | Decoration::MessageHeader
+      | Decoration::HeaderOfMessage
       | Decoration::MessageText => {
          if let Some(message) = only {
             context_menu::message_changed(message);
@@ -169,22 +169,22 @@ impl Platform for Desktop {
    }
 
    fn session_account(&self) -> Option<u64> {
-      front_account::user()
+      account_in_front::user()
    }
 
-   fn front_account(&self) -> FrontAccount {
-      whereabouts::front_account()
+   fn account_in_front(&self) -> AccountInFront {
+      whereabouts::account_in_front()
    }
 
    fn here(&self) -> Here {
       whereabouts::here()
    }
 
-   fn send(&self, request: &Request) -> Result<Response, FetchError> {
+   fn send(&self, request: &Request) -> Result<Response, FetchTrouble> {
       fetch::send(request)
    }
 
-   fn query(&self, file: &Path, sql: &str, values: &[String]) -> Result<Rows, StoreError> {
+   fn query(&self, file: &Path, sql: &str, values: &[String]) -> Result<Rows, StoreTrouble> {
       store::sqlite(file, sql, values)
    }
 
@@ -213,7 +213,7 @@ impl Platform for Desktop {
             Error::Reply => {
                ApiFault::Command {
                   name,
-                  message: "the reply is not UTF-8".to_owned(),
+                  message: "the answer holds bytes that aren't text".to_owned(),
                }
             },
          }
@@ -227,7 +227,7 @@ impl Platform for Desktop {
 
    #[cfg(any(windows, target_os = "linux"))]
    fn resend_voice_state(&self) -> bool {
-      resend::voice_state()
+      resend::state_in_voice()
    }
 
    fn show_activity(
@@ -251,8 +251,8 @@ impl Platform for Desktop {
       settings::refresh();
    }
 
-   fn plugins_changed(&self) {
-      looks::follow_theme_plugins();
+   fn plugin_list_changed(&self) {
+      looks::watch_theme_plugins();
       settings::refresh();
    }
 
@@ -290,15 +290,15 @@ impl Platform for Desktop {
       }
    }
 
-   fn loader_updates(&self) -> LoaderUpdates {
+   fn core_updates(&self) -> CoreUpdates {
       managed::loader().updates()
    }
 
-   fn update_loader(&self, slot: Slot, version: &str, update: &Update) {
+   fn renew_core(&self, slot: Slot, version: &str, update: &Update) {
       updates::run(slot, version, update);
    }
 
-   fn discord_build(&self) -> Option<String> {
+   fn build_of_discord(&self) -> Option<String> {
       discord_version::installed()
    }
 
@@ -324,7 +324,7 @@ impl Platform for Desktop {
       mounted::mount(id, slot, button)
    }
 
-   fn update_button(&self, id: u64, button: &ButtonParts) {
+   fn refresh_button(&self, id: u64, button: &ButtonParts) {
       mounted::update(id, button);
    }
 
@@ -332,38 +332,38 @@ impl Platform for Desktop {
       mounted::unmount(id);
    }
 
-   fn set_folder_icon(&self, id: u64, folder: u64, url: &str) -> Result<(), Denied> {
+   fn dress_folder(&self, id: u64, folder: u64, url: &str) -> Result<(), Denied> {
       found(folder_icons::set(id, folder, url))
    }
 
-   fn user_panels(&self) -> Result<(), Denied> {
+   fn panels_by_user(&self) -> Result<(), Denied> {
       found(user_panel::hooked())
    }
 
-   fn show_user_panel(&self, id: u64, panel: Option<&PanelSpec>) {
+   fn put_panel_up(&self, id: u64, panel: Option<&PanelPlan>) {
       match panel {
-         Some(panel) => mounted::show_panel(id, panel),
+         Some(panel) => mounted::present_panel(id, panel),
          None => user_panel::remove(&[id]),
       }
    }
 
-   fn remove_user_panel(&self, id: u64) {
+   fn take_panel_down(&self, id: u64) {
       user_panel::remove(&[id]);
    }
 
-   fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), Denied> {
+   fn open_page(&self, id: u64, page: &PagePlan) -> Result<(), Denied> {
       pages::open(id, page)
    }
 
-   fn update_page(&self, id: u64, page: &PageSpec) {
+   fn refresh_page(&self, id: u64, page: &PagePlan) {
       pages::update(id, page);
    }
 
-   fn close_page(&self, id: u64) {
+   fn take_page_down(&self, id: u64) {
       pages::close(id);
    }
 
-   fn page_control(&self, control: PageControl) -> Result<(), Denied> {
+   fn page_command(&self, control: PageCommand) -> Result<(), Denied> {
       pages::can_draw(control)
    }
 
@@ -371,7 +371,7 @@ impl Platform for Desktop {
       &self,
       title: Option<&str>,
       message: Option<&str>,
-      options: &[RowLook],
+      options: &[LookOfRow],
    ) -> Result<Option<u32>, Denied> {
       Ok(pages::choose(title, message, options))
    }
@@ -380,29 +380,29 @@ impl Platform for Desktop {
       found(profile_card::ready())
    }
 
-   fn tab_added(&self, tab: &PluginTab) -> Result<(), Denied> {
-      context_menu::tab_added(tab);
+   fn plugin_tab_came(&self, tab: &PluginTab) -> Result<(), Denied> {
+      context_menu::plugin_tab_came(tab);
       Ok(())
    }
 
-   fn tab_removed(&self, tab: &PluginTab) {
-      context_menu::tab_removed(tab.id);
+   fn plugin_tab_left(&self, tab: &PluginTab) {
+      context_menu::plugin_tab_left(tab.id);
    }
 
-   fn fill_tab(&self, _: &PluginTab, _: u64, id: u64, page: &PageSpec) -> Result<(), Denied> {
+   fn fill_tab(&self, _: &PluginTab, _: u64, id: u64, page: &PagePlan) -> Result<(), Denied> {
       pages::open(id, page)
    }
 
-   fn action_added(&self, action: &WasmAction) -> Result<(), Denied> {
+   fn plugin_action_came(&self, action: &PluginAction) -> Result<(), Denied> {
       if context_menu::supports(action.target) {
-         context_menu::wasm_added(action);
+         context_menu::plugin_row_came(action);
          return Ok(());
       }
       Err(Denied::NotOnThisPlatform)
    }
 
-   fn action_removed(&self, action: &WasmAction) {
-      context_menu::wasm_removed(action.id);
+   fn plugin_action_left(&self, action: &PluginAction) {
+      context_menu::plugin_row_left(action.id);
    }
 
    fn emoji_action_added(&self, action: &WasmEmojiAction) -> Result<(), Denied> {
@@ -441,11 +441,11 @@ impl Platform for Desktop {
       redecorate(decorator.decoration, only);
    }
 
-   fn command_added(&self, command: &PluginCommand) -> Result<(), CommandDenied> {
+   fn plugin_command_came(&self, command: &PluginCommand) -> Result<(), CommandDenied> {
       commands::add(command)
    }
 
-   fn command_removed(&self, id: u64) {
+   fn plugin_command_left(&self, id: u64) {
       commands::remove(id);
    }
 
@@ -458,7 +458,7 @@ impl Platform for Desktop {
    }
 
    #[cfg(any(x86_desktop, arm64_desktop))]
-   fn insert_composer(&self, text: &str) -> Result<(), Denied> {
+   fn write_in_composer(&self, text: &str) -> Result<(), Denied> {
       composer::input::insert(self, text)
    }
 
@@ -472,25 +472,25 @@ impl Platform for Desktop {
       composer_keys::pastes(on)
    }
 
-   fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), Denied> {
-      let key = shortcuts::key_name(&shortcut.key).ok_or(Denied::NotFoundInThisBuild)?;
-      shortcuts::hold(id, ShortcutSpec { key, ..shortcut });
+   fn claim_shortcut(&self, id: u64, shortcut: ShortcutPlan) -> Result<(), Denied> {
+      let key = shortcuts::name_of_key(&shortcut.key).ok_or(Denied::NotFoundInThisBuild)?;
+      shortcuts::hold(id, ShortcutPlan { key, ..shortcut });
       Ok(())
    }
 
-   fn remove_shortcut(&self, id: u64) {
+   fn free_shortcut(&self, id: u64) {
       shortcuts::release(id);
    }
 
-   fn add_global_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), Denied> {
-      desk::add_global_shortcut(id, &shortcut)
+   fn claim_global_shortcut(&self, id: u64, shortcut: ShortcutPlan) -> Result<(), Denied> {
+      desk::claim_global_shortcut(id, &shortcut)
    }
 
-   fn remove_global_shortcut(&self, id: u64) {
-      desk::remove_global_shortcut(id);
+   fn free_global_shortcut(&self, id: u64) {
+      desk::free_global_shortcut(id);
    }
 
-   fn double_taps(&self, on: bool) -> Result<(), Denied> {
+   fn watch_double_taps(&self, on: bool) -> Result<(), Denied> {
       double_click::set_active(on);
       Ok(())
    }
@@ -505,7 +505,7 @@ impl Platform for Desktop {
       id.map(Holding::Hidden).ok_or(Denied::NotFoundInThisBuild)
    }
 
-   fn let_go(&self, holding: Holding) {
+   fn release_hold(&self, holding: Holding) {
       let (Holding::Hidden(id) | Holding::Tweak(id)) = holding;
       holds::release(id);
    }
@@ -531,9 +531,9 @@ impl Platform for Desktop {
       can
    }
 
-   fn list_changed(&self, list: SideList) {
+   fn list_is_new(&self, list: SideList) {
       match list {
-         SideList::Channels => channels::redraw_soon(),
+         SideList::Channels => channels::plan_redraw(),
          SideList::DirectMessages | SideList::Members => Place::Members.redraw(),
          SideList::Servers => server_list::refilter(),
       }
@@ -546,21 +546,7 @@ impl Platform for Desktop {
 
    #[cfg(x86_desktop)]
    fn set_dm_layout(&self, layout: DmLayout) -> Result<(), RuleError> {
-      let headings = layout.headings.into_iter().map(|heading| {
-         dm_list::Heading {
-            id:        heading.id,
-            title:     heading.title,
-            color:     heading.color,
-            at:        heading.at,
-            collapsed: heading.collapsed,
-         }
-      });
-      let plan = dm_list::Plan {
-         headings: headings.collect(),
-         hidden:   layout.hidden,
-         order:    layout.order,
-      };
-      dm_list::set_plan(plan).map_err(|dm_list::PlanError::TooMany| RuleError::TooMany)
+      dm_list::set_plan(layout)
    }
 
    #[cfg(x86_desktop)]
@@ -573,7 +559,7 @@ impl Platform for Desktop {
       dm_list::picked()
    }
 
-   fn drawn_message(&self, message: u64) -> Option<Arc<str>> {
+   fn message_on_screen(&self, message: u64) -> Option<Arc<str>> {
       rows::json(message)
    }
 
@@ -611,7 +597,7 @@ impl Platform for Desktop {
       image_zoom::lens()
    }
 
-   fn set_look(&self, id: u64, look: &Look) -> Result<(), LookError> {
+   fn wear_look(&self, id: u64, look: &Look) -> Result<(), LookDenied> {
       look::set(id, look)
    }
 
@@ -619,37 +605,37 @@ impl Platform for Desktop {
       looks::release(&looks::Owner::Wasm(id));
    }
 
-   fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
+   fn themes(&self) -> Result<Vec<ThemeFacts>, LookDenied> {
       look::themes()
    }
 
-   fn open_themes_folder(&self) -> Result<(), LookError> {
+   fn show_theme_folder(&self) -> Result<(), LookDenied> {
       look::open_themes();
       Ok(())
    }
 
-   fn font_families(&self) -> Result<Vec<String>, LookError> {
+   fn fonts_here(&self) -> Result<Vec<String>, LookDenied> {
       look::fonts()
    }
 
-   fn add_font(&self, into: &Path, link: &str) -> Result<String, LookError> {
+   fn add_font(&self, into: &Path, link: &str) -> Result<String, LookDenied> {
       look::add_font(into, link)
    }
 
-   fn get_emoji_style(&self, into: &Path) -> Result<u32, LookError> {
+   fn get_emoji_style(&self, into: &Path) -> Result<u32, LookDenied> {
       look::emoji_style(into)
    }
 
-   fn pick_picture(&self, into: &Path) -> Result<Option<String>, LookError> {
-      picture::pick(into).map_err(LookError::Failed)
+   fn pick_picture(&self, into: &Path) -> Result<Option<String>, LookDenied> {
+      picture::pick(into).map_err(LookDenied::Failed)
    }
 
-   fn edit_layout(&self, pieces: &[ScreenPiece]) -> Result<Option<Vec<ScreenPiece>>, LookError> {
-      layout_edit::edit(pieces).map_err(LookError::Failed)
+   fn edit_layout(&self, pieces: &[ScreenPiece]) -> Result<Option<Vec<ScreenPiece>>, LookDenied> {
+      layout_edit::edit(pieces).map_err(LookDenied::Failed)
    }
 
-   fn import_design(&self, into: &Path) -> Result<Option<ImportedDesign>, LookError> {
-      design_file::import(into).map_err(LookError::Failed)
+   fn import_design(&self, into: &Path) -> Result<Option<ImportedDesign>, LookDenied> {
+      design_file::import(into).map_err(LookDenied::Failed)
    }
 
    fn export_design(
@@ -658,12 +644,12 @@ impl Platform for Desktop {
       name: &str,
       design: &str,
       pictures: &[String],
-   ) -> Result<bool, LookError> {
-      design_file::export(from, name, design, pictures).map_err(LookError::Failed)
+   ) -> Result<bool, LookDenied> {
+      design_file::export(from, name, design, pictures).map_err(LookDenied::Failed)
    }
 
-   fn restart(&self) -> Result<(), LookError> {
-      recovery::restart().map_err(LookError::Failed)
+   fn restart(&self) -> Result<(), LookDenied> {
+      recovery::restart().map_err(LookDenied::Failed)
    }
 
    fn restart_in_background(&self) -> Result<(), Denied> {
@@ -706,8 +692,8 @@ impl Platform for Desktop {
       phoenix_ui_desktop::copy(text).map_err(|err| failed("copy", &err))
    }
 
-   fn open_url(&self, url: &str) -> Result<(), Denied> {
-      phoenix_ui_desktop::open_url(url).map_err(|err| failed(&format!("open {url}"), &err))
+   fn follow_link(&self, url: &str) -> Result<(), Denied> {
+      phoenix_ui_desktop::follow_link(url).map_err(|err| failed(&format!("open {url}"), &err))
    }
 
    fn open_in_client(&self, link: &str) -> Result<(), NavigationRefusal> {
@@ -738,7 +724,7 @@ impl Platform for Desktop {
       desk::end_text_stream(id);
    }
 
-   fn play_sound(&self, plugin: &str, sound: SoundSource, volume: u8) -> Result<(), AudioRefusal> {
+   fn play_sound(&self, plugin: &str, sound: WhereSoundIs, volume: u8) -> Result<(), AudioRefusal> {
       audio::play(plugin, sound, volume)
    }
 
@@ -756,14 +742,14 @@ impl Platform for Desktop {
    }
 
    #[cfg(any(x86_desktop, arm64_desktop))]
-   fn voice_joins(&self, on: bool) -> Result<(), Denied> {
+   fn watch_voice_entry(&self, on: bool) -> Result<(), Denied> {
       found(!on || join_calls::ready())?;
-      join_calls::set_wasm_active(on);
+      join_calls::let_plugins_listen(on);
       Ok(())
    }
 
    #[cfg(all(windows, x86_desktop))]
-   fn join_voice(&self, channel: u64) -> Result<(), VoiceRefusal> {
+   fn enter_voice(&self, channel: u64) -> Result<(), VoiceRefusal> {
       voice_request::join(channel)
    }
 
@@ -778,7 +764,7 @@ impl Platform for Desktop {
    }
 
    #[cfg(all(windows, x86_desktop))]
-   fn share_screen(&self, source: &str) -> Result<(), ShareRefusal> {
+   fn start_sharing(&self, source: &str) -> Result<(), ShareRefusal> {
       share::start(source)
    }
 
@@ -808,7 +794,7 @@ impl Platform for Desktop {
    }
 
    #[cfg(windows)]
-   fn stop_recording(&self, plugin: &str) {
+   fn end_recording(&self, plugin: &str) {
       voice_buffer::stop(plugin);
    }
 

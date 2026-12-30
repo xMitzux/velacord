@@ -23,7 +23,7 @@ use super::{
 use crate::{
    Control,
    Header,
-   PluginInfo,
+   PluginFacts,
    PluginStatus,
    wasm::{
       Shared,
@@ -31,6 +31,7 @@ use crate::{
       media,
       options::setting_of,
       session::{
+         Call,
          Live,
          Session,
          exec,
@@ -121,11 +122,10 @@ impl Plugin {
    }
 
    pub(super) fn wanted(&self) -> bool {
-      match *lock(&self.state) {
-         State::Foreign { wanted } => wanted,
-         State::Off => false,
-         State::Starting(_) | State::On { .. } | State::Pausing(_) | State::Failed(_) => true,
-      }
+      !matches!(
+         *lock(&self.state),
+         State::Off | State::Foreign { wanted: false }
+      )
    }
 
    fn leave(&self, mut state: MutexGuard<'_, State>, next: State) {
@@ -164,23 +164,25 @@ impl Plugin {
       Some(attempt)
    }
 
+   fn still_starting(&self, attempt: Attempt) -> Option<MutexGuard<'_, State>> {
+      let state = lock(&self.state);
+      matches!(*state, State::Starting(now) if now == attempt).then_some(state)
+   }
+
    pub(super) fn started(&self, attempt: Attempt, session: &Arc<Session>, live: Live) -> bool {
-      let mut state = lock(&self.state);
-      let expected = matches!(*state, State::Starting(now) if now == attempt);
-      if expected {
-         session.start(live);
-         *state = State::On {
-            session: Arc::clone(session),
-            crashes: attempt.crashes,
-         };
-      }
-      drop(state);
-      expected
+      let Some(mut state) = self.still_starting(attempt) else {
+         return false;
+      };
+      session.start(live);
+      *state = State::On {
+         session: Arc::clone(session),
+         crashes: attempt.crashes,
+      };
+      true
    }
 
    pub(super) fn did_not_start(&self, attempt: Attempt, why: String) {
-      let mut state = lock(&self.state);
-      if matches!(*state, State::Starting(now) if now == attempt) {
+      if let Some(mut state) = self.still_starting(attempt) {
          log::error!("[{}] {why}", self.shared.name);
          *state = State::Failed(why);
       }
@@ -198,14 +200,14 @@ impl Plugin {
       Some((state, crashes))
    }
 
-   pub(crate) fn failed_by(&self, session: &Arc<Session>, why: String) {
+   pub(crate) fn broke_because(&self, session: &Arc<Session>, why: String) {
       if let Some((state, _)) = self.running(session) {
          log::error!("[{}] {why}", self.shared.name);
          self.end(state, State::Failed(why));
       }
    }
 
-   pub(crate) fn trapped_in(self: &Arc<Self>, session: &Arc<Session>, trap: &wasmtime::Error) {
+   pub(crate) fn stopped_inside(self: &Arc<Self>, session: &Arc<Session>, trap: &wasmtime::Error) {
       let Some((state, crashes)) = self.running(session) else {
          return;
       };
@@ -213,14 +215,14 @@ impl Plugin {
       let pause = PAUSES.get(crashes);
       let crashes = crashes + 1;
       let Some(&pause) = pause else {
-         log::error!("[{name}] turned off after trapping {crashes} times: {trap:#}");
+         log::error!("[{name}] is off now, it crashed {crashes} times: {trap:#}");
          self.end(
             state,
-            State::Failed(format!("trapped {crashes} times, last: {trap:#}")),
+            State::Failed(format!("crashed {crashes} times, the last one: {trap:#}")),
          );
          return;
       };
-      log::error!("[{name}] trapped, restarting in {pause:?}: {trap:#}");
+      log::error!("[{name}] crashed and comes back in {pause:?}: {trap:#}");
       let attempt = Attempt::after(crashes);
       self.leave(state, State::Pausing(attempt));
       if let Some(exec) = exec() {
@@ -252,7 +254,7 @@ impl Plugin {
       let plugin = Arc::clone(&self);
       let restart = thread::Builder::new().name("velacord-wasm-restart".to_owned());
       if let Err(err) = restart.spawn(move || host.start_again(&plugin, attempt)) {
-         self.did_not_start(attempt, format!("no restart thread: {err}"));
+         self.did_not_start(attempt, format!("nothing can bring it back: {err}"));
       }
    }
 
@@ -261,15 +263,7 @@ impl Plugin {
          return;
       };
       let (tidying, tidied) = mpsc::channel::<()>();
-      session.run(Box::new(move |accessor, exports| {
-         Box::pin(async move {
-            let _until_it_is_done = tidying;
-            match &exports.stop {
-               Some(handler) => handler.call_stop(accessor).await,
-               None => Ok(()),
-            }
-         })
-      }));
+      session.run(Call::Stop(tidying));
       if tidied.recv_timeout(TIDYING_MAY_TAKE) == Err(RecvTimeoutError::Timeout) {
          log::warn!("[{}] did not finish tidying up in time", self.shared.name);
       }
@@ -284,7 +278,7 @@ impl Plugin {
       }
    }
 
-   pub(super) fn info(&self) -> PluginInfo {
+   pub(super) fn info(&self) -> PluginFacts {
       let shared = &self.shared;
       let settings = {
          let (specs, chosen) = (lock(&shared.specs), lock(&shared.chosen));
@@ -298,7 +292,7 @@ impl Plugin {
          });
          settings.collect()
       };
-      PluginInfo {
+      PluginFacts {
          name: shared.name.clone(),
          header: self.header.clone(),
          state: self.shown_state(),
@@ -329,7 +323,7 @@ mod tests {
    #[test]
    fn an_old_attempt_changes_nothing() {
       let (plugin, first) = plugin("attempts", First::Starts);
-      assert!(plugin.turn_on().is_none(), "it is starting already");
+      assert!(plugin.turn_on().is_none(), "it's on its way");
       let second = plugin.start_over().unwrap();
       assert_ne!(first, second);
       plugin.did_not_start(first, "late".to_owned());
@@ -364,21 +358,21 @@ mod tests {
       };
       for crashes in 0..PAUSES.len() {
          let session = session(crashes);
-         plugin.trapped_in(&session, &trap);
+         plugin.stopped_inside(&session, &trap);
          assert!(
             matches!(*lock(&plugin.state), State::Pausing(next) if next.crashes == crashes + 1)
          );
-         plugin.trapped_in(&session, &trap);
+         plugin.stopped_inside(&session, &trap);
          assert!(
             plugin.shown_state().is_on(),
             "the old session does not count twice"
          );
       }
-      plugin.trapped_in(&session(PAUSES.len()), &trap);
+      plugin.stopped_inside(&session(PAUSES.len()), &trap);
       let PluginStatus::Failed(why) = plugin.shown_state() else {
          panic!("still on");
       };
-      assert_eq!(why, "trapped 4 times, last: boom");
+      assert_eq!(why, "crashed 4 times, the last one: boom");
    }
 
    #[test]

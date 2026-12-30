@@ -20,7 +20,7 @@ fn crowd(votes: i64) -> Value {
 
 fn title(app: &App) -> String {
    let video = Message::new(900).video("https://www.youtube.com/watch?v=dQw4w9WgXcQ", LOUD);
-   let at_once = app.passes_on(&video).expect("Discord takes the message");
+   let at_once = app.send_in(&video).expect("Discord lets the message in");
    let shown = app.late_update().unwrap_or(at_once);
    assert_eq!(shown.each("/embeds", "title").len(), 1);
    shown

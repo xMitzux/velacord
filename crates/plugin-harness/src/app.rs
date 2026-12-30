@@ -19,10 +19,10 @@ use phoenix_runtime::{
    Gesture,
    Look,
    MemoryUse,
-   MenuTarget,
-   PageSpec,
+   PagePlan,
    PluginStatus,
    Tweak,
+   WhereInMenu,
    arguments::Input,
    discord::{
       self,
@@ -40,6 +40,7 @@ use serde_json::{
 };
 
 use crate::{
+   Host,
    client::{
       Banner,
       Held,
@@ -117,7 +118,7 @@ impl App {
 
    pub fn wait(&self, time: Duration) {
       thread::sleep(time);
-      self.session.wait().expect("the plugin settles");
+      self.session.wait().expect("the plugin comes to rest");
    }
 
    pub(crate) fn settle(&self) {
@@ -129,17 +130,17 @@ impl App {
          }
          thread::sleep(AFTER_PICK);
       }
-      self.session.wait().expect("the plugin settles");
+      self.session.wait().expect("the plugin comes to rest");
    }
 
    pub fn happens(&self, event: impl Into<Event>) {
       let event = event.into();
       let name = event.name;
-      assert!(self.receive(event), "{name} did not reach Discord");
+      assert!(self.receive(event), "Discord never got {name}");
    }
 
    #[must_use]
-   pub fn passes_on(&self, event: impl Into<Event>) -> Option<Json> {
+   pub fn send_in(&self, event: impl Into<Event>) -> Option<Json> {
       let event = event.into();
       let name = event.name;
       while self.session.taken().is_some() {}
@@ -161,11 +162,11 @@ impl App {
       let Event { name, data } = event;
       assert!(
          self.session.has_event(name),
-         "this Discord build has no {name}"
+         "there's no {name} in this Discord"
       );
       let frame = json!({ "t": name, "d": Json::written(name, data).whole() });
       let accepted = self.session.receive(&frame.to_string());
-      accepted.expect("the plugin settles")
+      accepted.expect("the plugin comes to rest")
    }
 
    fn taken(&self, name: &str) -> Option<Json> {
@@ -204,7 +205,7 @@ impl App {
       let text = message["content"].as_str().unwrap_or_default().to_owned();
       message["content"] = self.send(&text)?.into();
       let sent = self.leaves(&path, message.to_string().as_bytes())?;
-      let sent = serde_json::from_slice(&sent).expect("the plugin leaves JSON");
+      let sent = left(&sent);
       Some(Json::read(&route, sent))
    }
 
@@ -221,11 +222,8 @@ impl App {
             "/channels/1/attachments",
             upload.whole().to_string().as_bytes(),
          )
-         .expect("the upload is sent");
-      let sent = Json::read(
-         route,
-         serde_json::from_slice(&sent).expect("the plugin leaves JSON"),
-      );
+         .expect("the upload goes out");
+      let sent = Json::read(route, left(&sent));
       let names = sent.each("/files", "filename").into_iter();
       names.filter_map(Value::as_str).map(str::to_owned).collect()
    }
@@ -233,7 +231,7 @@ impl App {
    #[must_use]
    pub fn leaves(&self, path: &str, body: &[u8]) -> Option<Vec<u8>> {
       let action = discord::watch_request("POST", &format!("{API}{path}"), &[], body);
-      self.session.wait().expect("the plugin settles");
+      self.session.wait().expect("the plugin comes to rest");
       match action {
          RequestVerdict::Pass => Some(body.to_vec()),
          RequestVerdict::Replace(body) => Some(body),
@@ -245,15 +243,12 @@ impl App {
    pub fn loads(&self, path: &str, answer: Value) -> Json {
       let route = format!("GET {path}");
       let answer = written(&route, answer);
-      let shown = match discord::watch_response("GET", &format!("{API}{path}")) {
-         Some(watched) => discord::run_response_hooks(watched, 200, answer).1,
+      let shown = match discord::expect_response("GET", &format!("{API}{path}")) {
+         Some(watched) => discord::tell_response_watchers(watched, 200, answer).1,
          None => answer,
       };
       self.settle();
-      Json::read(
-         &route,
-         serde_json::from_slice(&shown).expect("the plugin leaves JSON"),
-      )
+      Json::read(&route, left(&shown))
    }
 
    #[must_use]
@@ -263,11 +258,9 @@ impl App {
          "op": 3,
          "d": { "status": "online", "since": 0, "afk": false, "activities": activities.whole() },
       });
-      let sent = match gateway::observe_send(&frame.to_string()) {
+      let sent = match gateway::see_send(&frame.to_string()) {
          SendVerdict::Pass => frame,
-         SendVerdict::Replace(frame) => {
-            serde_json::from_str(&frame).expect("the plugin leaves JSON")
-         },
+         SendVerdict::Replace(frame) => left(frame.as_bytes()),
          SendVerdict::Drop => return Value::Null,
       };
       self.settle();
@@ -280,11 +273,11 @@ impl App {
       let open = world().open;
       let outcome = commands::run(name, Input::Typed(typed), open);
       self.settle();
-      outcome.unwrap_or_else(|| panic!("the plugin has no /{name}"))
+      outcome.unwrap_or_else(|| panic!("/{name} belongs to the plugin"))
    }
 
    #[must_use]
-   pub fn double_tap(&self, message: &Message) -> Option<Gesture> {
+   pub fn tap_twice(&self, message: &Message) -> Option<Gesture> {
       phoenix_runtime::wasm_double_tap(&message.checked(), None)
    }
 
@@ -319,7 +312,7 @@ impl App {
    #[must_use]
    pub fn drawn(&self, spot: Decoration, id: u64) -> Vec<String> {
       drop(phoenix_runtime::wasm_decorate(spot, id));
-      self.session.wait().expect("the plugin settles");
+      self.session.wait().expect("the plugin comes to rest");
       let drawn = phoenix_runtime::wasm_decorate(spot, id);
       drawn.iter().map(phoenix_runtime::Rendered::text).collect()
    }
@@ -373,12 +366,12 @@ impl App {
    }
 
    #[must_use]
-   pub fn has_row(&self, menu: MenuTarget) -> bool {
+   pub fn has_row(&self, menu: WhereInMenu) -> bool {
       !rows(menu).is_empty()
    }
 
    #[must_use]
-   pub fn row(&self, menu: MenuTarget) -> Row<'_> {
+   pub fn row(&self, menu: WhereInMenu) -> Row<'_> {
       let (id, label) = self.newest(rows(menu), &format!("row in the {menu:?} menu"));
       Row {
          app: self,
@@ -391,7 +384,7 @@ impl App {
    pub fn page(&self) -> Page<'_> {
       let page = held(|held| {
          match held {
-            Held::Page(id, page) => Some((*id, PageSpec::clone(page))),
+            Held::Page(id, page) => Some((*id, PagePlan::clone(page))),
             _ => None,
          }
       });
@@ -419,11 +412,15 @@ fn written(place: &str, body: Value) -> Vec<u8> {
    Json::written(place, body).whole().to_string().into_bytes()
 }
 
+fn left(json: &[u8]) -> Value {
+   serde_json::from_slice(json).expect("what the plugin wrote is JSON")
+}
+
 fn held<T>(want: impl Fn(&Held) -> Option<T>) -> Vec<T> {
    book().held().filter_map(want).collect()
 }
 
-fn rows(menu: MenuTarget) -> Vec<(u64, String)> {
+fn rows(menu: WhereInMenu) -> Vec<(u64, String)> {
    held(|held| {
       match held {
          Held::Row(place, id, label) if *place == menu => Some((*id, label.clone())),
@@ -433,10 +430,7 @@ fn rows(menu: MenuTarget) -> Vec<(u64, String)> {
 }
 
 fn read_event(name: &str, event: &str) -> Json {
-   Json::read(
-      name,
-      serde_json::from_str(event).expect("the plugin leaves JSON"),
-   )
+   Json::read(name, left(event.as_bytes()))
 }
 
 pub struct Button<'app> {
@@ -492,9 +486,9 @@ impl Row<'_> {
    pub fn shows_on<'a>(&self, on: impl Into<On<'a>>) -> bool {
       let shows = match on.into() {
          On::Message(message) => phoenix_runtime::wasm_action_asked(self.id, &message.checked()),
-         On::Person(id) => phoenix_runtime::wasm_menu_asked(self.id, MenuTarget::User, id),
+         On::Person(id) => phoenix_runtime::wasm_menu_asked(self.id, WhereInMenu::User, id),
       };
-      shows.expect("the plugin answers whether its row shows")
+      shows.expect("the plugin says if its row shows")
    }
 
    pub fn press<'a>(&self, on: impl Into<On<'a>>) {
@@ -510,7 +504,7 @@ impl Row<'_> {
          On::Message(message) => {
             phoenix_runtime::wasm_action_press(self.id, child, &message.checked());
          },
-         On::Person(id) => phoenix_runtime::wasm_menu_press(self.id, child, MenuTarget::User, id),
+         On::Person(id) => phoenix_runtime::wasm_menu_press(self.id, child, WhereInMenu::User, id),
       }
       self.app.settle();
    }
@@ -545,7 +539,7 @@ pub fn with_plugin<F: FnOnce(&App)>(play: F) {
          assert_all_asked();
       },
       PluginStatus::Unsupported { .. } => {},
-      state => panic!("{plugin} did not start on {}: {state:?}", setup.host),
+      state => panic!("{plugin} doesn't run on {}: {state:?}", setup.host),
    }
 }
 
@@ -561,29 +555,27 @@ fn assert_all_asked() {
 }
 
 fn run_on_every_host(test: &str, setups: &[Setup]) {
-   let this = env::current_exe().expect("the test binary has a path");
-   let failed = thread::scope(|scope| {
-      let runs = setups.iter().map(|setup| {
-         let mut run = Command::new(&this);
-         run.args([test, "--exact", "--nocapture", "--test-threads=1"]);
-         run.env(AS_HOST, setup.host.os());
-         (setup.host, scope.spawn(move || run.output()))
-      });
-      let runs = runs.collect::<Vec<_>>().into_iter();
-      let failed = runs.filter_map(|(host, run)| {
-         let run = run
-            .join()
-            .expect("the run is watched")
-            .expect("the test binary starts");
-         let ran = String::from_utf8_lossy(&run.stdout).contains("test result: ok. 1 passed");
-         (!run.status.success() || !ran).then(|| {
-            format!(
-               "on {host}:\n{}",
-               String::from_utf8_lossy(&run.stderr).trim_end()
-            )
-         })
-      });
-      failed.collect::<Vec<String>>()
+   let this = env::current_exe().expect("this test program knows where it is");
+   let failure = |host: Host| {
+      let run = Command::new(&this)
+         .args([test, "--exact", "--nocapture", "--test-threads=1"])
+         .env(AS_HOST, host.os())
+         .output()
+         .expect("this test program can start");
+      let [said, complained] = [&run.stdout, &run.stderr].map(|out| String::from_utf8_lossy(out));
+      let passed = run.status.success() && said.contains("test result: ok. 1 passed");
+      (!passed).then(|| format!("on {host}:\n{}", complained.trim_end()))
+   };
+   let failed: Vec<String> = thread::scope(|scope| {
+      let start = |setup: &Setup| {
+         let host = setup.host;
+         scope.spawn(move || failure(host))
+      };
+      let runs: Vec<_> = setups.iter().map(start).collect();
+      runs
+         .into_iter()
+         .filter_map(|run| run.join().expect("the run is watched"))
+         .collect()
    });
    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

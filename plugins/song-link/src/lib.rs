@@ -1,21 +1,17 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Tree,
    Trouble,
    app,
+   coding,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -79,9 +75,8 @@ struct Shown {
    _mounted: screen::Shown,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
 fn music_link(word: &str) -> Option<String> {
@@ -111,28 +106,16 @@ fn first_song(message: &Message) -> Option<String> {
    })
 }
 
-fn encoded(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() * 3);
-   for byte in text.bytes() {
-      if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-         out.push(char::from(byte));
-      } else {
-         out.push_str(&format!("%{byte:02X}"));
-      }
-   }
-   out
-}
-
 struct Song {
    title: Option<String>,
    page:  Option<String>,
    links: Vec<(String, String)>,
 }
 
-async fn look_up(link: &str) -> Result<Song, &'static str> {
+async fn search_for(link: &str) -> Result<Song, &'static str> {
    let response = web::fetch(web::Request {
       method:  web::Method::Get,
-      url:     format!("{API}{}", encoded(link)),
+      url:     format!("{API}{}", coding::percent(link)),
       headers: Vec::new(),
       body:    None,
    })
@@ -183,16 +166,7 @@ fn node(tag: u32, component: &Part) -> Result<Node, Trouble> {
 }
 
 fn button(tag: u32, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, style)))
 }
 
 fn card(title: &str) -> Result<Node, Trouble> {
@@ -204,22 +178,8 @@ fn card(title: &str) -> Result<Node, Trouble> {
       }),
    )
    .or_else(|_| {
-      let fallback = node(
-         PART,
-         &Part::Column(Stack {
-            gap:   Gap::Small,
-            align: Align::Stretch,
-            wraps: false,
-         }),
-      )?;
-      let heading = node(
-         PART,
-         &Part::Words(Words {
-            text:      title.to_owned(),
-            lettering: Lettering::Title,
-            color:     None,
-         }),
-      )?;
+      let fallback = node(PART, &Part::Column(Stack::new(Gap::Small, Align::Stretch)))?;
+      let heading = node(PART, &Part::from(Words::new(title, Lettering::Title)))?;
       fallback.put(&heading, None);
       Ok(fallback)
    })
@@ -245,11 +205,10 @@ fn show(song: Song) -> Result<(), Trouble> {
    if song.links.is_empty() {
       let empty = node(
          PART,
-         &Part::Words(Words {
-            text:      "song.link couldn't find this song anywhere else yet.".to_owned(),
-            lettering: Lettering::Quiet,
-            color:     None,
-         }),
+         &Part::from(Words::new(
+            "song.link couldn't find this song anywhere else yet.",
+            Lettering::Quiet,
+         )),
       )?;
       section.put(&empty, None);
       nodes.push(empty);
@@ -299,18 +258,11 @@ struct SongLink;
 )]
 impl Plugin for SongLink {
    async fn start() -> Result<(), String> {
-      let action = menus::add(ROW, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Open this song elsewhere".to_owned(),
-            icon:   Some(Icon::Named("Headphones".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         ROW,
+         Menu::Message,
+         Row::new("Open this song elsewhere", "Headphones").asking(),
+      )?;
       Ok(())
    }
 
@@ -319,19 +271,20 @@ impl Plugin for SongLink {
    }
 
    async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
-      let Some(link) = first_song(message) else {
-         screen::toast("No song link found in this message");
-         return;
-      };
-      screen::toast("Looking up the song");
-      match look_up(&link).await {
-         Ok(song) => {
-            if let Err(err) = show(song) {
-               app::warn(&format!("song-link: {}", err.name()));
-               screen::toast("Couldn't show the song links");
-            }
+      let done = match first_song(message) {
+         Some(link) => {
+            screen::toast("Looking up the song");
+            search_for(&link).await.and_then(|song| {
+               show(song).map_err(|err| {
+                  app::warn(&format!("song-link: {}", err.name()));
+                  "Couldn't show the song links"
+               })
+            })
          },
-         Err(problem) => screen::toast(problem),
+         None => Err("No song link found in this message"),
+      };
+      if let Err(problem) = done {
+         screen::toast(problem);
       }
    }
 

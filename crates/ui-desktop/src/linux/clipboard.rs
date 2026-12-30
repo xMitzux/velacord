@@ -1,11 +1,14 @@
 use std::{
    env,
    io::{
+      self,
+      ErrorKind,
       Read as _,
       Write as _,
    },
    process::{
       Command,
+      ExitStatus,
       Stdio,
    },
    sync::mpsc,
@@ -66,31 +69,33 @@ pub fn readable() -> bool {
 }
 
 pub fn copy(text: &str) -> Result<(), Error> {
-   if usable().any(|Tool { writes, .. }| write_with(tools::command(writes.0, writes.1), text)) {
+   let written = usable().any(|Tool { writes, .. }| {
+      write_with(tools::command(writes.0, writes.1), text).is_ok_and(|ended| ended.success())
+   });
+   if written {
       Ok(())
    } else {
       Err(Error::new(
-         "no clipboard tool worked (wl-copy, xclip, xsel)",
+         "copying needs wl-copy, xclip or xsel, and none of them worked",
       ))
    }
 }
 
-fn write_with(mut tool: Command, text: &str) -> bool {
-   let Ok(mut child) = tool.stdin(Stdio::piped()).spawn() else {
-      return false;
+fn write_with(mut tool: Command, text: &str) -> io::Result<ExitStatus> {
+   let mut child = tool.stdin(Stdio::piped()).spawn()?;
+   let sent = match child.stdin.take() {
+      Some(mut into) => into.write_all(text.as_bytes()),
+      None => Err(ErrorKind::BrokenPipe.into()),
    };
-   let sent = child
-      .stdin
-      .take()
-      .is_some_and(|mut into| into.write_all(text.as_bytes()).is_ok());
-   child.wait().is_ok_and(|status| status.success()) && sent
+   let ended = child.wait()?;
+   sent.map(|()| ended)
 }
 
 pub fn read() -> Option<String> {
    let mut child = reader()?.stdout(Stdio::piped()).spawn().ok()?;
    let mut from = child.stdout.take()?;
    let (answer, answered) = mpsc::channel();
-   crate::in_background("velacord-clipboard", move || {
+   crate::run_beside("velacord-clipboard", move || {
       let mut text = String::new();
       let read = from.read_to_string(&mut text).map(|_| text);
       if answer.send(read).is_err() {

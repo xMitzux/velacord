@@ -12,15 +12,15 @@ use serde_json::{
    json,
 };
 
-const DISCORD_EPOCH: u128 = 1_420_070_400_000;
-const DAY_MS: u128 = 86_400_000;
+const FIRST_DISCORD_MS: u128 = 1_420_070_400_000;
+const MS_PER_DAY: u128 = 86_400_000;
 
 fn request(app: &App, days_old: u128, name: &str, shared: Value) {
    app.answers("GET /users/*/profile", shared);
    let now = SystemTime::now()
       .duration_since(UNIX_EPOCH)
-      .expect("the clock is past 1970");
-   let made = now.as_millis() - days_old * DAY_MS - DISCORD_EPOCH;
+      .expect("it's later than 1970");
+   let made = now.as_millis() - days_old * MS_PER_DAY - FIRST_DISCORD_MS;
    let id = (made << 22).to_string();
    let user = json!({ "id": id, "username": name, "avatar": null });
    app.happens((

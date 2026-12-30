@@ -18,10 +18,10 @@ fn holds_super_reactions_until_switched_off() {
 fn switches_off_from_the_chat_bar() {
    with_plugin(|app| {
       let label = || app.button(ButtonSpot::ComposerActions).label().to_owned();
-      assert_eq!(label(), "Always super (on)");
+      assert_eq!(label(), "Super reactions: on");
 
       app.button(ButtonSpot::ComposerActions).press();
-      assert_eq!(label(), "Always super (off)");
+      assert_eq!(label(), "Super reactions: off");
       assert_eq!(app.tweaks(), []);
    });
 }

@@ -1,28 +1,35 @@
-use std::{
-   ffi::c_void,
-   sync::OnceLock,
-};
+use std::ffi::c_void;
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::post_bar;
 
-use crate::gpui::{
-   ClosureTable,
-   RawElement,
-   RcInner,
-   Style,
+use crate::{
+   arrange,
+   detour::Original,
+   gpui::{
+      self,
+      ClosureTable,
+      RawElement,
+      RcParts,
+      Style,
+   },
+   located::{
+      self,
+      LazyMap,
+      OrWarn,
+   },
 };
 
-type NameFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
-type StyleFn = unsafe extern "C" fn(*mut *mut c_void) -> *mut u8;
+type NameEntry = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
+type StyleCall = unsafe extern "C" fn(*mut *mut c_void) -> *mut u8;
 
-type ShowFn = unsafe extern "C" fn(*mut u64, usize, usize, usize) -> usize;
-type EmptyFn = unsafe extern "C" fn() -> *mut c_void;
-type DrawnFn = unsafe extern "C" fn(
+type ShowCall = unsafe extern "C" fn(*mut u64, usize, usize, usize) -> usize;
+type EmptyCall = unsafe extern "C" fn() -> *mut c_void;
+type DrawnCall = unsafe extern "C" fn(
    *mut u64,
    *const u8,
    usize,
-   *mut RcInner,
+   *mut RcParts,
    *const ClosureTable,
    *mut c_void,
 ) -> *mut u64;
@@ -31,80 +38,44 @@ const FILL: &[u8] = b"post-bar-fill";
 const NO_FILL: u64 = u64::MAX;
 const CLEAR_BELOW: f32 = 0.99;
 
-static NAME: OnceLock<NameFn> = OnceLock::new();
-static STYLE: OnceLock<StyleFn> = OnceLock::new();
-static SHOW: OnceLock<ShowFn> = OnceLock::new();
-static DRAWN: OnceLock<(DrawnFn, EmptyFn)> = OnceLock::new();
-static BACKDROP: ClosureTable = ClosureTable::sized(backdrop as *const c_void, 8, 8);
+static NAME: Original<NameEntry> = Original::new();
+static STYLE: Original<StyleCall> = Original::new();
+static SHOW: Original<ShowCall> = Original::new();
+static DRAWN: Original<DrawnCall> = Original::new();
+static EMPTY: Original<EmptyCall> = Original::new();
+static BACKDROP: ClosureTable = ClosureTable::for_u64(backdrop as *const c_void);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::get("post_bar::post_bar", || post_bar::post_bar(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("post bar: {err}");
-         return;
-      },
-   };
-   let fill = crate::located::get("post_bar::fill", || post_bar::post_fill(ix));
-   let _ = STYLE.set(unsafe { std::mem::transmute::<usize, StyleFn>(found.style) });
-   let Some(orig) = (unsafe {
-      crate::detour::hook_call::<NameFn>(
-         image,
-         found.named,
-         name_detour as *const () as usize,
-         "post bar",
-      )
-   }) else {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let bar = located::get("post_bar::post_bar", || post_bar::post_bar(ix));
+   let Some(bar) = bar.or_warn("post bar", "") else {
       return;
    };
-   let _ = NAME.set(orig);
-   log::info!("post bar: hooked its name @ {:#x}", found.named);
-   match fill {
-      Ok(fill) => install_fill(image, fill),
-      Err(err) => log::warn!("post bar: {err}, it stays one color"),
+   let fill = located::get("post_bar::fill", || post_bar::post_fill(ix));
+   STYLE.point_at(bar.style);
+   if !unsafe { NAME.at_call(image, bar.named, name, "post bar") } {
+      return;
+   }
+   log::info!("post bar: hooked its name @ {:#x}", bar.named);
+   if let Some(fill) = fill.or_warn("post bar", "it stays one color") {
+      DRAWN.point_at(fill.drawn);
+      EMPTY.point_at(fill.empty);
+      if unsafe { SHOW.at_call(image, fill.shown, show, "post bar fill") } {
+         log::info!("post bar: hooked its fill @ {:#x}", fill.shown);
+      }
    }
 }
 
-fn install_fill(image: &Image<'static>, found: post_bar::PostFill) {
-   let _ = DRAWN.set(unsafe {
-      (
-         std::mem::transmute::<usize, DrawnFn>(found.drawn),
-         std::mem::transmute::<usize, EmptyFn>(found.empty),
-      )
-   });
-   let Some(orig) = (unsafe {
-      crate::detour::hook_call::<ShowFn>(
-         image,
-         found.shown,
-         show_detour as *const () as usize,
-         "post bar fill",
-      )
-   }) else {
-      return;
-   };
-   let _ = SHOW.set(orig);
-   log::info!("post bar: hooked its fill @ {:#x}", found.shown);
-}
-
-unsafe extern "C" fn show_detour(fill: *mut u64, post: usize, flag: usize, rest: usize) -> usize {
-   if crate::arrange::frame_color().is_some()
-      && !fill.is_null()
-      && unsafe { fill.read_unaligned() } == NO_FILL
-      && let Some((drawn, empty)) = DRAWN.get()
-      && let Some(capture) = crate::gpui::alloc_rc_u64(0)
+unsafe extern "C" fn show(fill: *mut u64, post: usize, flag: usize, rest: usize) -> usize {
+   let is_plain = !fill.is_null() && unsafe { fill.read_unaligned() } == NO_FILL;
+   if is_plain
+      && arrange::frame_color().is_some()
+      && let (Some(drawn), Some(empty)) = (DRAWN.known(), EMPTY.known())
+      && let Some(capture) = gpui::new_rc_number(0)
    {
-      unsafe {
-         drawn(
-            fill,
-            FILL.as_ptr(),
-            FILL.len(),
-            capture,
-            &raw const BACKDROP,
-            empty(),
-         )
-      };
+      let (name, len) = (FILL.as_ptr(), FILL.len());
+      unsafe { drawn(fill, name, len, capture, &raw const BACKDROP, empty()) };
    }
-   unsafe { SHOW.wait()(fill, post, flag, rest) }
+   unsafe { SHOW.function()(fill, post, flag, rest) }
 }
 
 unsafe extern "C" fn backdrop(
@@ -113,29 +84,26 @@ unsafe extern "C" fn backdrop(
    _window: usize,
    _app: usize,
 ) -> *mut RawElement {
-   let shown = crate::arrange::chat_backdrop()
-      .or_else(|| crate::gpui::raw_div().and_then(crate::gpui::div_any));
+   let shown = arrange::chat_backdrop().or_else(|| gpui::bare_box().and_then(gpui::box_as_any));
    if let Some(shown) = shown {
       unsafe { out.write(shown) };
    }
    out
 }
 
-unsafe extern "C" fn name_detour(bar: *mut c_void, name: *const u8, len: usize) -> *mut c_void {
-   let mut bar = unsafe { NAME.wait()(bar, name, len) };
-   if let Some(under) = crate::arrange::frame_color()
-      && let Some(style) = STYLE.get()
+unsafe extern "C" fn name(bar: *mut c_void, name: *const u8, len: usize) -> *mut c_void {
+   let mut bar = unsafe { NAME.function()(bar, name, len) };
+   if let Some(under) = arrange::frame_color()
+      && let Some(style) = STYLE.known()
       && !bar.is_null()
       && let Some(style) = Style::over(unsafe { style(&raw mut bar) })
    {
-      if SHOW.get().is_some() {
-         style.lengths(&style.at.border.widths, crate::gpui::gpui_px(0.0));
+      if SHOW.is_hooked() {
+         style.lengths(&style.at.border.widths, gpui::gpui_px(0.0));
       }
-      if let Some(solid) = style
-         .read_solid_background()
-         .and_then(|over| covered(over, under))
-      {
-         style.solid_background(solid);
+      let over = style.read_solid_background();
+      if let Some(solid) = over.and_then(|over| covered(over, under)) {
+         style.plain_ground(solid);
       }
    }
    bar
@@ -149,7 +117,7 @@ fn covered(over: [f32; 4], under: [f32; 4]) -> Option<[f32; 4]> {
    let front = crate::voice_colors::hsla_to_rgb([hue, saturation, lightness]);
    let back = crate::voice_colors::hsla_to_rgb([under[0], under[1], under[2]]);
    let mixed = [0, 1, 2].map(|at| front[at].mul_add(alpha, back[at] * (1.0 - alpha)));
-   let [hue, saturation, lightness] = crate::voice_colors::rgb_to_hsla(mixed);
+   let [hue, saturation, lightness] = crate::voice_colors::rgb_as_hsla(mixed);
    Some([hue, saturation, lightness, 1.0])
 }
 

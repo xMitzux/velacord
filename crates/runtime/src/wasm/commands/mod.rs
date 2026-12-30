@@ -44,8 +44,8 @@ use crate::{
    },
 };
 
-pub const SUGGEST_TIMEOUT: Duration = Duration::from_secs(2);
-pub const MAX_SUGGESTIONS: usize = 25;
+pub const SUGGESTION_WAIT: Duration = Duration::from_secs(2);
+pub const SUGGESTION_LIMIT: usize = 25;
 const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 
 static COMMANDS: Registry<PluginCommand> = Registry::new();
@@ -57,7 +57,7 @@ impl Drop for Command {
       if COMMANDS.remove(self.0).is_some()
          && let Some(platform) = crate::platform()
       {
-         platform.command_removed(self.0);
+         platform.plugin_command_left(self.0);
       }
    }
 }
@@ -98,7 +98,7 @@ impl Host for Guest {
       if known.iter().any(|entry| entry.what.name == command.name) {
          return Err(Trouble::Invalid);
       }
-      platform.command_added(&command)?;
+      platform.plugin_command_came(&command)?;
       known.push(Entry {
          id,
          target: self.target(tag),
@@ -111,13 +111,12 @@ impl Host for Guest {
 
 impl HostCommand for Guest {
    fn drop(&mut self, command: Resource<Command>) -> wasmtime::Result<()> {
-      self.table.delete(command)?;
-      Ok(())
+      self.release(command)
    }
 }
 
 #[must_use]
-pub fn has_commands() -> bool {
+pub fn offers_commands() -> bool {
    COMMANDS.has(|_| true)
 }
 
@@ -129,7 +128,7 @@ struct Found {
 }
 
 fn find(typed: &str) -> Option<Found> {
-   let (name, path) = arguments::split_name(typed);
+   let (name, path) = arguments::name_in_two(typed);
    let name = tidy(&name)?;
    let known = COMMANDS.entries();
    let entry = known.iter().find(|entry| entry.what.name == name)?;
@@ -240,7 +239,7 @@ pub fn hints_for(
       spot: places::of(channel),
    };
    let field = parameter.to_owned();
-   let offered = ask(&session, SUGGEST_TIMEOUT, move |accessor, exports| {
+   let offered = ask(&session, SUGGESTION_WAIT, move |accessor, exports| {
       Box::pin(async move {
          let Some(handler) = &exports.hints else {
             return Ok(None);
@@ -251,7 +250,7 @@ pub fn hints_for(
          Ok(Some(hints))
       })
    });
-   let offered = offered??.into_iter().take(MAX_SUGGESTIONS).map(|hint| {
+   let offered = offered??.into_iter().take(SUGGESTION_LIMIT).map(|hint| {
       Suggestion {
          label: hint.label,
          value: hint.value,
@@ -268,14 +267,14 @@ mod tests {
    use crate::{
       arguments::{
          ArgumentRule,
-         ParameterKind,
+         KindOfBranch,
+         KindOfValue,
          Subcommand,
-         SubcommandKind,
       },
       wasm::calls::Target,
    };
 
-   fn parameter(name: &str, kind: ParameterKind) -> ArgumentRule {
+   fn parameter(name: &str, kind: KindOfValue) -> ArgumentRule {
       ArgumentRule {
          name: name.to_owned(),
          kind,
@@ -303,9 +302,9 @@ mod tests {
 
    #[test]
    fn only_fields_that_want_hints_are_asked_for_them() {
-      let mut what = parameter("what", ParameterKind::Text);
+      let mut what = parameter("what", KindOfValue::Text);
       what.suggested = true;
-      let parameters = vec![what, parameter("count", ParameterKind::Integer)];
+      let parameters = vec![what, parameter("count", KindOfValue::Integer)];
       let wish = command(1, "wish", parameters);
       assert!(takes_suggestions(&wish, &[], "what"));
       assert!(!takes_suggestions(&wish, &[], "count"));
@@ -317,13 +316,13 @@ mod tests {
 
    #[test]
    fn suggestions_are_looked_up_where_the_subcommand_is() {
-      let mut hinted = parameter("text", ParameterKind::Text);
+      let mut hinted = parameter("text", KindOfValue::Text);
       hinted.suggested = true;
       let mut notes = command(2, "notes", Vec::new());
       notes.subcommands = vec![Subcommand {
          name:        "add".to_owned(),
          description: String::new(),
-         kind:        SubcommandKind::Leaf(vec![hinted]),
+         kind:        KindOfBranch::Leaf(vec![hinted]),
       }];
       assert!(takes_suggestions(&notes, &["add".to_owned()], "text"));
       assert!(!takes_suggestions(&notes, &[], "text"));

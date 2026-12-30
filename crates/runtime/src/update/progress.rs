@@ -11,7 +11,7 @@ static LINE: Mutex<Option<Line>> = Mutex::new(None);
 
 fn show(line: Option<Line>) {
    *held(&LINE) = line;
-   crate::refresh_settings();
+   crate::redraw_settings();
 }
 
 #[must_use]
@@ -54,7 +54,7 @@ pub fn begin(step: impl Into<String>) -> Option<Slot> {
       is_running: true,
    });
    drop(line);
-   crate::refresh_settings();
+   crate::redraw_settings();
    Some(Slot { result: None })
 }
 

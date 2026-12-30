@@ -45,7 +45,7 @@ use crate::{
 };
 
 const LONGEST_PATH: u32 = 32_768;
-const LONGEST_NAME: usize = 255;
+const LETTERS_PER_NAME: usize = 255;
 
 fn message_box(title: &str, body: &str, buttons: MESSAGEBOX_STYLE) -> i32 {
    let style = buttons | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST;
@@ -94,7 +94,7 @@ pub fn pick(pick: &Pick, save_as: Option<&str>) -> Option<PathBuf> {
    let name = save_as
       .unwrap_or_default()
       .encode_utf16()
-      .take(LONGEST_NAME);
+      .take(LETTERS_PER_NAME);
    path
       .iter_mut()
       .zip(name)

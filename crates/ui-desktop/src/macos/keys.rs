@@ -71,9 +71,9 @@ pub fn start() {
       )
    };
    if listening.is_null() {
-      log::info!("shortcuts: AppKit refused the key monitor");
+      log::info!("keys: macOS doesn't let Velacord watch them");
    } else {
-      log::info!("shortcuts: Command-Shift-X opens DevTools");
+      log::info!("keys: Command-Shift-X is for the DevTools");
    }
 }
 
@@ -95,7 +95,7 @@ extern "C" fn on_key(_block: *const Block, event: Id) -> Id {
 fn is_ours(code: u16, held: usize, repeats: bool) -> bool {
    static LAST_TAKEN: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-   if code == F1 && keys::f1_taken() {
+   if code == F1 && keys::is_f1_ours() {
       return true;
    }
    let letter = LETTERS
@@ -104,7 +104,7 @@ fn is_ours(code: u16, held: usize, repeats: bool) -> bool {
       .filter(|&letter| letter != b' ');
    if letter == Some(b'X') && held == COMMAND | SHIFT {
       log::info!("shortcuts: key x");
-      crate::in_background("velacord-shortcut", tray::open_devtools);
+      crate::run_beside("velacord-shortcut", tray::bring_up_devtools);
       return true;
    }
    let pressed = held | usize::from(code);

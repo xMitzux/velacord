@@ -1,32 +1,22 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
    Spot,
    Tree,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   lists,
    lists::{
-      self,
       RuleSet,
       Which,
    },
-   past::{
-      self,
-      Cell,
-   },
-   screen::{
-      self,
-      Keys,
-      Shown,
-   },
+   past,
+   screen,
+   screen::Shown,
    store,
    view,
 };
@@ -40,23 +30,14 @@ enum Hook {
    Shortcut,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "servers",
-      title = "Servers to keep",
-      about = "These stay in your server list while focus is on, every other server is hidden",
-      usual = "",
-      ids = "servers"
-   )]
-   servers:  String,
-   #[option(
-      key = "shortcut",
-      title = "Turn focus on or off with Ctrl+Alt+F",
-      about = "While Discord is focused. /focus works too",
-      usual = true
-   )]
-   shortcut: bool,
+velacord_sdk::options! {
+   servers = servers,
+      "Servers to keep",
+      "These stay in your server list while focus is on, every other server is hidden";
+
+   shortcut = switch(on),
+      "Turn focus on or off with Ctrl+Alt+F",
+      "Works while you're in Discord, just like /focus";
 }
 
 #[derive(Default)]
@@ -65,12 +46,11 @@ struct State {
    all:       Option<BTreeSet<u64>>,
    published: Vec<u64>,
    rules:     Option<RuleSet>,
-   command:   Option<Command>,
-   shortcut:  Option<Shown>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   KEYS: Option<Shown>;
+   STATE: State;
 }
 
 fn ids_in(text: &str) -> BTreeSet<u64> {
@@ -140,26 +120,9 @@ fn publish() -> bool {
    })
 }
 
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   match cell? {
-      Cell::Text(text) => text.trim().parse().ok(),
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
-      _ => None,
-   }
-}
-
-async fn every_server() -> Option<BTreeSet<u64>> {
+async fn all_servers() -> Option<BTreeSet<u64>> {
    match past::ask("SELECT k FROM guilds".to_owned(), Vec::new()).await {
-      Ok(rows) => {
-         Some(
-            rows
-               .rows
-               .iter()
-               .filter_map(|row| cell_id(row.first()))
-               .collect(),
-         )
-      },
+      Ok(rows) => Some(rows.rows.iter().filter_map(|row| row.id(0)).collect()),
       Err(err) => {
          app::warn(&format!("focus-servers: reading servers: {err}"));
          None
@@ -180,7 +143,7 @@ async fn switch_on() {
       screen::toast("Pick the servers to keep in the plugin settings first");
       return;
    }
-   let Some(all) = every_server().await.filter(|all| !all.is_empty()) else {
+   let Some(all) = all_servers().await.filter(|all| !all.is_empty()) else {
       screen::toast("Couldn't read your server list, please try again");
       return;
    };
@@ -223,26 +186,6 @@ async fn toggle() {
    }
 }
 
-fn sync_shortcut(on: bool) {
-   if !on {
-      STATE.with_borrow_mut(|state| state.shortcut = None);
-      return;
-   }
-   if STATE.with_borrow(|state| state.shortcut.is_some()) {
-      return;
-   }
-   let shortcut = Keys {
-      key:   "f".to_owned(),
-      ctrl:  true,
-      shift: false,
-      alt:   true,
-   };
-   match screen::shortcut(Hook::Shortcut, &shortcut) {
-      Ok(held) => STATE.with_borrow_mut(|state| state.shortcut = Some(held)),
-      Err(err) => app::note(&format!("focus-servers: no shortcut: {}", err.name())),
-   }
-}
-
 struct FocusServers;
 
 #[velacord_sdk::plugin(
@@ -264,23 +207,14 @@ impl Plugin for FocusServers {
          app::note("focus-servers: this Discord build cannot hide servers");
          None
       };
-      let command = commands::add(
-         Hook::Command,
-         "focus",
-         "Turn focus mode on or off",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("focus-servers: no command: {}", err.name())))
-      .ok();
+      Slash::new("focus", "Turn focus mode on or off").offer(Hook::Command);
       STATE.with_borrow_mut(|state| {
          state.keep = ids_in(&options.servers);
          state.all = load_stored();
          state.rules = rules;
-         state.command = command;
       });
       publish();
-      sync_shortcut(options.shortcut);
+      screen::hold_shortcut(&KEYS, options.shortcut, Hook::Shortcut, "Ctrl+Alt+F");
       Ok(())
    }
 
@@ -297,7 +231,9 @@ impl Plugin for FocusServers {
 
    async fn changed(key: OptionsKey, options: Options) {
       match key {
-         OptionsKey::Shortcut => sync_shortcut(options.shortcut),
+         OptionsKey::Shortcut => {
+            screen::hold_shortcut(&KEYS, options.shortcut, Hook::Shortcut, "Ctrl+Alt+F")
+         },
          OptionsKey::Servers => {
             STATE.with_borrow_mut(|state| state.keep = ids_in(&options.servers));
             publish();

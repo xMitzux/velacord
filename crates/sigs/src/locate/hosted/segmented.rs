@@ -6,8 +6,8 @@ use crate::{
    },
    locate::{
       gpui_layout::{
-         handler_store,
          inline_handler_store,
+         where_handler_goes,
       },
       hosted::{
          Built,
@@ -40,18 +40,18 @@ pub fn segmented(ix: &CodeMap<'_>) -> Found<Option<Chooser>> {
       return Err(format!("{} SegmentedOptions", options.len()));
    };
    if options.iter().any(|option| option.callee != first.callee) {
-      return Err("the SegmentedOptions come from different builders".to_owned());
+      return Err("more than one builder makes the SegmentedOptions".to_owned());
    }
    let mut setters = calls.iter().filter(|call| call.at > last.at);
    let choose = setters
       .find(|call| call.args[1] == first.args[0])
-      .ok_or("SegmentedControl::value not found")?;
+      .ok_or("nothing looks like SegmentedControl::value")?;
    let handler = setters
       .clone()
-      .find_map(|call| handler_store(ix, call.callee))
+      .find_map(|call| where_handler_goes(ix, call.callee))
       .or_else(|| setters.find_map(|call| inline_handler_store(ix, call.callee)));
-   let (changed, bytes) = handler.ok_or("SegmentedControl::on_change not found")?;
-   let options = Built::by(ix, calls[0].callee)?.empty_vec(8)?;
+   let (changed, bytes) = handler.ok_or("nothing looks like SegmentedControl::on_change")?;
+   let options = Built::by(ix, calls[0].callee)?.vec_without_items(8)?;
    fits("SegmentedControl", bytes, &[options + 24, changed + 16])?;
    Ok(Some(Chooser {
       element: Element {

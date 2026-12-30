@@ -7,17 +7,17 @@ use serde_json::Value as Json;
 use wasmtime::component::Resource;
 
 use crate::{
+   ChosenGif,
    Denied,
    GifRow,
-   MenuTarget,
+   LookOfRow,
    PickedEmoji,
-   PickedGif,
    PickedSticker,
    Platform,
-   RowLook,
-   WasmAction,
+   PluginAction,
    WasmEmojiAction,
    WasmStickerAction,
+   WhereInMenu,
    wasm::{
       Guest,
       bindings::velacord::api::{
@@ -35,13 +35,17 @@ use crate::{
       },
       calls::{
          Registry,
-         hand_over,
+         pass_along,
       },
       data::{
          Document,
          Lease,
       },
       next_id,
+      session::{
+         Call,
+         Picked,
+      },
       trouble::{
          Trouble,
          platform,
@@ -54,7 +58,7 @@ const STICKER_FORMATS: std::ops::RangeInclusive<u64> = 1..=4;
 static ENTRIES: Registry<()> = Registry::new();
 
 enum Spec {
-   Action(WasmAction),
+   Action(PluginAction),
    Gif(GifRow),
    Emoji(WasmEmojiAction),
    Sticker(WasmStickerAction),
@@ -72,7 +76,7 @@ impl Spec {
 
    fn show(&self, platform: &dyn Platform) -> Result<(), Denied> {
       match self {
-         Self::Action(action) => platform.action_added(action),
+         Self::Action(action) => platform.plugin_action_came(action),
          Self::Gif(action) => platform.gif_row_added(action),
          Self::Emoji(action) => platform.emoji_action_added(action),
          Self::Sticker(action) => platform.sticker_action_added(action),
@@ -81,7 +85,7 @@ impl Spec {
 
    fn hide(&self, platform: &dyn Platform) {
       match self {
-         Self::Action(action) => platform.action_removed(action),
+         Self::Action(action) => platform.plugin_action_left(action),
          Self::Gif(action) => platform.gif_row_removed(action),
          Self::Emoji(action) => platform.emoji_action_removed(action),
          Self::Sticker(action) => platform.sticker_action_removed(action),
@@ -101,9 +105,9 @@ impl Drop for Entry {
 }
 
 impl Guest {
-   fn action(&self, target: MenuTarget, row: Row) -> Result<Spec, Trouble> {
+   fn action(&self, target: WhereInMenu, row: Row) -> Result<Spec, Trouble> {
       static IDS: AtomicU64 = AtomicU64::new(1);
-      Ok(Spec::Action(WasmAction {
+      Ok(Spec::Action(PluginAction {
          id: IDS.fetch_add(1, Ordering::Relaxed),
          plugin: self.plugin.name.clone(),
          target,
@@ -114,7 +118,7 @@ impl Guest {
       }))
    }
 
-   fn picker_row(&self, face: Choice) -> Result<(u64, String, RowLook), Trouble> {
+   fn picker_row(&self, face: Choice) -> Result<(u64, String, LookOfRow), Trouble> {
       if !self.answers(|exports| exports.menu.is_some()) {
          return Err(Trouble::NotAllowed);
       }
@@ -126,15 +130,15 @@ impl Host for Guest {
    fn add(&mut self, tag: u32, menu: Menu, row: Row) -> Result<Resource<Entry>, Trouble> {
       let platform = platform()?;
       let spec = match menu {
-         Menu::Message => self.action(MenuTarget::Message, row)?,
-         Menu::Person => self.action(MenuTarget::User, row)?,
-         Menu::Channel => self.action(MenuTarget::Channel, row)?,
-         Menu::Guild => self.action(MenuTarget::Guild, row)?,
-         Menu::Folder => self.action(MenuTarget::Folder, row)?,
-         Menu::Role => self.action(MenuTarget::Role, row)?,
-         Menu::Camera => self.action(MenuTarget::Camera, row)?,
-         Menu::WatchedStream => self.action(MenuTarget::WatchedStream, row)?,
-         Menu::StreamQuality => self.action(MenuTarget::StreamQuality, row)?,
+         Menu::Message => self.action(WhereInMenu::Message, row)?,
+         Menu::Person => self.action(WhereInMenu::User, row)?,
+         Menu::Channel => self.action(WhereInMenu::Channel, row)?,
+         Menu::Guild => self.action(WhereInMenu::Guild, row)?,
+         Menu::Folder => self.action(WhereInMenu::Folder, row)?,
+         Menu::Role => self.action(WhereInMenu::Role, row)?,
+         Menu::Camera => self.action(WhereInMenu::Camera, row)?,
+         Menu::WatchedStream => self.action(WhereInMenu::WatchedStream, row)?,
+         Menu::StreamQuality => self.action(WhereInMenu::StreamQuality, row)?,
          Menu::Gif => {
             let (id, plugin, row) = self.picker_row(row.face)?;
             Spec::Gif(GifRow { id, plugin, row })
@@ -156,22 +160,21 @@ impl Host for Guest {
 
 impl HostEntry for Guest {
    fn drop(&mut self, entry: Resource<Entry>) -> wasmtime::Result<()> {
-      self.table.delete(entry)?;
-      Ok(())
+      self.release(entry)
    }
 }
 
-const fn subject(target: MenuTarget, on: u64) -> Option<Subject> {
+const fn subject(target: WhereInMenu, on: u64) -> Option<Subject> {
    match target {
-      MenuTarget::Message => None,
-      MenuTarget::User => Some(Subject::Person(on)),
-      MenuTarget::Channel => Some(Subject::Channel(on)),
-      MenuTarget::Guild
-      | MenuTarget::Folder
-      | MenuTarget::Role
-      | MenuTarget::Camera
-      | MenuTarget::StreamQuality
-      | MenuTarget::WatchedStream => Some(Subject::Guild(on)),
+      WhereInMenu::Message => None,
+      WhereInMenu::User => Some(Subject::Person(on)),
+      WhereInMenu::Channel => Some(Subject::Channel(on)),
+      WhereInMenu::Guild
+      | WhereInMenu::Folder
+      | WhereInMenu::Role
+      | WhereInMenu::Camera
+      | WhereInMenu::StreamQuality
+      | WhereInMenu::WatchedStream => Some(Subject::Guild(on)),
    }
 }
 
@@ -187,7 +190,7 @@ pub fn asked(id: u64, message: &str) -> Option<bool> {
    let fits = session.blocking(async |accessor, exports| {
       match &exports.menu_open {
          Some(handler) => {
-            let tree = hand_over(accessor, message.root())?;
+            let tree = pass_along(accessor, message.root())?;
             handler
                .call_fits(accessor, tag, Subject::Message(tree))
                .await
@@ -199,28 +202,18 @@ pub fn asked(id: u64, message: &str) -> Option<bool> {
    fits
 }
 
+fn picked(id: u64, child: Option<u32>, on: Picked) {
+   if let Some((session, tag)) = ENTRIES.reach(id) {
+      session.run(Call::MenuChosen { tag, child, on });
+   }
+}
+
 pub fn press(id: u64, child: Option<u32>, message: &str) {
-   let Some((session, tag)) = ENTRIES.reach(id) else {
-      return;
-   };
-   let message = shown_message(message);
-   session.run(Box::new(move |accessor, exports| {
-      Box::pin(async move {
-         let Some(handler) = &exports.menu else {
-            return Ok(());
-         };
-         let tree = hand_over(accessor, message.root())?;
-         let done = handler
-            .call_chosen(accessor, tag, child, Subject::Message(tree))
-            .await;
-         message.end();
-         done
-      })
-   }));
+   picked(id, child, Picked::Message(shown_message(message)));
 }
 
 #[must_use]
-pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
+pub fn was_menu_wanted(id: u64, target: WhereInMenu, on: u64) -> Option<bool> {
    let subject = subject(target, on)?;
    let (session, tag) = ENTRIES.reach(id)?;
    session.blocking(async |accessor, exports| {
@@ -232,7 +225,7 @@ pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
 }
 
 #[must_use]
-pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<RowLook>> {
+pub fn entries_below(id: u64, target: WhereInMenu, on: u64) -> Option<Vec<LookOfRow>> {
    let subject = subject(target, on)?;
    let (session, tag) = ENTRIES.reach(id)?;
    let rows = session.blocking(async |accessor, exports| {
@@ -241,31 +234,21 @@ pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<RowLook
          None => Ok(Vec::new()),
       }
    });
-   Some(rows?.into_iter().map(RowLook::from).collect())
+   Some(rows?.into_iter().map(LookOfRow::from).collect())
 }
 
 fn chosen(id: u64, child: Option<u32>, subject: Subject) {
-   let Some((session, tag)) = ENTRIES.reach(id) else {
-      return;
-   };
-   session.run(Box::new(move |accessor, exports| {
-      Box::pin(async move {
-         match &exports.menu {
-            Some(handler) => handler.call_chosen(accessor, tag, child, subject).await,
-            None => Ok(()),
-         }
-      })
-   }));
+   picked(id, child, Picked::Other(subject));
 }
 
-pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) {
+pub fn pressed_in_menu(id: u64, child: Option<u32>, target: WhereInMenu, on: u64) {
    if let Some(subject) = subject(target, on) {
       chosen(id, child, subject);
    }
 }
 
-pub fn gif_press(id: u64, gif: PickedGif) {
-   let PickedGif {
+pub fn press_on_gif(id: u64, gif: ChosenGif) {
+   let ChosenGif {
       width,
       height,
       src,
@@ -311,22 +294,22 @@ mod tests {
 
    #[test]
    fn every_menu_but_a_message_is_about_an_id() {
-      assert!(subject(MenuTarget::Message, 1).is_none());
+      assert!(subject(WhereInMenu::Message, 1).is_none());
       assert!(matches!(
-         subject(MenuTarget::User, 1),
+         subject(WhereInMenu::User, 1),
          Some(Subject::Person(1))
       ));
       assert!(matches!(
-         subject(MenuTarget::Channel, 2),
+         subject(WhereInMenu::Channel, 2),
          Some(Subject::Channel(2))
       ));
       for target in [
-         MenuTarget::Guild,
-         MenuTarget::Folder,
-         MenuTarget::Role,
-         MenuTarget::Camera,
-         MenuTarget::StreamQuality,
-         MenuTarget::WatchedStream,
+         WhereInMenu::Guild,
+         WhereInMenu::Folder,
+         WhereInMenu::Role,
+         WhereInMenu::Camera,
+         WhereInMenu::StreamQuality,
+         WhereInMenu::WatchedStream,
       ] {
          assert!(matches!(subject(target, 3), Some(Subject::Guild(3))));
       }

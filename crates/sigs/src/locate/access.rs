@@ -1,6 +1,6 @@
 use phoenix_hook::arm64::Insn;
 
-use super::CodePatch;
+use super::PatchOfCode;
 use crate::{
    Found,
    index::{
@@ -18,14 +18,14 @@ use crate::{
 
 mod x86;
 
-pub const NO_GATE: [u8; 8] = [0x40, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
-pub const RETURN_FALSE: [u8; 8] = [0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
-pub const X86_RETURN_FALSE: [u8; 3] = [0x31, 0xC0, 0xC3];
+pub const GATE_LEFT_OPEN: [u8; 8] = [0x40, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
+pub const ANSWER_NO: [u8; 8] = [0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
+pub const X86_ANSWER_NO: [u8; 3] = [0x31, 0xC0, 0xC3];
 
-const READ: &str = "access gate read";
+const READ: &str = "reading the access gate";
 const ENFORCED: &str = "client_access::enforced";
 
-pub fn access_gate<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
+pub fn gate_of_access<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    let texts = [
       b"desktop_access_gate_blocked".as_slice(),
       b"access gate shown blocked",
@@ -92,7 +92,7 @@ fn byte_of(step: &Step) -> Option<(Reg, Reg)> {
    (word & 0xFFFF_FC00 == AND_BYTE).then(|| (reg(0), reg(5)))
 }
 
-pub fn access_enforced<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
+pub fn checks_access<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    const HEAD: usize = 3;
    const LARGEST: usize = 0x40;
    if matches!(ix.isa, Isa::X86_64 { .. }) {
@@ -103,7 +103,7 @@ pub fn access_enforced<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
       let steps = without_stubs(ix, func.steps());
       (0..steps.len()).any(|at| reads_flag(&steps[at..], this))
    };
-   let first = access_gate(ix).and_then(|gate| gate.call(0));
+   let first = gate_of_access(ix).and_then(|gate| gate.call(0));
    if let Some(first) = first.ok().filter(reads_client) {
       return Ok(first);
    }
@@ -157,27 +157,27 @@ fn reads_flag(steps: &[Step], this: Reg) -> bool {
       && rest.iter().take(2).any(|step| step.op == Op::Ret)
 }
 
-pub fn access_enforced_patches(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
+pub fn access_enforced_patches(ix: &CodeMap<'_>) -> Found<Vec<PatchOfCode>> {
    const INSN: usize = 4;
-   let func = match access_enforced(ix) {
+   let func = match checks_access(ix) {
       Ok(func) => func.start,
       Err(why) => return inlined_enforced(ix).map_err(|err| format!("{why}; {err}")),
    };
    let answer = match ix.isa {
-      Isa::X86_64 { .. } => &X86_RETURN_FALSE[..],
-      Isa::Aarch64 => &RETURN_FALSE,
+      Isa::X86_64 { .. } => &X86_ANSWER_NO[..],
+      Isa::Aarch64 => &ANSWER_NO,
    };
    let sites = (func..).step_by(INSN).zip(answer.chunks(INSN));
    sites
-      .map(|(site, code)| CodePatch::at(ix, site, code))
+      .map(|(site, code)| PatchOfCode::at(ix, site, code))
       .collect()
 }
 
-fn inlined_enforced(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
+fn inlined_enforced(ix: &CodeMap<'_>) -> Found<Vec<PatchOfCode>> {
    const LEAST_GATES: usize = 2;
    let source = ix.source("ops-surfaces/src/client_access.rs");
    let readers = ix.literal(b"-phoenix-app-access").and(&source);
-   let callers = readers.iter().flat_map(Func::flat_callers);
+   let callers = readers.iter().flat_map(Func::plain_callers);
    let users = callers.chain(source).map(|func| func.start);
    let (mut patches, mut flags, mut gates) = (Vec::new(), Vec::new(), 0);
    for func in ix.funcs(users) {
@@ -204,7 +204,7 @@ fn inlined_enforced(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
    Ok(patches)
 }
 
-fn always_open(ix: &CodeMap<'_>, after: &[Step]) -> Option<(isize, Found<CodePatch>)> {
+fn always_open(ix: &CodeMap<'_>, after: &[Step]) -> Option<(isize, Found<PatchOfCode>)> {
    use iced_x86::Mnemonic;
    const NEAR: usize = 4;
    const NOP: [u8; 4] = [0x1F, 0x20, 0x03, 0xD5];
@@ -229,7 +229,7 @@ fn always_open(ix: &CodeMap<'_>, after: &[Step]) -> Option<(isize, Found<CodePat
    };
    let branch = near.next()?;
    let patch = match (read.op.load(), branch.native) {
-      (None, Native::X86(Mnemonic::Jne)) => CodePatch::always(ix, branch),
+      (None, Native::X86(Mnemonic::Jne)) => PatchOfCode::always(ix, branch),
       (
          Some((flag, _)),
          Native::Arm64(
@@ -243,9 +243,9 @@ fn always_open(ix: &CodeMap<'_>, after: &[Step]) -> Option<(isize, Found<CodePat
          ),
       ) if rt == flag => {
          if nonzero {
-            CodePatch::always(ix, branch)
+            PatchOfCode::always(ix, branch)
          } else {
-            CodePatch::at(ix, branch.at, &NOP)
+            PatchOfCode::at(ix, branch.at, &NOP)
          }
       },
       _ => return None,

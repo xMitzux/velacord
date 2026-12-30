@@ -22,7 +22,7 @@ use crate::{
    host::{
       Parts,
       WORD,
-      word_at,
+      nth_word,
    },
    located::{
       FAVORITE_MEDIA,
@@ -30,6 +30,7 @@ use crate::{
    },
    switches::{
       Flag,
+      ForNow,
       locked,
    },
 };
@@ -39,9 +40,9 @@ mod poster;
 mod star;
 mod video;
 
-type BuildMenuFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
-type AnimatedFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize, u8) -> bool;
-type StarFn = unsafe extern "C" fn(
+type BuildMenuCall = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
+type AnimatedCall = unsafe extern "C" fn(*const u8, usize, *const u8, usize, u8) -> bool;
+type StarCall = unsafe extern "C" fn(
    out: *mut u8,
    place: usize,
    favorite: *const u8,
@@ -51,15 +52,15 @@ type StarFn = unsafe extern "C" fn(
    is_chosen: u8,
    app: usize,
 ) -> *mut u8;
-type ClickableFn =
+type ClickableCall =
    unsafe extern "C" fn(builder: usize, is_clickable: u8, held: *const usize) -> usize;
-type HeldClickableFn = unsafe extern "C" fn(builder: usize, held: *const usize) -> usize;
+type HeldClickableCall = unsafe extern "C" fn(builder: usize, held: *const usize) -> usize;
 
-static BUILD: Original<BuildMenuFn> = Original::new();
-static IS_ANIMATED: Original<AnimatedFn> = Original::new();
-static STAR: Original<StarFn> = Original::new();
-static CLICKABLE: Original<ClickableFn> = Original::new();
-static HELD_CLICKABLE: Original<HeldClickableFn> = Original::new();
+static BUILD: Original<BuildMenuCall> = Original::new();
+static IS_ANIMATED: Original<AnimatedCall> = Original::new();
+static STAR: Original<StarCall> = Original::new();
+static CLICKABLE: Original<ClickableCall> = Original::new();
+static HELD_CLICKABLE: Original<HeldClickableCall> = Original::new();
 static FOUND: OnceLock<FavoriteMedia> = OnceLock::new();
 static IS_ON: Flag = Flag::off();
 static PROMOTED: Mutex<Promoted> = Mutex::new(Promoted::none());
@@ -75,35 +76,45 @@ fn found_and_on() -> Option<&'static FavoriteMedia> {
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match FAVORITE_MEDIA.get(ix) {
       Ok(found) => FOUND.get_or_init(|| found),
-      Err(err) => return log::warn!("favorite media: {err}"),
+      Err(err) => return log::warn!("trouble with favorite media: {err}"),
    };
    unsafe {
       if found.draw.is_long {
-         LONG_DRAW.at_builder(image, found.draw.func, long_drawn, "favorite media render");
+         LONG_DRAW.at_builder(
+            image,
+            found.draw.func,
+            long_drawn,
+            "drawing of favorite media",
+         );
       } else {
-         DRAW.at_builder(image, found.draw.func, drawn, "favorite media render");
+         DRAW.at_builder(image, found.draw.func, drawn, "drawing of favorite media");
       }
       if found.click.item.is_some() {
-         let what = "favorite media click";
+         let what = "clicks on favorite media";
          HELD_CLICKABLE.at_builder(image, found.click.func, held_clickable, what);
       } else {
-         CLICKABLE.at_builder(image, found.click.func, clickable, "favorite media click");
+         CLICKABLE.at_builder(
+            image,
+            found.click.func,
+            clickable,
+            "clicks on favorite media",
+         );
       }
       video::install(image, found);
       poster::install(image, found);
       BUILD.at_builder(image, found.build, built, "favorite media");
       for call in found.animated {
-         IS_ANIMATED.at_call(image, call, is_animated, "favorite media animated");
+         IS_ANIMATED.at_call(image, call, is_animated, "movement in favorite media");
       }
       STAR.at_builder(
          image,
          found.star.make,
          star_made,
-         "favorite media accessory",
+         "extras on favorite media",
       );
    }
    if ready() {
-      log::info!("favorite media: native star hooks installed");
+      log::info!("star on pictures: ready");
    }
 }
 
@@ -119,12 +130,14 @@ pub fn enable(on: bool) {
    IS_ON.turn(on);
 }
 
-unsafe fn is_promoted(item: *const u8, found: &FavoriteMedia) -> bool {
-   !item.is_null()
-      && unsafe {
-         item.add(found.item.kind).read() == found.picture
-            && http_text(item.add(found.item.url)).is_some_and(|url| locked(&PROMOTED).has(url))
-      }
+unsafe fn link_to_picture<'a>(item: *const u8, found: &FavoriteMedia) -> Option<&'a str> {
+   let is_picture = unsafe { item.add(found.item.kind).read() } == found.picture;
+   is_picture.then(|| unsafe { http_text(item.add(found.item.url)) })?
+}
+
+unsafe fn is_moved_up(item: *const u8, found: &FavoriteMedia) -> bool {
+   let url = (!item.is_null()).then(|| unsafe { link_to_picture(item, found) });
+   url.flatten().is_some_and(|url| locked(&PROMOTED).has(url))
 }
 
 unsafe extern "C" fn built(
@@ -149,17 +162,15 @@ unsafe extern "C" fn built(
 }
 
 unsafe fn promote(item: *mut u8, found: &FavoriteMedia) {
-   let picture = unsafe {
-      let is_picture = item.add(found.item.kind).read() == found.picture;
-      let has_animation = word_at(item, found.item.animation) != NONE;
-      let has_favorite = word_at(item, found.item.favorite) != NONE;
-      if !is_picture || !has_animation || has_favorite {
-         return;
-      }
-      let [wide, tall] = found.item.size.map(|field| size_at(item.add(field)));
-      http_text(item.add(found.item.url)).zip(wide.zip(tall))
-   };
-   if let Some((url, size)) = picture {
+   let has = |field| unsafe { nth_word(item, field) } != NONE;
+   if !has(found.item.animation) || has(found.item.favorite) {
+      return;
+   }
+   let [wide, tall] = found.item.size;
+   let size = |field| unsafe { size_at(item.add(field)) };
+   if let Some(url) = unsafe { link_to_picture(item, found) }
+      && let Some(size) = size(wide).zip(size(tall))
+   {
       locked(&PROMOTED).add(url);
       let favorite = Favorite::of(url, size.into(), false);
       unsafe { favorite.put(item.add(found.item.favorite), found) };
@@ -219,8 +230,8 @@ unsafe extern "C" fn clickable(builder: usize, is_clickable: u8, held: *const us
       found_and_on()
          .filter(|_| !held.is_null())
          .is_some_and(|found| unsafe {
-            let item = std::ptr::with_exposed_provenance(word_at(held.cast(), WORD));
-            is_promoted(item, found)
+            let item = std::ptr::with_exposed_provenance(nth_word(held.cast(), WORD));
+            is_moved_up(item, found)
          })
    };
    let is_clickable = if is_clickable == 0 && is_ours() {
@@ -236,9 +247,9 @@ unsafe extern "C" fn held_clickable(builder: usize, held: *const usize) -> usize
       && let Some(place) = found.click.item
    {
       unsafe {
-         let is_clickable = std::ptr::with_exposed_provenance_mut::<u8>(word_at(held.cast(), 0));
-         let item = std::ptr::with_exposed_provenance(word_at(held.cast(), place));
-         if !is_clickable.is_null() && is_clickable.read() == 0 && is_promoted(item, found) {
+         let is_clickable = std::ptr::with_exposed_provenance_mut::<u8>(nth_word(held.cast(), 0));
+         let item = std::ptr::with_exposed_provenance(nth_word(held.cast(), place));
+         if !is_clickable.is_null() && is_clickable.read() == 0 && is_moved_up(item, found) {
             is_clickable.write(1);
          }
       }
@@ -254,22 +265,16 @@ struct Drawn {
    place: *const u8,
 }
 
-struct Drawing(Option<Drawn>);
+struct Drawing;
 
 impl Drawing {
-   fn begin(media: Drawn) -> Self {
-      Self(DRAWN.replace(Some(media)))
-   }
-}
-
-impl Drop for Drawing {
-   fn drop(&mut self) {
-      DRAWN.set(self.0);
+   fn begin(media: Drawn) -> ForNow<Option<Drawn>> {
+      ForNow::set(&DRAWN, Some(media))
    }
 }
 
 fn plays(item: *const u8, asked: u8) -> u8 {
-   let plays_anyway = || found_and_on().is_some_and(|found| unsafe { is_promoted(item, found) });
+   let plays_anyway = || found_and_on().is_some_and(|found| unsafe { is_moved_up(item, found) });
    if asked == 0 && plays_anyway() {
       1
    } else {
@@ -325,7 +330,7 @@ macro_rules! drawing {
    };
 }
 
-drawing!(DrawFn, DRAW, drawn, i);
+drawing!(DrawCall, DRAW, drawn, i);
 drawing!(LongDrawFn, LONG_DRAW, long_drawn, i, j);
 
 #[cfg(test)]

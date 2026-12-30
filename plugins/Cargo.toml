@@ -66,7 +66,7 @@ members = [
   "pause-invites-forever", "payment-detail-watch", "permission-decoder", "permissions-viewer",
   "personal-info-guard", "ping-cooldown", "ping-inbox", "pin-icon", "platform-indicators",
   "play-together-alert", "power-audit", "privacy-settings", "profile-link-check",
-  "profile-privacy-check", "profile-sets", "purchase-alert", "questify", "quick-blur",
+  "profile-privacy-check", "profile-sets", "purchase-alert", "quest-completer", "questify", "quick-blur",
   "quick-delete", "quick-mention", "quiet-channels", "quiet-hours", "quiet-words", "raid-alert",
   "ram-saver", "reaction-cleaner", "reaction-notifier", "reaction-stats", "reaction-tools",
   "read-all", "read-aloud", "reading-list", "reading-marks", "readonly-marks", "recorder-alert",

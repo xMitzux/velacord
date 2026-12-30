@@ -1,22 +1,19 @@
-mod cache;
 mod notice;
 mod opts;
 
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Tree,
+   Hold,
    app,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
    options,
+   options::OptionRow,
+   past,
 };
 
 const MESSAGES: u32 = 1;
@@ -35,15 +32,14 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:    Vec<Listener>,
    options:  Options,
    last:     HashMap<u64, u64>,
    servers:  HashMap<u64, i64>,
    channels: HashMap<u64, i64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_options() -> Options {
@@ -57,23 +53,23 @@ fn load_options() -> Options {
 async fn load_notification_levels() {
    let mut servers = HashMap::new();
    let mut channels = HashMap::new();
-   for row in cache::rows(
+   for row in past::rows(
       "SELECT CAST(v AS TEXT) FROM user_guild_settings",
       Vec::new(),
    )
    .await
    {
-      let Some(settings) = cache::cell_text(row.first()).and_then(|text| Tree::parse(&text)) else {
+      let Some(settings) = row.tree(0) else {
          continue;
       };
-      let Some(guild) = cache::id(&settings, "guild_id") else {
+      let Some(guild) = settings.guild() else {
          continue;
       };
       let level = settings.whole("message_notifications").unwrap_or(INHERIT);
       servers.insert(guild, level);
       for item in settings.list("channel_overrides") {
          let level = item.whole("message_notifications").unwrap_or(INHERIT);
-         if let Some(channel) = cache::id(&item, "channel_id")
+         if let Some(channel) = item.channel()
             && level != INHERIT
          {
             channels.insert(channel, level);
@@ -110,7 +106,7 @@ fn hold_back(payload: &Heard) -> bool {
    let json = payload;
    let ping = notice::classify(&json, me);
    let at = app::clock();
-   let guild = notice::guild_of(&json);
+   let guild = json.guild();
    STATE.with_borrow_mut(|state| {
       let options = state.options;
       if !ping.notifies() && !every_message_notifies(state, channel, guild) {
@@ -149,36 +145,41 @@ struct PingCooldown;
 impl Plugin for PingCooldown {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::picker(
-            "window",
-            "Quiet for",
-            "How long a chat stays quiet after it notified you",
-            &[
-               ("1", "1 minute"),
-               ("2", "2 minutes"),
-               ("5", "5 minutes"),
-               ("10", "10 minutes"),
-               ("30", "30 minutes"),
+         OptionRow::one_of(
+            [
+               "window",
+               "Quiet for",
+               "How long a chat stays quiet after it notified you",
             ],
             "5",
+            &[
+               ["1", "1 minute"],
+               ["2", "2 minutes"],
+               ["5", "5 minutes"],
+               ["10", "10 minutes"],
+               ["30", "30 minutes"],
+            ],
          ),
-         opts::switch(
-            "personal",
-            "Mentions of me always notify",
-            "Messages that mention or reply to me still notify, even during the quiet time",
+         OptionRow::switch(
+            [
+               "personal",
+               "Mentions of me always notify",
+               "Messages that mention or reply to me still notify, even during the quiet time",
+            ],
             true,
          ),
-         opts::switch(
-            "dms",
-            "Also direct messages",
-            "Apply the quiet time to one-on-one direct messages too, not only group chats and servers",
+         OptionRow::switch(
+            [
+               "dms",
+               "Also direct messages",
+               "Apply the quiet time to one-on-one direct messages too, not only group chats and servers",
+            ],
             false,
          ),
       ]);
       let all = Only::ALL;
-      let hook = events::listen_first(MESSAGES, "MESSAGE_CREATE", all)?;
+      events::listen_first(MESSAGES, "MESSAGE_CREATE", all).hold()?;
       STATE.with_borrow_mut(|state| {
-         state.hooks = vec![hook];
          state.options = load_options();
       });
       load_notification_levels().await;

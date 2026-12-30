@@ -1,24 +1,21 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   clock,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
    screen,
    store,
@@ -27,27 +24,14 @@ use velacord_sdk::{
 const TICK_MS: u32 = 30_000;
 const LONGEST_GAP_MS: u64 = 120_000;
 const FLUSH_EVERY_MS: u64 = 120_000;
-const DAY_MS: i64 = 86_400_000;
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
+velacord_sdk::options! {
+   count_calls = switch(on),
+      "Count private calls",
+      "Also count time in DM and group calls, not only server voice channels";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "countCalls",
-      title = "Count private calls",
-      about = "Also count time in DM and group calls, not only server voice channels",
-      usual = true
-   )]
-   count_calls: bool,
-   #[option(
-      key = "shortest",
-      title = "Shortest time to show (minutes)",
-      about = "Profiles only show the time once you have been together at least this long",
-      usual = 1.0
-   )]
-   shortest:    f64,
+   shortest = number(1.0),
+      "Shortest time to show (minutes)",
+      "Profiles only show the time once you have been together at least this long";
 }
 
 #[derive(Clone, Copy, velacord_sdk::Tag)]
@@ -86,7 +70,6 @@ struct State {
    dirty:      bool,
    ticking:    bool,
    section:    Option<Marker>,
-   hooks:      Vec<Listener>,
 }
 
 #[derive(Clone, Copy)]
@@ -95,12 +78,12 @@ struct Cached {
    shortest_ms: u64,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static OPTIONS: RefCell<Option<Cached>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: State;
+   OPTIONS: Option<Cached>;
 }
 
-fn cached_from(options: &Options) -> Cached {
+fn taken_from_cache(options: &Options) -> Cached {
    let minutes = if options.shortest.is_finite() {
       options.shortest.clamp(0.0, 10_000.0)
    } else {
@@ -119,55 +102,12 @@ fn cached_from(options: &Options) -> Cached {
 }
 
 fn options() -> Cached {
-   OPTIONS.with_borrow_mut(|cached| *cached.get_or_insert_with(|| cached_from(&Options::load())))
+   OPTIONS
+      .with_borrow_mut(|cached| *cached.get_or_insert_with(|| taken_from_cache(&Options::load())))
 }
 
 fn storage_key(owner: u64) -> String {
    format!("together:{owner}")
-}
-
-fn shifted(at: u64) -> i64 {
-   let offset = app::utc_offset(at).unwrap_or(0);
-   i64::try_from(at)
-      .unwrap_or(i64::MAX)
-      .saturating_add(i64::from(offset) * 1000)
-}
-
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn civil(days: i64) -> (i64, usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
-}
-
-fn stamp(at: u64) -> String {
-   let local = shifted(at);
-   let (year, month, day) = civil(local.div_euclid(DAY_MS));
-   let ms = local.rem_euclid(DAY_MS);
-   format!(
-      "{day} {} {year}, {:02}:{:02}",
-      MONTHS[month],
-      ms / 3_600_000,
-      ms / 60_000 % 60
-   )
 }
 
 fn span(ms: u64) -> String {
@@ -189,7 +129,7 @@ fn label(together: Together) -> String {
    format!(
       "{} together, last on {}",
       span(together.ms),
-      stamp(together.last)
+      clock::short_stamp(together.last)
    )
 }
 
@@ -318,16 +258,12 @@ fn account() {
    }
 }
 
-fn id(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
-}
-
 fn apply(state: &Tree, guild: Option<u64>) {
-   let Some(user) = id(state, "user_id") else {
+   let Some(user) = state.id("user_id") else {
       return;
    };
-   let guild = id(state, "guild_id").or(guild);
-   let spot = id(state, "channel_id").map(|channel| Spot { channel, guild });
+   let guild = state.guild().or(guild);
+   let spot = state.channel().map(|channel| Spot { channel, guild });
    STATE.with_borrow_mut(|stored| {
       match spot {
          Some(spot) => {
@@ -348,14 +284,14 @@ fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<(Tree, Option<u64>)>
          }
       },
       data::Kind::Object => {
-         let guild = id(json, "guild_id").or(guild);
+         let guild = json.guild().or(guild);
          if json.at("user_id").is_some() {
             if let Some(state) = json.at("") {
                found.push((state, guild));
             }
             return;
          }
-         let inner = id(json, "id").or(guild);
+         let inner = json.id("id").or(guild);
          for key in ["voice_states", "guilds"] {
             if let Some(list) = json.field(key) {
                collect(&list, if key == "guilds" { None } else { inner }, found);
@@ -390,26 +326,18 @@ impl Plugin for VoiceStats {
       let section = marks::add_section(Hook::Section, "Time in voice together", 0)
          .map_err(|_| "This Discord version has no room on profiles for plugins".to_owned())?;
       let all = Only::ALL;
-      let mut hooks = vec![
-         events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
-            .map_err(|_| "This Discord version does not report voice changes".to_owned())?,
-      ];
-      for (hook, event) in [
+      events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
+         .needed("This Discord version does not report voice changes")?;
+      events::watch([
          (Hook::Batch, Event::VoiceStateUpdateBatch),
          (Hook::Passive, Event::PassiveUpdateV2),
          (Hook::Ready, Event::Ready),
          (Hook::Supplemental, Event::ReadySupplemental),
          (Hook::GuildCreate, Event::GuildCreate),
          (Hook::CallCreate, Event::CallCreate),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{} is not followed: {err:?}", event.name())),
-         }
-      }
+      ]);
       STATE.with_borrow_mut(|state| {
          state.section = Some(section);
-         state.hooks = hooks;
          state.counted_at = app::clock();
          state.flushed_at = app::clock();
       });
@@ -433,14 +361,7 @@ impl Plugin for VoiceStats {
          }
          state.labels.get(&id).cloned()
       })?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: None,
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(text, None))
    }
 
    async fn later(tag: Hook, _id: u64) {
@@ -474,18 +395,18 @@ impl Plugin for VoiceStats {
          Hook::Voice => {
             account();
             apply(&json, None);
-            if id(&json, "user_id") == app::me() && id(&json, "channel_id").is_none() {
+            if json.id("user_id") == app::me() && json.channel().is_none() {
                flush(true);
             }
          },
          Hook::Batch | Hook::Supplemental | Hook::GuildCreate | Hook::CallCreate => {
             account();
-            let guild = id(&json, "guild_id");
+            let guild = json.guild();
             seed(&json, guild);
          },
          Hook::Passive => {
             account();
-            let guild = id(&json, "guild_id");
+            let guild = json.guild();
             for state in json.list("updated_voice_states") {
                apply(&state, guild);
             }
@@ -514,7 +435,7 @@ impl Plugin for VoiceStats {
    }
 
    async fn changed(_key: OptionsKey, options: Options) {
-      OPTIONS.set(Some(cached_from(&options)));
+      OPTIONS.set(Some(taken_from_cache(&options)));
       invalidate(None);
       screen::toast("Saved");
    }

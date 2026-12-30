@@ -1,14 +1,7 @@
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "voice",
-      title = "Hide call buttons",
-      about = "Takes the voice and the video call button out of the top bar of a DM",
-      usual = true,
-      hide = "dm.call"
-   )]
-   #[expect(dead_code, reason = "the switch itself hides the buttons")]
-   voice: bool,
+velacord_sdk::options! {
+   voice = switch(on, hide "dm.call"),
+      "No call buttons",
+      "Takes the voice and the video call button out of the top bar of a DM";
 }
 
 struct NoAccidentalCalls;

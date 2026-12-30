@@ -20,13 +20,13 @@ use std::{
 
 pub use calls::{
    dispatch,
-   entry_detour_with_fallback,
+   redirect_entry_or_call,
 };
 pub use leaving::is_leaving;
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
-   GATEWAY_HANDLER_FIELD,
-   GatewayHandler,
+   EventHandler,
+   HANDLER_PLACE,
    index::Isa,
    registry::{
       EventNumber,
@@ -34,28 +34,28 @@ use phoenix_sigs::{
    },
 };
 pub use plugins::{
-   check_optimistic_delete,
    intercept,
+   look_for_early_delete,
    observe,
 };
 pub use queue::{
    enqueue,
-   enqueue_for,
+   line_up_for,
 };
 pub use rewrites::{
    EventVerdict,
    event_verdict,
 };
 pub use sends::{
-   BLOCKED_SEND_OPS,
+   OPS_NOT_SENT,
    SendVerdict,
-   observe_send,
-   unregister_send_hook,
+   see_send,
+   unwatch_sends,
 };
 pub(crate) use sends::{
-   WasmSend,
-   register_send_hook,
-   send_hook_registered,
+   SendByPlugin,
+   watch_sends,
+   watches_sends,
 };
 
 use crate::Error;
@@ -79,7 +79,7 @@ fn gateway() -> &'static Gateway {
       .expect("the registry is swapped before anything uses it")
 }
 
-unsafe fn handler_at(address: usize) -> GatewayHandler {
+unsafe fn handler_at(address: usize) -> EventHandler {
    unsafe { std::mem::transmute(address) }
 }
 
@@ -102,7 +102,7 @@ impl Gateway {
       &self.registry.entry(event).name
    }
 
-   fn original(&self, event: EventNumber) -> GatewayHandler {
+   fn original(&self, event: EventNumber) -> EventHandler {
       let address = self.slots[event.index()].original.load(Ordering::Acquire);
       unsafe { handler_at(address) }
    }
@@ -118,8 +118,10 @@ impl Gateway {
 }
 
 pub fn swap(image: &Image<'static>, registry: EventTable) -> Result<&'static EventTable, Error> {
-   let ok = registry.ok_word(image, Isa::HOST).map_err(Error::OkWord)?;
-   let ok = usize::try_from(ok).map_err(|error| Error::OkWord(error.to_string()))?;
+   let ok = registry
+      .word_for_ok(image, Isa::HOST)
+      .and_then(|ok| usize::try_from(ok).map_err(|error| error.to_string()))
+      .map_err(|problem| format!("events: what a handler says when it's done: {problem}"))?;
    GATEWAY
       .set(Gateway::new(registry, ok))
       .map_err(|_| Error::AlreadyStarted)?;
@@ -130,17 +132,16 @@ pub fn swap(image: &Image<'static>, registry: EventTable) -> Result<&'static Eve
    let entries = gateway.registry.entries().iter();
    let (owners, writes): (Vec<_>, Vec<_>) = entries
       .flat_map(|entry| entry.slots.iter().map(move |slot| (entry, slot)))
-      .map(|(entry, slot)| (entry, (slot + GATEWAY_HANDLER_FIELD, calls::entry())))
+      .map(|(entry, slot)| (entry, (slot + HANDLER_PLACE, calls::entry())))
       .unzip();
-   let replaced = unsafe { image.swap_words(&writes) }?;
+   let replaced = unsafe { image.exchange_words(&writes) }?;
    let mut pairs = owners.into_iter().zip(replaced);
    match pairs.find(|(entry, found)| entry.handler != *found) {
       Some((entry, found)) => {
-         Err(Error::SwapConflict {
-            event: entry.name.clone(),
-            expected: entry.handler,
-            found,
-         })
+         let (event, expected) = (&entry.name, entry.handler);
+         let problem =
+            format!("{event}: its place holds {found:#x} now, before it was {expected:#x}");
+         Err(problem.into())
       },
       None => Ok(&gateway.registry),
    }
@@ -166,7 +167,7 @@ pub fn uninstall(event: EventNumber) {
    }
 }
 
-pub fn original_handler(name: &str) -> Option<usize> {
+pub fn handler_before(name: &str) -> Option<usize> {
    let gateway = GATEWAY.get()?;
    let event = gateway.registry.id(name)?;
    Some(gateway.registry.entry(event).handler)
@@ -179,7 +180,7 @@ pub fn handlers() -> Vec<usize> {
    Vec::from_iter(handlers.collect::<BTreeSet<_>>())
 }
 
-pub fn call_handler_through(handler: usize, trampoline: usize) {
+pub fn pass_to_handler(handler: usize, trampoline: usize) {
    let Some(gateway) = GATEWAY.get() else {
       return;
    };

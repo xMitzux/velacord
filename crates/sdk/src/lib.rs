@@ -1,29 +1,48 @@
+extern crate self as velacord_sdk;
+
 #[doc(hidden)] pub mod guest;
 #[doc(hidden)] pub mod raw;
 
 pub mod app;
 pub mod build;
+pub mod chance;
 pub mod chat;
+pub mod clock;
+pub mod coding;
 pub mod commands;
 pub mod data;
 pub mod desktop;
+pub mod emoji;
 pub mod events;
+mod fixture;
+pub mod friends;
+pub mod history;
+mod hold;
 pub mod json;
+mod keys;
+pub mod links;
 pub mod looks;
 pub mod marks;
 pub mod menus;
+pub mod names;
 pub mod options;
+pub mod page;
+pub mod past;
 mod plugin;
+pub mod proto;
+pub mod recent;
 pub mod rest;
 pub mod rights;
 pub mod screen;
 pub mod since;
+pub mod sites;
 pub mod status;
 pub mod store;
 pub mod tone;
 mod trouble;
 pub mod tweaks;
 pub mod typing;
+pub mod voice;
 pub mod web;
 pub mod wire;
 pub mod wording;
@@ -31,6 +50,10 @@ pub mod wording;
 pub use data::{
    Message,
    Tree,
+};
+pub use hold::{
+   Hold,
+   stay,
 };
 pub use json::{
    FromJson,
@@ -49,7 +72,6 @@ pub use raw::velacord::api::{
    },
    calls,
    lists,
-   past,
    pattern,
    presence,
    replay,
@@ -60,10 +82,10 @@ pub use raw::velacord::api::{
 };
 pub use velacord_sdk_macros::{
    FromJson,
-   Offers,
-   Options,
    Tag,
    ToJson,
+   memory,
+   options,
    plugin,
 };
 #[doc(hidden)] pub use wit_bindgen;

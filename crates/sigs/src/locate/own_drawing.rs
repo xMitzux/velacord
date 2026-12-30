@@ -20,7 +20,7 @@ const DEEPEST: usize = 6;
 const FEWEST_KINDS: usize = 8;
 const MOST_KINDS: u64 = 32;
 const JUST_BEFORE: usize = 24;
-const LAST_WRITE: usize = 16;
+const NEWEST_WRITE: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OwnDrawing {
@@ -30,7 +30,7 @@ pub struct OwnDrawing {
 
 pub fn own_drawing(ix: &CodeMap<'_>, drawn: usize, child_node: usize) -> Found<OwnDrawing> {
    if ix.isa == Isa::Aarch64 {
-      return Err("arm64 not supported yet".to_owned());
+      return Err("this isn't looked up on arm64 so far".to_owned());
    }
    let size = written(ix, &ix.func(drawn)?)?;
    let mut seen = BTreeSet::from([child_node]);
@@ -39,10 +39,10 @@ pub fn own_drawing(ix: &CodeMap<'_>, drawn: usize, child_node: usize) -> Found<O
    for _ in 0..DEEPEST {
       let mut next = Vec::new();
       for func in layer.into_iter().filter_map(|start| ix.function(start)) {
-         let steps = func.flat_steps();
+         let steps = func.plain_steps();
          let kinds = kinds(&steps);
          if kinds.len() >= FEWEST_KINDS {
-            let fits = |held: usize| (size - LAST_WRITE..=size).contains(&held);
+            let fits = |held: usize| (size - NEWEST_WRITE..=size).contains(&held);
             found.extend(
                kinds
                   .into_iter()
@@ -83,7 +83,10 @@ fn end(disp: isize, size: u8) -> Option<usize> {
 }
 
 fn written(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<usize> {
-   let out = ix.isa.arg(0).ok_or("no first argument register")?;
+   let out = ix
+      .isa
+      .arg(0)
+      .ok_or("the first argument isn't in a register")?;
    let mut last = None;
    flow::follow(ix.isa, &func.steps(), out, |step, holds| {
       if let Op::Store {
@@ -98,7 +101,7 @@ fn written(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<usize> {
       }
    });
    last
-      .filter(|&size| size > LAST_WRITE && size.is_multiple_of(align_of::<u64>()))
+      .filter(|&size| size > NEWEST_WRITE && size.is_multiple_of(align_of::<u64>()))
       .ok_or_else(|| "the own drawing has no size".to_owned())
 }
 

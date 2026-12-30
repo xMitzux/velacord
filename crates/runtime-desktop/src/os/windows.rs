@@ -54,15 +54,17 @@ pub static FORCE_UPDATE_MESSAGE: AtomicU32 = AtomicU32::new(WM_USER + 5);
 
 pub const fn install(_: &Image<'static>, _: &LazyMap<'_>) {}
 
-fn each_window<V: FnMut(HWND)>(mut visit: V) {
+pub fn is_own(window: HWND) -> bool {
+   let mut owner = 0;
+   unsafe { GetWindowThreadProcessId(window, &raw mut owner) };
+   owner == std::process::id()
+}
+
+pub fn each_window<V: FnMut(HWND)>(mut visit: V) {
    unsafe extern "system" fn visitor<V: FnMut(HWND)>(window: HWND, visit: LPARAM) -> BOOL {
-      let visit = ptr::with_exposed_provenance_mut::<V>(visit.cast_unsigned());
-      let mut owner = 0;
-      unsafe {
-         GetWindowThreadProcessId(window, &raw mut owner);
-         if owner == std::process::id() && IsWindowVisible(window) != 0 {
-            (*visit)(window);
-         }
+      if is_own(window) {
+         let visit = ptr::with_exposed_provenance_mut::<V>(visit.cast_unsigned());
+         unsafe { (*visit)(window) };
       }
       1
    }
@@ -71,7 +73,7 @@ fn each_window<V: FnMut(HWND)>(mut visit: V) {
    unsafe { EnumWindows(Some(visitor::<V>), visit) };
 }
 
-fn is_discords(window: HWND) -> bool {
+pub fn belongs_to_discord(window: HWND) -> bool {
    let mut name = [0; 32];
    let len = unsafe { GetClassNameW(window, name.as_mut_ptr(), 32) };
    let name = usize::try_from(len).ok().and_then(|len| name.get(..len));
@@ -89,10 +91,10 @@ fn validation(window: HWND, offset: usize) -> Option<usize> {
 
 pub fn force_redraw(validation_offset: usize) {
    each_window(|window| {
-      if unsafe { IsIconic(window) } != 0 {
+      if unsafe { IsWindowVisible(window) == 0 || IsIconic(window) != 0 } {
          return;
       }
-      let found = validation_offset != 0 && is_discords(window);
+      let found = validation_offset != 0 && belongs_to_discord(window);
       let found = found.then(|| validation(window, validation_offset));
       if let Some(number) = found.flatten() {
          let message = FORCE_UPDATE_MESSAGE.load(Ordering::Acquire);
@@ -105,7 +107,9 @@ pub fn force_redraw(validation_offset: usize) {
 
 pub fn hung() -> bool {
    let mut hung = false;
-   each_window(|window| hung |= unsafe { IsHungAppWindow(window) } != 0);
+   each_window(|window| {
+      hung |= unsafe { IsWindowVisible(window) != 0 && IsHungAppWindow(window) != 0 };
+   });
    hung
 }
 
@@ -113,7 +117,7 @@ const fn is_down(state: i16) -> bool {
    state < 0
 }
 
-pub fn tap_modifiers() -> TapKeys {
+pub fn modifiers_held() -> TapKeys {
    let held = |key: u16| is_down(unsafe { GetKeyState(key.into()) });
    TapKeys {
       ctrl:  held(VK_CONTROL),
@@ -125,7 +129,7 @@ pub fn tap_modifiers() -> TapKeys {
    clippy::unnecessary_wraps,
    reason = "Discord is not asked on every system"
 )]
-pub fn primary_held() -> Option<bool> {
+pub fn is_primary_down() -> Option<bool> {
    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
    let button = if swapped { VK_RBUTTON } else { VK_LBUTTON };
    Some(is_down(unsafe { GetAsyncKeyState(button.into()) }))
@@ -159,6 +163,6 @@ mod tests {
    #[test]
    fn a_window_without_a_state_has_no_validation() {
       assert_eq!(validation(ptr::null_mut(), 8), None);
-      assert!(!is_discords(ptr::null_mut()));
+      assert!(!belongs_to_discord(ptr::null_mut()));
    }
 }

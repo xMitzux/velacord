@@ -1,36 +1,25 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
    Spot,
    Tree,
    Trouble,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
    rest,
-   screen::{
-      self,
-      Keys,
-      Shown,
-   },
+   screen,
+   screen::Shown,
    travel,
    view,
 };
@@ -48,22 +37,14 @@ enum Hook {
    Shortcut,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "shortcut",
-      title = "Jump with Ctrl+Alt+M",
-      about = "Press it again within 10 seconds to go one mention further back",
-      usual = true
-   )]
-   shortcut: bool,
-   #[option(
-      key = "roles",
-      title = "Count role and @everyone pings",
-      about = "Also jump to messages that pinged a role you have, @everyone or @here",
-      usual = false
-   )]
-   roles:    bool,
+velacord_sdk::options! {
+   shortcut = switch(on),
+      "Jump with Ctrl+Alt+M",
+      "Press it again within 10 seconds to go one mention further back";
+
+   roles = switch(off),
+      "Count role and @everyone pings",
+      "Also jump to messages that pinged a role you have, @everyone or @here";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,48 +68,12 @@ struct State {
    fetched:    bool,
    step:       usize,
    last_press: u64,
-   hooks:      Vec<Listener>,
-   command:    Option<Command>,
-   shortcut:   Option<Shown>,
    roles:      bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn number(value: &Tree) -> Option<u64> {
-   value
-      .as_id()
-      .or_else(|| value.as_text()?.trim().parse().ok())
-}
-
-fn id_at(json: &Tree, key: &str) -> Option<u64> {
-   number(&json.field(key)?)
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.trim().is_empty())
-}
-
-fn author_name(json: &Tree) -> String {
-   let author = json.at("author");
-   ["global_name", "username"]
-      .into_iter()
-      .find_map(|key| {
-         author
-            .as_ref()?
-            .field(key)?
-            .as_text()
-            .filter(|name| !name.trim().is_empty())
-      })
-      .unwrap_or_else(|| "Someone".to_owned())
+velacord_sdk::memory! {
+   KEYS: Option<Shown>;
+   STATE: State;
 }
 
 fn add(found: Vec<Mention>) {
@@ -155,10 +100,10 @@ async fn my_roles(guild: u64, me: u64) -> BTreeSet<u64> {
    .await;
    rows
       .ok()
-      .and_then(|rows| cell_text(rows.rows.first()?.first()))
+      .and_then(|rows| rows.rows.first()?.text(0))
       .and_then(|text| Tree::parse(&text))
       .and_then(|member| member.at("roles"))
-      .map(|roles| roles.items().iter().filter_map(number).collect())
+      .map(|roles| roles.items().iter().filter_map(Tree::as_id).collect())
       .unwrap_or_default()
 }
 
@@ -166,11 +111,11 @@ fn pings_you(json: &Tree, me: u64) -> bool {
    let direct = json
       .list("mentions")
       .iter()
-      .any(|user| id_at(user, "id") == Some(me));
+      .any(|user| user.id("id") == Some(me));
    let reply = json
       .at("referenced_message")
       .and_then(|message| message.at("author"))
-      .and_then(|author| id_at(&author, "id"))
+      .and_then(|author| author.id("id"))
       == Some(me);
    direct || reply
 }
@@ -181,7 +126,13 @@ async fn pings_your_roles(json: &Tree, me: u64, guild: Option<u64>) -> bool {
    }
    let roles = json
       .at("mention_roles")
-      .map(|list| list.items().iter().filter_map(number).collect::<Vec<_>>())
+      .map(|list| {
+         list
+            .items()
+            .iter()
+            .filter_map(Tree::as_id)
+            .collect::<Vec<_>>()
+      })
       .unwrap_or_default();
    let Some(guild) = guild.filter(|_| !roles.is_empty()) else {
       return false;
@@ -208,7 +159,7 @@ async fn created(payload: &Heard) {
          message,
          channel,
          guild: Guild::Known(guild),
-         author: author_name(&json),
+         author: names::author(&json),
          direct,
       }]);
    }
@@ -248,11 +199,12 @@ async fn fetch() {
       .iter()
       .filter_map(|message| {
          Some(Mention {
-            message: id_at(message, "id")?,
-            channel: id_at(message, "channel_id")?,
-            guild:   id_at(message, "guild_id")
+            message: message.id("id")?,
+            channel: message.channel()?,
+            guild:   message
+               .guild()
                .map_or(Guild::Unknown, |guild| Guild::Known(Some(guild))),
-            author:  author_name(message),
+            author:  names::author(message),
             direct:  pings_you(message, me),
          })
       })
@@ -261,14 +213,14 @@ async fn fetch() {
    add(found);
 }
 
-async fn guild_of(channel: u64) -> Result<Option<u64>, ()> {
+async fn server_it_is_on(channel: u64) -> Result<Option<u64>, ()> {
    let stored = past::ask(
       "SELECT substr(k, 1, 20) FROM channels WHERE k LIKE ? LIMIT 1".to_owned(),
       vec![format!("%:{channel:020}")],
    )
    .await
    .ok()
-   .and_then(|rows| cell_text(rows.rows.first()?.first()))
+   .and_then(|rows| rows.rows.first()?.text(0))
    .and_then(|text| text.trim().parse::<u64>().ok());
    if let Some(guild) = stored {
       return Ok((guild != DM_GUILD).then_some(guild));
@@ -280,7 +232,7 @@ async fn guild_of(channel: u64) -> Result<Option<u64>, ()> {
       return Err(());
    }
    let json = response.body.tree().ok_or(())?;
-   Ok(id_at(&json, "guild_id"))
+   Ok(json.guild())
 }
 
 fn next_step() -> usize {
@@ -326,7 +278,7 @@ async fn jump() {
    let guild = match mention.guild {
       Guild::Known(guild) => guild,
       Guild::Unknown => {
-         if let Ok(guild) = guild_of(mention.channel).await {
+         if let Ok(guild) = server_it_is_on(mention.channel).await {
             guild
          } else {
             screen::toast("Couldn't open that mention");
@@ -344,26 +296,6 @@ async fn jump() {
    }
 }
 
-fn sync_shortcut(on: bool) {
-   if !on {
-      STATE.with_borrow_mut(|state| state.shortcut = None);
-      return;
-   }
-   if STATE.with_borrow(|state| state.shortcut.is_some()) {
-      return;
-   }
-   let shortcut = Keys {
-      key:   "m".to_owned(),
-      ctrl:  true,
-      shift: false,
-      alt:   true,
-   };
-   match screen::shortcut(Hook::Shortcut, &shortcut) {
-      Ok(held) => STATE.with_borrow_mut(|state| state.shortcut = Some(held)),
-      Err(err) => app::note(&format!("back-to-mention: no shortcut: {}", err.name())),
-   }
-}
-
 struct BackToMention;
 
 #[velacord_sdk::plugin(
@@ -378,38 +310,19 @@ struct BackToMention;
 impl Plugin for BackToMention {
    async fn start() -> Result<(), String> {
       let options = Options::load();
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Created, Event::MessageCreate),
          (Hook::Deleted, Event::MessageDelete),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => {
-               app::note(&format!(
-                  "back-to-mention: {} is not followed: {}",
-                  event.name(),
-                  err.name()
-               ));
-            },
-         }
-      }
-      let command = commands::add(
-         Hook::Command,
+      ]);
+      Slash::new(
          "lastmention",
          "Jump to the newest message that mentioned you, run again to go further back",
-         None,
-         &Form::Words,
       )
-      .inspect_err(|err| app::note(&format!("back-to-mention: no command: {}", err.name())))
-      .ok();
+      .offer(Hook::Command);
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
          state.roles = options.roles;
       });
-      sync_shortcut(options.shortcut);
+      screen::hold_shortcut(&KEYS, options.shortcut, Hook::Shortcut, "Ctrl+Alt+M");
       Ok(())
    }
 
@@ -434,7 +347,9 @@ impl Plugin for BackToMention {
 
    async fn changed(key: OptionsKey, options: Options) {
       match key {
-         OptionsKey::Shortcut => sync_shortcut(options.shortcut),
+         OptionsKey::Shortcut => {
+            screen::hold_shortcut(&KEYS, options.shortcut, Hook::Shortcut, "Ctrl+Alt+M")
+         },
          OptionsKey::Roles => {
             STATE.with_borrow_mut(|state| {
                state.roles = options.roles;

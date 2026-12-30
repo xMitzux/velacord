@@ -22,7 +22,7 @@ use phoenix_sigs::registry::EventTable;
 use crate::*;
 use crate::{
    Desktop,
-   detour::X86_CODE,
+   detour::X86_STUB,
    gate,
    health::{
       self,
@@ -69,7 +69,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       connected
    });
 
-   health::log_summary();
+   health::report_health();
    located::save();
    drop(ix);
    image.forget();
@@ -89,7 +89,7 @@ fn placed_together<T>(install: impl FnOnce() -> T) -> T {
    installed
 }
 
-pub fn open_gate_only(home: &Path) -> Result<(), Error> {
+pub fn only_lift_gate(home: &Path) -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
    gate::open(&image, &LazyMap::new(&image), home);
@@ -104,16 +104,16 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    safe_mode::begin(&home);
    #[cfg(windows)]
    system::keep_restore_clicks();
-   mana_theme::load_persisted(&home);
-   phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
+   mana_theme::read_saved(&home);
+   phoenix_runtime::update::take_ready(&home, &home.join("plugins"));
 
    let prepared = locked(&PREPARED).take();
    if let Some(image) = prepared {
-      return phoenix_runtime::start_hooked(image, home, &Desktop, bundled);
+      return phoenix_runtime::start_with_hooks(image, home, &Desktop, bundled);
    }
    let started = connect_late()
-      .and_then(|image| phoenix_runtime::start_hooked(image, home, &Desktop, bundled));
-   if started.is_err() && !health::snapshot().critical_failures().is_empty() {
+      .and_then(|image| phoenix_runtime::start_with_hooks(image, home, &Desktop, bundled));
+   if started.is_err() && !health::snapshot().worst_failures().is_empty() {
       recovery::start();
    }
    started
@@ -136,11 +136,11 @@ fn windows_and_menus(image: &Image<'static>, ix: &LazyMap<'_>) {
    #[cfg(windows)]
    feature("installed_build", || gate::only_newer_builds(image, ix));
    settings::install(image, ix);
-   let has_builders = require(gpui::located(), "GPUI builders did not decode");
+   let has_builders = require(gpui::located(), "the builders of GPUI can't be read");
    critical("gpui", has_builders);
    let has_settings = require(
       settings::hooked(),
-      "the User Settings section render is not hooked",
+      "the section in User Settings can't be drawn",
    );
    critical("settings", has_settings);
    features! {
@@ -149,7 +149,7 @@ fn windows_and_menus(image: &Image<'static>, ix: &LazyMap<'_>) {
       staff: staff::prepare(ix);
    }
    #[cfg(windows)]
-   modal::install_redraw(ix);
+   modal::hook_redraw(ix);
    features! {
       #[cfg(any(x86_desktop, target_os = "macos"))]
       targeted_redraw: redraw::install(image, ix);
@@ -161,16 +161,19 @@ fn windows_and_menus(image: &Image<'static>, ix: &LazyMap<'_>) {
       #[cfg(all(target_os = "linux", x86_desktop))]
       clipboard: clipboard::install(ix);
       #[cfg(any(x86_desktop, target_os = "macos"))]
-      gpui_shortcuts: gpui_shortcuts::install(image, ix);
+      window_keys: window_keys::install(image, ix);
       #[cfg(any(x86_desktop, target_os = "macos"))]
-      ctrl_enter: ctrl_enter::install(image, ix);
-      modal_dismiss: modal::install_dismiss(ix);
+      enter_to_send: enter_to_send::install(image, ix);
+      modal_dismiss: modal::hook_dismiss(ix);
    }
-   if X86_CODE {
+   if X86_STUB {
       selectable::install(ix);
-      edge_scroll::install(ix);
+      border_scroll::install(ix);
    }
-   let has_overlays = require(modal::hooked(), "Workspace::render_overlays is not hooked");
+   let has_overlays = require(
+      modal::hooked(),
+      "nothing can be drawn on top, Workspace::render_overlays isn't followed",
+   );
    health::record("notices", Kind::Feature, has_overlays.clone());
    critical("modal", has_overlays);
    features! {
@@ -207,13 +210,13 @@ fn lists_and_messages(
       volume_boost: volume_boost::install(image, ix, home);
       #[cfg(all(windows, x86_desktop))]
       own_buttons: own_buttons::install(image, ix);
-      profile_roles: switches::find_roles(ix);
+      roles_in_profile: switches::find_roles(ix);
       members: members::install(image, ix);
       channels: channels::install(image, ix);
    }
    #[cfg(not(arm64_desktop))]
    feature("headers", || headers::install(image, header));
-   if X86_CODE {
+   if X86_STUB {
       feature("message", || message::install(ix));
    }
    features! {
@@ -233,11 +236,11 @@ fn lists_and_messages(
       icons: icons::install(image, ix);
       emoji_style: emoji_style::install(image, ix);
       composer: switches::find_gift(ix);
-      composer_buttons: composer::buttons::install(image, ix);
+      buttons_of_composer: composer::buttons::install(image, ix);
       gif_picker: gif_picker::install(image, ix);
       user_panel: user_panel::install(image, ix);
    }
-   if X86_CODE {
+   if X86_STUB {
       views::install(ix);
    }
    features! {
@@ -246,7 +249,7 @@ fn lists_and_messages(
       arrange: arrange::install(image, ix);
       forward: switches::find_forward(ix);
       profile_card: profile_card::install(ix);
-      user_link: switches::find_unloaded_users(ix);
+      link_to_person: switches::find_unloaded_users(ix);
       reactions: reactions::install(ix);
       #[cfg(x86_desktop)]
       reaction_faces: reaction_faces::install(image, ix);
@@ -287,24 +290,24 @@ fn pictures_and_calls(image: &Image<'static>, ix: &LazyMap<'_>) {
       #[cfg(x86_desktop)]
       fade_times: fade_times::install(image, ix);
       #[cfg(x86_desktop)]
-      reply_ping: reply_ping::install(image, ix);
+      reply_mention: reply_mention::install(image, ix);
       #[cfg(all(windows, x86_desktop))]
       hover_delete: hover_delete::install(image, ix);
       #[cfg(x86_desktop)]
       blur: blur::install(ix);
       call_bar: call_bar::install(image, ix);
-      call_idle_dm: call_idle::install_dm(image, ix);
-      call_idle_afk: call_idle::install_guild_afk(image, ix);
-      sound_volume: sound_volume::install(image, ix);
+      call_idle_dm: call_idle::hook_direct(image, ix);
+      call_idle_afk: call_idle::hook_server_idle(image, ix);
+      sound_level: sound_level::install(image, ix);
    }
 }
 
 fn looks_and_system(image: &Image<'static>, ix: &LazyMap<'_>) {
    features! {
-      gpui_font: gpui_font::install(image, ix);
+      window_font: window_font::install(image, ix);
       text_end: text_end::install(image, ix);
       mana_theme: mana_theme::install(image, ix);
-      gpui_theme: gpui_theme::install(image, ix);
+      window_theme: window_theme::install(image, ix);
       os_redraw: os::install(image, ix);
       #[cfg(target_os = "macos")]
       krisp: krisp::install(image);
@@ -334,39 +337,39 @@ fn connection(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), Error> {
       ready: ready::install(image, ix);
       ready_supplemental: ready::supplemental(image, ix);
       #[cfg(arm64_desktop)]
-      direct_calls: route_direct_calls(image);
+      direct_calls: redirect_calls(image);
    }
    discord::install(image, ix);
-   let has_requests = require(discord::hooked(), "the HTTP transport is not hooked");
+   let has_requests = require(discord::hooked(), "Discord's HTTP code isn't followed");
    critical("discord", has_requests);
    features! {
       gateway_send: gateway_send::install(image, ix);
       dispatch_watch: observers::install(image, ix);
-      optimistic_delete: accessories::install_optimistic_delete(image, ix);
+      early_delete: accessories::install_optimistic_delete(image, ix);
       pending_delete: pending_delete::install(image, ix);
    }
    Ok(())
 }
 
 #[cfg(arm64_desktop)]
-fn route_direct_calls(image: &Image<'static>) {
+fn redirect_calls(image: &Image<'static>) {
    use phoenix_runtime::gateway;
 
-   let detour = gateway::entry_detour_with_fallback();
+   let detour = gateway::redirect_entry_or_call();
    let handlers = gateway::handlers();
    let hooked = handlers.iter().filter(|&&handler| {
-      match unsafe { image.hook_entry_with_fallback(handler, detour) } {
+      match unsafe { image.redirect_entry_else_calls(handler, detour) } {
          Ok(original) => {
-            gateway::call_handler_through(handler, original);
+            gateway::pass_to_handler(handler, original);
             true
          },
          Err(err) => {
-            log::warn!("desktop: gateway handler {handler:#x} not hooked: {err}");
+            log::warn!("gateway: the handler at {handler:#x} can't be followed: {err}");
             false
          },
       }
    });
    let hooked = hooked.count();
    let all = handlers.len();
-   log::info!("desktop: {hooked} of {all} gateway handlers hooked for direct calls");
+   log::info!("gateway: following {hooked} of {all} handlers for direct calls");
 }

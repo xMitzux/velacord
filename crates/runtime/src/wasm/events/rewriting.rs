@@ -13,7 +13,7 @@ use crate::{
    permissions::Links,
    wasm::{
       Shared,
-      calls::hand_over,
+      calls::pass_along,
       data::{
          Document,
          Lease,
@@ -55,16 +55,19 @@ impl Rewrite<'_> {
 
    fn accept(&mut self, plugin: &Shared) -> bool {
       let Some(text) = self.doc.read(text_discord_can_read) else {
-         log::warn!("[{}] dropped a rewrite nested too deep", plugin.name);
+         log::warn!(
+            "[{}] a change with too many layers is left out",
+            plugin.name
+         );
          return false;
       };
       let before = self.accepted.as_deref().unwrap_or(self.original);
       let stranger =
          self
             .vouched
-            .stranger(&plugin.permissions, || Links::in_payload(before), &text);
+            .stranger(&plugin.permissions, || Links::inside_payload(before), &text);
       if let Some(host) = stranger {
-         log::warn!("[{}] dropped a rewrite adding {host:?}", plugin.name);
+         log::warn!("[{}] a change that adds {host:?} is left out", plugin.name);
          return false;
       }
       self.accepted = Some(text);
@@ -111,7 +114,7 @@ pub fn before(event: EventNumber, name: &str, json: &str) -> Rewritten {
          let Some(handler) = &exports.event_first else {
             return Ok(true);
          };
-         let tree = hand_over(accessor, lease.root())?;
+         let tree = pass_along(accessor, lease.root())?;
          handler
             .call_passes(accessor, tag, name.to_owned(), tree)
             .await

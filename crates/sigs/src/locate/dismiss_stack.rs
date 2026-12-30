@@ -4,7 +4,6 @@ use crate::{
       CodeMap,
       FuncList,
       Isa,
-      Op,
       Reg,
       RegSet,
       Step,
@@ -27,26 +26,26 @@ pub struct DismissOrder {
 
 pub fn dismiss_stack(ix: &CodeMap<'_>) -> Found<DismissOrder> {
    let stacks = ix.literal(b"mana_gpui::components::dismiss::Stacks");
-   MODALS
-      .iter()
-      .map(|modal| {
-         let sites = ix.text_uses(modal);
-         sites
-            .filter_map(|site| registration(ix, &stacks, site))
-            .settled()
-      })
-      .find(|found| !found.is_empty())
-      .unwrap_or_default()
+   let mut found = MODALS.iter().map(|modal| {
+      let sites = ix.text_uses(modal);
+      sites
+         .filter_map(|site| registration(ix, &stacks, site))
+         .settled()
+   });
+   let first = found.find(|found| !found.is_empty()).unwrap_or_default();
+   first
       .into_iter()
-      .single("User Settings' dismiss stack registration")
+      .single("where User Settings joins the dismiss stack")
 }
 
 fn registration(ix: &CodeMap<'_>, stacks: &FuncList<'_>, site: usize) -> Option<DismissOrder> {
-   let (name, kind) = (ix.isa.slot_arg(0)?, ix.isa.slot_arg(2)?);
    let steps = ix.function(site)?.steps();
-   let named = steps
-      .iter()
-      .position(|step| step.at == site && step.op.address().is_some_and(|(reg, _)| reg == name))?;
+   let named = steps.iter().position(|step| step.at == site)?;
+   let (name, _) = steps[named].op.address()?;
+   if Some(name) != ix.isa.slot_arg(0) {
+      return None;
+   }
+   let kind = ix.isa.slot_arg(2)?;
    let mut calls = (named..steps.len()).filter_map(|at| Some((at, steps[at].op.callee()?)));
    let ((built_at, build), (registered_at, register)) = (calls.next()?, calls.next()?);
    let kind = steps[named..built_at]
@@ -71,11 +70,8 @@ fn registration(ix: &CodeMap<'_>, stacks: &FuncList<'_>, site: usize) -> Option<
 }
 
 fn pointer_in(steps: &[Step], reg: Reg) -> Option<(Reg, isize)> {
-   match steps.iter().rfind(|step| step.sets(reg))?.op {
-      Op::Offset { base, disp, .. } => Some((base, disp)),
-      Op::Move { src, .. } => Some((src, 0)),
-      _ => None,
-   }
+   let (_, place) = steps.iter().rfind(|step| step.sets(reg))?.op.pointer()?;
+   Some((place.base, place.disp))
 }
 
 fn reaches(ix: &CodeMap<'_>, start: usize, targets: &FuncList<'_>, depth: usize) -> bool {
@@ -89,7 +85,7 @@ fn reaches(ix: &CodeMap<'_>, start: usize, targets: &FuncList<'_>, depth: usize)
 }
 
 fn closure_table(ix: &CodeMap<'_>, build: usize) -> Option<usize> {
-   let steps = ix.function(build)?.flat_steps();
+   let steps = ix.function(build)?.plain_steps();
    let mut config = RegSet::of(ix.isa.slot()?);
    let mut tables = Vec::new();
    for (at, step) in steps.iter().enumerate() {

@@ -23,9 +23,11 @@ use std::{
 
 use phoenix_runtime::{
    AudioRefusal,
-   SoundSource,
+   WhereSoundIs,
    wasm::media::sniff,
 };
+
+use crate::threads;
 
 #[cfg(windows)]
 #[path = "audio/windows.rs"]
@@ -70,11 +72,7 @@ fn temp_sound(id: u64, bytes: &[u8]) -> Result<TempSound, AudioRefusal> {
       log::warn!("sound: no folder for it: {err}");
       AudioRefusal::Failed
    })?;
-   let path = dir.join(format!(
-      "{}-{id}.{}",
-      std::process::id(),
-      kind.extension()
-   ));
+   let path = dir.join(format!("{}-{id}.{}", std::process::id(), kind.extension()));
    std::fs::write(&path, bytes).map_err(|err| {
       log::warn!("sound: {}: {err}", path.display());
       AudioRefusal::Failed
@@ -82,7 +80,7 @@ fn temp_sound(id: u64, bytes: &[u8]) -> Result<TempSound, AudioRefusal> {
    Ok(TempSound(path))
 }
 
-pub fn play(plugin: &str, source: SoundSource, volume: u8) -> Result<(), AudioRefusal> {
+pub fn play(plugin: &str, source: WhereSoundIs, volume: u8) -> Result<(), AudioRefusal> {
    let id = NEXT_SOUND.fetch_add(1, Ordering::Relaxed);
    let stop = Arc::new(AtomicBool::new(false));
    {
@@ -98,7 +96,7 @@ pub fn play(plugin: &str, source: SoundSource, volume: u8) -> Result<(), AudioRe
    }
    let finished = move || lock(&PLAYING).retain(|sound| sound.id != id);
    let (temp, path) = match source {
-      SoundSource::Bytes(bytes) => {
+      WhereSoundIs::Bytes(bytes) => {
          match temp_sound(id, &bytes) {
             Ok(temp) => {
                let path = temp.0.clone();
@@ -110,37 +108,35 @@ pub fn play(plugin: &str, source: SoundSource, volume: u8) -> Result<(), AudioRe
             },
          }
       },
-      SoundSource::File(path) => (None, path),
+      WhereSoundIs::File(path) => (None, path),
    };
    let (opened_tx, opened_rx) = mpsc::channel();
-   let spawned = thread::Builder::new()
-      .name("velacord-sound".to_owned())
-      .spawn(move || {
-         let mut sound = match native::Sound::start(&path, id, volume.min(100), &stop) {
-            Ok(sound) => sound,
-            Err(refusal) => {
-               let _ = opened_tx.send(Err(refusal));
-               drop(temp);
-               finished();
-               return;
-            },
-         };
-         let _ = opened_tx.send(Ok(()));
-         let started = Instant::now();
-         while !stop.load(Ordering::Acquire)
-            && started.elapsed() < Duration::from_secs(SOUND_SECONDS_MAX)
-         {
-            thread::sleep(POLL);
-            if !sound.playing() {
-               break;
-            }
+   let spawned = threads::spawn("velacord-sound", move || {
+      let mut sound = match native::Sound::start(&path, id, volume.min(100), &stop) {
+         Ok(sound) => sound,
+         Err(refusal) => {
+            let _ = opened_tx.send(Err(refusal));
+            drop(temp);
+            finished();
+            return;
+         },
+      };
+      let _ = opened_tx.send(Ok(()));
+      let started = Instant::now();
+      while !stop.load(Ordering::Acquire)
+         && started.elapsed() < Duration::from_secs(SOUND_SECONDS_MAX)
+      {
+         thread::sleep(POLL);
+         if !sound.playing() {
+            break;
          }
-         drop(sound);
-         drop(temp);
-         finished();
-      });
+      }
+      drop(sound);
+      drop(temp);
+      finished();
+   });
    if let Err(err) = spawned {
-      log::warn!("sound: no thread: {err}");
+      log::warn!("sound: its thread didn't start: {err}");
       lock(&PLAYING).retain(|sound| sound.id != id);
       return Err(AudioRefusal::Failed);
    }
@@ -173,11 +169,9 @@ static READY: OnceLock<bool> = OnceLock::new();
 fn speech_ready() -> bool {
    *READY.get_or_init(|| {
       let (ready_tx, ready_rx) = mpsc::channel();
-      let spawned = thread::Builder::new()
-         .name("velacord-speech".to_owned())
-         .spawn(move || speech_worker(&ready_tx));
+      let spawned = threads::spawn("velacord-speech", move || speech_worker(&ready_tx));
       if let Err(err) = spawned {
-         log::warn!("speech: no thread: {err}");
+         log::warn!("speech: its thread didn't start: {err}");
          return false;
       }
       match ready_rx.recv_timeout(OPEN_WAIT) {
@@ -283,7 +277,7 @@ mod tests {
    #[test]
    fn refuses_what_is_no_sound() {
       assert_eq!(
-         play("test", SoundSource::Bytes(b"not a sound".to_vec()), 0),
+         play("test", WhereSoundIs::Bytes(b"not a sound".to_vec()), 0),
          Err(AudioRefusal::Unreadable)
       );
    }
@@ -291,9 +285,8 @@ mod tests {
    #[test]
    #[ignore = "opens the sound device; run by hand"]
    fn plays_a_silent_wav() {
-      assert_eq!(play("test", SoundSource::Bytes(silent_wav()), 0), Ok(()));
+      assert_eq!(play("test", WhereSoundIs::Bytes(silent_wav()), 0), Ok(()));
       thread::sleep(Duration::from_millis(400));
       assert!(lock(&PLAYING).is_empty());
    }
-
 }

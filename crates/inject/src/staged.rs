@@ -80,7 +80,7 @@ fn add_build(waiting: &Path, root: &Path, app: &Path) -> Result<PathBuf> {
    } else {
       forget(&staged);
    }
-   Ok(discord::app_in(root).unwrap_or_else(|| app.to_owned()))
+   Ok(discord::discord_inside(root).unwrap_or_else(|| app.to_owned()))
 }
 
 fn put_in(staged: &Path, app: &Path) -> Result<()> {
@@ -163,12 +163,12 @@ fn swap(staged: &Path, app: &Path) -> Result<()> {
       .map(|file| file.to.display().to_string())
       .collect::<Vec<_>>();
    if stuck.is_empty() {
-      return Err(format!("Velacord couldn't install the Discord update: {err}").into());
+      return Err(format!("The new Discord couldn't be put in place: {err}").into());
    }
    Err(
       format!(
-         "Velacord couldn't install the Discord update ({err}) or put these files back, so \
-          reinstall Discord: {}",
+         "The new Discord couldn't be put in place ({err}), and these files couldn't be put back \
+          either: {}. Please install Discord again.",
          stuck.join(", ")
       )
       .into(),
@@ -369,7 +369,7 @@ mod tests {
          .unwrap();
       let told = apply(&waiting, &app).unwrap_err().for_people();
       assert!(
-         told.starts_with("Velacord couldn't install the Discord update: "),
+         told.starts_with("The new Discord couldn't be put in place: "),
          "{told}"
       );
       drop(used);

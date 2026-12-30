@@ -157,9 +157,9 @@ fn install() {
          log::warn!("voice blocks: no {name} in ws2_32");
          continue;
       };
-      match unsafe { Inline::attach_into(target, detour, slot) } {
+      match unsafe { Inline::attach_within(target, detour, slot) } {
          Ok(_) => hooked += 1,
-         Err(err) => log::warn!("voice blocks: could not hook {name}: {err}"),
+         Err(err) => log::warn!("voice blocks: can't follow {name}: {err}"),
       }
    }
    let sending = !SEND_TO.load(Ordering::Acquire).is_null()

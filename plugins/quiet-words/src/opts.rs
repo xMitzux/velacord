@@ -1,29 +1,16 @@
-use velacord_sdk::options::{
-   self,
-   Control,
-   OptionRow,
-   Switch,
+use velacord_sdk::{
+   options,
+   options::{
+      Control,
+      OptionRow,
+   },
 };
 
-pub fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Switch(Switch {
-         on:    default,
-         holds: None,
-      }),
-   }
-}
-
 pub fn lines(key: &str, title: &str, description: &str, default: &str) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Lines(default.to_owned()),
-   }
+   OptionRow::of(
+      [key, title, description],
+      Control::Lines(default.to_owned()),
+   )
 }
 
 pub fn flag(key: &str, default: bool) -> bool {

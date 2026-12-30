@@ -1,5 +1,3 @@
-use std::cell::Cell;
-
 use velacord_sdk::{
    app,
    looks::{
@@ -11,6 +9,7 @@ use velacord_sdk::{
       Choice,
       Control,
       Offer,
+      OptionRow,
       Value,
    },
    screen,
@@ -18,9 +17,8 @@ use velacord_sdk::{
 
 use crate::{
    ask,
-   offer_restart,
+   ask_whether_to_restart,
    reason,
-   row,
 };
 
 pub const FONT: &str = "font";
@@ -30,8 +28,8 @@ const DISCORD: &str = "discord";
 const SYSTEM: &str = "system";
 const IMPORTED: &str = "imported";
 
-thread_local! {
-   static WORN: Cell<Lettering> = const { Cell::new(Lettering::Usual) };
+velacord_sdk::memory! {
+   WORN: Cell<Lettering> = Lettering::Usual;
 }
 
 fn face(value: &str) -> Lettering {
@@ -68,19 +66,23 @@ pub async fn start() -> Result<(), String> {
       }
    });
    options::show(&[
-      row(
-         FONT,
-         "Font",
-         "The font of Discord's text. System is the font of your phone",
+      OptionRow::of(
+         [
+            FONT,
+            "Font",
+            "The font of Discord's text. System is the font of your phone",
+         ],
          Control::Choice(Choice {
             offers: options.to_vec(),
             usual:  DISCORD.to_owned(),
          }),
       ),
-      row(
-         IMPORT,
-         "Import font",
-         "Pick a TTF or OTF file from your phone and use it",
+      OptionRow::of(
+         [
+            IMPORT,
+            "Import font",
+            "Use a TTF or OTF file you have on your phone",
+         ],
          Control::Button(None),
       ),
    ]);
@@ -101,7 +103,7 @@ async fn change(face: Lettering) -> bool {
 }
 
 async fn suggest_restart() {
-   offer_restart("After a restart the new font is used everywhere.").await;
+   ask_whether_to_restart("After a restart the new font is used everywhere.").await;
 }
 
 pub async fn changed(value: &str) {

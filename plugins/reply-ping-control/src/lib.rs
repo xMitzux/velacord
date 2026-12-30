@@ -1,46 +1,27 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
 };
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "always_ping",
-      title = "Always ping me on replies",
-      about = "Get pinged whenever someone replies to you, even if they turned the ping off",
-      usual = false
-   )]
-   always_ping: bool,
-   #[option(
-      key = "allow_list",
-      title = "Always ping me for these people",
-      about = "Replies from these people always ping you",
-      usual = "",
-      ids = "people"
-   )]
-   allow_list:  String,
-   #[option(
-      key = "block_list",
-      title = "Never ping me for these people",
-      about = "Replies from these people never ping you",
-      usual = "",
-      ids = "people"
-   )]
-   block_list:  String,
-}
+velacord_sdk::options! {
+   always_ping as "always_ping" = switch(off),
+      "Always ping me on replies",
+      "Get pinged whenever someone replies to you, even if they turned the ping off";
 
-thread_local! {
-   static HOOK: RefCell<Option<Listener>> = const { RefCell::new(None) };
+   allow_list as "allow_list" = people,
+      "Always ping me for these people",
+      "Replies from these people always ping you";
+
+   block_list as "block_list" = people,
+      "Never ping me for these people",
+      "Replies from these people never ping you";
 }
 
 fn listed(list: &str, user: u64) -> bool {
@@ -50,12 +31,8 @@ fn listed(list: &str, user: u64) -> bool {
       .any(|id| id == user)
 }
 
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   value?.as_id()
-}
-
 fn mentions_me(mentions: &[Tree], me: u64) -> bool {
-   mentions.iter().any(|user| id_of(user.at("id")) == Some(me))
+   mentions.iter().any(|user| user.id("id") == Some(me))
 }
 
 enum Wish {
@@ -74,7 +51,11 @@ fn wish(options: &Options, author: u64) -> Wish {
 }
 
 fn adjust(message: &Tree, me: u64) {
-   let Some(author) = id_of(message.at("author").and_then(|author| author.at("id"))) else {
+   let Some(author) = message
+      .at("author")
+      .and_then(|author| author.at("id"))
+      .and_then(|value| value.id(""))
+   else {
       return;
    };
    if author == me {
@@ -84,7 +65,12 @@ fn adjust(message: &Tree, me: u64) {
       return;
    };
    let replied_author = replied.at("author");
-   if id_of(replied_author.as_ref().and_then(|author| author.at("id"))) != Some(me) {
+   if replied_author
+      .as_ref()
+      .and_then(|author| author.at("id"))
+      .and_then(|value| value.id(""))
+      != Some(me)
+   {
       return;
    }
    let mentions = message.list("mentions");
@@ -95,7 +81,7 @@ fn adjust(message: &Tree, me: u64) {
       Wish::Quiet if pinged && !written => {
          let kept = mentions
             .iter()
-            .filter(|user| id_of(user.at("id")) != Some(me))
+            .filter(|user| user.id("id") != Some(me))
             .map(|it| it.json(false))
             .collect::<Vec<_>>();
          message.change("mentions", &format!("[{}]", kept.join(",")));
@@ -124,8 +110,7 @@ struct ReplyPingControl;
 impl Plugin for ReplyPingControl {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hook = events::listen_first(0u32, Event::MessageCreate, all)?;
-      HOOK.set(Some(hook));
+      events::listen_first(0u32, Event::MessageCreate, all).hold()?;
       Ok(())
    }
 

@@ -3,6 +3,7 @@ use std::time::Duration;
 use velacord_sdk::{
    Tree,
    app,
+   clock,
    rest,
    screen::{
       self,
@@ -15,12 +16,11 @@ use crate::{
    Found,
    STATE,
    announce,
-   clock::first_id_at,
    record,
 };
 
 const LAST_CHECK: &str = "lastCatchUp";
-const PAGE_SIZE: usize = 25;
+const PER_PAGE: usize = 25;
 const MOST_PAGES: usize = 40;
 const MOST_TRIES: usize = 5;
 const MOST_NOTICES: usize = 3;
@@ -79,7 +79,7 @@ async fn ask(run: u64, path: &str) -> Result<Tree, Trouble> {
             return response
                .body
                .tree()
-               .ok_or_else(|| Trouble::Failed("the answer could not be read".to_owned()));
+               .ok_or_else(|| Trouble::Failed("what came back can't be read".to_owned()));
          },
          202 | 429 => {
             let seconds = asked_to_wait(&response.body.text());
@@ -103,9 +103,9 @@ fn messages_in(page: &Tree) -> Vec<Tree> {
 }
 
 async fn search(run: u64, server: u64, since: u64, found: &mut Vec<Found>) -> Result<(), Trouble> {
-   let first = first_id_at(since);
+   let first = clock::first_id(since);
    for page in 0..MOST_PAGES {
-      let offset = page * PAGE_SIZE;
+      let offset = page * PER_PAGE;
       let path = format!(
          "/guilds/{server}/messages/search?min_id={first}&sort_by=timestamp&sort_order=asc&offset={offset}"
       );
@@ -117,7 +117,7 @@ async fn search(run: u64, server: u64, since: u64, found: &mut Vec<Found>) -> Re
                .filter_map(|message| state.check(message, server)),
          );
       });
-      if messages.len() < PAGE_SIZE {
+      if messages.len() < PER_PAGE {
          return Ok(());
       }
    }

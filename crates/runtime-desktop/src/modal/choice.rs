@@ -64,11 +64,7 @@ fn button(choice: &Arc<Choice>, option: ChoiceRow, at: i32) -> DialogButton {
    }
 }
 
-pub fn open_choice(
-   title: String,
-   body: Option<DialogSection>,
-   options: Vec<ChoiceRow>,
-) -> Arc<Choice> {
+fn ask_choice(title: String, body: Option<DialogSection>, options: Vec<ChoiceRow>) -> Arc<Choice> {
    let choice = Arc::new(Choice::default());
    if !overlay::hooked() {
       choice.close();
@@ -97,15 +93,12 @@ pub fn ask(
    options: Vec<ChoiceRow>,
    longest: Duration,
 ) -> i32 {
-   let choice = open_choice(title, body, options);
-   choice.wait(longest).unwrap_or_else(|| {
-      dismiss_choice(&choice);
-      NOTHING
-   })
-}
-
-pub fn dismiss_choice(choice: &Arc<Choice>) {
-   finish(choice, NOTHING);
+   let choice = ask_choice(title, body, options);
+   let answer = choice.wait(longest);
+   if answer.is_none() {
+      finish(&choice, NOTHING);
+   }
+   answer.unwrap_or(NOTHING)
 }
 
 fn finish(choice: &Arc<Choice>, answer: i32) {
@@ -130,7 +123,7 @@ mod tests {
 
    #[test]
    fn without_windows_a_choice_is_closed_at_once() {
-      let choice = open_choice("Which?".to_owned(), None, Vec::new());
+      let choice = ask_choice("Which?".to_owned(), None, Vec::new());
       assert_eq!(choice.wait(Duration::ZERO), Some(NOTHING));
    }
 }

@@ -10,15 +10,13 @@ use std::{
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
+use crate::shared::until;
+
 const BADGE: &str = "phx_u_";
 const ENDS_A_SENTENCE: [char; 13] = [
    '.', ',', '!', '?', ';', ':', ']', ')', '>', '"', '\'', '*', '~',
 ];
 const VANISHING: [char; 3] = ['\t', '\n', '\r'];
-
-fn before(text: &str, stop: impl Fn(char) -> bool) -> &str {
-   text.split(stop).next().unwrap_or(text)
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LinkHost {
@@ -30,14 +28,14 @@ impl fmt::Display for LinkHost {
    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       f.write_str(match self {
          Self::Named(name) => name,
-         Self::Unreadable => "a host with escaped or bracketed bytes",
+         Self::Unreadable => "a host written with escapes or brackets",
       })
    }
 }
 
 impl LinkHost {
    fn read(address: &str) -> Option<Self> {
-      let host = before(address, |ch| ch == ':');
+      let host = until(address, &[':']);
       if host.is_empty() || host.contains(char::is_whitespace) {
          return None;
       }
@@ -52,9 +50,9 @@ impl LinkHost {
 
 fn hosts_behind(scheme: &str) -> BTreeSet<LinkHost> {
    let address = scheme.trim_start_matches(|ch| ch == '/' || ch == '\\' || VANISHING.contains(&ch));
-   let whole = before(address, |ch| matches!(ch, '/' | '?' | '#'));
-   let short = before(whole, |ch| ch == '\\');
-   let word = before(short, char::is_whitespace);
+   let whole = until(address, &['/', '?', '#']);
+   let short = until(whole, &['\\']);
+   let word = short.split(char::is_whitespace).next().unwrap_or(short);
    let joined = short.replace(VANISHING, "");
    let mut hosts = BTreeSet::new();
    for address in [whole, short, word, &joined] {
@@ -66,7 +64,7 @@ fn hosts_behind(scheme: &str) -> BTreeSet<LinkHost> {
 }
 
 #[must_use]
-pub fn url_hosts(url: &str) -> Option<BTreeSet<LinkHost>> {
+pub fn hosts_in_urls(url: &str) -> Option<BTreeSet<LinkHost>> {
    let (scheme, rest) = url.split_once(':')?;
    let is_web = ["https", "http"]
       .iter()
@@ -77,8 +75,8 @@ pub fn url_hosts(url: &str) -> Option<BTreeSet<LinkHost>> {
 }
 
 #[must_use]
-pub fn url_host(url: &str) -> Option<String> {
-   let hosts = url_hosts(url)?.into_iter();
+pub fn host_in_url(url: &str) -> Option<String> {
+   let hosts = hosts_in_urls(url)?.into_iter();
    let mut names = hosts.filter_map(|host| {
       match host {
          LinkHost::Named(name) => Some(name),
@@ -89,7 +87,7 @@ pub fn url_host(url: &str) -> Option<String> {
 }
 
 #[must_use]
-pub fn web_url(url: &str) -> bool {
+pub fn is_web_address(url: &str) -> bool {
    let scheme = url.split_once("://").map(|(scheme, _)| scheme);
    scheme.is_some_and(|scheme| {
       ["https", "http"]
@@ -99,7 +97,7 @@ pub fn web_url(url: &str) -> bool {
 }
 
 #[must_use]
-pub fn badge_target(hex: &str) -> Option<String> {
+pub fn where_badge_leads(hex: &str) -> Option<String> {
    let is_hex = hex.bytes().all(|byte| byte.is_ascii_hexdigit());
    if !is_hex || !hex.len().is_multiple_of(2) {
       return None;
@@ -195,7 +193,7 @@ impl Links {
       links
    }
 
-   pub(crate) fn in_payload(json: &str) -> Self {
+   pub(crate) fn inside_payload(json: &str) -> Self {
       let mut links = Self::default();
       if let Ok(payload) = serde_json::from_str(json) {
          links.collect_all(&payload);
@@ -235,14 +233,15 @@ impl Links {
          };
          let hosts = hosts_behind(&text[colon + 1..]);
          if !hosts.is_empty() {
-            let url = before(&text[colon - scheme.len()..], char::is_whitespace);
+            let mut words = text[colon - scheme.len()..].split_whitespace();
+            let url = words.next().unwrap_or_default();
             let url = url.trim_end_matches(ENDS_A_SENTENCE).to_owned();
             self.found.entry(url).or_default().extend(hosts);
          }
       }
       for badge in text.split(BADGE).skip(1) {
-         let hex = before(badge, |ch| !ch.is_ascii_hexdigit());
-         if let Some(url) = badge_target(hex) {
+         let digits = badge.bytes().take_while(u8::is_ascii_hexdigit).count();
+         if let Some(url) = where_badge_leads(&badge[..digits]) {
             self.collect(&url);
          }
       }

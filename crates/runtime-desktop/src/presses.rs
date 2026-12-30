@@ -9,8 +9,8 @@ use std::{
 use crate::{
    detour::guarded,
    gpui::{
+      BareBox,
       ClosureTable,
-      RawDiv,
    },
    modal,
    soon::worker,
@@ -43,16 +43,16 @@ impl Presses {
    }
 }
 
-pub trait OnPress {
+pub trait WhenPressed {
    fn press(held: u64);
 }
 
-pub fn listen<P: OnPress>(div: &mut RawDiv, held: u64) -> bool {
+pub fn listen<P: WhenPressed>(div: &mut BareBox, held: u64) -> bool {
    let listener = const { &ClosureTable::zst(mouse_down::<P> as *const c_void) };
-   modal::listen_mouse_down(div, held as *mut u8, listener)
+   modal::on_mouse_press(div, held as *mut u8, listener)
 }
 
-unsafe fn mouse_down<P: OnPress>(
+unsafe fn mouse_down<P: WhenPressed>(
    held: *const u8,
    _event: *mut u8,
    phase: u8,
@@ -61,7 +61,7 @@ unsafe fn mouse_down<P: OnPress>(
    _app: *mut u8,
 ) {
    let is_done = guarded(|| {
-      if phase == modal::PHASE_BUBBLE && modal::hovered(hit_area, window) {
+      if phase == modal::BUBBLING && modal::hovered(hit_area, window) {
          P::press(held as u64);
       }
    });

@@ -11,7 +11,7 @@ use crate::{
    pick::Pick,
 };
 
-const LONGEST_NAME: usize = 32;
+const LETTERS_PER_NAME: usize = 32;
 const LONGEST_KEY: usize = 128;
 const LONGEST_TEXT: usize = 256;
 
@@ -76,7 +76,7 @@ pub fn command_table(ix: &CodeMap<'_>) -> Found<CommandTable> {
    let mut refusal = "/shrug or /tableflip is not in the data".to_owned();
    for &shrug in &shrugs {
       for &tableflip in &tableflips {
-         match read_table(ix, shrug, tableflip) {
+         match load_table(ix, shrug, tableflip) {
             Ok(table) => tables.push(table),
             Err(err) => refusal = err,
          }
@@ -120,24 +120,22 @@ pub fn command_table(ix: &CodeMap<'_>) -> Found<CommandTable> {
    Ok(table)
 }
 
-fn text_at<'a>(ix: &'a CodeMap<'_>, slot: usize, longest: usize) -> Option<&'a [u8]> {
-   let len = ix.image.read_usize(slot + WORD)?;
-   if !(1..=longest).contains(&len) {
-      return None;
-   }
-   ix.image.read(ix.image.read_usize(slot)?, len)
+fn words_at<'a>(ix: &'a CodeMap<'_>, slot: usize, longest: usize) -> Option<&'a [u8]> {
+   let [text, len] = [slot, slot + WORD].map(|at| ix.image.one_word_from(at));
+   let len = len.filter(|len| (1..=longest).contains(len))?;
+   ix.image.read(text?, len)
 }
 
 fn anchors(ix: &CodeMap<'_>, name: &[u8], key: &[u8]) -> Vec<Anchor> {
    const REACH: isize = 0x40;
    let keys = ix.text(key).into_iter();
-   let slots = keys.flat_map(|text| ix.image.pointers_to(text));
-   let slots = slots.filter(|&slot| text_at(ix, slot, LONGEST_KEY) == Some(key));
+   let slots = keys.flat_map(|text| ix.image.words_leading_to(text));
+   let slots = slots.filter(|&slot| words_at(ix, slot, LONGEST_KEY) == Some(key));
    let anchors = slots.filter_map(|key| {
       let mut around = (-REACH..=REACH).step_by(WORD);
       let from_name = around.find(|&disp| {
          let name_at = key.checked_add_signed(disp);
-         name_at.and_then(|at| text_at(ix, at, LONGEST_NAME)) == Some(name)
+         name_at.and_then(|at| words_at(ix, at, LETTERS_PER_NAME)) == Some(name)
       })?;
       Some(Anchor { key, from_name })
    });
@@ -147,13 +145,13 @@ fn anchors(ix: &CodeMap<'_>, name: &[u8], key: &[u8]) -> Vec<Anchor> {
 fn read_name(ix: &CodeMap<'_>, key: usize, name: usize) -> Option<String> {
    let is_key = |byte: &u8| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_');
    let is_name = |byte: &u8| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-');
-   let key = text_at(ix, key, LONGEST_KEY)?;
-   let name = text_at(ix, name, LONGEST_NAME)?;
+   let key = words_at(ix, key, LONGEST_KEY)?;
+   let name = words_at(ix, name, LETTERS_PER_NAME)?;
    let fits = key.iter().all(is_key) && name.iter().all(is_name);
    String::from_utf8(name.to_vec()).ok().filter(|_| fits)
 }
 
-fn read_table(ix: &CodeMap<'_>, shrug: Anchor, tableflip: Anchor) -> Found<CommandTable> {
+fn load_table(ix: &CodeMap<'_>, shrug: Anchor, tableflip: Anchor) -> Found<CommandTable> {
    const LARGEST: usize = 0x100;
    const FEWEST: usize = 2;
    let width = WORD;
@@ -170,7 +168,7 @@ fn read_table(ix: &CodeMap<'_>, shrug: Anchor, tableflip: Anchor) -> Found<Comma
    };
    let stride = strides
       .find(walks)
-      .ok_or("no entry size leads from /shrug to /tableflip")?;
+      .ok_or("the way from /shrug to /tableflip gives no size")?;
    let mut first = low;
    while let Some(before) = first.checked_sub(stride).filter(|&key| name(key).is_some()) {
       first = before;
@@ -216,26 +214,26 @@ fn check_entry(ix: &CodeMap<'_>, key: usize) -> Found<()> {
    const MOST: usize = 25;
    let width = WORD;
    let is_text = |slot: usize| {
-      let text = text_at(ix, slot, LONGEST_TEXT);
+      let text = words_at(ix, slot, LONGEST_TEXT);
       text.is_some_and(|text| str::from_utf8(text).is_ok())
    };
    if !is_text(key + entry::ABOUT * width) {
       return Err("no description".to_owned());
    }
    let options = key + entry::OPTIONS * width;
-   let [list, len] = [options, options + width].map(|slot| ix.image.read_usize(slot));
+   let [list, len] = [options, options + width].map(|slot| ix.image.one_word_from(slot));
    let (list, len) = list
       .zip(len)
       .filter(|&(_, len)| len <= MOST)
       .ok_or("no list of options")?;
    let is_option = |at: usize| {
       let spelled = |slot: usize, longest: usize, is_letter: fn(&u8) -> bool| {
-         let text = text_at(ix, at + slot, longest);
+         let text = words_at(ix, at + slot, longest);
          text.is_some_and(|text| text.iter().all(|byte| is_letter(byte) || *byte == b'_'))
       };
       let kind = ix.image.read_u32(at + option::TYPE);
       let flags = ix.image.read(at + option::NEEDED, 2);
-      spelled(option::NAME, LONGEST_NAME, u8::is_ascii_lowercase)
+      spelled(option::NAME, LETTERS_PER_NAME, u8::is_ascii_lowercase)
          && spelled(option::LABEL_KEY, LONGEST_KEY, u8::is_ascii_uppercase)
          && is_text(at + option::ABOUT)
          && kind.is_some_and(|kind| option::KINDS.contains(&kind))
@@ -253,13 +251,13 @@ pub(super) fn listing<'ix>(ix: &'ix CodeMap<'_>, table: &CommandTable) -> Found<
    let collects = |func: &Func<'_>| {
       let collect = func.calls().last().and_then(|&callee| ix.func(callee).ok());
       collect.is_some_and(|collect| {
-         !starts.contains(&collect.start) && convert_of(ix, &collect).is_some()
+         !starts.contains(&collect.start) && conversion_for(ix, &collect).is_some()
       })
    };
    users.filter(collects).one("getBuiltInCommands")
 }
 
-pub(super) fn convert_of(ix: &CodeMap<'_>, collect: &Func<'_>) -> Option<usize> {
+pub(super) fn conversion_for(ix: &CodeMap<'_>, collect: &Func<'_>) -> Option<usize> {
    const SHIM: usize = 0x100;
    let source = ix.source("state-core/src/builtin_commands.rs");
    let in_source = |callee: &usize| source.starts_with(*callee);

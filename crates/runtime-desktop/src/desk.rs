@@ -1,7 +1,7 @@
 use phoenix_runtime::{
    CoverLook,
    Denied,
-   ShortcutSpec,
+   ShortcutPlan,
    StreamRefusal,
 };
 
@@ -9,6 +9,7 @@ use phoenix_runtime::{
 mod windows {
    use std::{
       cell::RefCell,
+      collections::BTreeMap,
       ffi::c_void,
       panic::{
          self,
@@ -27,8 +28,15 @@ mod windows {
    use phoenix_runtime::{
       CoverLook,
       Denied,
-      ShortcutSpec,
+      ShortcutPlan,
       StreamRefusal,
+   };
+
+   use crate::{
+      go_live,
+      located::OrWarn as _,
+      switches::locked,
+      threads,
    };
 
    const WM_DESTROY: u32 = 0x0002;
@@ -281,7 +289,22 @@ mod windows {
    }
 
    static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
-   static STREAMS: Mutex<Vec<(u64, Option<String>, std::process::Child)>> = Mutex::new(Vec::new());
+   static STREAMS: Mutex<BTreeMap<u64, Stream>> = Mutex::new(BTreeMap::new());
+
+   struct Stream {
+      card: Card,
+      key:  Option<String>,
+   }
+
+   struct Card(std::process::Child);
+
+   impl Drop for Card {
+      fn drop(&mut self) {
+         if let Err(err) = self.0.kill().and(self.0.wait()) {
+            log::debug!("go live: closing the text card: {err}");
+         }
+      }
+   }
 
    fn wide(text: &str) -> Vec<u16> {
       text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -296,11 +319,9 @@ mod windows {
          .get_or_init(|| {
             let (ready_tx, ready_rx) = mpsc::channel::<u32>();
             let (send, receive) = mpsc::channel::<Command>();
-            let spawned = std::thread::Builder::new()
-               .name("velacord-desk".to_owned())
-               .spawn(move || run(&ready_tx, &receive));
+            let spawned = threads::spawn("velacord-desk", move || run(&ready_tx, &receive));
             if let Err(err) = spawned {
-               log::warn!("desk: no thread: {err}");
+               log::warn!("desk: its thread didn't start: {err}");
                return None;
             }
             let thread = ready_rx.recv_timeout(Duration::from_secs(5)).ok()?;
@@ -434,7 +455,7 @@ mod windows {
       {
          return Some(u32::from(byte.to_ascii_uppercase()));
       }
-      if ShortcutSpec::is_function_key(&key) {
+      if ShortcutPlan::is_function_key(&key) {
          let number = key[1..].parse::<u32>().ok()?;
          return Some(0x70 + number - 1);
       }
@@ -462,7 +483,7 @@ mod windows {
       })
    }
 
-   pub fn add_global_shortcut(id: u64, shortcut: &ShortcutSpec) -> Result<(), Denied> {
+   pub fn claim_global_shortcut(id: u64, shortcut: &ShortcutPlan) -> Result<(), Denied> {
       let vk = virtual_key(&shortcut.key).ok_or(Denied::Failed)?;
       let mut modifiers = 0;
       if shortcut.ctrl {
@@ -491,7 +512,7 @@ mod windows {
       }
    }
 
-   pub fn remove_global_shortcut(id: u64) {
+   pub fn free_global_shortcut(id: u64) {
       if WORKER.get().is_some() {
          post(Command::RemoveKey(id));
       }
@@ -518,7 +539,7 @@ mod windows {
    }
 
    fn card_helper() -> Option<std::path::PathBuf> {
-      let dll = crate::managed::loaded_path().ok()?;
+      let dll = crate::managed::path_in_use().ok()?;
       let dir = dll.parent()?;
       ["velacord.exe", "phoenix-inject.exe"]
          .into_iter()
@@ -526,7 +547,7 @@ mod windows {
          .find(|path| path.is_file())
    }
 
-   fn open_card(text: &str) -> Option<(std::process::Child, isize)> {
+   fn open_card(text: &str) -> Option<(Card, isize)> {
       use std::{
          io::BufRead as _,
          os::windows::process::CommandExt as _,
@@ -540,7 +561,7 @@ mod windows {
          log::warn!("go live: no helper next to phoenix.dll for the text card");
          return None;
       };
-      let mut child = Command::new(&helper)
+      let started = Command::new(&helper)
          .arg("--stream-card")
          .arg(text)
          .stdin(Stdio::piped())
@@ -548,65 +569,43 @@ mod windows {
          .stderr(Stdio::null())
          .creation_flags(CREATE_NO_WINDOW)
          .spawn()
-         .inspect_err(|err| log::warn!("go live: text card helper did not start: {err}"))
-         .ok()?;
-      let stdout = child.stdout.take()?;
+         .or_warn("go live: text card helper did not start", "");
+      let mut card = Card(started?);
+      let stdout = card.0.stdout.take()?;
       let (reply, answer) = mpsc::channel();
       std::thread::spawn(move || {
          let mut line = String::new();
          let _ = std::io::BufReader::new(stdout).read_line(&mut line);
          let _ = reply.send(line.trim().parse::<usize>().ok());
       });
-      match answer.recv_timeout(Duration::from_secs(5)) {
-         Ok(Some(hwnd)) if hwnd != 0 => Some((child, hwnd.cast_signed())),
-         _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            None
-         },
-      }
+      let hwnd = answer.recv_timeout(Duration::from_secs(5)).ok().flatten();
+      let hwnd = hwnd.filter(|&hwnd| hwnd != 0)?;
+      Some((card, hwnd.cast_signed()))
    }
 
    pub fn stream_text(id: u64, text: String) -> Result<(), StreamRefusal> {
-      if !crate::go_live::ready() {
+      if !go_live::ready() {
          return Err(StreamRefusal::Unavailable);
       }
-      let Some((mut child, hwnd)) = open_card(&text) else {
-         return Err(StreamRefusal::NoWindow);
-      };
-      if let Err(refused) = crate::go_live::start(&format!("window:{}", hwnd.cast_unsigned())) {
-         let _ = child.kill();
-         let _ = child.wait();
-         return Err(refused);
-      }
-      STREAMS
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .push((id, None, child));
+      let (card, hwnd) = open_card(&text).ok_or(StreamRefusal::NoWindow)?;
+      go_live::start(&format!("window:{}", hwnd.cast_unsigned()))?;
+      locked(&STREAMS).insert(id, Stream { card, key: None });
       Ok(())
    }
 
    pub fn set_stream_key(id: u64, key: String) {
-      let mut streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
-      if let Some((_, held, _)) = streams.iter_mut().find(|(stream, ..)| *stream == id) {
-         *held = Some(key);
+      if let Some(stream) = locked(&STREAMS).get_mut(&id) {
+         stream.key = Some(key);
       }
    }
 
    pub fn end_text_stream(id: u64) {
-      let ended = {
-         let mut streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
-         streams
-            .iter()
-            .position(|(stream, ..)| *stream == id)
-            .map(|at| streams.remove(at))
-      };
-      if let Some((_, key, mut child)) = ended {
+      let ended = locked(&STREAMS).remove(&id);
+      if let Some(Stream { card, key }) = ended {
          if let Some(key) = key {
-            crate::go_live::stop(&key);
+            go_live::stop(&key);
          }
-         let _ = child.kill();
-         let _ = child.wait();
+         drop(card);
       }
    }
 
@@ -645,7 +644,7 @@ mod windows {
    }
 
    fn show_cover(id: u64, look: CoverLook) -> bool {
-      let Some(owner) = crate::system::main_window() else {
+      let Some(owner) = crate::system::biggest_window() else {
          return false;
       };
       if !register_class() {
@@ -808,7 +807,7 @@ mod windows {
       })
    }
 
-   fn text_at(hdc: isize, text: &str, rect: &mut Rect, format: u32) {
+   fn words_at(hdc: isize, text: &str, rect: &mut Rect, format: u32) {
       let wide = text.encode_utf16().collect::<Vec<_>>();
       let count = i32::try_from(wide.len()).unwrap_or(i32::MAX);
       unsafe { DrawTextW(hdc, wide.as_ptr(), count, rect, format | DT_NOPREFIX) };
@@ -874,7 +873,7 @@ mod windows {
                right:  width,
                bottom: top + spinner + gap + title_height,
             };
-            text_at(
+            words_at(
                hdc,
                title,
                &mut line,
@@ -890,7 +889,7 @@ mod windows {
                right:  width,
                bottom: line.bottom + gap + detail_height,
             };
-            text_at(
+            words_at(
                hdc,
                detail,
                &mut small,
@@ -909,7 +908,7 @@ mod windows {
                right:  most - 2 * pad_x,
                bottom: 0,
             };
-            text_at(
+            words_at(
                hdc,
                text,
                &mut measure,
@@ -938,7 +937,7 @@ mod windows {
                right:  left + pad_x + inner_w,
                bottom: top + pad_y + inner_h,
             };
-            text_at(hdc, text, &mut inside, DT_CENTER | DT_WORDBREAK);
+            words_at(hdc, text, &mut inside, DT_CENTER | DT_WORDBREAK);
             unsafe { SelectObject(hdc, previous) };
          },
       }
@@ -1028,13 +1027,13 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub fn add_global_shortcut(id: u64, shortcut: &ShortcutSpec) -> Result<(), Denied> {
-   windows::add_global_shortcut(id, shortcut)
+pub fn claim_global_shortcut(id: u64, shortcut: &ShortcutPlan) -> Result<(), Denied> {
+   windows::claim_global_shortcut(id, shortcut)
 }
 
 #[cfg(windows)]
-pub fn remove_global_shortcut(id: u64) {
-   windows::remove_global_shortcut(id);
+pub fn free_global_shortcut(id: u64) {
+   windows::free_global_shortcut(id);
 }
 
 #[cfg(windows)]
@@ -1074,12 +1073,12 @@ pub fn set_stream_key(_id: u64, _key: String) {}
 pub const fn end_text_stream(_id: u64) {}
 
 #[cfg(not(windows))]
-pub const fn add_global_shortcut(_id: u64, _shortcut: &ShortcutSpec) -> Result<(), Denied> {
+pub const fn claim_global_shortcut(_id: u64, _shortcut: &ShortcutPlan) -> Result<(), Denied> {
    Err(Denied::NotOnThisPlatform)
 }
 
 #[cfg(not(windows))]
-pub const fn remove_global_shortcut(_id: u64) {}
+pub const fn free_global_shortcut(_id: u64) {}
 
 #[cfg(not(windows))]
 pub fn show_cover(_id: u64, _look: CoverLook) -> Result<(), Denied> {

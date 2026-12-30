@@ -1,14 +1,8 @@
-use std::cell::RefCell;
-
-use velacord_sdk::tweaks::{
-   self,
-   Kept,
-   Tweak,
+use velacord_sdk::{
+   Hold,
+   tweaks,
+   tweaks::Tweak,
 };
-
-thread_local! {
-   static OPEN_LIST: RefCell<Option<Kept>> = const { RefCell::new(None) };
-}
 
 struct AlwaysExpandRoles;
 
@@ -21,13 +15,8 @@ struct AlwaysExpandRoles;
 )]
 impl Plugin for AlwaysExpandRoles {
    async fn start() -> Result<(), String> {
-      let open_list = tweaks::take(Tweak::ExpandProfileRoles).map_err(|err| {
-         format!(
-            "The role list can't be kept open in this Discord version: {}",
-            err.name()
-         )
-      })?;
-      OPEN_LIST.set(Some(open_list));
+      tweaks::take(Tweak::ExpandProfileRoles)
+         .needed("The role list can't be kept open in this Discord version")?;
       Ok(())
    }
 }

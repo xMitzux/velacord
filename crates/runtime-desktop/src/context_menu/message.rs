@@ -41,7 +41,7 @@ pub(super) unsafe fn remember(message: *const u8, id: u64) {
    }
 }
 
-pub fn menu_message(id: u64) -> Option<String> {
+pub fn message_of_menu(id: u64) -> Option<String> {
    let is_meant = |seen: &&Seen| seen.id == id;
    locked(&SEEN)
       .as_ref()
@@ -51,7 +51,7 @@ pub fn menu_message(id: u64) -> Option<String> {
 
 pub(super) fn json(id: u64, channel: u64) -> String {
    let drawn = || rows::json(id).map(|json| json.to_string());
-   menu_message(id)
+   message_of_menu(id)
       .or_else(drawn)
       .unwrap_or_else(|| format!(r#"{{"id":"{id}","channel_id":"{channel}"}}"#))
 }

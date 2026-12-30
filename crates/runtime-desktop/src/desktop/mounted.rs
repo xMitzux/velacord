@@ -6,10 +6,10 @@ use std::{
 use phoenix_runtime::{
    ButtonParts,
    ButtonSpot,
-   ButtonStyle,
    Denied,
    IconChoice,
-   PanelSpec,
+   LookOfButton,
+   PanelPlan,
 };
 
 use super::found;
@@ -37,9 +37,9 @@ static MOUNTED: Mutex<BTreeMap<u64, ButtonSpot>> = Mutex::new(BTreeMap::new());
 
 pub fn mount(id: u64, slot: ButtonSpot, button: &ButtonParts) -> Result<(), Denied> {
    found(match slot {
-      ButtonSpot::AccountActions => buttons::account_hooked(),
+      ButtonSpot::AccountActions => buttons::watches_account(),
       ButtonSpot::ComposerActions => buttons::hooked(),
-      ButtonSpot::GifPicker => gif_picker::buttons_ready(),
+      ButtonSpot::GifPicker => gif_picker::can_draw_buttons(),
       ButtonSpot::HeaderActions => toolbar::ready(),
       ButtonSpot::ServerList => server_list::ready(),
    })?;
@@ -57,13 +57,14 @@ pub fn update(id: u64, button: &ButtonParts) {
 
 pub fn unmount(id: u64) {
    let slot = locked(&MOUNTED).remove(&id);
-   match slot {
-      Some(ButtonSpot::AccountActions | ButtonSpot::ComposerActions) => buttons::remove(&[id]),
-      Some(ButtonSpot::GifPicker) => gif_picker::remove(id),
-      Some(ButtonSpot::HeaderActions) => toolbar::remove(id),
-      Some(ButtonSpot::ServerList) => server_list::remove(&[id]),
-      None => folder_icons::remove(id),
-   }
+   let remove: fn(u64) = match slot {
+      Some(ButtonSpot::AccountActions | ButtonSpot::ComposerActions) => |id| buttons::remove(&[id]),
+      Some(ButtonSpot::GifPicker) => gif_picker::remove,
+      Some(ButtonSpot::HeaderActions) => toolbar::remove,
+      Some(ButtonSpot::ServerList) => |id| server_list::remove(&[id]),
+      None => folder_icons::remove,
+   };
+   remove(id);
 }
 
 fn draw(id: u64, slot: ButtonSpot, button: &ButtonParts) {
@@ -75,10 +76,10 @@ fn draw(id: u64, slot: ButtonSpot, button: &ButtonParts) {
       ButtonSpot::ServerList => server_list::set(server_list::Button { label, id }),
       ButtonSpot::HeaderActions => {
          let named = match &button.icon {
-            Some(IconChoice::Mana(name)) => context_menu::map_icon(Some(name)),
+            Some(IconChoice::Mana(name)) => context_menu::match_icon(Some(name)),
             _ => None,
          };
-         if let Some(icon) = named.or_else(|| context_menu::map_icon(None)) {
+         if let Some(icon) = named.or_else(|| context_menu::match_icon(None)) {
             toolbar::set(id, icon, label);
          }
       },
@@ -87,7 +88,7 @@ fn draw(id: u64, slot: ButtonSpot, button: &ButtonParts) {
 
 fn small(id: u64, button: &ButtonParts) -> Button {
    let (tint, background) = match button.style {
-      ButtonStyle::Danger => (Some(danger()), Some(BEHIND_DANGER)),
+      LookOfButton::Danger => (Some(danger()), Some(BEHIND_DANGER)),
       _ => (button.active.then_some(ACTIVE), None),
    };
    Button {
@@ -100,11 +101,13 @@ fn small(id: u64, button: &ButtonParts) -> Button {
 }
 
 fn danger() -> u32 {
-   let themed = mana_theme::read_token("status-danger");
-   mana_theme::color_to_argb(themed.unwrap_or_else(|| mana_theme::velacord_palette().danger))
+   let themed = mana_theme::token_value("status-danger");
+   themed
+      .unwrap_or_else(|| mana_theme::velacord_palette().danger)
+      .to_argb_u32()
 }
 
-pub fn show_panel(id: u64, spec: &PanelSpec) {
+pub fn present_panel(id: u64, spec: &PanelPlan) {
    let buttons = spec.buttons.iter().map(|button| {
       user_panel::Button {
          id:     button.id,

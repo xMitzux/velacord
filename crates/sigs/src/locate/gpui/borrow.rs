@@ -14,7 +14,7 @@ use crate::{
       Op,
       Reg,
       Step,
-      flow,
+      passes,
    },
    locate::{
       fields::entity_map,
@@ -33,14 +33,14 @@ use crate::{
 const EMPTY: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AppBorrow {
-   pub cell:     AppCell,
-   pub itself:   usize,
-   pub entities: EntitySlots,
-   pub depth:    usize,
-   pub finish:   usize,
-   pub after:    AfterUpdate,
-   pub let_go:   usize,
+pub struct BorrowOfApp {
+   pub cell:         AppCell,
+   pub itself:       usize,
+   pub entities:     SlotsOfEntities,
+   pub depth:        usize,
+   pub finish:       usize,
+   pub after:        AfterUpdate,
+   pub release_hold: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -57,7 +57,7 @@ pub enum AfterUpdate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct EntitySlots {
+pub struct SlotsOfEntities {
    pub map:        usize,
    pub list:       List,
    pub stride:     usize,
@@ -75,14 +75,15 @@ fn field(disp: isize) -> Option<usize> {
    usize::try_from(disp).ok()
 }
 
-pub fn app_borrow(ix: &CodeMap<'_>) -> Found<AppBorrow> {
+pub fn borrow_of_app(ix: &CodeMap<'_>) -> Found<BorrowOfApp> {
    const LOG: &[u8] = b"running next-frame callbacks for window";
-   let runner = ix.literal(LOG).one("next-frame runner")?.calls();
-   let entities = entity_slots(ix)?;
-   let helpers = runner.into_iter().filter_map(|callee| ix.func(callee).ok());
-   helpers
-      .filter_map(|helper| borrow_in(ix, &helper, entities))
-      .alike("helper that borrows the app for the next frame")
+   let runner = ix.literal(LOG).one("next-frame runner")?;
+   let entities = slots_of_entities(ix)?;
+   let helpers = runner.callees();
+   let borrows = helpers
+      .iter()
+      .filter_map(|helper| borrow_in(ix, helper, entities));
+   borrows.alike("helper that borrows the app for the next frame")
 }
 
 #[derive(Default)]
@@ -139,10 +140,14 @@ fn session(ix: &CodeMap<'_>, steps: &[Step], cell: &Term, first: Reg) -> Option<
    session
 }
 
-fn borrow_in(ix: &CodeMap<'_>, helper: &Func<'_>, entities: EntitySlots) -> Option<AppBorrow> {
+fn borrow_in(
+   ix: &CodeMap<'_>,
+   helper: &Func<'_>,
+   entities: SlotsOfEntities,
+) -> Option<BorrowOfApp> {
    let first = ix.isa.arg(0)?;
    let cell = Term::Arg(ix.isa.arg(1)?).word(0);
-   let steps = helper.flat_steps();
+   let steps = helper.plain_steps();
    if !upgrades(ix, &steps, &cell) {
       return None;
    }
@@ -154,37 +159,39 @@ fn borrow_in(ix: &CodeMap<'_>, helper: &Func<'_>, entities: EntitySlots) -> Opti
    } = session(ix, &steps, &cell, first)?;
    let app_ptr = flag + 8;
    let app = cell.moved(app_ptr);
-   let with_app = || {
+   let inside_app = || {
       calls
          .iter()
          .filter(|(_, input)| *input == app)
          .map(|&(callee, _)| callee)
    };
-   with_app().next()?;
+   inside_app().next()?;
 
    let updates = calls.iter().filter_map(|(callee, input)| {
       let steps = ix.func(*callee).ok()?.head(44);
       let entry = Term::Arg(first);
       if *input == app {
-         let this = upgraded_field(ix, &steps, &entry)?;
+         let this = field_after_upgrade(ix, &steps, &entry)?;
          return Some((AfterUpdate::App(*callee), this));
       }
       let this = input.field_of(&cell, 8)?.checked_sub(app_ptr)?;
       (this >= 0 && upgrades(ix, &steps, &entry)).then_some((AfterUpdate::Itself(*callee), this))
    });
-   let (after, this) = updates.alike("post-update weak upgrade").ok()?;
+   let (after, this) = updates
+      .alike("upgrade of the weak entity after the update")
+      .ok()?;
    let (AfterUpdate::App(posted) | AfterUpdate::Itself(posted)) = after;
-   let let_go = drops
+   let release_hold = drops
       .into_iter()
       .filter(|&callee| drops_weak(ix, callee, app_ptr + this))
       .alike("Rc<AppCell>::drop_slow")
       .ok()?;
-   let (depth, finish) = with_app()
+   let (depth, finish) = inside_app()
       .filter(|&callee| callee != posted)
-      .filter_map(|callee| update_pair(ix, callee, first))
-      .alike("App::update depth and finish")
+      .filter_map(|callee| both_updates(ix, callee, first))
+      .alike("where App::update counts and finishes")
       .ok()?;
-   Some(AppBorrow {
+   Some(BorrowOfApp {
       cell: AppCell {
          flag:     field(flag)?,
          app:      field(app_ptr)?,
@@ -195,11 +202,11 @@ fn borrow_in(ix: &CodeMap<'_>, helper: &Func<'_>, entities: EntitySlots) -> Opti
       depth,
       finish,
       after,
-      let_go,
+      release_hold,
    })
 }
 
-fn upgraded_field(ix: &CodeMap<'_>, steps: &[Step], owner: &Term) -> Option<isize> {
+fn field_after_upgrade(ix: &CodeMap<'_>, steps: &[Step], owner: &Term) -> Option<isize> {
    let mut weak = Vec::new();
    evaluate(ix, steps, |now| {
       let guard = now.guard().filter(|guard| guard.equals == EMPTY);
@@ -246,10 +253,10 @@ fn drops_weak(ix: &CodeMap<'_>, callee: usize, this_in_cell: isize) -> bool {
    dropped
 }
 
-fn update_pair(ix: &CodeMap<'_>, entry: usize, first: Reg) -> Option<(usize, usize)> {
+fn both_updates(ix: &CodeMap<'_>, entry: usize, first: Reg) -> Option<(usize, usize)> {
    const HEAD: usize = 40;
    let app = Term::Arg(first);
-   let inner = app_calls(ix, &ix.func(entry).ok()?, first);
+   let inner = calls_on_app(ix, &ix.func(entry).ok()?, first);
    let mut pairs = Vec::new();
    let updates = std::iter::once(entry).chain(inner);
    for update in updates.filter_map(|at| ix.func(at).ok()) {
@@ -264,14 +271,14 @@ fn update_pair(ix: &CodeMap<'_>, entry: usize, first: Reg) -> Option<(usize, usi
       let Some(depth) = depth else {
          continue;
       };
-      let finishes = app_calls(ix, &update, first).into_iter();
-      let finishes = finishes.filter(|&finish| finishes_update(ix, finish, &app, depth));
+      let finishes = calls_on_app(ix, &update, first).into_iter();
+      let finishes = finishes.filter(|&finish| ends_update(ix, finish, &app, depth));
       pairs.extend(finishes.filter_map(|finish| Some((field(depth)?, finish))));
    }
    pairs.into_iter().alike("App::finish_update").ok()
 }
 
-fn app_calls(ix: &CodeMap<'_>, func: &Func<'_>, first: Reg) -> Vec<usize> {
+fn calls_on_app(ix: &CodeMap<'_>, func: &Func<'_>, first: Reg) -> Vec<usize> {
    let mut calls = Vec::new();
    evaluate_flat(ix, func, |now| {
       let outside = |target: &usize| !(func.start..func.end).contains(target);
@@ -281,7 +288,7 @@ fn app_calls(ix: &CodeMap<'_>, func: &Func<'_>, first: Reg) -> Vec<usize> {
    calls
 }
 
-fn finishes_update(ix: &CodeMap<'_>, finish: usize, app: &Term, depth: isize) -> bool {
+fn ends_update(ix: &CodeMap<'_>, finish: usize, app: &Term, depth: isize) -> bool {
    let Ok(func) = ix.func(finish) else {
       return false;
    };
@@ -319,7 +326,7 @@ fn vacancy(now: &Moment<'_>) -> Option<(Term, isize, u8)> {
    }
 }
 
-fn entity_slots(ix: &CodeMap<'_>) -> Found<EntitySlots> {
+fn slots_of_entities(ix: &CodeMap<'_>) -> Found<SlotsOfEntities> {
    let (app_entities, get) = entity_map(ix)?;
    let [map, generation, index] = [0, 1, 2].map(|at| ix.isa.takes(at).map(Term::Arg));
    let (map, generation, index) = (map?, generation?, index?);
@@ -339,7 +346,7 @@ fn entity_slots(ix: &CodeMap<'_>) -> Found<EntitySlots> {
             && vacant < stride
             && at + 4 <= stride
          {
-            layouts.push(EntitySlots {
+            layouts.push(SlotsOfEntities {
                map: app_entities,
                list: List { ptr, len },
                stride,
@@ -359,7 +366,7 @@ fn entity_slots(ix: &CodeMap<'_>) -> Found<EntitySlots> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LinuxEventLoop {
+pub struct LoopOnLinux {
    pub dispatch: usize,
    pub epoll:    [usize; 3],
 }
@@ -367,20 +374,21 @@ pub struct LinuxEventLoop {
 const RDI: Reg = 7;
 const RSI: Reg = 6;
 
-pub fn linux_event_loop(ix: &CodeMap<'_>) -> Found<LinuxEventLoop> {
+pub fn loop_on_linux(ix: &CodeMap<'_>) -> Found<LoopOnLinux> {
    let is_linux = ix.image.format == Format::Elf && ix.isa == Isa::X86_64 { win64: false };
    if !is_linux {
-      return Err("requires Linux x86-64".to_owned());
+      return Err("only for Linux on x86-64".to_owned());
    }
    let log = ix.literal(b"Dispatching events for source");
    let dispatch = log.one("calloop dispatch_events")?;
    let mut paths = Vec::new();
    for (wait, inner, poller) in pointed_calls(ix, &dispatch, RSI) {
       for (poll, rc, backend) in pointed_calls(ix, &wait, RDI) {
+         let steps = poll.steps();
          let waits = poll
             .calls()
             .into_iter()
-            .filter(|&callee| passes_first(ix, &poll, callee))
+            .filter(|&callee| passes(ix.isa, &steps, RDI, callee, RDI))
             .filter_map(|callee| ix.func(callee).ok());
          for fd in waits.flat_map(|wait| waited_descriptors(ix, &wait)) {
             let offsets = [Some(inner), poller.checked_add(rc), backend.checked_add(fd)];
@@ -392,9 +400,9 @@ pub fn linux_event_loop(ix: &CodeMap<'_>) -> Found<LinuxEventLoop> {
       let [inner, poller, number] = path;
       Some([inner?, poller?, number?])
    });
-   Ok(LinuxEventLoop {
+   Ok(LoopOnLinux {
       dispatch: dispatch.start,
-      epoll:    known.alike("calloop epoll descriptor path")?,
+      epoll:    known.alike("how calloop finds its epoll descriptor")?,
    })
 }
 
@@ -426,12 +434,4 @@ fn waited_descriptors(ix: &CodeMap<'_>, wait: &Func<'_>) -> Vec<isize> {
       found.extend(descriptor.filter(|_| waits));
    });
    found
-}
-
-fn passes_first(ix: &CodeMap<'_>, func: &Func<'_>, callee: usize) -> bool {
-   let mut passed = false;
-   flow::follow(ix.isa, &func.steps(), RDI, |step, holds| {
-      passed |= step.op == Op::Call(callee) && holds(RDI);
-   });
-   passed
 }

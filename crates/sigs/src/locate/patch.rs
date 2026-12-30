@@ -14,14 +14,14 @@ const LONGEST: usize = 4;
 const X86_WORD: usize = 8;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct CodePatch {
+pub struct PatchOfCode {
    pub site:    usize,
    pub len:     usize,
    pub shipped: [u8; LONGEST],
    pub patched: [u8; LONGEST],
 }
 
-impl CodePatch {
+impl PatchOfCode {
    pub(crate) fn at(ix: &CodeMap<'_>, site: usize, code: &[u8]) -> Found<Self> {
       let now = ix
          .image
@@ -47,12 +47,12 @@ impl CodePatch {
          return Err(format!("no branch at {:#x}", branch.at));
       };
       if let Native::Arm64(_) = branch.native {
-         return Self::at(ix, branch.at, &arm64_b(branch.at, target)?.to_le_bytes());
+         return Self::at(ix, branch.at, &arm64_jump(branch.at, target)?.to_le_bytes());
       }
       match ix.bytes(branch.at) {
          Some([0x70..=0x7F, _]) => Self::at(ix, branch.at, &JMP_SHORT),
          Some([0x0F, 0x80..=0x8F]) => Self::at(ix, branch.at, &NOP_JMP_NEAR),
-         _ => Err(format!("no conditional jump at {:#x}", branch.at)),
+         _ => Err(format!("{:#x} should be a conditional jump", branch.at)),
       }
    }
 
@@ -61,7 +61,7 @@ impl CodePatch {
    }
 }
 
-pub(super) fn arm64_b(site: usize, target: usize) -> Found<u32> {
+pub(super) fn arm64_jump(site: usize, target: usize) -> Found<u32> {
    const B: u32 = 0x1400_0000;
    const OFFSET_BITS: u32 = 26;
    let words = target.wrapping_sub(site).cast_signed() / 4;
@@ -78,34 +78,39 @@ pub(super) fn arm64_b(site: usize, target: usize) -> Found<u32> {
 #[cfg(any(unix, windows))]
 pub unsafe fn apply_patches(
    image: &Image<'static>,
-   patches: &[CodePatch],
+   patches: &[PatchOfCode],
    on: bool,
 ) -> Result<(), phoenix_hook::Error> {
-   let write = |patch: &CodePatch, code: &[u8; LONGEST]| unsafe {
+   let write = |patch: &PatchOfCode| unsafe {
+      let code = if on { &patch.patched } else { &patch.shipped };
       image.write_code(patch.site, &code[..patch.len])
    };
+   let mut patches = patches.iter();
    if on {
-      for patch in patches {
-         write(patch, &patch.patched)?;
-      }
+      patches.try_for_each(write)
    } else {
-      for patch in patches.iter().rev() {
-         write(patch, &patch.shipped)?;
-      }
+      patches.rev().try_for_each(write)
    }
-   Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-   use super::arm64_b;
-
    #[test]
-   fn branches_reach_both_ways_and_no_further() {
-      assert_eq!(arm64_b(0x1000, 0x1008), Ok(0x1400_0002));
-      assert_eq!(arm64_b(0x1008, 0x1000), Ok(0x17FF_FFFE));
-      assert_eq!(arm64_b(0, (1 << 27) - 4), Ok(0x15FF_FFFF));
-      assert!(arm64_b(0, 1 << 27).is_err());
-      assert!(arm64_b(0x1000, 0x1002).is_err());
+   fn an_arm_branch_spans_128_mib_each_way() {
+      const SITE: usize = 0x4000_0000;
+      const SPAN: usize = 0x800_0000;
+      let branches = [
+         (SITE, Some(0x1400_0000)),
+         (SITE + 12, Some(0x1400_0003)),
+         (SITE - 4, Some(0x17FF_FFFF)),
+         (SITE + SPAN - 4, Some(0x15FF_FFFF)),
+         (SITE - SPAN, Some(0x1600_0000)),
+         (SITE + SPAN, None),
+         (SITE - SPAN - 4, None),
+         (SITE + 6, None),
+      ];
+      for (target, branch) in branches {
+         assert_eq!(super::arm64_jump(SITE, target).ok(), branch, "{target:#x}");
+      }
    }
 }

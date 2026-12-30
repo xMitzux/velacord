@@ -9,20 +9,20 @@ mod images;
 mod list;
 mod motion;
 mod overlay;
-mod page_fields;
 mod parts;
 mod press;
 mod redraw;
 mod spec;
 mod stage;
 mod tree;
+mod typed_values;
 mod window;
 mod windows;
 mod work;
 
 use phoenix_hook::image::Image;
 
-#[cfg(windows)] pub use self::redraw::install_redraw;
+#[cfg(windows)] pub use self::redraw::hook_redraw;
 use self::windows::{
    WINDOWS,
    Windows,
@@ -30,72 +30,72 @@ use self::windows::{
 pub use self::{
    choice::*,
    escape::{
-      install_dismiss,
+      hook_dismiss,
       register_escape,
    },
    fields::{
-      PageField,
-      has_entities,
-      search_field,
+      FieldOnPage,
+      field_to_search,
+      has_fields,
    },
    form::{
-      Prompt,
-      SettingField,
-      open_install_url,
-      open_prompt,
+      FieldForSetting,
+      ask_for_text,
+      ask_where_from,
       open_setting_editor,
    },
    overlay::{
       frames,
       hooked,
       rendered,
+      saw_window,
       settings_drawn_after,
-      window_seen,
-   },
-   page_fields::{
-      clear_page_field,
-      prime_page,
-      recycle_page,
-      recycle_replaced,
-      refill_page_fields,
    },
    press::{
-      PHASE_BUBBLE,
-      PHASE_CAPTURE,
+      BUBBLING,
+      CAPTURING,
+      append_listener,
       block_mouse,
+      eat_presses,
       hovered,
       interactivity,
-      listen_mouse_down,
-      push_listener,
+      is_left,
+      on_mouse_press,
       stop_propagation,
-      swallow_presses,
    },
    redraw::{
       force_redraw,
-      refresh_overlays,
+      redraw_overlays,
       request_animation_frame,
    },
    spec::{
       DialogButton,
       DialogSection,
       ModalRow,
-      OnPress,
       PageDialogSpec,
+      WhenPressed,
    },
    stage::{
-      close_page,
       open_page,
-      open_page_closing,
-      replace_page,
+      open_page_instead_of,
+      swap_page,
+      take_page_down,
+   },
+   typed_values::{
+      clear_page_field,
+      fill_fields_again,
+      prepare_page,
+      recycle_page,
+      recycle_replaced,
    },
    windows::{
-      DIV_ID,
+      BOX_NAME_CALL,
       sideways,
    },
 };
 #[cfg(any(x86_desktop, target_os = "macos"))]
 pub use self::{
-   form::submit_on_enter,
+   form::enter_sends,
    stage::is_visible as is_open,
 };
 #[cfg(x86_desktop)]
@@ -105,8 +105,8 @@ pub use self::{
       mouse_button,
    },
    windows::{
-      set_div_id,
-      supports_div_id,
+      can_set_box_name,
+      set_box_name,
    },
 };
 use crate::{
@@ -118,36 +118,37 @@ use crate::{
 };
 
 fn find_mouse_block(image: &Image<'static>, ix: &LazyMap<'_>, room: usize) {
-   match located::HITBOX_BEHAVIOR.get(ix) {
-      Ok(found) => {
-         press::found_blocking(&found, room);
-         crate::picker::install(image, found.insert_hitbox);
-      },
+   match located::MOUSE_BLOCKING.get(ix) {
+      Ok(field) => press::found_blocking(field, room),
       Err(err) => {
          log::warn!("desktop modal: {err}, dialogs let hover, scroll and release through");
       },
+   }
+   match located::HITBOX_BEHAVIOR.get(ix) {
+      Ok(found) => crate::picker::install(image, found.insert_hitbox),
+      Err(err) => log::info!("desktop picker: {err}"),
    }
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let Some(kit) = gpui::toolkit().filter(|kit| kit.holds_elements()) else {
-      return log::warn!("desktop modal: GPUI builders unavailable, skipping");
+      return log::warn!("windows: GPUI's builders are missing, no dialogs");
    };
+   fields::find(ix);
    let found = match located::MODAL.get(ix) {
       Ok(found) => found,
       Err(err) => {
          #[cfg(arm64_desktop)]
          press::find_mouse_alone(ix);
-         return log::warn!("desktop modal: {err}, native modals disabled");
+         return log::warn!("windows: {err}, no dialogs in Discord's look");
       },
    };
    press::found_mouse(found.dismiss);
    find_mouse_block(image, ix, kit.layout.div.interactivity.bytes);
    let windows = match Windows::new(found) {
       Ok(windows) => WINDOWS.get_or_init(|| windows),
-      Err(err) => return log::warn!("desktop modal: {err}, native modals disabled"),
+      Err(err) => return log::warn!("windows: {err}, no dialogs in Discord's look"),
    };
-   fields::find(ix);
    if overlay::install(image, ix, windows.found()) {
       windows::find_scale(ix);
       crate::notices::enable(redraw::find_next_frame(ix));

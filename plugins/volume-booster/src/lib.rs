@@ -3,28 +3,6 @@ use velacord_sdk::{
    chat,
 };
 
-#[derive(Clone, Copy, PartialEq, velacord_sdk::Offers)]
-enum Multiplier {
-   #[offer(value = "1", label = "1x (200%)")]
-   One,
-   #[offer(value = "1.5", label = "1.5x (300%)")]
-   OneHalf,
-   #[offer(value = "2", label = "2x (400%)")]
-   Two,
-   #[offer(value = "2.5", label = "2.5x (500%)")]
-   TwoHalf,
-   #[offer(value = "3", label = "3x (600%)")]
-   Three,
-   #[offer(value = "3.5", label = "3.5x (700%)")]
-   ThreeHalf,
-   #[offer(value = "4", label = "4x (800%)")]
-   Four,
-   #[offer(value = "4.5", label = "4.5x (900%)")]
-   FourHalf,
-   #[offer(value = "5", label = "5x (1000%)")]
-   Five,
-}
-
 impl Multiplier {
    const fn factor(self) -> f32 {
       match self {
@@ -41,15 +19,20 @@ impl Multiplier {
    }
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "multiplier",
-      title = "Volume multiplier",
-      about = "How far the user and stream volume sliders go. 1x keeps Discord's 200%",
-      usual = Multiplier::OneHalf
-   )]
-   multiplier: Multiplier,
+velacord_sdk::options! {
+   multiplier = one_of Multiplier {
+      One as "1" "1x (200%)",
+      *OneHalf as "1.5" "1.5x (300%)",
+      Two as "2" "2x (400%)",
+      TwoHalf as "2.5" "2.5x (500%)",
+      Three as "3" "3x (600%)",
+      ThreeHalf as "3.5" "3.5x (700%)",
+      Four as "4" "4x (800%)",
+      FourHalf as "4.5" "4.5x (900%)",
+      Five as "5" "5x (1000%)",
+   },
+      "Volume multiplier",
+      "How far the user and stream volume sliders go. 1x keeps Discord's 200%";
 }
 
 fn apply(options: &Options) {

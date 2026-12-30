@@ -1,23 +1,11 @@
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "dmCall",
-      tweak = KeepDmCalls,
-      usual = true,
-      title = "Stay in DM calls alone",
-      about = "Keeps you in a DM call after the 3 minutes alone that Discord allows"
-   )]
-   #[expect(dead_code, reason = "the switch itself holds the change")]
-   dm_call:   bool,
-   #[option(
-      key = "guildAfk",
-      tweak = NoAfkMove,
-      usual = true,
-      title = "Skip the server AFK timeout",
-      about = "Keeps you in your voice channel when a server would move or disconnect you for being idle"
-   )]
-   #[expect(dead_code, reason = "the switch itself holds the change")]
-   guild_afk: bool,
+velacord_sdk::options! {
+   dm_call = switch(on, tweak KeepDmCalls),
+      "Don't leave DM calls when you're alone",
+      "Keeps you in a DM call after the 3 minutes alone that Discord allows";
+
+   guild_afk = switch(on, tweak NoAfkMove),
+      "Don't move to the AFK channel",
+      "Keeps you in your voice channel when a server would move or disconnect you for being idle";
 }
 
 struct DisableCallIdle;

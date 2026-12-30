@@ -11,7 +11,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::{
-   CodePatch,
+   PatchOfCode,
    apply_patches,
    channel::{
       ChannelColumn,
@@ -20,36 +20,39 @@ use phoenix_sigs::locate::{
 };
 
 use crate::{
-   accessories::invalidate_discord_windows,
+   accessories::redraw_all_windows,
    detour::{
       Original,
+      address_of,
       function_at,
    },
    located::{
       CHANNEL_SIDEBAR,
       LazyMap,
+      OrWarn,
    },
    switches::{
       Flag,
+      ForNow,
       Number,
       Users,
    },
 };
 
-type WidthFn = unsafe extern "C" fn(*const c_void, *const c_void) -> f32;
-type LayOutFn = unsafe extern "C" fn(*const c_void, *const c_void, *const c_void);
-type ServersFn = unsafe extern "C" fn() -> f32;
-type CoveredFn = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
+type WidthCall = unsafe extern "C" fn(*const c_void, *const c_void) -> f32;
+type LayOutCall = unsafe extern "C" fn(*const c_void, *const c_void, *const c_void);
+type ServersCall = unsafe extern "C" fn() -> f32;
+type CoveredCall = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 
 const WHAT: &str = "channel sidebar";
 const LINE: f32 = 1.0;
 const AS_IS: f32 = 1.0;
 
-static WIDTH: Original<WidthFn> = Original::new();
-static COLUMN: Original<WidthFn> = Original::new();
-static LAY_OUT: Original<LayOutFn> = Original::new();
-static COVERED: Original<CoveredFn> = Original::new();
-static SERVERS: OnceLock<ServersFn> = OnceLock::new();
+static WIDTH: Original<WidthCall> = Original::new();
+static COLUMN: Original<WidthCall> = Original::new();
+static LAY_OUT: Original<LayOutCall> = Original::new();
+static COVERED: Original<CoveredCall> = Original::new();
+static SERVERS: OnceLock<ServersCall> = OnceLock::new();
 static READY: Flag = Flag::off();
 
 static FOLDERS: Users = Users::none();
@@ -57,7 +60,7 @@ static FOLDED: Flag = Flag::off();
 static STRETCH: Number = Number::new(AS_IS);
 static FIXED: Number = Number::new(0.0);
 static LAST: Number = Number::new(0.0);
-static HANDLE: OnceLock<CodePatch> = OnceLock::new();
+static HANDLE: OnceLock<PatchOfCode> = OnceLock::new();
 static HANDLE_GONE: Mutex<bool> = Mutex::new(false);
 
 thread_local! {
@@ -65,10 +68,8 @@ thread_local! {
 }
 
 fn measuring<T>(measure: impl FnOnce() -> T) -> T {
-   let before = MEASURING.replace(true);
-   let measured = measure();
-   MEASURING.set(before);
-   measured
+   let _measuring = ForNow::set(&MEASURING, true);
+   measure()
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
@@ -82,14 +83,10 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
 }
 
 unsafe fn hook(image: &Image<'static>, found: &ChannelColumn) -> bool {
-   let at_site = |site: usize| unsafe {
-      crate::detour::hook_call::<WidthFn>(
-         image,
-         site,
-         column_at_its_call as *const () as usize,
-         WHAT,
-      )
-      .is_some()
+   let own_call = address_of(column_at_its_call as WidthCall);
+   let at_site = |site| {
+      let hooked = unsafe { image.redirect_call(site, &[], own_call) };
+      hooked.or_warn(WHAT, "").is_some()
    };
    let handle = || {
       match found.gate {
@@ -143,7 +140,7 @@ pub fn collapse(on: bool) -> bool {
    }
    follow_handle();
    if changed {
-      invalidate_discord_windows();
+      redraw_all_windows();
    }
    true
 }
@@ -164,14 +161,14 @@ pub fn stretch(factor: f32) {
    };
    if STRETCH.set(factor) {
       follow_handle();
-      invalidate_discord_windows();
+      redraw_all_windows();
    }
 }
 
 pub fn force(width: Option<f32>) {
    FIXED.set(width.unwrap_or_default());
    if follow_handle() {
-      invalidate_discord_windows();
+      redraw_all_windows();
    }
 }
 
@@ -256,9 +253,16 @@ mod tests {
    use super::*;
 
    #[test]
-   fn only_the_channels_stretch_not_the_servers() {
-      assert!((stretched(312.0, 72.0, 1.5) - 432.0).abs() < f32::EPSILON);
-      assert!((stretched(312.5, 72.0, 1.0) - 312.5).abs() < f32::EPSILON);
+   fn the_servers_keep_their_width_when_the_rest_stretches() {
+      for (own, servers, factor, stretches_to) in [
+         (240.0, 70.0, 2.0, 410.0),
+         (240.0, 70.0, 0.5, 155.0),
+         (240.0, 0.0, 1.25, 300.0),
+         (240.25, 70.0, AS_IS, 240.25),
+      ] {
+         let difference: f32 = stretched(own, servers, factor) - stretches_to;
+         assert!(difference.abs() < 0.01, "{own} x{factor}: {difference}");
+      }
    }
 
    #[test]

@@ -8,7 +8,7 @@ use std::{
 
 pub const LIMIT: usize = 8192;
 const ROOM: usize = LIMIT / 8;
-const CHANGES_LIMIT: usize = 50;
+const CHANGES_AT_MOST: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 pub struct Change {
@@ -45,11 +45,11 @@ pub struct Entry {
    pub message:    Option<String>,
 }
 
-pub fn has_history(entry: &Entry) -> bool {
+pub fn keeps_history(entry: &Entry) -> bool {
    entry.deleted_at.is_some() || !entry.changes.is_empty()
 }
 
-pub fn last_at(entry: &Entry) -> u64 {
+pub fn when_last(entry: &Entry) -> u64 {
    let edited = entry.changes.iter().map(|change| change.at).max();
    edited.max(entry.deleted_at).unwrap_or(0)
 }
@@ -61,11 +61,11 @@ impl Entry {
 
    pub fn note(&mut self, change: Change) {
       self.changes.push(change);
-      let too_many = self.changes.len().saturating_sub(CHANGES_LIMIT);
+      let too_many = self.changes.len().saturating_sub(CHANGES_AT_MOST);
       self.changes.drain(..too_many);
    }
 
-   fn with_saved(self, saved: Self) -> Self {
+   fn on_saved(self, saved: Self) -> Self {
       let (newest, history) = if self.is_known() {
          (self, saved)
       } else {
@@ -114,7 +114,7 @@ fn join(saved: Entries, early: Entries) -> Entries {
    let mut all = saved;
    for (id, entry) in early {
       let entry = match all.remove(&id) {
-         Some(saved) => entry.with_saved(saved),
+         Some(saved) => entry.on_saved(saved),
          None => entry,
       };
       all.insert(id, entry);
@@ -167,7 +167,7 @@ impl State {
       };
       self.unread = false;
       self.seen = join(disk.load(account), mem::take(&mut self.seen));
-      if self.seen.values().any(has_history) {
+      if self.seen.values().any(keeps_history) {
          disk.save(account, &self.seen);
       }
       true
@@ -195,7 +195,7 @@ impl State {
       }
    }
 
-   pub fn make_room(&mut self, id: u64) {
+   pub fn drop_oldest(&mut self, id: u64) {
       if self.seen.contains_key(&id) {
          return;
       }
@@ -215,7 +215,7 @@ impl State {
             parked
                .seen
                .iter()
-               .filter(|(_, entry)| !has_history(entry))
+               .filter(|(_, entry)| !keeps_history(entry))
                .map(|(id, _)| (*id, *account))
          })
          .collect::<Vec<_>>();
@@ -231,14 +231,13 @@ impl State {
       if self.seen.len() < LIMIT {
          return;
       }
-      let mut order = self
-         .seen
-         .iter()
-         .map(|(id, entry)| (has_history(entry), *id))
-         .collect::<Vec<_>>();
-      order.sort_unstable();
-      for (_, id) in order.into_iter().take(ROOM) {
-         self.seen.remove(&id);
+      let known = self.seen.iter();
+      let mut order: Vec<_> = known
+         .map(|(id, entry)| (keeps_history(entry), *id))
+         .collect();
+      let (oldest, ..) = order.select_nth_unstable(ROOM);
+      for (_, id) in oldest {
+         self.seen.remove(id);
       }
    }
 
@@ -250,7 +249,7 @@ impl State {
                   .channel
                   .is_some_and(|channel| channels.contains(&channel))
             });
-            !(there && has_history(entry))
+            !(there && keeps_history(entry))
          });
          if channels.is_none() {
             parked.unsaved = false;
@@ -290,7 +289,7 @@ mod tests {
          }
          let kept = entries
             .iter()
-            .filter(|(_, entry)| has_history(entry))
+            .filter(|(_, entry)| keeps_history(entry))
             .map(|(id, entry)| (*id, entry.clone()))
             .collect();
          self.saved.borrow_mut().insert(account, kept);
@@ -488,29 +487,29 @@ mod tests {
       show(&mut state, 2, &disk);
       let mut next = 10_000;
       while state.seen.len() < LIMIT - 2000 {
-         state.make_room(next);
+         state.drop_oldest(next);
          state.seen.insert(next, plain("mine"));
          next += 1;
       }
       state.seen.insert(5_000, deleted("mine", 6));
-      state.make_room(next);
+      state.drop_oldest(next);
       assert_eq!(state.parked[&1].seen.len(), 2000 - ROOM);
       while state.seen.len() < LIMIT {
-         state.make_room(next);
+         state.drop_oldest(next);
          state.seen.insert(next, plain("mine"));
          next += 1;
       }
-      state.make_room(next);
+      state.drop_oldest(next);
       assert_eq!(state.parked[&1].seen.keys().copied().collect::<Vec<_>>(), [
          1
       ]);
-      state.make_room(next);
+      state.drop_oldest(next);
       assert_eq!(state.seen.len(), LIMIT - ROOM);
       assert!(state.seen.contains_key(&5_000));
       assert!(!state.seen.contains_key(&10_000));
       assert!(state.seen.contains_key(&(next - 1)));
       let full = state.seen.len();
-      state.make_room(next - 1);
+      state.drop_oldest(next - 1);
       assert_eq!(state.seen.len(), full);
    }
 
@@ -547,8 +546,8 @@ mod tests {
       }
       assert_eq!(
          (entry.changes.len(), entry.changes[0].at),
-         (CHANGES_LIMIT, 10)
+         (CHANGES_AT_MOST, 10)
       );
-      assert_eq!(last_at(&entry), 59);
+      assert_eq!(when_last(&entry), 59);
    }
 }

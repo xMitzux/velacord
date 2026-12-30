@@ -1,29 +1,22 @@
-mod cache;
-mod clock;
 mod opts;
-mod presence;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    app,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   clock,
+   events,
+   events::Heard,
+   friends,
+   names,
    options,
-   screen::{
-      self,
-      Note,
-   },
+   options::OptionRow,
+   screen,
+   screen::Note,
+   wording,
 };
 
 const HOOK_PRESENCE: u32 = 1;
@@ -38,18 +31,17 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
    options: Option<Options>,
    last:    HashMap<(u64, String), u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_options() -> Options {
    Options {
-      people: cache::id_list(&opts::words("people", "")),
+      people: wording::ids(&opts::words("people", "")),
       games:  opts::words("games", "")
          .split(',')
          .map(|game| game.trim().to_lowercase())
@@ -65,7 +57,7 @@ fn options() -> Options {
 
 fn apply_options() {
    let options = load_options();
-   presence::also_follow(options.people.clone());
+   friends::also_follow(options.people.clone());
    STATE.with_borrow_mut(|state| state.options = Some(options));
 }
 
@@ -78,7 +70,7 @@ fn game_wanted(options: &Options, game: &str) -> bool {
          .any(|wanted| game.contains(wanted.as_str()))
 }
 
-async fn on_seen(seen: presence::Seen) {
+async fn on_seen(seen: friends::Seen) {
    let options = options();
    if !options.people.contains(&seen.user) || seen.seeding || !seen.known_before() {
       return;
@@ -87,7 +79,7 @@ async fn on_seen(seen: presence::Seen) {
    for act in seen
       .started()
       .iter()
-      .filter(|act| act.kind == presence::PLAYING)
+      .filter(|act| act.kind == friends::PLAYING)
    {
       if !act.fresh() || !game_wanted(&options, &act.name) {
          continue;
@@ -102,7 +94,7 @@ async fn on_seen(seen: presence::Seen) {
          fresh
       });
       if fresh {
-         let name = cache::user_name(seen.user).await;
+         let name = names::person(seen.user).await;
          let mut body = format!("Started at {}", clock::time(at));
          if let Some(detail) = act.state.as_ref().or(act.details.as_ref()) {
             body.push_str(&format!(" \u{b7} {detail}"));
@@ -117,12 +109,12 @@ async fn on_seen(seen: presence::Seen) {
       for act in seen
          .stopped()
          .iter()
-         .filter(|act| act.kind == presence::PLAYING)
+         .filter(|act| act.kind == friends::PLAYING)
       {
          if !game_wanted(&options, &act.name) {
             continue;
          }
-         let name = cache::user_name(seen.user).await;
+         let name = names::person(seen.user).await;
          let played = act
             .started
             .filter(|started| *started <= at)
@@ -146,40 +138,35 @@ struct GameAlerts;
 impl Plugin for GameAlerts {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::text("people", "People", "The people to follow", ""),
-         opts::text(
-            "games",
-            "Only these games",
-            "Game names separated by commas. Leave empty for any game",
+         OptionRow::line(["people", "People", "The people to follow"], ""),
+         OptionRow::line(
+            [
+               "games",
+               "Only these games",
+               "Game names separated by commas. Leave empty for any game",
+            ],
             "",
          ),
-         opts::switch(
-            "stops",
-            "Also when they stop",
-            "Tell me when they stop playing too",
+         OptionRow::switch(
+            [
+               "stops",
+               "Also when they stop",
+               "Tell me when they stop playing too",
+            ],
             false,
          ),
       ]);
       opts::people(&["people"]);
       apply_options();
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in presence::EVENTS {
-         match events::listen(HOOK_PRESENCE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(friends::EVENTS.map(|event| (HOOK_PRESENCE, event))) {
          return Err("This Discord version doesn't share what people are playing".to_owned());
       }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
-      presence::load_friends().await;
+      friends::load().await;
       Ok(())
    }
 
    async fn heard(_tag: u32, payload: &Heard) {
-      for seen in presence::handle(&payload.name.clone(), payload) {
+      for seen in friends::handle(&payload.name, payload) {
          on_seen(seen).await;
       }
    }

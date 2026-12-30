@@ -34,7 +34,9 @@ fn says_when_there_are_no_favorites() {
       app.world().open_dm();
       assert_eq!(
          shuffle(app),
-         (vec![], vec!["No favorite GIFs yet".to_owned()])
+         (vec![], vec![
+            "There are no favorite GIFs here so far".to_owned()
+         ])
       );
    });
 }
@@ -45,7 +47,9 @@ fn asks_for_a_channel_first() {
       app.world().add_favorite_gif(GIF);
       assert_eq!(
          shuffle(app),
-         (vec![], vec!["Open a channel first".to_owned()])
+         (vec![], vec![
+            "Go to a channel before you do this".to_owned()
+         ])
       );
    });
 }

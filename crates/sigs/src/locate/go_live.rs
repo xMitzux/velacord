@@ -28,9 +28,9 @@ pub struct GoLive {
 }
 
 pub fn go_live(ix: &CodeMap<'_>) -> Found<GoLive> {
-   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
-      return Err("Go Live is only located in Windows x64 builds".to_owned());
-   }
+   let Isa::X86_64 { win64: true } = ix.isa else {
+      return Err("streams are only looked up on Windows".to_owned());
+   };
    Ok(GoLive {
       start: start(ix)?,
       stop:  end(ix, forget(ix)?)?,
@@ -49,7 +49,7 @@ fn start(ix: &CodeMap<'_>) -> Found<usize> {
          activity.len()
       ));
    }
-   let picked = ix.literal(PICKED).one("Go Live picker")?;
+   let picked = ix.literal(PICKED).one("picking what to stream")?;
    let starts = picked
       .calls()
       .into_iter()
@@ -112,7 +112,7 @@ fn end(ix: &CodeMap<'_>, forget: usize) -> Found<usize> {
       .collect::<BTreeSet<_>>()
       .into_iter()
       .collect::<Vec<_>>();
-   crate::one("Go Live end", &ends)
+   crate::one("the end of a stream", &ends)
 }
 
 fn forget(ix: &CodeMap<'_>) -> Found<usize> {
@@ -132,5 +132,5 @@ fn forget(ix: &CodeMap<'_>) -> Found<usize> {
          })
       })
       .collect::<Vec<_>>();
-   crate::one("Go Live cleanup", &stops)
+   crate::one("tidying up after a stream", &stops)
 }

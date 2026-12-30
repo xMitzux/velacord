@@ -49,7 +49,7 @@ impl Blocklist {
       }
       let mut texts = Vec::new();
       self.collect_texts(message, &mut texts);
-      for snapshot in list(message, "message_snapshots") {
+      for snapshot in message.list("message_snapshots") {
          if let Some(forwarded) = snapshot.at("message") {
             self.collect_texts(&forwarded, &mut texts);
          }
@@ -62,9 +62,9 @@ impl Blocklist {
       if !self.check_embeds {
          return;
       }
-      for embed in list(message, "embeds") {
+      for embed in message.list("embeds") {
          push_texts(&embed, &EMBED_TEXTS, texts);
-         for field in list(&embed, "fields") {
+         for field in embed.list("fields") {
             push_texts(&field, &FIELD_TEXTS, texts);
          }
       }
@@ -121,17 +121,10 @@ fn patterns(options: &Options, broken: &mut Vec<(usize, String)>) -> Vec<Entry> 
    entries
 }
 
-fn list(object: &Tree, key: &str) -> Vec<Tree> {
-   object
-      .field(key)
-      .map(|found| found.items())
-      .unwrap_or_default()
-}
-
 fn push_texts(object: &Tree, keys: &[&str], texts: &mut Vec<String>) {
    let found = keys
       .iter()
-      .filter_map(|key| object.field(key)?.as_text())
+      .filter_map(|key| object.text(key))
       .filter(|text| !text.is_empty());
    texts.extend(found);
 }

@@ -5,12 +5,12 @@ use crate::{
    pick::Pick,
 };
 
-pub fn icon_names(image: &Image<'_>) -> Found<Vec<String>> {
+pub fn names_of_icons(image: &Image<'_>) -> Found<Vec<String>> {
    const FOLDER: &[u8] = b"icons/";
    const LONGEST: usize = 128;
    const FEWEST: usize = 100;
    const KNOWN: [&str; 4] = ["Copy", "Id", "Link", "Trash"];
-   let names = image.find_bytes_iter(FOLDER).filter_map(|at| {
+   let names = image.each_match(FOLDER).filter_map(|at| {
       let text = image.read(at + FOLDER.len(), LONGEST)?;
       let name = text.split(|byte| !byte.is_ascii_alphanumeric()).next()?;
       let is_icon = !name.is_empty() && text[name.len()..].starts_with(b".svg");

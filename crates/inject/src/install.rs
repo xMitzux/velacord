@@ -47,9 +47,10 @@ const FILE_TIME: Duration = Duration::from_secs(300);
 const LIST_TIME: Duration = Duration::from_secs(10);
 const LIST_TIME_WITH_LOADER: Duration = Duration::from_millis(1500);
 const PAUSE: Duration = Duration::from_secs(2);
-const NO_FILES: &str = "Velacord couldn't download its files, so Discord wasn't started.\n\nCheck \
-                        your internet connection, then open Velacord again. A Wi-Fi sign-in page \
-                        or an antivirus can also block the download.";
+const NO_FILES: &str = "Discord didn't start, because Velacord's files couldn't be \
+                        downloaded.\n\nSee if your internet works and open Velacord again. An \
+                        antivirus can stop the download too, and so can a Wi-Fi that wants you to \
+                        sign in first.";
 
 pub enum Ready {
    Loader(PathBuf),
@@ -79,7 +80,7 @@ impl Install<'_> {
       self.bring(channel, &mut |_| Ok(()))
    }
 
-   pub fn first_time(&self, seen: Seen<'_>) -> Result<()> {
+   pub fn never_ran(&self, seen: Seen<'_>) -> Result<()> {
       let channel = self.channel_now()?;
       fs::create_dir_all(self.home.folder()).explain(|| self.no_place())?;
       self.bring(channel, seen)?;
@@ -96,7 +97,7 @@ impl Install<'_> {
 
    fn no_place(&self) -> String {
       format!(
-         "Velacord couldn't install itself into {}.",
+         "Velacord's files couldn't be put into {}.",
          self.home.folder().display()
       )
    }
@@ -179,7 +180,12 @@ fn site() -> Result<String> {
    if is_safe(&site) {
       Ok(site.trim_end_matches('/').to_owned())
    } else {
-      Err(format!("VELACORD_SITE must be https:// or a localhost server, not {site}").into())
+      Err(
+         format!(
+            "VELACORD_SITE can be an https:// address or a server on localhost, {site} is neither"
+         )
+         .into(),
+      )
    }
 }
 
@@ -228,7 +234,7 @@ fn update_itself(site: &str, launcher: &Path, seal: Seal<'_>) -> Result<bool> {
    let address = format!("{folder}/{LAUNCHER}");
    http::download(&address, &fresh.0, FILE_TIME, &mut |_, _| Ok(()))?;
    if !seal.is_program(&fs::read(&fresh.0)?) {
-      return Err("the downloaded velacord.exe is not the one version.json lists".into());
+      return Err("the velacord.exe that arrived differs from the one in version.json".into());
    }
    replace(launcher, &fresh.0)?;
    Command::new(launcher)
@@ -251,10 +257,10 @@ fn fetch_loader(home: &Home, wanted: &Loader<'_>, seen: Seen<'_>) -> Result<()> 
       })
    })?;
    seen(Stage::Checking)?;
-   if !fs::read(&fresh.0).is_ok_and(|bytes| wanted.seal.is_loader(&bytes)) {
-      return Err("the downloaded phoenix.dll doesn't match the one version.json lists".into());
+   if !fs::read(&fresh.0).is_ok_and(|bytes| wanted.seal.is_our_core(&bytes)) {
+      return Err("the phoenix.dll that arrived differs from the one in version.json".into());
    }
-   replace(&loader, &fresh.0).explain(|| "installing phoenix.dll failed".to_owned())?;
+   replace(&loader, &fresh.0).explain(|| "phoenix.dll couldn't be put in place".to_owned())?;
    Ok(home.set_version(wanted.version)?)
 }
 
@@ -325,26 +331,21 @@ mod tests {
 
    #[test]
    fn only_a_safe_site_is_asked() {
-      for good in [
-         SITE,
-         "http://127.0.0.1:8765",
-         "http://127.0.0.1",
-         "http://localhost",
-         "http://localhost/x",
+      let hosts =
+         |site: &str| ["http", "https", "ftp"].map(|by| is_safe(&format!("{by}://{site}")));
+      for (site, plain) in [
+         ("localhost:4000/files", true),
+         ("127.0.0.1", true),
+         ("127.0.0.1/files", true),
+         ("127.0.0.11", false),
+         ("localhost.example", false),
+         ("me@localhost", false),
+         ("me:localhost@example.org", false),
+         ("example.org/localhost", false),
       ] {
-         assert!(is_safe(good), "{good}");
+         assert_eq!(hosts(site), [plain, true, false], "{site}");
       }
-      for bad in [
-         "http://assets.velacord.dev",
-         "http://localhost.evil.test",
-         "http://127.0.0.1.evil.test",
-         "http://user@localhost.evil.test",
-         "ftp://localhost",
-         "localhost",
-         "",
-      ] {
-         assert!(!is_safe(bad), "{bad}");
-      }
+      assert!(is_safe(SITE) && !is_safe("127.0.0.1") && !is_safe(""));
    }
 
    #[test]

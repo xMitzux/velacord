@@ -1,10 +1,7 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
@@ -18,6 +15,7 @@ use velacord_sdk::{
    past::{
       self,
       Cell,
+      Record,
    },
 };
 
@@ -230,7 +228,7 @@ impl Library {
       }
    }
 
-   pub fn pick_sticker(&mut self, id: u64, channel: u64, sender: Sender) -> bool {
+   pub fn choose_sticker(&mut self, id: u64, channel: u64, sender: Sender) -> bool {
       let replaced = self.stickers.get(&id).is_some_and(|sticker| {
          sticker.format != menus::Sticker::LOTTIE && !sender.can_send(sticker)
       });
@@ -265,9 +263,9 @@ impl Reading {
    }
 }
 
-thread_local! {
-   pub static LIBRARY: RefCell<Library> = RefCell::new(Library::default());
-   static READING: RefCell<Reading> = RefCell::new(Reading::default());
+velacord_sdk::memory! {
+   pub LIBRARY: Library;
+   READING: Reading;
 }
 
 pub fn read_now() {
@@ -329,7 +327,7 @@ pub async fn load() {
 async fn read_everything() {
    let account = READING.with_borrow(|reading| reading.account);
    let mut servers = HashSet::new();
-   read_table(
+   table_out_of(
       &[SERVER_LISTS, SERVERS_WHOLE],
       "",
       SERVERS_AT_ONCE,
@@ -341,19 +339,19 @@ async fn read_everything() {
          if query == 0 {
             add_lists(guild, text_in(row, 1), text_in(row, 2));
          } else if let Some(server) = text_in(row, 1).and_then(|text| Tree::parse(&text)) {
-            add_server(guild, &server);
+            note_server(guild, &server);
          }
       },
    )
    .await;
-   read_table(&[EMOJI_LISTS], "", SERVERS_AT_ONCE, |_, row| {
+   table_out_of(&[EMOJI_LISTS], "", SERVERS_AT_ONCE, |_, row| {
       if let (Some(guild), true) = (server_in(row), same_account(account)) {
          servers.insert(guild);
          add_lists(guild, text_in(row, 1), None);
       }
    })
    .await;
-   read_table(&[STICKER_LISTS], "", SERVERS_AT_ONCE, |_, row| {
+   table_out_of(&[STICKER_LISTS], "", SERVERS_AT_ONCE, |_, row| {
       if let (Some(guild), true) = (server_in(row), same_account(account)) {
          servers.insert(guild);
          add_lists(guild, None, text_in(row, 1));
@@ -361,7 +359,7 @@ async fn read_everything() {
    })
    .await;
    for query in CHANNEL_KEYS {
-      read_table(&[query], FIRST_SERVER, CHANNELS_AT_ONCE, |_, row| {
+      table_out_of(&[query], FIRST_SERVER, CHANNELS_AT_ONCE, |_, row| {
          if let (Some((guild, channel)), true) = (channel_in(row), same_account(account)) {
             LIBRARY.with_borrow_mut(|library| library.homes.insert(channel, guild));
          }
@@ -387,7 +385,7 @@ fn finish(account: u64, servers: usize) {
    if growing {
       let known = LIBRARY.with_borrow(|library| {
          format!(
-            "found {} emojis and {} stickers in {servers} servers with {} channels",
+            "{} emojis and {} stickers from {servers} servers, {} channels known",
             library.emojis.len(),
             library.stickers.len(),
             library.homes.len()
@@ -397,11 +395,11 @@ fn finish(account: u64, servers: usize) {
    }
 }
 
-async fn read_table(
+async fn table_out_of(
    selects: &[&str],
    from: &str,
    at_once: usize,
-   mut take: impl FnMut(usize, &[Cell]),
+   mut take: impl FnMut(usize, &Record),
 ) {
    let mut after = from.to_owned();
    loop {
@@ -436,7 +434,7 @@ async fn read_table(
    }
 }
 
-fn text_in(row: &[Cell], column: usize) -> Option<String> {
+fn text_in(row: &Record, column: usize) -> Option<String> {
    match row.get(column)? {
       Cell::Text(text) => Some(text.clone()),
       Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
@@ -444,11 +442,11 @@ fn text_in(row: &[Cell], column: usize) -> Option<String> {
    }
 }
 
-fn server_in(row: &[Cell]) -> Option<u64> {
+fn server_in(row: &Record) -> Option<u64> {
    text_in(row, 0)?.parse().ok()
 }
 
-fn channel_in(row: &[Cell]) -> Option<(u64, u64)> {
+fn channel_in(row: &Record) -> Option<(u64, u64)> {
    channel_key(&text_in(row, 0)?)
 }
 
@@ -491,10 +489,6 @@ fn add(emojis: Vec<Emoji>, stickers: Vec<(u64, Sticker)>) {
    });
 }
 
-fn id_in(value: &Tree, key: &str) -> Option<u64> {
-   value.field(key)?.as_id()
-}
-
 fn emojis_in(value: &Tree, guild: u64) -> Option<Vec<Emoji>> {
    Vec::from_tree(&value.at("emojis")?).map(|listed| emojis_at(guild, listed))
 }
@@ -503,7 +497,7 @@ fn stickers_in(value: &Tree, guild: u64) -> Option<Vec<(u64, Sticker)>> {
    Vec::from_tree(&value.at("stickers")?).map(|listed| stickers_at(guild, listed))
 }
 
-fn add_server(guild: u64, server: &Tree) {
+fn note_server(guild: u64, server: &Tree) {
    add(
       emojis_in(server, guild).unwrap_or_default(),
       stickers_in(server, guild).unwrap_or_default(),
@@ -511,22 +505,22 @@ fn add_server(guild: u64, server: &Tree) {
 }
 
 pub fn joined_server(server: &Tree) {
-   let Some(guild) = id_in(server, "id") else {
+   let Some(guild) = server.id("id") else {
       return;
    };
-   add_server(guild, server);
+   note_server(guild, server);
    let channels = server.list("channels");
    LIBRARY.with_borrow_mut(|library| {
       library.homes.extend(
          channels
             .iter()
-            .filter_map(|channel| Some((id_in(channel, "id")?, guild))),
+            .filter_map(|channel| Some((channel.id("id")?, guild))),
       );
    });
 }
 
 pub fn changed_emojis(update: &Tree) {
-   if let Some(guild) = id_in(update, "guild_id")
+   if let Some(guild) = update.guild()
       && let Some(emojis) = emojis_in(update, guild)
    {
       LIBRARY.with_borrow_mut(|library| library.replace_emojis(guild, emojis));
@@ -534,15 +528,15 @@ pub fn changed_emojis(update: &Tree) {
 }
 
 pub fn changed_stickers(update: &Tree) {
-   if let Some(guild) = id_in(update, "guild_id")
+   if let Some(guild) = update.guild()
       && let Some(stickers) = stickers_in(update, guild)
    {
       LIBRARY.with_borrow_mut(|library| library.replace_stickers(guild, stickers));
    }
 }
 
-pub fn new_channel(channel: &Tree) {
-   if let (Some(id), Some(guild)) = (id_in(channel, "id"), id_in(channel, "guild_id")) {
+pub fn channel_was_made(channel: &Tree) {
+   if let (Some(id), Some(guild)) = (channel.id("id"), channel.guild()) {
       LIBRARY.with_borrow_mut(|library| library.homes.insert(id, guild));
    }
 }
@@ -681,8 +675,8 @@ pub mod tests {
          (8, sticker("wave", menus::Sticker::PNG)),
          (9, sticker("lottie", menus::Sticker::LOTTIE)),
       ]);
-      assert!(!known.pick_sticker(9, 50, FREE) && !known.pick_sticker(1, 50, FREE));
-      assert!(known.pick_sticker(8, 50, FREE) && known.pick_sticker(8, 51, FREE));
+      assert!(!known.choose_sticker(9, 50, FREE) && !known.choose_sticker(1, 50, FREE));
+      assert!(known.choose_sticker(8, 50, FREE) && known.choose_sticker(8, 51, FREE));
       assert_eq!(
          known.next_sticker().map(|(id, channel, _)| (id, channel)),
          Some((8, 50))

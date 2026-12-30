@@ -1,33 +1,25 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Tree,
    app,
    build,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   options,
+   options::OptionRow,
+   page,
+   view,
    view::{
-      self,
       ButtonLook,
       Gap,
       Lettering,
@@ -37,7 +29,6 @@ use velacord_sdk::{
 };
 
 mod arrivals;
-mod page;
 mod verdict;
 
 use verdict::{
@@ -70,14 +61,12 @@ const BLUE: u32 = 0x5B_8DEF;
 
 #[derive(Default)]
 struct State {
-   message: Option<Listener>,
-   command: Option<Command>,
-   last:    Option<Findings>,
+   last: Option<Findings>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static CHECKING: Cell<bool> = const { Cell::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   CHECKING: Cell<bool>;
 }
 
 async fn ask(url: &str) -> (Answer, Option<Vec<u8>>) {
@@ -93,7 +82,7 @@ async fn ask(url: &str) -> (Answer, Option<Vec<u8>>) {
    match answer {
       Ok(response) if response.status == 200 => (Answer::Took(took), Some(response.body)),
       Ok(response) => {
-         app::note(&format!("{url} answered with HTTP {}", response.status));
+         app::note(&format!("{url} sent HTTP {}", response.status));
          (Answer::Failed, None)
       },
       Err(err) => {
@@ -205,7 +194,7 @@ fn explain(cause: Cause, findings: &Findings) -> (u32, &'static str, String) {
          let took = seconds(held.map_or(0, |held| u64::from(held.ms)));
          (
             YELLOW,
-            "It's a Velacord plugin",
+            "A plugin of Velacord",
             format!("{name} held up {step} for {took}.\nTurn it off for a while and see if it gets better."),
          )
       },
@@ -252,7 +241,7 @@ fn arrival_tile(from: u64) -> Option<Node> {
    }
 }
 
-fn plugin_tile(from: u64) -> Option<Node> {
+fn tile_of_plugin(from: u64) -> Option<Node> {
    match slowest_plugin(from) {
       None => {
          build::stat(
@@ -329,7 +318,7 @@ fn build() -> Option<Node> {
       ),
    );
    build::add(&tiles, arrival_tile(from));
-   build::add(&tiles, plugin_tile(from));
+   build::add(&tiles, tile_of_plugin(from));
    column.put(&tiles, None);
    if !checking {
       let label = if findings.is_some() {
@@ -372,28 +361,14 @@ struct LagCheck;
 )]
 impl Plugin for LagCheck {
    async fn start() -> Result<(), String> {
-      options::show(&[OptionRow {
-         key:     "open".to_owned(),
-         title:   "Open the lag check".to_owned(),
-         about:   Some("Shows where the lag comes from".to_owned()),
-         control: Control::Button(None),
-      }]);
-      let message = events::listen(HOOK_MESSAGE, Event::MessageCreate, Only::ALL)
-         .inspect_err(|err| app::note(&format!("new messages are not timed: {err:?}")))
-         .ok();
-      let command = commands::add(
-         COMMAND,
-         "lag",
-         "See where the lag comes from",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /lag: {err:?}")))
-      .ok();
-      STATE.with_borrow_mut(|state| {
-         state.message = message;
-         state.command = command;
-      });
+      options::show(&[OptionRow::button([
+         "open",
+         "Open the lag check",
+         "Shows where the lag comes from",
+      ])]);
+      events::listen(HOOK_MESSAGE, Event::MessageCreate, Only::ALL)
+         .offer("new messages are not timed");
+      Slash::new("lag", "See where the lag comes from").offer(COMMAND);
       app::later(TICK, 0);
       Ok(())
    }

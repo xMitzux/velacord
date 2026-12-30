@@ -1,38 +1,28 @@
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Trouble,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
+   names,
    screen,
-   sound::{
-      self,
-      Speaker,
-   },
+   sound,
+   sound::Speaker,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -42,46 +32,30 @@ enum Hook {
    Hush,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "dms",
-      title = "Read new direct messages aloud",
-      about = "Speaks every direct message you get as it arrives",
-      usual = false
-   )]
-   dms:      bool,
-   #[option(
-      key = "mentions",
-      title = "Read mentions aloud",
-      about = "Speaks server messages that mention you",
-      usual = false
-   )]
-   mentions: bool,
-   #[option(key = "names", title = "Say who wrote it", usual = true)]
-   names:    bool,
-   #[option(
-      key = "volume",
-      title = "Voice volume",
-      about = "From 0 to 100",
-      usual = 80.0
-   )]
-   volume:   f64,
-   #[option(
-      key = "speed",
-      title = "Speaking speed",
-      about = "From -10 (slow) to 10 (fast)",
-      usual = 0.0
-   )]
-   speed:    f64,
+velacord_sdk::options! {
+   dms = switch(off),
+      "Read new direct messages aloud",
+      "Speaks every direct message you get as it arrives";
+
+   mentions = switch(off),
+      "Read mentions aloud",
+      "Speaks server messages that mention you";
+
+   names = switch(on),
+      "Say who wrote it";
+
+   volume = number(80.0),
+      "Voice volume",
+      "From 0 to 100";
+
+   speed = number(0.0),
+      "Speaking speed",
+      "From -10 (slow) to 10 (fast)";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   WARNED: Cell<bool>;
 }
 
 fn options() -> Options {
@@ -91,7 +65,7 @@ fn options() -> Options {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0..=100 first"
+   reason = "it stays between 0 and 100"
 )]
 fn volume(options: &Options) -> u8 {
    if options.volume.is_finite() {
@@ -101,7 +75,10 @@ fn volume(options: &Options) -> u8 {
    }
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "clamped to -10..=10 first")]
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "it stays between -10 and 10"
+)]
 fn rate(options: &Options) -> i8 {
    if options.speed.is_finite() {
       options.speed.clamp(-10.0, 10.0).round() as i8
@@ -145,18 +122,6 @@ fn speakable(content: &str) -> String {
    out.join(" ")
 }
 
-fn author_name(message: &Message) -> String {
-   message
-      .at("author")
-      .and_then(|author| {
-         author
-            .text("global_name")
-            .filter(|name| !name.trim().is_empty())
-            .or_else(|| author.text("username"))
-      })
-      .unwrap_or_else(|| "Someone".to_owned())
-}
-
 fn line_for(message: &Message, options: &Options) -> Option<String> {
    let text = speakable(&message.content().unwrap_or_default());
    let attached = !message.list("attachments").is_empty();
@@ -166,7 +131,7 @@ fn line_for(message: &Message, options: &Options) -> Option<String> {
       (true, false) => return None,
    };
    if options.names {
-      Some(format!("{}: {body}", author_name(message)))
+      Some(format!("{}: {body}", names::author(message)))
    } else {
       Some(body)
    }
@@ -246,37 +211,14 @@ struct ReadAloud;
 )]
 impl Plugin for ReadAloud {
    async fn start() -> Result<(), String> {
-      let action = menus::add(Hook::ReadThis, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Read aloud".to_owned(),
-            icon:   Some(Icon::Named("ChatSpeak".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })?;
-      ACTION.set(Some(action));
-      match commands::add(
-         Hook::Hush,
-         "stop-reading",
-         "Stop reading messages aloud",
-         None,
-         &Form::Words,
-      ) {
-         Ok(command) => COMMAND.set(Some(command)),
-         Err(err) => app::note(&format!("read-aloud: no stop command: {}", err.name())),
-      }
+      menus::keep(
+         Hook::ReadThis,
+         Menu::Message,
+         Row::new("Read aloud", "ChatSpeak").asking(),
+      )?;
+      Slash::new("stop-reading", "Stop reading messages aloud").offer(Hook::Hush);
       let all = Only::ALL;
-      match events::listen(Hook::Incoming, Event::MessageCreate, all) {
-         Ok(hook) => HOOKS.set(vec![hook]),
-         Err(err) => {
-            app::note(&format!(
-               "read-aloud: new messages not followed: {}",
-               err.name()
-            ))
-         },
-      }
+      events::listen(Hook::Incoming, Event::MessageCreate, all).offer("new messages not followed");
       Ok(())
    }
 

@@ -17,7 +17,7 @@ pub enum Machine {
 
 #[derive(Debug, flub::Error)]
 #[error("{path}: {fault}")]
-pub struct FileError {
+pub struct FileTrouble {
    path:  String,
    fault: Fault,
 }
@@ -34,54 +34,60 @@ enum Fault {
    Truncated,
    #[error("code for machine {0:#x} cannot be read")]
    Machine(u32),
-   #[error("the relocation at {0:#x} is outside every segment")]
+   #[error("no segment holds the relocation at {0:#x}")]
    Relocation(usize),
    #[error("packed relocations: {0}")]
    Packed(&'static str),
 }
 
-pub struct Binary<'a> {
+pub struct ProgramFile<'a> {
    image:   Image<'a>,
    machine: Machine,
+   macho:   bool,
 }
 
-pub enum BinaryFile<'a> {
-   Elf(Binary<'a>),
-   Pe(Binary<'a>),
-   MachO(Binary<'a>),
-}
+type Loaded<'a> = Result<(Image<'a>, Machine), Fault>;
 
-impl<'a> BinaryFile<'a> {
-   pub fn parse(path: &str, data: &'a [u8]) -> Result<Self, FileError> {
-      let read = if pe::is_pe(data) {
-         pe::read(path, data).map(Self::Pe)
-      } else if macho::is_macho(data) {
-         macho::read(path, data).map(Self::MachO)
+impl<'a> ProgramFile<'a> {
+   pub fn parse(path: &str, data: &'a [u8]) -> Result<Self, FileTrouble> {
+      let macho = macho::is_macho(data);
+      let loaded = if macho {
+         macho::read(path, data)
+      } else if pe::is_pe(data) {
+         pe::read(path, data)
       } else {
-         elf::read(path, data).map(Self::Elf)
+         elf::read(path, data)
       };
-      read.map_err(|fault| {
-         FileError {
-            path: path.to_owned(),
-            fault,
-         }
-      })
-   }
-
-   const fn binary(&self) -> &Binary<'a> {
-      match self {
-         Self::Elf(binary) | Self::Pe(binary) | Self::MachO(binary) => binary,
+      match loaded {
+         Ok((image, machine)) => {
+            Ok(Self {
+               image,
+               machine,
+               macho,
+            })
+         },
+         Err(fault) => {
+            Err(FileTrouble {
+               path: path.to_owned(),
+               fault,
+            })
+         },
       }
    }
 
    #[must_use]
+   pub const fn is_macho(&self) -> bool {
+      self.macho
+   }
+
+   #[must_use]
    pub const fn machine(&self) -> Machine {
-      self.binary().machine
+      self.machine
    }
 
    #[must_use]
    pub const fn image(&self) -> &Image<'a> {
-      &self.binary().image
+      &self.image
    }
 }
 

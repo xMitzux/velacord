@@ -8,12 +8,12 @@ use crate::{
       Place,
       Step,
    },
-   locate::entry_hookable,
+   locate::check_entry_for_hook,
    pick::Pick,
 };
 
-pub const WS_MESSAGE_TEXT_TAG: u64 = 2;
-pub const ON_DISPATCH_SLOT: usize = 0x20;
+pub const TEXT_MESSAGE_TAG: u64 = 2;
+pub const DISPATCH_SLOT: usize = 0x20;
 
 const LIST_PTR: isize = 0x10;
 const LIST_LEN: isize = 0x18;
@@ -57,8 +57,8 @@ pub fn dispatch_watch(ix: &CodeMap<'_>) -> Found<DispatchWatch> {
          .filter_map(|func| Some((func.start, behind_client(ix, func)?)));
       found.extend(locked);
    }
-   let (register, lock) = found.into_iter().single("dispatch observer registration")?;
-   entry_hookable(ix, register)?;
+   let (register, lock) = found.into_iter().single("signing up to watch dispatches")?;
+   check_entry_for_hook(ix, register)?;
    Ok(DispatchWatch { register, lock })
 }
 
@@ -71,11 +71,11 @@ fn observer_locks(ix: &CodeMap<'_>) -> Found<Vec<isize>> {
    };
    let text = texts
       .filter(ends)
-      .single("dispatch observer panicked anchor")?;
+      .single("a watcher of dispatches that crashed")?;
    let fans = ix.funcs(ix.uses(text));
    let own = fans
       .iter()
-      .flat_map(|func| list_locks(&func.steps()))
+      .flat_map(|func| locks_of_list(&func.steps()))
       .settled();
    if !own.is_empty() {
       return Ok(own);
@@ -90,16 +90,19 @@ fn observer_locks(ix: &CodeMap<'_>) -> Found<Vec<isize>> {
    };
    let before = callers.iter().filter_map(|steps| {
       let call = steps.iter().rposition(calls_fan)?;
-      Some(list_locks(&steps[..call]))
+      Some(locks_of_list(&steps[..call]))
    });
    let before = before.flatten().settled();
    if !before.is_empty() {
       return Ok(before);
    }
-   Ok(callers.iter().flat_map(|steps| list_locks(steps)).settled())
+   Ok(callers
+      .iter()
+      .flat_map(|steps| locks_of_list(steps))
+      .settled())
 }
 
-fn list_locks(steps: &[Step]) -> Vec<isize> {
+fn locks_of_list(steps: &[Step]) -> Vec<isize> {
    let mut named = Vec::new();
    let mut locks = Vec::new();
    for (step, next) in steps.iter().zip(steps.iter().skip(1)) {
@@ -142,7 +145,7 @@ fn registers_many(ix: &CodeMap<'_>, register: &Func<'_>) -> bool {
    let Some(table) = ix.isa.arg(2) else {
       return false;
    };
-   let observers = register.flat_call_sites().into_iter().filter_map(|site| {
+   let observers = register.plain_call_places().into_iter().filter_map(|site| {
       let steps = ix.function(site)?.steps();
       let at = steps.iter().position(|step| step.at == site)?;
       let mut before = steps[..at].iter().rev().take(REACH);
@@ -161,8 +164,8 @@ pub struct GatewaySend {
 const START_SEND: usize = 4 * 8;
 
 pub fn send(ix: &CodeMap<'_>) -> Found<GatewaySend> {
-   let (vtable, start_send_fn, ok_tag) = socket_sink(ix)?;
-   let slots = ix.image.pointers_to(start_send_fn).into_iter();
+   let (vtable, start_send_fn, tag_for_ok) = socket_sink(ix)?;
+   let slots = ix.image.words_leading_to(start_send_fn).into_iter();
    let shared = slots.filter(|slot| {
       let table = slot.checked_sub(START_SEND);
       table.and_then(|table| sink_send(ix, table)) == Some(start_send_fn)
@@ -170,7 +173,7 @@ pub fn send(ix: &CodeMap<'_>) -> Found<GatewaySend> {
    Ok(GatewaySend {
       slots: shared.chain([vtable + START_SEND]).settled(),
       send:  start_send_fn,
-      sent:  ok_tag,
+      sent:  tag_for_ok,
    })
 }
 
@@ -178,7 +181,7 @@ fn socket_sink(ix: &CodeMap<'_>) -> Found<(usize, usize, u64)> {
    let texts = ix
       .text(b"gateway connect adopted the early socket")
       .into_iter();
-   let opens = ix.funcs(ix.uses(texts.single("gateway adopt anchor")?));
+   let opens = ix.funcs(ix.uses(texts.single("where the gateway is adopted")?));
    let panics = ix.text(b"assertion failed: this.state.is_none()");
    let addresses = |func: &Func<'_>| {
       let steps = func.steps().into_iter();
@@ -190,14 +193,14 @@ fn socket_sink(ix: &CodeMap<'_>) -> Found<(usize, usize, u64)> {
    let sinks = tables.filter_map(|vtable| {
       let send = ix.func(sink_send(ix, vtable)?).ok()?;
       let asserts = addresses(&send).iter().any(|at| panics.contains(at));
-      asserts.then(|| Some((vtable, send.start, ok_tag(ix, &send)?)))?
+      asserts.then(|| Some((vtable, send.start, tag_for_ok(ix, &send)?)))?
    });
    let mut sinks = sinks.collect::<Vec<_>>();
    sinks.dedup_by_key(|&mut (_, send, _)| send);
    sinks.into_iter().single("SocketSink vtable")
 }
 
-fn ok_tag(ix: &CodeMap<'_>, send: &Func<'_>) -> Option<u64> {
+fn tag_for_ok(ix: &CodeMap<'_>, send: &Func<'_>) -> Option<u64> {
    const FIRST_NICHE: u64 = u64::MAX - 1;
    let body = Body::given(ix, send.steps(), &[(ix.isa.sret(), 0)]);
    body.lines().find_map(|line| {
@@ -214,9 +217,9 @@ fn sink_send(ix: &CodeMap<'_>, table: usize) -> Option<usize> {
       return None;
    }
    let is_function = |slot: usize| {
-      let func = ix.image.read_usize(table + slot * 8);
+      let func = ix.image.one_word_from(table + slot * 8);
       func.is_some_and(|func| ix.image.is_function(func))
    };
    let whole = [0, 3, 4, 5, 6].into_iter().all(is_function);
-   whole.then(|| ix.image.read_usize(table + START_SEND))?
+   whole.then(|| ix.image.one_word_from(table + START_SEND))?
 }

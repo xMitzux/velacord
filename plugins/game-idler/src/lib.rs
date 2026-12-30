@@ -1,5 +1,3 @@
-use std::cell::Cell as Flag;
-
 use velacord_sdk::{
    Trouble,
    app,
@@ -14,7 +12,7 @@ use velacord_sdk::{
    store,
 };
 
-const SETTLE_MS: u32 = 1500;
+const CALM_DOWN: u32 = 1500;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -23,20 +21,15 @@ enum Hook {
    KeepTime,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "game",
-      title = "Game application ID",
-      about = "The ID of a game Discord knows, for example from its store page link",
-      usual = ""
-   )]
-   game: String,
+velacord_sdk::options! {
+   game = line,
+      "ID of the game's application",
+      "The ID of a game Discord knows, for example from its store page link";
 }
 
-thread_local! {
-   static STARTED: Flag<u64> = const { Flag::new(0) };
-   static ROUND: Flag<u64> = const { Flag::new(0) };
+velacord_sdk::memory! {
+   STARTED: Cell<u64>;
+   ROUND: Cell<u64>;
 }
 
 fn game_id(options: &Options) -> Option<u64> {
@@ -60,8 +53,7 @@ async fn game_name(id: u64) -> Option<String> {
    response
       .body
       .tree()?
-      .at("name")?
-      .as_text()
+      .text("name")
       .filter(|name| !name.trim().is_empty())
 }
 
@@ -146,7 +138,7 @@ impl Plugin for GameIdler {
          Hook::Start => apply(false).await,
          Hook::KeepTime => keep_time().await,
          Hook::Changed => {
-            app::sleep(SETTLE_MS).await;
+            app::sleep(CALM_DOWN).await;
             if ROUND.get() == id {
                STARTED.set(app::clock());
                apply(true).await;

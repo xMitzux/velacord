@@ -52,7 +52,7 @@ mod windows {
    };
    use crate::{
       channel,
-      data_home::{
+      home_folder::{
          self,
          Settled,
       },
@@ -68,7 +68,7 @@ mod windows {
       let local = given("VELACORD_LOCALAPPDATA").or_else(|| given("LOCALAPPDATA"));
       let discord = env::current_exe()
          .ok()
-         .and_then(|program| channel::data_dir(program.parent()?))
+         .and_then(|program| channel::folder_for_data(program.parent()?))
          .unwrap_or_else(|| {
             local
                .clone()
@@ -89,10 +89,10 @@ mod windows {
          }
       };
       let Some(local) = local else {
-         return stay("LOCALAPPDATA is unset".to_owned());
+         return stay("LOCALAPPDATA is empty".to_owned());
       };
       let before = Instant::now();
-      let settled = match data_home::settle(&local, &earlier) {
+      let settled = match home_folder::settle(&local, &earlier) {
          Ok(settled) => settled,
          Err(err) => return stay(format!("the move failed: {err}")),
       };
@@ -113,8 +113,8 @@ mod windows {
       let Some(Settled { home, moved }) = SETTLED.get() else {
          return;
       };
-      if moved.is_empty() && home.ends_with(data_home::FOLDER) {
-         for line in data_home::clean_up(home) {
+      if moved.is_empty() && home.ends_with(home_folder::FOLDER) {
+         for line in home_folder::clean_up(home) {
             log::info!("data folder: {line}");
          }
       }

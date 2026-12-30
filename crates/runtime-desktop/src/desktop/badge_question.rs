@@ -6,8 +6,8 @@ use std::{
 
 use phoenix_runtime::{
    Chosen,
+   LookOfRow,
    PluginStatus,
-   RowLook,
 };
 
 const PLUGIN: &str = "global-badges";
@@ -76,7 +76,7 @@ fn has_badges() -> bool {
 }
 
 fn choose() -> Option<bool> {
-   let answers = ["Show my badge", "No thanks"].map(|answer| RowLook::new(answer, false));
+   let answers = ["Show my badge", "No thanks"].map(|answer| LookOfRow::new(answer, false));
    let picked = phoenix_runtime::platform()?.choose(Some(TITLE), Some(TEXT), &answers);
    Some(picked.ok()? == Some(0))
 }

@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   ToJson,
    Tree,
    app::{
       self,
@@ -13,6 +12,7 @@ use velacord_sdk::{
    options::{
       self,
       Control,
+      OptionRow,
       Value,
    },
    screen,
@@ -21,16 +21,15 @@ use velacord_sdk::{
 
 use crate::{
    ask,
-   offer_restart,
+   ask_whether_to_restart,
    reason,
-   row,
 };
 
 pub const MAIN: &str = "main";
 pub const MONO: &str = "mono";
 pub const ADD: &str = "add";
 
-const MOST_OFFERED: usize = 30;
+const OFFERED_AT_MOST: usize = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Use {
@@ -48,27 +47,14 @@ impl Use {
 
    const fn question(self) -> &'static str {
       match self {
-         Self::Main => "Which main font?",
-         Self::Code => "Which code font?",
+         Self::Main => "What's the main font?",
+         Self::Code => "What's the font for code?",
       }
    }
 }
 
-thread_local! {
-   static WORN: RefCell<Option<Look>> = const { RefCell::new(None) };
-}
-
-fn quoted(text: &str) -> String {
-   let mut quoted = String::with_capacity(text.len() + 2);
-   quoted.push('"');
-   for letter in text.chars().filter(|letter| !letter.is_control()) {
-      if matches!(letter, '"' | '\\') {
-         quoted.push('\\');
-      }
-      quoted.push(letter);
-   }
-   quoted.push('"');
-   quoted
+velacord_sdk::memory! {
+   WORN: Option<Look>;
 }
 
 fn saved(what: Use) -> String {
@@ -89,7 +75,7 @@ fn save(what: Use, font: &str) -> bool {
       store::forget(what.key());
       return true;
    }
-   match store::write(what.key(), &quoted(font)) {
+   match store::write(what.key(), &font.to_json()) {
       Ok(()) => true,
       Err(err) => {
          app::warn(&format!("the font can't be saved: {}", err.name()));
@@ -134,26 +120,25 @@ fn wear(installed: &[String]) {
 pub fn start(installed: &[String]) {
    let empty = || Control::Line(String::new());
    let mut rows = vec![
-      row(
-         MAIN,
-         "Main font",
-         "For normal text. Type a part of the name of an installed font. An empty field means Discord's font",
+      OptionRow::of(
+         [
+            MAIN,
+            "Main font",
+            "For normal text. Type a part of the name of an installed font. An empty field means Discord's font",
+         ],
          empty(),
       ),
-      row(
-         MONO,
-         "Code font",
-         "For code in messages. Type a part of the name of an installed font. An empty field means Discord's font",
+      OptionRow::of(
+         [
+            MONO,
+            "Code font",
+            "For code in messages. Type a part of the name of an installed font. An empty field means Discord's font",
+         ],
          empty(),
       ),
    ];
    if app::system() == Os::Windows {
-      rows.push(row(
-         ADD,
-         "Add a font from a link",
-         "A name or a link from Google Fonts, or a link to a .ttf or .otf file. The plugin downloads it once",
-         empty(),
-      ));
+      rows.push(OptionRow::of([ADD, "Add a font from a link", "A name or a link from Google Fonts, or a link to a .ttf or .otf file. The plugin downloads it once"], empty()));
    }
    options::show(&rows);
    for what in [Use::Main, Use::Code] {
@@ -170,7 +155,7 @@ fn matching(installed: &[String], text: &str) -> Vec<String> {
    installed
       .iter()
       .filter(|font| font.to_lowercase().contains(&wanted))
-      .take(MOST_OFFERED)
+      .take(OFFERED_AT_MOST)
       .cloned()
       .collect()
 }
@@ -208,7 +193,7 @@ pub async fn search(what: Use, text: &str) {
       let message = format!(
          "No installed font has \"{text}\" in its name. Install the font first and restart Discord."
       );
-      ask("No fonts found", Some(&message), &["OK"]).await;
+      ask("This PC has no fonts to pick", Some(&message), &["OK"]).await;
       show_in_field(what, &before);
       return;
    }
@@ -255,5 +240,5 @@ pub async fn add(link: &str) {
          show_in_field(*what, &font);
       }
    }
-   offer_restart(&format!("Discord shows {font} after a restart.")).await;
+   ask_whether_to_restart(&format!("Discord shows {font} after a restart.")).await;
 }

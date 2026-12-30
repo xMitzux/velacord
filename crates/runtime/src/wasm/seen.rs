@@ -10,13 +10,13 @@ use std::{
 const GENERATION: usize = 1 << 13;
 
 #[derive(Default)]
-pub struct SeenUrls {
+pub struct UrlsSeen {
    hasher: RandomState,
    recent: HashSet<u64>,
    older:  HashSet<u64>,
 }
 
-impl SeenUrls {
+impl UrlsSeen {
    pub fn insert(&mut self, url: &str) {
       if self.recent.len() == GENERATION {
          mem::swap(&mut self.recent, &mut self.older);
@@ -40,7 +40,7 @@ mod tests {
 
    #[test]
    fn keeps_at_least_one_full_generation() {
-      let mut seen = SeenUrls::default();
+      let mut seen = UrlsSeen::default();
       let url = |at: usize| format!("https://example.test/{at}");
       for at in 0..=GENERATION * 2 {
          seen.insert(&url(at));

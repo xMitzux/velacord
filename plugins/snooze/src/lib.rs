@@ -1,45 +1,38 @@
-mod cache;
-mod clock;
 mod notice;
 mod opts;
 
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
+   Hold,
    app,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
+      Slash,
       Takes,
    },
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   names,
+   options,
    options::{
-      self,
       IdKind,
+      OptionRow,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
    store,
+   wording,
 };
 
 const MESSAGES: u32 = 1;
@@ -53,17 +46,15 @@ const LONGEST_MINUTES: i64 = 24 * 60;
 
 #[derive(Default)]
 struct State {
-   hooks:    Vec<Listener>,
-   commands: Vec<Command>,
-   until:    u64,
-   allowed:  HashSet<u64>,
-   tally:    notice::Tally,
-   roles:    HashMap<u64, HashSet<u64>>,
+   until:   u64,
+   allowed: HashSet<u64>,
+   tally:   notice::Tally,
+   roles:   HashMap<u64, HashSet<u64>>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static TICKING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   TICKING: Cell<bool>;
 }
 
 fn snoozing() -> bool {
@@ -109,7 +100,7 @@ fn finish(early: bool) {
       screen::notify(&Note::new(
          &format!(
             "{title}: you missed {}",
-            cache::plural(tally.total, "notification", "notifications")
+            wording::count(tally.total, "notification", "notifications")
          ),
          &tally.summary(),
       ));
@@ -130,7 +121,7 @@ async fn my_roles(guild: u64, me: u64) -> HashSet<u64> {
    if let Some(roles) = STATE.with_borrow(|state| state.roles.get(&guild).cloned()) {
       return roles;
    }
-   let roles = cache::my_roles(guild, me).await;
+   let roles = names::roles(guild, me).await;
    STATE.with_borrow_mut(|state| state.roles.insert(guild, roles.clone()));
    roles
 }
@@ -150,15 +141,15 @@ async fn count(payload: &Heard) {
    let ping = notice::classify(&json, me);
    match ping {
       notice::Ping::Direct | notice::Ping::Group => {
-         let name = notice::author_name(&json);
+         let name = names::speaker(&json);
          STATE.with_borrow_mut(|state| state.tally.add_person(&name));
       },
       notice::Ping::Mention | notice::Ping::Reply | notice::Ping::Everyone => {
-         let place = cache::place_label(channel, notice::guild_of(&json)).await;
+         let place = names::place(channel, json.guild()).await;
          STATE.with_borrow_mut(|state| state.tally.add_place(&place));
       },
       notice::Ping::Role => {
-         let Some(guild) = notice::guild_of(&json) else {
+         let Some(guild) = json.guild() else {
             return;
          };
          let mine = my_roles(guild, me).await;
@@ -166,7 +157,7 @@ async fn count(payload: &Heard) {
             .iter()
             .any(|role| mine.contains(role))
          {
-            let place = cache::place_label(channel, Some(guild)).await;
+            let place = names::place(channel, Some(guild)).await;
             STATE.with_borrow_mut(|state| state.tally.add_place(&place));
          }
       },
@@ -196,60 +187,46 @@ struct Snooze;
 impl Plugin for Snooze {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::picker(
-            "minutes",
-            "Snooze for",
-            "How long /snooze lasts when you don't type a number of minutes",
-            &[
-               ("15", "15 minutes"),
-               ("30", "30 minutes"),
-               ("60", "1 hour"),
-               ("120", "2 hours"),
+         OptionRow::one_of(
+            [
+               "minutes",
+               "Snooze for",
+               "How long /snooze lasts when you don't type a number of minutes",
             ],
             "30",
+            &[
+               ["15", "15 minutes"],
+               ["30", "30 minutes"],
+               ["60", "1 hour"],
+               ["120", "2 hours"],
+            ],
          ),
-         opts::text(
-            "allowed",
-            "People who still notify you",
-            "These people can still notify you while you snooze",
+         OptionRow::line(
+            [
+               "allowed",
+               "People who still notify you",
+               "These people can still notify you while you snooze",
+            ],
             "",
          ),
       ]);
       opts::id_lists(&[("allowed", IdKind::People)]);
       let all = Only::ALL;
-      let mut hooks = vec![events::listen_first(MESSAGES, "MESSAGE_CREATE", all)?];
-      match events::listen(COUNT, "MESSAGE_CREATE", all) {
-         Ok(hook) => hooks.push(hook),
-         Err(err) => app::note(&format!("missed messages are not counted: {err:?}")),
-      }
-      let mut commands = Vec::new();
-      match commands::add(
-         SNOOZE,
-         "snooze",
-         "Snooze notifications for a while",
-         None,
-         &Form::Fields(vec![Field {
-            name: "minutes".to_owned(),
-            about: "How many minutes to snooze".to_owned(),
-            takes: Takes::Whole,
-            needed: false,
-            ..Field::default()
-         }]),
-      ) {
-         Ok(command) => commands.push(command),
-         Err(err) => app::note(&format!("no /snooze: {err:?}")),
-      }
-      match commands::add(WAKE, "wake", "End the snooze now", None, &Form::Words) {
-         Ok(command) => commands.push(command),
-         Err(err) => app::note(&format!("no /wake: {err:?}")),
-      }
+      events::listen_first(MESSAGES, "MESSAGE_CREATE", all).hold()?;
+      events::listen(COUNT, "MESSAGE_CREATE", all).offer("missed messages are not counted");
+      Slash::new("snooze", "Snooze notifications for a while")
+         .asks([Field::new(
+            Takes::Whole,
+            "minutes",
+            "How many minutes to snooze",
+         )])
+         .offer(SNOOZE);
+      Slash::new("wake", "End the snooze now").offer(WAKE);
       let until = store::read(KEY)
          .and_then(|text| text.trim().parse::<u64>().ok())
          .unwrap_or(0);
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.commands = commands;
-         state.allowed = cache::id_list(&opts::words("allowed", ""));
+         state.allowed = wording::ids(&opts::words("allowed", ""));
          state.until = until;
       });
       if until > app::clock() && !TICKING.replace(true) {
@@ -297,6 +274,6 @@ impl Plugin for Snooze {
    }
 
    async fn changed(_key: String, _value: options::Value) {
-      STATE.with_borrow_mut(|state| state.allowed = cache::id_list(&opts::words("allowed", "")));
+      STATE.with_borrow_mut(|state| state.allowed = wording::ids(&opts::words("allowed", "")));
    }
 }

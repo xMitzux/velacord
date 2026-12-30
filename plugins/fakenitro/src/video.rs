@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
    looks::{
@@ -31,9 +29,9 @@ const MOST_MEGABITS: f64 = 50.0;
 const KILOBITS: f64 = 1000.0;
 const PICTURE_PREFIX: &str = "background-";
 
-thread_local! {
-   static HELD: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
-   static CAMERA: RefCell<Option<Look>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   HELD: Vec<Kept>;
+   CAMERA: Option<Look>;
 }
 
 fn within(value: f64, least: f64, most: f64) -> Option<f64> {

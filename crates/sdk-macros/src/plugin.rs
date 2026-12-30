@@ -31,10 +31,11 @@ use syn::{
 
 use crate::exports::exports;
 
-const TEXTS: [&str; 5] = [
+const TEXTS: [&str; 6] = [
    "author",
    "description",
    "min_velacord",
+   "risk",
    "version",
    "warning",
 ];

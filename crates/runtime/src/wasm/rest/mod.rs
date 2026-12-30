@@ -43,8 +43,8 @@ use super::{
    calls::{
       Registry,
       Target,
-      hand_over,
       owner,
+      pass_along,
    },
    data::Entity,
    links::remember,
@@ -103,8 +103,8 @@ impl Drop for Watch {
    fn drop(&mut self) {
       WISHES.remove(self.id);
       match self.side {
-         Side::Requests => crate::discord::remove_request_hook(self.id),
-         Side::Responses => crate::discord::remove_response_hook(self.id),
+         Side::Requests => crate::discord::unwatch_requests(self.id),
+         Side::Responses => crate::discord::unwatch_responses(self.id),
       }
    }
 }
@@ -127,7 +127,7 @@ impl Guest {
          let permissions = Arc::clone(&self.plugin.permissions);
          match side {
             Side::Requests => {
-               crate::discord::add_request_hook(id, filter, permissions);
+               crate::discord::watch_requests(id, filter, permissions);
             },
             Side::Responses => {
                let needs = if writes {
@@ -135,11 +135,11 @@ impl Guest {
                } else {
                   Permission::DiscordRead
                };
-               crate::discord::add_response_hook(id, filter, permissions, needs);
+               crate::discord::watch_responses(id, filter, permissions, needs);
             },
          }
       } else {
-         log::info!("[{name}] no endpoint {:?} in this build", route.target);
+         log::info!("[{name}] this Discord has no request {:?}", route.target);
       }
       WISHES.add(id, self.target(tag), Wish {
          target: route.target,
@@ -169,7 +169,7 @@ fn watching(matched: &[u64], path: &str) -> Vec<(Target, bool)> {
 }
 
 #[must_use]
-pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8]) -> RequestVerdict {
+pub fn look_into_request(matched: &[u64], method: &str, path: &str, body: &[u8]) -> RequestVerdict {
    let Some(method) = shown_method(method, path) else {
       return RequestVerdict::Pass;
    };
@@ -187,7 +187,7 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
       let verdict = session.blocking(async |accessor, exports| {
          match &exports.request {
             Some(handler) => {
-               let tree = hand_over(accessor, lease.root())?;
+               let tree = pass_along(accessor, lease.root())?;
                handler.call_asked(accessor, tag, request, tree).await
             },
             None => Ok(Verdict::Keep),
@@ -218,7 +218,7 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
          .added(&links_in(&current), &Links::scan(&new), |_| false);
       if stranger.is_some() {
          log::warn!(
-            "[{}] dropped a request rewrite adding a foreign host",
+            "[{}] a changed request that adds another host is left out",
             plugin.name
          );
          continue;
@@ -263,7 +263,7 @@ struct Heard {
    text:   String,
 }
 
-fn text_of(bytes: Vec<u8>) -> String {
+fn text_behind(bytes: Vec<u8>) -> String {
    String::from_utf8(bytes)
       .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
@@ -285,7 +285,7 @@ async fn ask(
    let asked = aside(plugin, move || {
       let platform = platform().map_err(|_| Trouble::NotReady)?;
       let answer = platform.discord(method, &path, headers, body.unwrap_or_default())?;
-      let text = text_of(answer.body);
+      let text = text_behind(answer.body);
       if method == "GET" && matches!(answer.status, 200..300) {
          remember(&Links::scan(&text));
       }
@@ -316,8 +316,7 @@ impl rest::Host for Guest {
 
 impl HostWatch for Guest {
    fn drop(&mut self, watch: Resource<Watch>) -> wasmtime::Result<()> {
-      self.table.delete(watch)?;
-      Ok(())
+      self.release(watch)
    }
 }
 
@@ -338,8 +337,7 @@ impl HostBody for Guest {
    }
 
    fn drop(&mut self, body: Resource<Body>) -> wasmtime::Result<()> {
-      self.table.delete(body)?;
-      Ok(())
+      self.release(body)
    }
 }
 
@@ -350,7 +348,7 @@ impl<T: Send> rest::HostWithStore<T> for HasSelf<Guest> {
    }
 
    async fn saved_gifs(accessor: &Accessor<T, Self>) -> Result<Vec<SavedGif>, Trouble> {
-      let gifs = aside(&owner(accessor), crate::favorites::favorite_gifs).await;
+      let gifs = aside(&owner(accessor), crate::favorites::gifs_kept).await;
       let gifs = gifs.ok_or(Trouble::Offline)??.into_iter().map(|gif| {
          SavedGif {
             width:  gif.width,
@@ -466,7 +464,7 @@ mod tests {
 
    #[test]
    fn an_answer_with_broken_text_is_still_shown() {
-      assert_eq!(text_of(b"plain".to_vec()), "plain");
-      assert_eq!(text_of(b"\xffplain".to_vec()), "\u{fffd}plain");
+      assert_eq!(text_behind(b"plain".to_vec()), "plain");
+      assert_eq!(text_behind(b"\xffplain".to_vec()), "\u{fffd}plain");
    }
 }

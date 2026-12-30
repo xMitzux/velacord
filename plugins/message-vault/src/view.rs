@@ -1,7 +1,4 @@
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
    Icon,
@@ -9,8 +6,10 @@ use velacord_sdk::{
    ToJson as _,
    app,
    build,
+   clock::Moment,
+   past,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -33,13 +32,10 @@ use velacord_sdk::{
 
 use crate::{
    Kept,
-   cell_text,
-   clock,
    images,
    label,
-   remove_entry,
-   rows,
    set_tracked_servers,
+   take_entry_out,
    tracked_servers,
    tracks_dms,
    wipe_all,
@@ -120,9 +116,9 @@ struct Picker {
    tracked:  HashSet<u64>,
 }
 
-thread_local! {
-   static VAULT: RefCell<Option<Vault>> = const { RefCell::new(None) };
-   static PICKER: RefCell<Option<Picker>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   VAULT: Option<Vault>;
+   PICKER: Option<Picker>;
 }
 
 const THUMB_WIDTH: u32 = 240;
@@ -143,13 +139,7 @@ fn stack(gap: Gap, align: Align, wrap: bool, vertical: bool) -> Option<Node> {
 }
 
 fn button_look(label: &str, style: ButtonLook, active: bool) -> Part {
-   Part::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      look: style,
-      active,
-      disabled: false,
-   })
+   Part::from(Button::new(label, style).lit(active))
 }
 
 fn button(tag: u32, label: &str, style: ButtonLook) -> Option<Node> {
@@ -194,11 +184,14 @@ fn when(at: u64) -> String {
    if gone < 86_400_000 {
       return format!("{}h ago", gone / 3_600_000);
    }
-   const MONTHS: [&str; 12] = [
-      "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-   ];
-   let (_, month, day) = clock::civil(clock::day(at));
-   format!("{day:02} {}, {}", MONTHS[month], clock::time(at))
+   let moment = Moment::here(at);
+   let date = moment.date();
+   format!(
+      "{:02} {}, {}",
+      date.day,
+      &date.month_name()[..3],
+      moment.time()
+   )
 }
 
 fn size_text(bytes: u64) -> String {
@@ -544,11 +537,7 @@ pub fn open_vault(place: &Spot) {
    let opened = (|| {
       let root = Node::new(
          PAGE_ROOT,
-         &Part::Column(Stack {
-            gap:   Gap::Medium,
-            align: Align::Stretch,
-            wraps: false,
-         }),
+         &Part::Column(Stack::new(Gap::Medium, Align::Stretch)),
       )
       .ok()?;
       build::add(
@@ -662,7 +651,7 @@ fn set_scope(index: u32) {
    });
 }
 
-fn row_action(tag: u32) {
+fn action_of_row(tag: u32) {
    let offset = tag - ROWS;
    let slot = offset % SLOTS;
    let Some(id) = VAULT.with_borrow(|vault| {
@@ -682,7 +671,7 @@ fn row_action(tag: u32) {
             }
          });
       },
-      1 => remove_entry(id),
+      1 => take_entry_out(id),
       slot if slot < 2 + FILE_SLOTS => {
          let at = usize::try_from(slot - 2).unwrap_or(0);
          change(|vault| {
@@ -768,7 +757,7 @@ fn build_picker_list(picker: &mut Picker) -> Option<Node> {
       let empty = if picker.servers.is_empty() {
          "Your servers aren't loaded yet. Close this and open it again in a moment."
       } else {
-         "No servers match."
+         "No server is called that."
       };
       build::add(&list, build::text(empty, Lettering::Quiet));
    }
@@ -795,7 +784,7 @@ fn redraw_picker() {
 }
 
 async fn servers() -> Vec<Server> {
-   let found = rows(
+   let found = past::rows(
       "SELECT k, COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), \
        json_extract(CAST(v AS TEXT), '$.name')), \
        COALESCE(json_extract(CAST(v AS TEXT), '$.properties.icon'), \
@@ -806,12 +795,12 @@ async fn servers() -> Vec<Server> {
    let mut servers = found
       .iter()
       .filter_map(|row| {
-         let id = cell_text(row.first())?.parse::<u64>().ok()?;
-         let name = cell_text(row.get(1))?;
+         let id = row.number::<u64>(0)?;
+         let name = row.text(1)?;
          Some(Server {
             id,
             name,
-            icon: cell_text(row.get(2)),
+            icon: row.text(2),
          })
       })
       .collect::<Vec<_>>();
@@ -826,11 +815,7 @@ pub async fn open_servers() {
    let opened = (|| {
       let root = Node::new(
          PICK_ROOT,
-         &Part::Column(Stack {
-            gap:   Gap::Medium,
-            align: Align::Stretch,
-            wraps: false,
-         }),
+         &Part::Column(Stack::new(Gap::Medium, Align::Stretch)),
       )
       .ok()?;
       let head = stack(Gap::Medium, Align::Middle, false, false)?;
@@ -976,7 +961,7 @@ pub async fn event(tag: u32, event: Touch) {
       (tag, Touch::Switched(on)) if tag >= PICK_ROWS => {
          toggle_server(usize::try_from(tag - PICK_ROWS).unwrap_or(usize::MAX), on);
       },
-      (tag, Touch::Pressed) if (ROWS..PICK_ROWS).contains(&tag) => row_action(tag),
+      (tag, Touch::Pressed) if (ROWS..PICK_ROWS).contains(&tag) => action_of_row(tag),
       _ => {},
    }
 }

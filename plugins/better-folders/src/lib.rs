@@ -1,7 +1,5 @@
 mod menu;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
    looks::{
@@ -23,89 +21,50 @@ enum Hook {
    Closing,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, velacord_sdk::Offers)]
-enum ShowIcon {
-   #[offer(value = "never", label = "Never")]
-   Never,
-   #[offer(value = "always", label = "Always")]
-   Always,
-   #[offer(value = "several", label = "When more than one folder is open")]
-   Several,
+velacord_sdk::options! {
+   second_bar = switch(on),
+      "Second server bar",
+      "Shows the servers of your open folders in their own bar next to the server list. Stays away while Theme Studio changes the place, size or spacing of the server list";
+
+   animate = switch(on),
+      "Slide the second bar",
+      "The bar slides in and out instead of just appearing";
+
+   icon as "folderIcon" = one_of ShowIcon {
+      Never "Never",
+      *Always "Always",
+      Several "When more than one folder is open",
+   },
+      "Folder icon in the second bar",
+      "Shows the folder's own icon above its servers";
+
+   keep_icons = switch(on),
+      "Keep the small server icons",
+      "An open folder in the server list still shows the small icons of its servers. Only counts while the second bar is on";
+
+   close_on_other_server = switch(off),
+      "Close all folders outside of folders",
+      "Closes every folder when you open a server that is in no folder, or your direct messages";
+
+   close_on_home = switch(off),
+      "Close all folders with the Home button",
+      "Closes every folder when you click the Discord button at the top of the server list";
+
+   one_at_a_time = switch(off),
+      "Only one open folder",
+      "Only one folder stays open at a time";
+
+   close_after_pick = switch(off),
+      "Close a folder after you pick a server",
+      "Closes the folder when you open one of its servers";
+
+   open_with_server = switch(off),
+      "Open the folder of a server",
+      "Opens the folder when you go to a server in it, for example with Ctrl+K";
 }
 
-#[expect(
-   clippy::struct_excessive_bools,
-   reason = "every setting is its own switch"
-)]
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "secondBar",
-      title = "Second server bar",
-      about = "Shows the servers of your open folders in their own bar next to the server list. Stays away while Theme Studio changes the place, size or spacing of the server list",
-      usual = true
-   )]
-   second_bar:            bool,
-   #[option(
-      key = "animate",
-      title = "Slide the second bar",
-      about = "The bar slides in and out instead of just appearing",
-      usual = true
-   )]
-   animate:               bool,
-   #[option(
-      key = "folderIcon",
-      title = "Folder icon in the second bar",
-      about = "Shows the folder's own icon above its servers",
-      usual = ShowIcon::Always
-   )]
-   icon:                  ShowIcon,
-   #[option(
-      key = "keepIcons",
-      title = "Keep the small server icons",
-      about = "An open folder in the server list still shows the small icons of its servers. Only counts while the second bar is on",
-      usual = true
-   )]
-   keep_icons:            bool,
-   #[option(
-      key = "closeOnOtherServer",
-      title = "Close all folders outside of folders",
-      about = "Closes every folder when you open a server that is in no folder, or your direct messages",
-      usual = false
-   )]
-   close_on_other_server: bool,
-   #[option(
-      key = "closeOnHome",
-      title = "Close all folders with the Home button",
-      about = "Closes every folder when you click the Discord button at the top of the server list",
-      usual = false
-   )]
-   close_on_home:         bool,
-   #[option(
-      key = "oneAtATime",
-      title = "Only one open folder",
-      about = "Opening a folder closes the other ones",
-      usual = false
-   )]
-   one_at_a_time:         bool,
-   #[option(
-      key = "closeAfterPick",
-      title = "Close a folder after you pick a server",
-      about = "Closes the folder when you open one of its servers",
-      usual = false
-   )]
-   close_after_pick:      bool,
-   #[option(
-      key = "openWithServer",
-      title = "Open the folder of a server",
-      about = "Opens the folder when you go to a server in it, for example with Ctrl+K",
-      usual = false
-   )]
-   open_with_server:      bool,
-}
-
-thread_local! {
-   static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   LOOK: Option<Look>;
 }
 
 const fn rules(options: &Options) -> Folders {

@@ -1,39 +1,30 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Verdict,
    app,
+   chat,
    chat::{
-      self,
       Gesture,
       Tap,
    },
+   options,
    options::{
-      self,
-      Choice,
-      Control,
-      Offer,
       OptionRow,
-      Switch,
       Value,
    },
+   screen,
    screen::{
-      self,
+      Fixed,
+      Fixture,
       Keys,
       Slot,
    },
    store,
+   typing,
    typing::{
-      self,
       Moment,
       Stroke,
    },
@@ -41,8 +32,6 @@ use velacord_sdk::{
       Button,
       ButtonLook,
       Lettering,
-      Node,
-      Part,
       Touch,
       Words,
    },
@@ -57,7 +46,7 @@ const TOGGLE: &str = "togglePrivacyMode";
 const CLEAR: &str = "clearPickedBlurs";
 
 const DEFAULT_HOTKEY: &str = "F8";
-const MINUTE_MS: u32 = 60_000;
+const ONE_MINUTE: u32 = 60_000;
 
 const PICK_HINT: &str = "Click = blur / unblur · Esc = done · Del = clear all";
 
@@ -72,102 +61,68 @@ enum Hook {
    ClearAll,
 }
 
-struct Shown {
-   _node:    Node,
-   _mounted: screen::Shown,
+velacord_sdk::memory! {
+   ACTIVE: Cell<bool>;
+   PICKING: Cell<bool>;
+   ROUND: Cell<u64>;
+   PICKS: BTreeSet<u64>;
+   KEYS: Option<screen::Shown>;
+   TAPS: Option<chat::Watch>;
+   PICK_KEYS: Option<typing::Watch>;
+   PICK_SHORTCUTS: Vec<screen::Shown>;
+   static INDICATOR: Fixture = Fixture::new(Slot::HeaderActions, Hook::Indicator as u32);
+   static HINT: Fixture = Fixture::new(Slot::HeaderActions, Hook::Hint as u32);
 }
 
-thread_local! {
-   static ACTIVE: Cell<bool> = const { Cell::new(false) };
-   static PICKING: Cell<bool> = const { Cell::new(false) };
-   static ROUND: Cell<u64> = const { Cell::new(0) };
-   static PICKS: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
-   static KEYS: RefCell<Option<screen::Shown>> = const { RefCell::new(None) };
-   static TAPS: RefCell<Option<chat::Watch>> = const { RefCell::new(None) };
-   static PICK_KEYS: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static PICK_SHORTCUTS: RefCell<Vec<screen::Shown>> = const { RefCell::new(Vec::new()) };
-   static INDICATOR: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static HINT: RefCell<Option<Shown>> = const { RefCell::new(None) };
-}
-
-fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Switch(Switch {
-         on:    default,
-         holds: None,
-      }),
-   }
-}
-
-fn choices(options: &[(&str, &str)]) -> Vec<Offer> {
-   options
-      .iter()
-      .map(|(value, label)| {
-         Offer {
-            value: (*value).to_owned(),
-            label: (*label).to_owned(),
-         }
-      })
-      .collect()
-}
-
-fn button(key: &str, title: &str, description: &str) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Button(None),
-   }
-}
-
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key: HOTKEY.to_owned(),
-         title: "Toggle Hotkey".to_owned(),
-         about: Some(
+      OptionRow::line(
+         [
+            HOTKEY,
+            "Toggle Hotkey",
             "Press this key combination anywhere in Discord to toggle Privacy Mode on or off. Type it like \
-             F8 or Ctrl+Shift+P."
-               .to_owned(),
-         ),
-         control: Control::Line(DEFAULT_HOTKEY.to_owned()),
-      },
-      switch(
-         SHOW_INDICATOR,
-         "Show Indicator",
-         "Show a small lock icon in the top-right while Privacy Mode is active.",
+             F8 or Ctrl+Shift+P.",
+         ],
+         DEFAULT_HOTKEY,
+      ),
+      OptionRow::switch(
+         [
+            SHOW_INDICATOR,
+            "Show Indicator",
+            "Show a small lock icon in the top-right while Privacy Mode is active.",
+         ],
          true,
       ),
-      switch(
-         SHOW_TOAST,
-         "Show Toast",
-         "Show a small toast notification when Privacy Mode is toggled on or off.",
+      OptionRow::switch(
+         [
+            SHOW_TOAST,
+            "Show Toast",
+            "Show a small toast notification when Privacy Mode is toggled on or off.",
+         ],
          true,
       ),
-      OptionRow {
-         key: AUTO_DISABLE_MINUTES.to_owned(),
-         title: "Auto Disable Minutes".to_owned(),
-         about: Some(
-            "Automatically disable Privacy Mode after this many minutes. Set to 0 to keep it on indefinitely."
-               .to_owned(),
-         ),
-         control: Control::Choice(Choice {
-            offers: choices(&[
-               ("0", "0"),
-               ("5", "5"),
-               ("15", "15"),
-               ("30", "30"),
-               ("60", "60"),
-               ("120", "120"),
-            ]),
-            usual: "0".to_owned(),
-         }),
-      },
-      button(TOGGLE, "Toggle Privacy Mode", "Turn Privacy Mode on or off right now."),
-      button(CLEAR, "Clear picked blurs", "Remove every pick at once."),
+      OptionRow::one_of(
+         [
+            AUTO_DISABLE_MINUTES,
+            "Auto Disable Minutes",
+            "Automatically disable Privacy Mode after this many minutes. Set to 0 to keep it on indefinitely.",
+         ],
+         "0",
+         &[
+            ["0", "0"],
+            ["5", "5"],
+            ["15", "15"],
+            ["30", "30"],
+            ["60", "60"],
+            ["120", "120"],
+         ],
+      ),
+      OptionRow::button([
+         TOGGLE,
+         "Toggle Privacy Mode",
+         "Turn Privacy Mode on or off right now.",
+      ]),
+      OptionRow::button([CLEAR, "Clear picked blurs", "Remove every pick at once."]),
    ]);
 }
 
@@ -191,63 +146,20 @@ fn auto_disable_minutes() -> u32 {
       #[expect(
          clippy::cast_possible_truncation,
          clippy::cast_sign_loss,
-         reason = "clamped to the slider range first"
+         reason = "it stays in the range of the slider"
       )]
       Value::Number(number) if number.is_finite() => number.clamp(0.0, 120.0) as u32,
       _ => 0,
    }
 }
 
-fn is_function_key(key: &str) -> bool {
-   key.strip_prefix('f')
-      .filter(|number| !number.starts_with('0'))
-      .and_then(|number| number.parse::<u8>().ok())
-      .is_some_and(|number| (1..=24).contains(&number))
-}
-
-fn parse_hotkey(text: &str) -> Option<Keys> {
-   let mut shortcut = Keys {
-      key:   String::new(),
-      ctrl:  false,
-      shift: false,
-      alt:   false,
-   };
-   for part in text
-      .split('+')
-      .map(str::trim)
-      .filter(|part| !part.is_empty())
-   {
-      match part.to_ascii_lowercase().as_str() {
-         "ctrl" | "control" => shortcut.ctrl = true,
-         "shift" => shortcut.shift = true,
-         "alt" => shortcut.alt = true,
-         key if shortcut.key.is_empty() => shortcut.key = key.to_owned(),
-         _ => return None,
-      }
-   }
-   let usable = shortcut.ctrl || shortcut.alt || is_function_key(&shortcut.key);
-   (!shortcut.key.is_empty() && usable).then_some(shortcut)
-}
-
 fn bind_hotkey() {
-   KEYS.set(None);
    let typed = text(HOTKEY, DEFAULT_HOTKEY);
-   if typed.trim().is_empty() {
-      return;
-   }
-   let Some(shortcut) = parse_hotkey(&typed) else {
-      screen::toast(
-         "That QuickBlur hotkey does not work. Use a function key like F8, or Ctrl or Alt plus a key",
-      );
-      return;
-   };
-   match screen::shortcut(Hook::Hotkey, &shortcut) {
-      Ok(held) => KEYS.set(Some(held)),
-      Err(err) => {
-         app::warn(&format!("no hotkey: {}", err.name()));
-         screen::toast("Could not set the QuickBlur hotkey. Try another key");
-      },
-   }
+   let hint = "Use a function key like F8, or Ctrl or Alt plus a key";
+   screen::bind(&KEYS, &typed, Keys::is_rarely_typed, |keys| {
+      screen::shortcut(Hook::Hotkey, keys)
+   })
+   .tell("QuickBlur hotkey", &typed, hint, false);
 }
 
 fn load_picks() {
@@ -273,56 +185,19 @@ fn save_picks() {
    }
 }
 
-fn shown(tag: Hook, component: &Part) -> Option<Shown> {
-   let made = Node::new(tag.into(), component)
-      .and_then(|node| Ok((screen::place(Slot::HeaderActions, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         Some(Shown {
-            _node:    node,
-            _mounted: mounted,
-         })
-      },
-      Err(err) => {
-         app::note(&format!("nothing shown in the header: {}", err.name()));
-         None
-      },
-   }
-}
-
 fn show_indicator() {
-   let wanted = ACTIVE.get() && flag(SHOW_INDICATOR, true);
-   if !wanted {
-      INDICATOR.set(None);
-      return;
-   }
-   if INDICATOR.with_borrow(Option::is_some) {
-      return;
-   }
-   let look = Part::Button(Button {
-      label:    "PRIVACY".to_owned(),
-      icon:     Some(Icon::Named("Lock".to_owned())),
-      look:     ButtonLook::Pill,
-      active:   true,
-      disabled: false,
+   INDICATOR.show(ACTIVE.get() && flag(SHOW_INDICATOR, true), || {
+      Button::new("PRIVACY", ButtonLook::Pill)
+         .named("Lock")
+         .lit(true)
+         .into()
    });
-   INDICATOR.set(shown(Hook::Indicator, &look));
 }
 
 fn show_hint() {
-   if !(ACTIVE.get() && PICKING.get()) {
-      HINT.set(None);
-      return;
-   }
-   if HINT.with_borrow(Option::is_some) {
-      return;
-   }
-   let look = Part::Words(Words {
-      text:      PICK_HINT.to_owned(),
-      lettering: Lettering::Label,
-      color:     None,
+   HINT.show(ACTIVE.get() && PICKING.get(), || {
+      Words::new(PICK_HINT, Lettering::Label).into()
    });
-   HINT.set(shown(Hook::Hint, &look));
 }
 
 fn start_picking() {
@@ -341,23 +216,15 @@ fn start_picking() {
       Ok(keys) => PICK_KEYS.set(Some(keys)),
       Err(err) => app::note(&format!("no Esc and Del while picking: {err:?}")),
    }
-   let bare = |key: &str| {
-      Keys {
-         key:   key.to_owned(),
-         ctrl:  false,
-         shift: false,
-         alt:   false,
-      }
-   };
    let held = [(Hook::Done, "escape"), (Hook::ClearAll, "delete")]
       .into_iter()
-      .filter_map(|(hook, key)| screen::shortcut(hook, &bare(key)).ok())
+      .filter_map(|(hook, key)| screen::shortcut(hook, &Keys::parse(key)?).ok())
       .collect::<Vec<_>>();
    PICK_SHORTCUTS.set(held);
    chat::pick_areas(true);
    PICKING.set(true);
    show_hint();
-   if HINT.with_borrow(Option::is_none) {
+   if !HINT.is_shown() {
       screen::toast(PICK_HINT);
    }
 }
@@ -409,7 +276,7 @@ fn schedule_auto_disable() {
    }
 }
 
-fn set_active(next: bool) {
+fn make_active(next: bool) {
    if next == ACTIVE.get() {
       return;
    }
@@ -438,9 +305,9 @@ async fn auto_disable(round: u64) {
    if minutes < 1 {
       return;
    }
-   app::sleep(minutes.saturating_mul(MINUTE_MS)).await;
+   app::sleep(minutes.saturating_mul(ONE_MINUTE)).await;
    if ROUND.get() == round && ACTIVE.get() {
-      set_active(false);
+      make_active(false);
    }
 }
 
@@ -455,7 +322,7 @@ struct QuickBlur;
 )]
 impl Plugin for QuickBlur {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       load_picks();
       bind_hotkey();
       Ok(())
@@ -472,7 +339,7 @@ impl Plugin for QuickBlur {
          return;
       }
       match tag {
-         Hook::Hotkey => set_active(!ACTIVE.get()),
+         Hook::Hotkey => make_active(!ACTIVE.get()),
          Hook::Done => stop_picking(),
          Hook::ClearAll => clear_picks(),
          _ => {},
@@ -507,7 +374,7 @@ impl Plugin for QuickBlur {
 
    async fn pressed(key: String) {
       match key.as_str() {
-         TOGGLE => set_active(!ACTIVE.get()),
+         TOGGLE => make_active(!ACTIVE.get()),
          CLEAR => clear_picks(),
          _ => {},
       }

@@ -1,29 +1,21 @@
-mod clock;
-mod proto;
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Spot,
    Tree,
    app,
    build,
+   clock,
+   clock::Moment,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data::Kind,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
-   screen::{
-      self,
-      Shown,
-   },
+   events,
+   events::Heard,
+   screen,
+   screen::Shown,
+   status,
    store,
    view::{
       ButtonLook,
@@ -44,11 +36,10 @@ const READY: u32 = 4;
 const PROTO: u32 = 5;
 const SESSIONS: u32 = 6;
 const HEARTBEAT: u32 = 7;
-const STATUS_FIELD: u64 = 11;
 const HEARTBEAT_MS: u32 = 300_000;
-const GAP_MS: u64 = 600_000;
-const DAY_MS: u64 = 86_400_000;
-const KEEP_MS: u64 = 60 * DAY_MS;
+const TIME_BETWEEN: u64 = 600_000;
+const ONE_DAY: u64 = 86_400_000;
+const KEEP_MS: u64 = 60 * ONE_DAY;
 const MOST_KEPT: usize = 3000;
 const RECENT_SHOWN: usize = 40;
 const STATUSES: [&str; 4] = ["online", "idle", "dnd", "invisible"];
@@ -57,14 +48,12 @@ const STATUSES: [&str; 4] = ["online", "idle", "dnd", "invisible"];
 struct State {
    log:     Vec<(String, u64)>,
    alive:   u64,
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
    page:    Option<(Shown, Node)>,
    beating: bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn label(status: &str) -> &'static str {
@@ -143,39 +132,16 @@ fn record(status: &str) {
    }
 }
 
-fn status_in_proto(text: &str) -> Option<Option<String>> {
-   let bytes = proto::decode_base64(text)?;
-   let Some(settings) = proto::message(&bytes, STATUS_FIELD) else {
-      return Some(None);
-   };
-   Some(proto::wrapped_text(settings, 1).filter(|status| !status.is_empty()))
-}
-
 fn learn(tag: u32, json: &Tree) {
    match tag {
       READY => {
-         let found = json
-            .text("user_settings_proto")
-            .and_then(|proto| status_in_proto(&proto));
-         if let Some(found) = found {
-            record(&found.unwrap_or_else(|| "online".to_owned()));
+         if let Some(status) = status::at_start(json) {
+            record(&status);
          }
       },
       PROTO => {
-         let Some(settings) = json.at("settings") else {
-            return;
-         };
-         if settings.id("type") != Some(1) {
-            return;
-         }
-         let partial = json.truth("partial").unwrap_or(false);
-         let found = settings
-            .text("proto")
-            .and_then(|proto| status_in_proto(&proto));
-         match found {
-            Some(Some(status)) => record(&status),
-            Some(None) if !partial => record("online"),
-            _ => {},
+         if let Some(status) = status::after_change(json) {
+            record(&status);
          }
       },
       SESSIONS => {
@@ -233,14 +199,14 @@ fn build(log: &[(String, u64)]) -> Option<Node> {
             &format!(
                "Right now: {} since {}",
                label(status),
-               clock::short(*since)
+               clock::long_recent(*since)
             ),
             Lettering::Normal,
          ),
       );
    }
-   let today = totals(log, clock::day_start(at), at);
-   let week = totals(log, at.saturating_sub(7 * DAY_MS), at);
+   let today = totals(log, at.saturating_sub(Moment::here(at).into_day()), at);
+   let week = totals(log, at.saturating_sub(7 * ONE_DAY), at);
    for (title, sums) in [("Today", today), ("Last 7 days", week)] {
       let card = build::card(Some(title), None)?;
       let mut any = false;
@@ -259,7 +225,10 @@ fn build(log: &[(String, u64)]) -> Option<Node> {
          card.put(&line, None);
       }
       if !any {
-         build::add(&card, build::text("Nothing counted yet.", Lettering::Quiet));
+         build::add(
+            &card,
+            build::text("There's nothing to count so far.", Lettering::Quiet),
+         );
       }
       column.put(&card, None);
    }
@@ -270,12 +239,12 @@ fn build(log: &[(String, u64)]) -> Option<Node> {
          Some((before, _)) => {
             format!(
                "{} · {} → {}",
-               clock::short(*when),
+               clock::long_recent(*when),
                label(before),
                label(status)
             )
          },
-         None => format!("{} · {}", clock::short(*when), label(status)),
+         None => format!("{} · {}", clock::long_recent(*when), label(status)),
       };
       build::add(
          &recent,
@@ -339,7 +308,7 @@ impl Plugin for VisibilityLog {
          .unwrap_or(0);
       let at = app::clock();
       if alive > 0
-         && at.saturating_sub(alive) > GAP_MS
+         && at.saturating_sub(alive) > TIME_BETWEEN
          && log
             .last()
             .is_some_and(|(status, when)| status != "closed" && *when <= alive)
@@ -347,31 +316,15 @@ impl Plugin for VisibilityLog {
          log.push(("closed".to_owned(), alive));
          save(&log);
       }
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (tag, event) in [
+      events::watch([
          (READY, events::Event::Ready.name()),
          (PROTO, events::Event::UserSettingsProtoUpdate.name()),
          (SESSIONS, "SESSIONS_REPLACE"),
-      ] {
-         match events::listen(tag, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{PLUGIN}: no {event}: {err:?}")),
-         }
-      }
-      let command = commands::add(
-         COMMAND,
-         "visibility",
-         "Show when you were online, idle or invisible",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /visibility command: {}", err.name()))?;
+      ]);
+      Slash::new("visibility", "Show when you were online, idle or invisible").needed(COMMAND)?;
       let start = STATE.with_borrow_mut(|state| {
          state.log = log;
          state.alive = alive;
-         state.hooks = hooks;
-         state.command = Some(command);
          !std::mem::replace(&mut state.beating, true)
       });
       if start {

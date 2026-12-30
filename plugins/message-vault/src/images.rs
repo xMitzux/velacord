@@ -1,12 +1,6 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::{
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
@@ -15,6 +9,7 @@ use velacord_sdk::{
       self,
       Level,
    },
+   coding,
    store,
    web,
 };
@@ -34,7 +29,7 @@ const PARALLEL: u32 = 2;
 const QUEUE_MAX: usize = 200;
 const PRUNE_EVERY_MS: u64 = 60 * 60 * 1000;
 const MAX_DIM: u32 = 1600;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+const BYTES_AT_MOST: usize = 8 * 1024 * 1024;
 const URI_CACHE: usize = 48;
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -51,14 +46,14 @@ struct Job {
    sources: Vec<String>,
 }
 
-thread_local! {
-   static PENDING: RefCell<Option<Vec<Saved>>> = const { RefCell::new(None) };
-   static QUEUE: RefCell<VecDeque<Job>> = RefCell::default();
-   static ACTIVE: RefCell<HashSet<String>> = RefCell::default();
-   static TRIED: RefCell<HashSet<String>> = RefCell::default();
-   static RUNNING: Cell<u32> = const { Cell::new(0) };
-   static PRUNED: Cell<u64> = const { Cell::new(0) };
-   static URIS: RefCell<VecDeque<(String, String)>> = RefCell::default();
+velacord_sdk::memory! {
+   PENDING: Option<Vec<Saved>>;
+   QUEUE: VecDeque<Job>;
+   ACTIVE: HashSet<String>;
+   TRIED: HashSet<String>;
+   RUNNING: Cell<u32>;
+   PRUNED: Cell<u64>;
+   URIS: VecDeque<(String, String)>;
 }
 
 fn with_pending<R>(work: impl FnOnce(&mut Vec<Saved>) -> R) -> R {
@@ -76,7 +71,7 @@ fn save_pending() {
    }
 }
 
-pub fn file_name(message: u64, index: usize) -> String {
+pub fn name_of_file(message: u64, index: usize) -> String {
    format!("{message}-{index}")
 }
 
@@ -243,7 +238,7 @@ pub fn prefetch(kept: &Kept) {
       if !is_image(file) {
          continue;
       }
-      let name = file_name(kept.id, index);
+      let name = name_of_file(kept.id, index);
       let first = TRIED.with_borrow_mut(|tried| {
          if tried.len() > 3000 {
             tried.clear();
@@ -283,7 +278,7 @@ pub fn claim(id: u64) {
    }
    let mut linked = false;
    for (index, file) in wanted {
-      let name = file_name(id, index);
+      let name = name_of_file(id, index);
       let saved = with_pending(|pending| {
          let at = pending.iter().position(|saved| saved.name == name)?;
          Some(pending.remove(at))
@@ -334,7 +329,7 @@ async fn download(sources: &[String]) -> Option<Vec<u8>> {
       .await;
       match response {
          Ok(response) if response.status == 200 => {
-            if response.body.len() > MAX_BYTES {
+            if response.body.len() > BYTES_AT_MOST {
                app::log(Level::Debug, "image is too large to keep");
                continue;
             }
@@ -361,11 +356,11 @@ async fn download(sources: &[String]) -> Option<Vec<u8>> {
 
 async fn run(job: Job) {
    let Some(bytes) = download(&job.sources).await else {
-      app::note("could not save an image");
+      app::note("a picture wasn't saved");
       return;
    };
    if let Err(err) = store::save_file(&job.name, &bytes) {
-      app::note(&format!("could not store an image: {}", err.name()));
+      app::note(&format!("a picture can't be kept: {}", err.name()));
       return;
    }
    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -496,7 +491,7 @@ fn forget_uri(name: &str) {
    URIS.with_borrow_mut(|uris| uris.retain(|(known, _)| known != name));
 }
 
-pub fn data_uri(name: &str) -> Option<String> {
+pub fn as_data_link(name: &str) -> Option<String> {
    if let Some(found) = URIS.with_borrow(|uris| {
       uris
          .iter()
@@ -507,7 +502,7 @@ pub fn data_uri(name: &str) -> Option<String> {
    }
    let bytes = store::open_file(name)?;
    let kind = sniff(&bytes)?;
-   let uri = format!("data:{kind};base64,{}", base64(&bytes));
+   let uri = format!("data:{kind};base64,{}", coding::base64(&bytes));
    URIS.with_borrow_mut(|uris| {
       uris.push_back((name.to_owned(), uri.clone()));
       while uris.len() > URI_CACHE {
@@ -515,25 +510,6 @@ pub fn data_uri(name: &str) -> Option<String> {
       }
    });
    Some(uri)
-}
-
-fn base64(bytes: &[u8]) -> String {
-   const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let b = [
-         chunk[0],
-         chunk.get(1).copied().unwrap_or(0),
-         chunk.get(2).copied().unwrap_or(0),
-      ];
-      let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-      let pick = |shift: u32| char::from(TABLE[usize::try_from((n >> shift) & 63).unwrap_or(0)]);
-      out.push(pick(18));
-      out.push(pick(12));
-      out.push(if chunk.len() > 1 { pick(6) } else { '=' });
-      out.push(if chunk.len() > 2 { pick(0) } else { '=' });
-   }
-   out
 }
 
 pub fn expired(url: &str) -> bool {
@@ -548,7 +524,7 @@ pub fn expired(url: &str) -> bool {
 }
 
 pub fn shown_source(file: &File) -> Option<String> {
-   if let Some(uri) = file.cache.as_deref().and_then(data_uri) {
+   if let Some(uri) = file.cache.as_deref().and_then(as_data_link) {
       return Some(uri);
    }
    if !expired(&file.url) {

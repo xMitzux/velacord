@@ -11,7 +11,7 @@ use velacord_sdk::{
 const MATCHES: &str = "history";
 const SEEN: &str = "seen";
 const MOST_MATCHES: usize = 50;
-const MOST_SEEN: usize = 2000;
+const SEEN_AT_MOST: usize = 2000;
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 pub struct Match {
@@ -71,7 +71,7 @@ impl History {
 
    pub fn mark_seen(&mut self, message: u64) {
       self.seen.push_back(message);
-      if self.seen.len() > MOST_SEEN {
+      if self.seen.len() > SEEN_AT_MOST {
          self.seen.pop_front();
       }
       let ids = self.seen.iter().map(u64::to_string).collect::<Vec<_>>();

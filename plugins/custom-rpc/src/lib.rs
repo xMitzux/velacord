@@ -1,5 +1,3 @@
-use std::cell::Cell as Flag;
-
 use velacord_sdk::{
    Trouble,
    app,
@@ -14,82 +12,67 @@ use velacord_sdk::{
    store,
 };
 
-const SETTLE_MS: u32 = 1500;
+const CALM_DOWN: u32 = 1500;
 const SHOW: u32 = 1;
 const KEEP_TIME: u32 = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Kind {
-   #[offer(value = "playing", label = "Playing")]
-   Playing,
-   #[offer(value = "listening", label = "Listening to")]
-   Listening,
-   #[offer(value = "watching", label = "Watching")]
-   Watching,
-   #[offer(value = "competing", label = "Competing in")]
-   Competing,
+velacord_sdk::options! {
+   application = line,
+      "Application ID",
+      "From discord.com/developers/applications. Its name becomes the activity name";
+
+   kind = one_of Kind {
+      *Playing "Playing",
+      Listening "Listening to",
+      Watching "Watching",
+      Competing "Competing in",
+   },
+      "Activity type";
+
+   details = line,
+      "First line";
+
+   state = line,
+      "Second line";
+
+   large_image = line,
+      "Big picture",
+      "An image link or an art asset name of the application";
+
+   large_text = line,
+      "Big picture hover text";
+
+   small_image = line,
+      "Small picture",
+      "An image link or an art asset name of the application";
+
+   small_text = line,
+      "Small picture hover text";
+
+   button1_label = line,
+      "First button text";
+
+   button1_url = line,
+      "First button link";
+
+   button2_label = line,
+      "Second button text";
+
+   button2_url = line,
+      "Second button link";
+
+   elapsed = switch(on),
+      "Show time elapsed",
+      "Keeps counting after a restart if Discord is back within 15 minutes";
+
+   front = switch(on),
+      "Show it next to your games",
+      "Discord shows only one \"Playing\" at a time. While a game runs, yours says \"Competing in\", so people can see both";
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "application",
-      title = "Application ID",
-      about = "From discord.com/developers/applications. Its name becomes the activity name",
-      usual = ""
-   )]
-   application:   String,
-   #[option(key = "kind", title = "Activity type", usual = Kind::Playing)]
-   kind:          Kind,
-   #[option(key = "details", title = "First line", usual = "")]
-   details:       String,
-   #[option(key = "state", title = "Second line", usual = "")]
-   state:         String,
-   #[option(
-      key = "largeImage",
-      title = "Big picture",
-      about = "An image link or an art asset name of the application",
-      usual = ""
-   )]
-   large_image:   String,
-   #[option(key = "largeText", title = "Big picture hover text", usual = "")]
-   large_text:    String,
-   #[option(
-      key = "smallImage",
-      title = "Small picture",
-      about = "An image link or an art asset name of the application",
-      usual = ""
-   )]
-   small_image:   String,
-   #[option(key = "smallText", title = "Small picture hover text", usual = "")]
-   small_text:    String,
-   #[option(key = "button1Label", title = "First button text", usual = "")]
-   button1_label: String,
-   #[option(key = "button1Url", title = "First button link", usual = "")]
-   button1_url:   String,
-   #[option(key = "button2Label", title = "Second button text", usual = "")]
-   button2_label: String,
-   #[option(key = "button2Url", title = "Second button link", usual = "")]
-   button2_url:   String,
-   #[option(
-      key = "elapsed",
-      title = "Show time elapsed",
-      about = "Keeps counting after a restart if Discord is back within 15 minutes",
-      usual = true
-   )]
-   elapsed:       bool,
-   #[option(
-      key = "front",
-      title = "Show it next to your games",
-      about = "Discord shows only one \"Playing\" at a time. While a game runs, yours says \"Competing in\", so people can see both",
-      usual = true
-   )]
-   front:         bool,
-}
-
-thread_local! {
-   static STARTED: Flag<u64> = const { Flag::new(0) };
-   static ROUND: Flag<u32> = const { Flag::new(0) };
+velacord_sdk::memory! {
+   STARTED: Cell<u64>;
+   ROUND: Cell<u32>;
 }
 
 fn text(value: &str) -> Option<String> {
@@ -217,7 +200,7 @@ impl Plugin for CustomRpc {
          show(false).await;
          return;
       }
-      app::sleep(SETTLE_MS).await;
+      app::sleep(CALM_DOWN).await;
       if u64::from(ROUND.get()) == id {
          show(true).await;
       }

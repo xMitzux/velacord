@@ -1,24 +1,17 @@
-mod cache;
-mod rest;
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
-   Trouble,
    app,
    build,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
+   past,
+   rest,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -31,17 +24,6 @@ use velacord_sdk::{
       Touch,
    },
    wording,
-};
-
-use crate::{
-   cache::{
-      cell_text,
-      first_row,
-   },
-   rest::{
-      explain,
-      word,
-   },
 };
 
 const MENU: u32 = 1;
@@ -66,16 +48,15 @@ struct Shown {
    channel:  Option<u64>,
 }
 
-thread_local! {
-   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
 async fn screening(guild: u64) -> Result<(Option<String>, Vec<String>), String> {
    let path = format!("/guilds/{guild}/member-verification?with_guild=false");
-   let response = velacord_sdk::rest::get(path).await.map_err(|err| {
+   let response = rest::get(path).await.map_err(|err| {
       app::warn(&format!("server-rules: {err:?}"));
-      explain(&err, "the rules")
+      rest::explain(&err, "the rules")
    })?;
    if response.status == 404 || response.status == 403 {
       return Ok((None, Vec::new()));
@@ -87,11 +68,11 @@ async fn screening(guild: u64) -> Result<(Option<String>, Vec<String>), String> 
    let Some(json) = response.body.tree() else {
       return Err("Couldn't read the rules".to_owned());
    };
-   let description = word(&json, "description");
+   let description = json.word("description");
    let rules = json
       .list("form_fields")
       .iter()
-      .filter(|field| word(field, "field_type").as_deref() == Some("TERMS"))
+      .filter(|field| field.word("field_type").as_deref() == Some("TERMS"))
       .flat_map(|field| field.list("values"))
       .filter_map(|value| value.as_text())
       .map(|rule| rule.trim().to_owned())
@@ -101,16 +82,16 @@ async fn screening(guild: u64) -> Result<(Option<String>, Vec<String>), String> 
 }
 
 async fn gather(guild: u64) -> Result<Rules, String> {
-   let row = first_row(
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
        json_extract(CAST(v AS TEXT), '$.properties.rules_channel_id'), \
        json_extract(CAST(v AS TEXT), '$.properties.description') FROM guilds WHERE k = ? LIMIT 1",
       vec![format!("{guild:020}")],
    )
    .await;
-   let server = cell_text(row.first()).unwrap_or_else(|| "this server".to_owned());
-   let channel = cell_text(row.get(1)).and_then(|id| id.parse().ok());
-   let about = cell_text(row.get(2));
+   let server = row.text(0).unwrap_or_else(|| "this server".to_owned());
+   let channel = row.number(1);
+   let about = row.text(2);
    let (description, rules) = screening(guild).await?;
    Ok(Rules {
       server,
@@ -218,27 +199,8 @@ struct ServerRules;
 )]
 impl Plugin for ServerRules {
    async fn start() -> Result<(), String> {
-      let entry = Row {
-         face:       Choice {
-            label:  "Server rules".to_owned(),
-            icon:   Some(Icon::Named("BookCheck".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      };
-      let action = match menus::add(MENU, On::Guild, &entry) {
-         Err(Trouble::OtherSystem) => {
-            menus::add(MENU, Menu::Message, &Row {
-               asks_first: true,
-               ..entry
-            })
-         },
-         placed => placed,
-      }
-      .map_err(|err| err.name().to_owned())?;
-      ROW.set(Some(action));
+      let entry = Row::new("Server rules", "BookCheck");
+      menus::keep(MENU, On::Guild, entry)?;
       Ok(())
    }
 

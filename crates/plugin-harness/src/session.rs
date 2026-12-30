@@ -42,16 +42,16 @@ impl Setup {
    pub fn from_env() -> Result<Vec<Self>> {
       let folder = |name: &str, what: &str| {
          let set = env::var_os(name).map(PathBuf::from);
-         set.with_context(|| format!("{name} is not set. It names {what}"))
+         set.with_context(|| format!("{name} is empty, but it has to say {what}"))
       };
       let stand_in = folder(
          "VELACORD_STAND_IN",
          "a release build of the stand_in library",
       )?;
-      let plugins = folder("VELACORD_PLUGINS", "the folder of built .wasm plugins")?;
+      let plugins = folder("VELACORD_PLUGINS", "where the built .wasm plugins are")?;
       let events = folder(
          "VELACORD_EVENTS",
-         "a folder of <host>.events, each the output of `sigscan <Discord binary> events`",
+         "where the <host>.events files are, each written by `sigscan <Discord binary> events`",
       )?;
 
       let setups = Host::ALL.map(|host| {
@@ -111,7 +111,7 @@ impl Session {
          name: plugin.to_owned(),
          code,
       }];
-      phoenix_runtime::start_hooked(image, home().join("velacord"), &Client, bundled)?;
+      phoenix_runtime::start_with_hooks(image, home().join("velacord"), &Client, bundled)?;
 
       let session = Self {
          plugin: plugin.to_owned(),
@@ -131,7 +131,7 @@ impl Session {
    pub fn wait(&self) -> Result<()> {
       ensure!(
          settle(PATIENCE),
-         "{} was still running after {PATIENCE:?}",
+         "{} still ran after {PATIENCE:?}",
          self.plugin
       );
       Ok(())

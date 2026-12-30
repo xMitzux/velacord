@@ -1,49 +1,32 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Tree,
    app,
-   data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
-   past::{
-      self,
-      Cell,
-      Table,
-   },
-   screen::{
-      self,
-      Note,
-   },
+   names,
+   past,
+   screen,
+   screen::Note,
 };
 
-const GROUP_DM: u64 = 3;
+const GROUP_CHAT: u64 = 3;
 const RECIPIENT_ADD: u64 = 1;
-const FRIEND: u64 = 1;
 const WAIT_FOR_ADDER_MS: u32 = 3_000;
 const KNOWN_LIMIT: usize = 5_000;
 const NAMES_SHOWN: usize = 3;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "whenAllFriends",
-      title = "Also when everyone is a friend",
-      about = "Notify even if every other member of the group is your friend",
-      usual = true
-   )]
-   when_all_friends: bool,
+velacord_sdk::options! {
+   when_all_friends = switch(on),
+      "Also when everyone is a friend",
+      "Notify even if every other member of the group is your friend";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -66,110 +49,27 @@ struct State {
    me:      Option<u64>,
    known:   HashSet<u64>,
    pending: HashMap<u64, Pending>,
-   hooks:   Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn snowflake(value: &Tree) -> Option<u64> {
-   match value.sort() {
-      Kind::Text => value.as_text()?.trim().parse().ok(),
-      _ => value.as_id(),
-   }
-   .filter(|id| *id != 0)
-}
-
-fn cell_text(rows: &Table, row: usize, column: usize) -> Option<String> {
-   match rows.rows.get(row)?.get(column)? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Number(_) | Cell::Nothing => None,
-   }
-}
-
-fn key_id(key: &str) -> Option<u64> {
-   key.rsplit(':')
-      .next()?
-      .trim()
-      .parse()
-      .ok()
-      .filter(|id| *id != 0)
-}
-
-fn shown_name(user: &Tree) -> Option<String> {
-   ["global_name", "username"]
-      .iter()
-      .filter_map(|key| user.field(key)?.as_text())
-      .find(|name| !name.trim().is_empty())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 async fn learn_known() {
-   let rows = past::ask(
-      "SELECT k FROM channels WHERE json_extract(CAST(v AS TEXT), '$.type') = CAST(? AS INTEGER)"
-         .to_owned(),
-      vec![GROUP_DM.to_string()],
-   )
-   .await;
-   match rows {
-      Ok(rows) => {
-         let ids = (0..rows.rows.len())
-            .filter_map(|row| cell_text(&rows, row, 0).and_then(|key| key_id(&key)))
-            .collect::<Vec<_>>();
-         STATE.with_borrow_mut(|state| state.known.extend(ids));
+   let query = "SELECT k FROM channels WHERE json_extract(CAST(v AS TEXT), '$.type') = 3";
+   match past::ask(query, Vec::new()).await {
+      Ok(groups) => {
+         let ids = groups.rows.iter().filter_map(|row| row.pair(0));
+         STATE.with_borrow_mut(|state| state.known.extend(ids.map(|(_, id)| id)));
       },
-      Err(err) => app::warn(&format!("could not read groups: {err}")),
+      Err(err) => app::warn(&format!("groups can't be read: {err}")),
    }
 }
 
-async fn friends() -> HashSet<u64> {
-   let rows = past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.user_id'), k FROM relationships \
-       WHERE json_extract(CAST(v AS TEXT), '$.type') = CAST(? AS INTEGER)"
-         .to_owned(),
-      vec![FRIEND.to_string()],
-   )
-   .await;
-   let rows = match rows {
-      Ok(rows) => rows,
-      Err(err) => {
-         app::warn(&format!("could not read friends: {err}"));
-         return HashSet::new();
-      },
-   };
-   (0..rows.rows.len())
-      .filter_map(|row| {
-         cell_text(&rows, row, 0)
-            .and_then(|id| id.parse().ok())
-            .or_else(|| cell_text(&rows, row, 1).and_then(|key| key_id(&key)))
-      })
-      .collect()
-}
-
-async fn cached_name(user: u64) -> Option<String> {
-   let rows = past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{user:020}")],
-   )
-   .await
-   .ok()?;
-   (0..2)
-      .filter_map(|column| cell_text(&rows, 0, column))
-      .find(|name| !name.trim().is_empty())
-}
-
-async fn name_of(user: u64, known: Option<String>) -> String {
+async fn its_name(user: u64, known: Option<String>) -> String {
    match known {
       Some(name) => name,
-      None => {
-         cached_name(user)
-            .await
-            .unwrap_or_else(|| "Someone".to_owned())
-      },
+      None => names::person(user).await,
    }
 }
 
@@ -177,15 +77,15 @@ fn members_of(channel: &Tree, me: Option<u64>) -> Vec<(u64, Option<String>)> {
    let mut members = Vec::new();
    if let Some(recipients) = channel.at("recipients") {
       for recipient in recipients.items() {
-         if let Some(id) = snowflake(&recipient) {
+         if let Some(id) = recipient.as_id() {
             members.push((id, None));
-         } else if let Some(id) = recipient.at("id").as_ref().and_then(snowflake) {
-            members.push((id, shown_name(&recipient)));
+         } else if let Some(id) = recipient.id("id") {
+            members.push((id, names::of(&recipient)));
          }
       }
    }
    if let Some(ids) = channel.at("recipient_ids") {
-      for id in ids.items().iter().filter_map(snowflake) {
+      for id in ids.items().iter().filter_map(Tree::as_id) {
          if !members.iter().any(|(known, _)| *known == id) {
             members.push((id, None));
          }
@@ -200,7 +100,7 @@ async fn announce(channel: u64) {
    let Some(pending) = STATE.with_borrow_mut(|state| state.pending.remove(&channel)) else {
       return;
    };
-   let friends = friends().await;
+   let friends = names::friends().await.unwrap_or_default();
    let strangers = pending
       .members
       .iter()
@@ -210,24 +110,24 @@ async fn announce(channel: u64) {
       return;
    }
    let title = match pending.adder.clone() {
-      Some((id, name)) => format!("{} added you to a group", name_of(id, name).await),
+      Some((id, name)) => format!("{} added you to a group", its_name(id, name).await),
       None => "You were added to a group".to_owned(),
    };
    let mut names = Vec::new();
    for (id, name) in pending.members.iter().take(NAMES_SHOWN) {
-      names.push(name_of(*id, name.clone()).await);
+      names.push(its_name(*id, name.clone()).await);
    }
    let more = pending.members.len().saturating_sub(NAMES_SHOWN);
    let mut group = match pending.name.filter(|name| !name.trim().is_empty()) {
       Some(name) => format!("\"{name}\" with "),
-      None => "A group with ".to_owned(),
+      None => "A group chat with ".to_owned(),
    };
    group.push_str(&names.join(", "));
    if more > 0 {
       group.push_str(&format!(" and {more} more"));
    }
    let owner = match (pending.adder.as_ref().map(|(id, _)| *id), pending.owner) {
-      (None, Some(owner)) => format!(" It was started by {}.", name_of(owner, None).await),
+      (None, Some(owner)) => format!(" It was started by {}.", its_name(owner, None).await),
       _ => String::new(),
    };
    let verdict = match strangers {
@@ -251,30 +151,22 @@ struct GroupAddAlert;
 )]
 impl Plugin for GroupAddAlert {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::ChannelCreate, Event::ChannelCreate),
          (Hook::Messages, Event::MessageCreate),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{} is not tracked: {}", event.name(), err.name())),
-         }
-      }
+      ]);
       STATE.with_borrow_mut(|state| {
          state.me = app::me();
-         state.hooks = hooks;
       });
       app::later(Hook::Load, 0);
       Ok(())
    }
 
    async fn later(tag: Hook, id: u64) {
-      match tag {
-         Hook::Load => learn_known().await,
-         Hook::Announce => announce(id).await,
-         _ => {},
+      if tag == Hook::Load {
+         learn_known().await;
+      } else {
+         announce(id).await;
       }
    }
 
@@ -282,13 +174,13 @@ impl Plugin for GroupAddAlert {
       let json = payload;
       match tag {
          Hook::ChannelCreate => {
-            if json.id("type") != Some(GROUP_DM) {
+            if json.id("type") != Some(GROUP_CHAT) {
                return;
             }
-            let Some(channel) = json.at("id").as_ref().and_then(snowflake) else {
+            let Some(channel) = json.id("id") else {
                return;
             };
-            let owner = json.at("owner_id").as_ref().and_then(snowflake);
+            let owner = json.id("owner_id");
             let me = STATE.with_borrow(|state| state.me);
             let fresh = STATE.with_borrow_mut(|state| {
                if state.known.len() >= KNOWN_LIMIT {
@@ -312,19 +204,16 @@ impl Plugin for GroupAddAlert {
             if json.id("type") != Some(RECIPIENT_ADD) {
                return;
             }
-            let Some(channel) = payload
-               .channel()
-               .or_else(|| json.at("channel_id").as_ref().and_then(snowflake))
-            else {
+            let Some(channel) = payload.channel().or_else(|| json.channel()) else {
                return;
             };
             let Some(author) = json.at("author") else {
                return;
             };
-            let Some(adder) = author.at("id").as_ref().and_then(snowflake) else {
+            let Some(adder) = author.id("id") else {
                return;
             };
-            let name = shown_name(&author);
+            let name = names::of(&author);
             STATE.with_borrow_mut(|state| {
                let me = state.me;
                if Some(adder) == me {
@@ -333,14 +222,10 @@ impl Plugin for GroupAddAlert {
                }
                if let Some(pending) = state.pending.get_mut(&channel) {
                   let mentions_me = json.at("mentions").is_none_or(|mentions| {
-                     mentions.items().iter().any(|user| {
-                        user
-                           .at("id")
-                           .as_ref()
-                           .and_then(snowflake)
-                           .or_else(|| snowflake(user))
-                           == me
-                     })
+                     mentions
+                        .items()
+                        .iter()
+                        .any(|user| user.id("id").or_else(|| user.as_id()) == me)
                   });
                   if mentions_me {
                      pending.adder = Some((adder, name));

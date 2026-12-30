@@ -10,7 +10,6 @@ use std::{
       Mutex,
       PoisonError,
    },
-   thread,
    time::{
       Duration,
       Instant,
@@ -23,7 +22,7 @@ use phoenix_runtime::{
       ArgumentRule,
       Attachment,
       Input,
-      ParameterKind,
+      KindOfValue,
       Value,
       parse,
    },
@@ -32,7 +31,7 @@ use phoenix_runtime::{
 };
 use phoenix_ui_desktop::{
    Pick,
-   pick_path,
+   choose_path,
 };
 
 use super::{
@@ -43,14 +42,15 @@ use crate::{
    commands::{
       self,
       Entry,
-      Outcome,
+      Unknown,
    },
-   composer::input::drawn_channel,
+   composer::input::channel_on_screen,
    host::{
       Heap,
       Parts,
    },
    switches::locked,
+   threads,
 };
 
 const PATIENCE: Duration = Duration::from_millis(250);
@@ -68,7 +68,6 @@ pub enum Done {
 }
 
 struct Last {
-   submit:  u64,
    command: String,
    at:      Instant,
    done:    Done,
@@ -76,13 +75,12 @@ struct Last {
 
 thread_local! {
    static CHANNEL: Cell<u64> = const { Cell::new(0) };
-   static SUBMIT: Cell<u64> = const { Cell::new(0) };
    static LAST: RefCell<Option<Last>> = const { RefCell::new(None) };
 }
 
 pub fn submitted(channel: u64) {
    CHANNEL.set(channel);
-   SUBMIT.set(SUBMIT.get().wrapping_add(1));
+   LAST.take();
 }
 
 pub fn submitted_in() -> Option<u64> {
@@ -94,18 +92,14 @@ pub fn run(command: &Entry, arguments: Vec<Argument>) -> Done {
 }
 
 fn once(command: &str, start: impl FnOnce() -> Done) -> Done {
-   let submit = SUBMIT.get();
-   let same = |last: &&Last| {
-      last.submit == submit && last.command == command && last.at.elapsed() < SAME_RUN
-   };
+   let same = |last: &&Last| last.command == command && last.at.elapsed() < SAME_RUN;
    let before = LAST.with_borrow(|last| last.as_ref().filter(same).map(|last| last.done.clone()));
    before.unwrap_or_else(|| {
       let done = start();
       LAST.set(Some(Last {
-         submit,
          command: command.to_owned(),
-         at: Instant::now(),
-         done: done.clone(),
+         at:      Instant::now(),
+         done:    done.clone(),
       }));
       done
    })
@@ -122,32 +116,28 @@ pub fn meant(command: &str, mut arguments: Vec<Argument>) -> Vec<Argument> {
    arguments
 }
 
-fn in_background(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
-   match thread::Builder::new().name(name.to_owned()).spawn(work) {
-      Ok(_) => true,
-      Err(err) => {
-         log::error!("built-in commands: {err}");
-         false
-      },
-   }
+fn run_beside(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
+   threads::spawn(name, work)
+      .inspect_err(|err| log::error!("built-in commands: {err}"))
+      .is_ok()
 }
 
 fn start(command: &Entry, arguments: Vec<Argument>) -> Done {
    let options = Vec::from_iter(shown(&command.parameters).cloned());
    if let Err(why) = parse(&options, Input::Picked(arguments.clone())) {
       let message = format!("/{}: {why}", command.name);
-      in_background("velacord-toast", move || toast(&message));
+      run_beside("velacord-toast", move || toast(&message));
       return Done::Refused;
    }
-   let channel = submitted_in().or_else(drawn_channel);
+   let channel = submitted_in().or_else(channel_on_screen);
    let channel = channel.map_or_else(String::new, |channel| channel.to_string());
    let command = command.clone();
    let answer = Arc::new(Answer::default());
    let given = Arc::clone(&answer);
-   let started = in_background("velacord-command", move || {
+   let started = run_beside("velacord-command", move || {
       let late = work((&command, &channel), arguments, |done| given.give(done));
       if let Some(text) = late {
-         commands::send_late(&command.name, text, &channel);
+         commands::answer_later(&command.name, text, &channel);
       }
    });
    if started {
@@ -206,45 +196,39 @@ fn work(
       answer(Done::Refused);
       return None;
    }
-   let is_file = |parameter: &&ArgumentRule| parameter.kind == ParameterKind::Attachment;
+   let is_file = |parameter: &&ArgumentRule| parameter.kind == KindOfValue::Attachment;
    for (at, file) in command.parameters.iter().filter(is_file).enumerate() {
       if at == 0 {
          answer(Done::Ran(None));
       }
       arguments.push(picked_file(name, file)?);
    }
-   let text = match commands::run(name, Input::Picked(arguments), channel) {
-      Outcome::Send(text) => Some(text),
-      Outcome::Nothing => None,
-      Outcome::Unknown => {
-         toast(&format!("/{name} is no longer loaded"));
-         None
-      },
-   };
+   let ran = commands::run(name, Input::Picked(arguments), channel);
+   let text = ran.unwrap_or_else(|Unknown| {
+      toast(&format!("/{name} went away with its plugin"));
+      None
+   });
    let in_time = answer(Done::Ran(text.clone()));
    text.filter(|_| !in_time)
 }
 
 fn channel_refused(command: &Entry, arguments: &[Argument]) -> Option<String> {
-   let files = phoenix_runtime::state()?.files_dir();
-   arguments.iter().find_map(|argument| {
-      let Value::Channel(id) = argument.value else {
+   let files = phoenix_runtime::state()?.folder_for_files();
+   let picky = |rule: &&ArgumentRule| !rule.channel_types.is_empty();
+   command.parameters.iter().filter(picky).find_map(|rule| {
+      let given = arguments.iter().find(|given| given.name == rule.name)?;
+      let Value::Channel(id) = given.value else {
          return None;
       };
-      let mut parameters = command.parameters.iter();
-      let parameter = parameters.find(|parameter| parameter.name == argument.name)?;
-      let wanted = &parameter.channel_types;
-      if wanted.is_empty() {
-         return None;
-      }
-      let kind = store::channel_type(&files, id)?;
-      (!wanted.contains(&kind)).then(|| not_wanted(&parameter.name, wanted, kind))
+      let kind = store::type_of_channel(&files, id)?;
+      let is_wanted = rule.channel_types.contains(&kind);
+      (!is_wanted).then(|| not_wanted(&rule.name, &rule.channel_types, kind))
    })
 }
 
 fn not_wanted(option: &str, wanted: &[u16], kind: u16) -> String {
    let wanted = Vec::from_iter(wanted.iter().copied().map(channel_words)).join(", ");
-   format!("{option} takes {wanted}, not {}", channel_words(kind))
+   format!("{option} needs {wanted}, got {}", channel_words(kind))
 }
 
 fn channel_words(kind: u16) -> String {
@@ -273,15 +257,15 @@ fn channel_words(kind: u16) -> String {
       .get(usize::from(kind))
       .filter(|words| !words.is_empty());
    known.map_or_else(
-      || format!("a channel of type {kind}"),
+      || format!("a type {kind} channel"),
       |&words| words.to_owned(),
    )
 }
 
 fn picked_file(command: &str, option: &ArgumentRule) -> Option<Argument> {
    let name = option.name.clone();
-   let Some(path) = pick_path(&Pick::ANY) else {
-      log::info!("/{command}: no file picked for {name}, so it did not run");
+   let Some(path) = choose_path(&Pick::ANY) else {
+      log::info!("/{command} didn't run, {name} needs a file");
       return None;
    };
    match read(&path) {
@@ -302,7 +286,7 @@ fn read(path: &Path) -> Result<Attachment, String> {
    let filename = path.file_name().unwrap_or_default().to_string_lossy();
    let failed = |err: std::io::Error| format!("{filename}: {err}");
    if path.metadata().map_err(failed)?.len() > LARGEST_FILE_MB << 20 {
-      return Err(format!("{filename} is over {LARGEST_FILE_MB} MB"));
+      return Err(format!("{filename} is bigger than {LARGEST_FILE_MB} MB"));
    }
    Ok(Attachment {
       bytes:        std::fs::read(path).map_err(failed)?,
@@ -340,13 +324,18 @@ fn content_type(filename: &str) -> String {
       .unwrap_or_else(|| "application/octet-stream".to_owned())
 }
 
-pub unsafe fn answer(heap: Heap, out: *mut u8, ok_tag: Option<usize>, done: &Done) -> Option<bool> {
+pub unsafe fn answer(
+   heap: Heap,
+   out: *mut u8,
+   tag_for_ok: Option<usize>,
+   done: &Done,
+) -> Option<bool> {
    let text = match done {
       Done::Ran(Some(text)) if !text.is_empty() => heap.text(text),
       _ => None,
    };
    unsafe {
-      let clears = write(heap, out.cast(), ok_tag, done, text);
+      let clears = write(heap, out.cast(), tag_for_ok, done, text);
       if clears.is_none()
          && let Some(unused) = text
       {
@@ -359,12 +348,12 @@ pub unsafe fn answer(heap: Heap, out: *mut u8, ok_tag: Option<usize>, done: &Don
 unsafe fn write(
    heap: Heap,
    out: *mut usize,
-   ok_tag: Option<usize>,
+   tag_for_ok: Option<usize>,
    done: &Done,
    text: Option<Parts>,
 ) -> Option<bool> {
    let first = unsafe { out.read_unaligned() };
-   let failed = ok_tag.map_or(first == FAILED, |ok| first != ok);
+   let failed = tag_for_ok.map_or(first == FAILED, |ok| first != ok);
    if !failed {
       return None;
    }
@@ -374,7 +363,7 @@ unsafe fn write(
       {
          heap.free_text(error);
       }
-      let action = match ok_tag {
+      let action = match tag_for_ok {
          Some(ok) => {
             out.write_unaligned(ok);
             out.add(1)
@@ -395,6 +384,8 @@ unsafe fn write(
 
 #[cfg(test)]
 mod tests {
+   use std::thread;
+
    use super::*;
    use crate::host::tests::{
       heap,
@@ -402,7 +393,7 @@ mod tests {
    };
 
    #[test]
-   fn a_late_answer_is_never_lost() {
+   fn an_answer_after_the_wait_still_arrives() {
       let answer = Answer::default();
       let nothing = answer.wait(Duration::from_millis(1));
       assert_eq!(nothing, Done::Ran(None));
@@ -465,16 +456,13 @@ mod tests {
    fn a_wrong_channel_is_explained() {
       assert_eq!(
          not_wanted("where", &[0, 15], 2),
-         "where takes a text channel, a forum, not a voice channel"
+         "where needs a text channel, a forum, got a voice channel"
       );
       assert_eq!(channel_words(11), "a thread");
       assert_eq!(channel_words(13), "a stage channel");
       assert_eq!(channel_words(16), "a media channel");
       for unknown in [6, 9, 17, 99] {
-         assert_eq!(
-            channel_words(unknown),
-            format!("a channel of type {unknown}")
-         );
+         assert_eq!(channel_words(unknown), format!("a type {unknown} channel"));
       }
    }
 
@@ -487,11 +475,11 @@ mod tests {
 
    fn answered(
       out: &mut [usize; 10],
-      ok_tag: Option<usize>,
+      tag_for_ok: Option<usize>,
       done: &Done,
       text: Option<Parts>,
    ) -> Option<bool> {
-      unsafe { write(heap(), out.as_mut_ptr(), ok_tag, done, text) }
+      unsafe { write(heap(), out.as_mut_ptr(), tag_for_ok, done, text) }
    }
 
    #[test]
@@ -529,10 +517,10 @@ mod tests {
    #[test]
    fn what_discord_answered_itself_stays() {
       let ok = usize::MAX - 1;
-      for (ok_tag, first) in [(None, SEND), (None, OPENED), (Some(ok), ok)] {
+      for (tag_for_ok, first) in [(None, SEND), (None, OPENED), (Some(ok), ok)] {
          let before = [first, 1, 2, 3, 4, 5, 6, 7, 8, 9];
          let mut out = before;
-         assert_eq!(answered(&mut out, ok_tag, &Done::Ran(None), None), None);
+         assert_eq!(answered(&mut out, tag_for_ok, &Done::Ran(None), None), None);
          assert_eq!(out, before);
       }
    }

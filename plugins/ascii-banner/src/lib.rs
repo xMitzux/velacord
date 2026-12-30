@@ -1,17 +1,11 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Literal,
-      Offered,
-      Takes,
+      Slash,
    },
    screen,
 };
@@ -76,10 +70,6 @@ const LOOKS: [(Look, &str, &str); 3] = [
    (Look::Hashes, "hashes", "Hash signs"),
    (Look::Emoji, "emoji", "Emoji squares"),
 ];
-
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
 
 fn glyph(letter: char) -> Option<&'static [&'static str; ROWS]> {
    let upper = letter.to_ascii_uppercase();
@@ -181,7 +171,7 @@ fn banner(text: &str, look: Look) -> Option<String> {
    })
 }
 
-fn text_of(invocation: &Call, name: &str) -> Option<String> {
+fn its_text(invocation: &Call, name: &str) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
          Given::Text(text) if argument.0 == name => Some(text.clone()),
@@ -190,33 +180,14 @@ fn text_of(invocation: &Call, name: &str) -> Option<String> {
    })
 }
 
-fn shape() -> Form {
-   Form::Fields(vec![
-      Field {
-         name: "text".to_owned(),
-         about: "A short word or two, letters and numbers work best".to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         longest: Some(LONGEST_INPUT as u32),
-         ..Default::default()
-      },
-      Field {
-         name: "look".to_owned(),
-         about: "What the big letters are made of".to_owned(),
-         takes: Takes::Text,
-         needed: false,
-         offers: LOOKS
-            .iter()
-            .map(|(_, value, label)| {
-               Offered {
-                  name:  (*label).to_owned(),
-                  value: Literal::Text((*value).to_owned()),
-               }
-            })
-            .collect(),
-         ..Default::default()
-      },
-   ])
+fn shape() -> Vec<Field> {
+   vec![
+      Field::text("text", "A short word or two, letters and numbers work best")
+         .needed()
+         .up_to(LONGEST_INPUT as u32),
+      Field::text("look", "What the big letters are made of")
+         .one_of(LOOKS.iter().map(|(_, value, label)| (*label, *value))),
+   ]
 }
 
 struct AsciiBanner;
@@ -228,25 +199,19 @@ struct AsciiBanner;
 )]
 impl Plugin for AsciiBanner {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
-         "banner",
-         "Write a word in huge letters",
-         None,
-         &shape(),
-      )
-      .map_err(|err| format!("no /banner: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("banner", "Write a word in huge letters")
+         .asks(shape())
+         .needed(0u32)?;
       Ok(())
    }
 
    async fn run(_tag: u32, invocation: Call) -> commands::Answer {
-      let text: String = text_of(&invocation, "text")
+      let text: String = its_text(&invocation, "text")
          .unwrap_or_default()
          .chars()
          .take(LONGEST_INPUT)
          .collect();
-      let picked = text_of(&invocation, "look").unwrap_or_default();
+      let picked = its_text(&invocation, "look").unwrap_or_default();
       let look = LOOKS
          .iter()
          .find(|(_, value, _)| *value == picked)

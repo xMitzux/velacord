@@ -9,21 +9,18 @@ mod notices;
 mod system;
 mod tray;
 
-use std::path::PathBuf;
-
 pub use files::{
    Pick,
-   open_url,
-   pick_path,
-   pick_plugin_file,
-   save_path,
+   choose_path,
+   choose_plugin_file,
+   choose_target,
+   follow_link,
 };
 pub use keys::{
-   DEVTOOLS_SHORTCUT,
    Shortcut,
-   f1_taken,
-   set_shortcut_handler,
-   take_f1,
+   claim_f1,
+   is_f1_ours,
+   on_shortcut,
 };
 pub use notices::{
    Ask,
@@ -34,25 +31,35 @@ pub use notices::{
    confirm,
    notify,
    notify_caps,
+   on_notification,
    progress,
-   set_notification_handler,
-   show_in_app,
+   show_inside,
    toast,
 };
 #[cfg(unix)] pub use quiet::quiet;
-#[cfg(target_os = "macos")] pub use system::redraw_windows;
+#[cfg(target_os = "macos")] pub use system::repaint_windows;
+pub use system::{
+   SHORTCUT_FOR_DEVTOOLS,
+   clipboard_text,
+   copy as copy_with_tools,
+   launcher,
+   open_with_system,
+   own_links,
+   own_startup,
+   reads_clipboard as can_read_clipboard,
+};
 #[cfg(windows)]
 pub use system::{
    add_user_font,
-   alt_gr_down,
+   is_alt_gr_pressed,
 };
 pub use tray::{
-   TrayConfig,
-   open_devtools,
-   start_tray,
+   TrayPlan,
+   bring_up_devtools,
+   put_in_tray,
 };
 
-pub const DASHBOARD_HTML: &str = concat!(
+pub const DASHBOARD_PAGE: &str = concat!(
    include_str!("devtools/head.html"),
    "<style>\n",
    include_str!("devtools/style.css"),
@@ -65,9 +72,9 @@ pub const DASHBOARD_HTML: &str = concat!(
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
-   #[error("desktop ui: {message}")]
+   #[error("trouble with the desktop: {message}")]
    Platform { message: String },
-   #[error("desktop ui: unsupported on this target")]
+   #[error("this doesn't exist on your system")]
    Unsupported,
 }
 
@@ -99,35 +106,6 @@ pub fn copy(text: &str) -> Result<(), Error> {
    }
 }
 
-pub fn copy_with_tools(text: &str) -> Result<(), Error> {
-   system::copy(text)
-}
-
-pub fn clipboard_text() -> Option<String> {
-   system::clipboard_text()
-}
-
-pub fn can_read_clipboard() -> bool {
-   system::reads_clipboard()
-}
-
-#[must_use]
-pub fn launcher() -> Option<PathBuf> {
-   system::launcher()
-}
-
-pub fn set_autostart(mode: Autostart) -> Result<(), Error> {
-   system::set_autostart(mode)
-}
-
-pub fn claim_links() -> Result<(), Error> {
-   system::claim_links()
-}
-
-pub fn claim_startup() -> Result<(), Error> {
-   system::claim_startup()
-}
-
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), Error> {
    std::thread::Builder::new()
       .name(name.to_owned())
@@ -136,7 +114,7 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), Error> 
       .map_err(|err| Error::new(format!("{name}: {err}")))
 }
 
-fn in_background(name: &str, work: impl FnOnce() + Send + 'static) {
+fn run_beside(name: &str, work: impl FnOnce() + Send + 'static) {
    if let Err(err) = spawn(name, work) {
       log::warn!("{err}");
    }
@@ -144,13 +122,13 @@ fn in_background(name: &str, work: impl FnOnce() + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-   use super::DASHBOARD_HTML;
+   use super::DASHBOARD_PAGE;
 
    #[test]
    fn the_devtools_page_talks_to_every_address_it_needs() {
-      assert!(DASHBOARD_HTML.contains("<title>Velacord DevTools</title>"));
+      assert!(DASHBOARD_PAGE.contains("<title>Velacord DevTools</title>"));
       for address in ["/logs", "/http", "/plugins/reload-all"] {
-         assert!(DASHBOARD_HTML.contains(&format!("'{address}")), "{address}");
+         assert!(DASHBOARD_PAGE.contains(&format!("'{address}")), "{address}");
       }
    }
 }

@@ -43,9 +43,9 @@ fn keeps_direct_messages_but_no_server_nobody_picked() {
    with_plugin(|app| {
       sent(app, 900, Some(7));
       deleted(app, 900);
-      assert_eq!(stored(app), "0 deleted messages stored");
+      assert_eq!(stored(app), "It kept 0 deleted messages");
       sent(app, 901, None);
       deleted(app, 901);
-      assert_eq!(stored(app), "1 deleted message stored");
+      assert_eq!(stored(app), "It kept 1 deleted message");
    });
 }

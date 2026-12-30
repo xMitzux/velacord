@@ -1,47 +1,39 @@
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
+   Hold,
    Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   options,
    options::{
-      self,
       Choice,
       Control,
       IdKind,
       IdRow,
       Offer,
       OptionRow,
-      Switch,
    },
    screen,
-   sound::{
-      self,
-      Clip,
-   },
+   sound,
+   sound::Clip,
    tone::{
       Note,
       Wave,
       melody,
    },
+   wording,
 };
 
-const COOLDOWN_MS: u64 = 1500;
+const REST_BETWEEN: u64 = 1500;
 const OPEN_CHANNEL: &str = "openChannel";
 const VOLUME: &str = "volume";
 
@@ -59,37 +51,23 @@ enum Tone {
    Rising,
 }
 
+const TONES: [(Tone, &str, &str); 5] = [
+   (Tone::Chime, "chime", "Chime"),
+   (Tone::Bell, "bell", "Bell"),
+   (Tone::Pop, "pop", "Pop"),
+   (Tone::DoubleBeep, "double", "Double beep"),
+   (Tone::Rising, "rising", "Rising"),
+];
+
 impl Tone {
-   const ALL: [Self; 5] = [
-      Self::Chime,
-      Self::Bell,
-      Self::Pop,
-      Self::DoubleBeep,
-      Self::Rising,
-   ];
-
-   const fn value(self) -> &'static str {
-      match self {
-         Self::Chime => "chime",
-         Self::Bell => "bell",
-         Self::Pop => "pop",
-         Self::DoubleBeep => "double",
-         Self::Rising => "rising",
-      }
-   }
-
-   const fn label(self) -> &'static str {
-      match self {
-         Self::Chime => "Chime",
-         Self::Bell => "Bell",
-         Self::Pop => "Pop",
-         Self::DoubleBeep => "Double beep",
-         Self::Rising => "Rising",
-      }
+   fn names(self) -> (&'static str, &'static str) {
+      let row = TONES.iter().find(|row| row.0 == self);
+      row.map_or(("chime", "Chime"), |row| (row.1, row.2))
    }
 
    fn from_value(value: &str) -> Option<Self> {
-      Self::ALL.into_iter().find(|tone| tone.value() == value)
+      let row = TONES.iter().find(|row| row.1 == value)?;
+      Some(row.0)
    }
 
    fn sound(self) -> Vec<u8> {
@@ -233,7 +211,7 @@ impl Config {
       };
       for group in Group::ALL {
          let ids = match options::read(group.ids_key()) {
-            options::Value::Text(text) => ids_in(&text),
+            options::Value::Text(text) => wording::ids(&text),
             _ => HashSet::new(),
          };
          match group {
@@ -268,24 +246,16 @@ impl Config {
    }
 }
 
-thread_local! {
-   static CONFIG: RefCell<Option<Config>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static LAST: Flag<u64> = const { Flag::new(0) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
-}
-
-fn ids_in(text: &str) -> HashSet<u64> {
-   text
-      .split(|c: char| c == ',' || c.is_whitespace())
-      .filter_map(|part| part.trim().parse().ok())
-      .collect()
+velacord_sdk::memory! {
+   CONFIG: Option<Config>;
+   LAST: Cell<u64>;
+   WARNED: Cell<bool>;
 }
 
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0..=100 first"
+   reason = "it stays between 0 and 100"
 )]
 fn volume_of(value: options::Value) -> u8 {
    match value {
@@ -303,56 +273,42 @@ fn tone_of(group: Group) -> Tone {
    }
 }
 
-fn define_settings() {
-   let choices = Tone::ALL
-      .into_iter()
-      .map(|tone| {
-         Offer {
-            value: tone.value().to_owned(),
-            label: tone.label().to_owned(),
-         }
-      })
-      .collect::<Vec<_>>();
+fn set_up_settings() {
+   let choices = TONES.map(|(_, value, label)| {
+      Offer {
+         value: value.to_owned(),
+         label: label.to_owned(),
+      }
+   });
    let mut specs = Vec::new();
    for group in Group::ALL {
       let (title, description, tone_title, sample_title) = group.texts();
-      specs.push(OptionRow {
-         key:     group.ids_key().to_owned(),
-         title:   title.to_owned(),
-         about:   Some(description.to_owned()),
-         control: Control::Line(String::new()),
-      });
-      specs.push(OptionRow {
-         key:     group.tone_key().to_owned(),
-         title:   tone_title.to_owned(),
-         about:   None,
-         control: Control::Choice(Choice {
-            offers: choices.clone(),
-            usual:  group.default_tone().value().to_owned(),
+      specs.push(OptionRow::line([group.ids_key(), title, description], ""));
+      specs.push(OptionRow::of(
+         [group.tone_key(), tone_title, ""],
+         Control::Choice(Choice {
+            offers: choices.to_vec(),
+            usual:  group.default_tone().names().0.to_owned(),
          }),
-      });
-      specs.push(OptionRow {
-         key:     group.sample_key().to_owned(),
-         title:   sample_title.to_owned(),
-         about:   Some("Play a sample of the tone picked above".to_owned()),
-         control: Control::Button(None),
-      });
+      ));
+      specs.push(OptionRow::button([
+         group.sample_key(),
+         sample_title,
+         "Play a sample of the tone picked above",
+      ]));
    }
-   specs.push(OptionRow {
-      key:     OPEN_CHANNEL.to_owned(),
-      title:   "Also in the channel you have open".to_owned(),
-      about:   Some("Play the tone even while you are looking at that channel".to_owned()),
-      control: Control::Switch(Switch {
-         on:    false,
-         holds: None,
-      }),
-   });
-   specs.push(OptionRow {
-      key:     VOLUME.to_owned(),
-      title:   "Volume".to_owned(),
-      about:   Some("From 0 to 100".to_owned()),
-      control: Control::Number(60.0),
-   });
+   specs.push(OptionRow::switch(
+      [
+         OPEN_CHANNEL,
+         "Also in the channel you have open",
+         "Play the tone even while you are looking at that channel",
+      ],
+      false,
+   ));
+   specs.push(OptionRow::of(
+      [VOLUME, "Volume", "From 0 to 100"],
+      Control::Number(60.0),
+   ));
    options::show(&specs);
    options::show_ids(
       &Group::ALL
@@ -402,7 +358,7 @@ async fn message(payload: &Heard) {
       return;
    }
    let at = app::clock();
-   if at.saturating_sub(LAST.get()) < COOLDOWN_MS {
+   if at.saturating_sub(LAST.get()) < REST_BETWEEN {
       return;
    }
    LAST.set(at);
@@ -421,11 +377,10 @@ struct CustomSounds;
 )]
 impl Plugin for CustomSounds {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       let all = Only::ALL;
-      let hook = events::listen(Hook::Message, Event::MessageCreate, all)
-         .map_err(|err| format!("messages are not available: {}", err.name()))?;
-      HOOKS.set(vec![hook]);
+      events::listen(Hook::Message, Event::MessageCreate, all)
+         .needed("messages are not available")?;
       CONFIG.set(Some(Config::load()));
       Ok(())
    }
@@ -446,7 +401,7 @@ impl Plugin for CustomSounds {
          return;
       };
       let tone = tone_of(group);
-      screen::toast(&format!("Playing {}", tone.label()));
+      screen::toast(&format!("Playing {}", tone.names().1));
       ring(tone, volume_of(options::read(VOLUME))).await;
    }
 }
@@ -467,10 +422,5 @@ mod tests {
       assert_eq!(config.pick(2, Some(10), Some(100)), Some(Group::Channels));
       assert_eq!(config.pick(2, Some(11), Some(100)), Some(Group::Servers));
       assert_eq!(config.pick(2, Some(11), None), None);
-   }
-
-   #[test]
-   fn ids_split_on_commas_and_spaces() {
-      assert_eq!(ids_in("1, 2 3,,x"), HashSet::from([1, 2, 3]));
    }
 }

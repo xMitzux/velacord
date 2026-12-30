@@ -20,7 +20,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct HeaderSite {
+pub struct SpotInHeader {
    pub add_name:   usize,
    pub builder:    usize,
    pub make_name:  usize,
@@ -41,7 +41,7 @@ struct Producer {
    users: usize,
 }
 
-struct NameAdd {
+struct PutsNameIn {
    call:     Step,
    producer: Producer,
    frame:    Option<isize>,
@@ -60,7 +60,7 @@ fn maker(body: &Body, at: usize, reg: Reg) -> Option<(usize, usize)> {
 
 impl Search<'_> {
    fn producer(&self, start: usize) -> Option<Producer> {
-      let callers = self.ix.func(start).ok()?.flat_callers();
+      let callers = self.ix.func(start).ok()?.plain_callers();
       let foreign = |start: usize| !self.builders.contains(&start);
       if callers.is_empty() || callers.iter().any(|caller| foreign(caller.start)) {
          return None;
@@ -79,12 +79,12 @@ impl Search<'_> {
       })
    }
 
-   fn names(&self, body: &Body, producer: impl Fn(usize) -> Option<Producer>) -> Vec<NameAdd> {
+   fn names(&self, body: &Body, producer: impl Fn(usize) -> Option<Producer>) -> Vec<PutsNameIn> {
       let adds = body
          .calls()
          .filter(|&(_, callee)| callee == self.child_node);
       let names = adds.filter_map(|(line, _)| {
-         Some(NameAdd {
+         Some(PutsNameIn {
             call:     *line.step,
             producer: producer(line.at)?,
             frame:    frame(self.ix.isa, line),
@@ -98,7 +98,7 @@ impl Search<'_> {
       builder: usize,
       body: &Body,
       wanted: impl Fn(&Producer) -> bool,
-   ) -> Found<Vec<NameAdd>> {
+   ) -> Found<Vec<PutsNameIn>> {
       const ARGS: std::ops::Range<usize> = 1..4;
       let isa = self.ix.isa;
       let (node, child) = (isa.takes(0)?, isa.takes(1)?);
@@ -107,7 +107,7 @@ impl Search<'_> {
          let Ok(helper) = self.ix.func(helper) else {
             continue;
          };
-         if helper.flat_callers().starts() != [builder] {
+         if helper.plain_callers().starts() != [builder] {
             continue;
          }
          let direct = maker(body, line.at, child).and_then(|(_, start)| self.producer(start));
@@ -133,7 +133,7 @@ impl Search<'_> {
             .stack()
             .map(|sp| sp - isa.pushed_by_call());
          names.extend(self.names(&inner, from_entry).into_iter().map(|name| {
-            NameAdd {
+            PutsNameIn {
                frame: outer.zip(name.frame).map(|(outer, frame)| outer + frame),
                ..name
             }
@@ -142,10 +142,10 @@ impl Search<'_> {
       Ok(names)
    }
 
-   pub(super) fn site(&self, builder: usize, body: &Body) -> Found<HeaderSite> {
+   pub(super) fn site(&self, builder: usize, body: &Body) -> Found<SpotInHeader> {
       let child = self.ix.isa.takes(1)?;
       let is_shared = |producer: &Producer| producer.users == self.builders.len();
-      let any_shared = |names: &[NameAdd]| names.iter().any(|name| is_shared(&name.producer));
+      let any_shared = |names: &[PutsNameIn]| names.iter().any(|name| is_shared(&name.producer));
       let mut names = self.names(body, |at| self.producer(maker(body, at, child)?.1));
       let alone = names.is_empty();
       let wanted = |producer: &Producer| alone || is_shared(producer);
@@ -159,7 +159,7 @@ impl Search<'_> {
       let name = names
          .into_iter()
          .filter(|name| Some(name.producer.users) == most)
-         .single("header name add")?;
+         .single("adding the name to a header")?;
       let site = name.call.at;
       if matches!(self.ix.isa, Isa::X86_64 { .. }) && !hookable(self.ix, &name.call) {
          return Err(format!(
@@ -168,12 +168,13 @@ impl Search<'_> {
       }
       let frame = name.frame.ok_or("no frame at the header name add")?;
       let id = self.message_id(body)?;
-      Ok(HeaderSite {
+      Ok(SpotInHeader {
          add_name: site,
          builder,
          make_name: name.producer.start,
-         id_slot: usize::try_from(id - frame)
-            .map_err(|_| format!("the message id is {id:#x}, below the frame {frame:#x}"))?,
+         id_slot: usize::try_from(id - frame).map_err(|_| {
+            format!("{id:#x} holds the message's id, that's outside the frame of {frame:#x}")
+         })?,
          add_extras: self.extras(&name.call),
       })
    }
@@ -197,7 +198,7 @@ impl Search<'_> {
       const REACH: usize = 32;
       const COUNT: isize = 0x10;
       const COUNTS: std::ops::RangeInclusive<u64> = 2..=6;
-      let steps = self.ix.function(call.at)?.flat_steps();
+      let steps = self.ix.function(call.at)?.plain_steps();
       let mut after = steps
          .iter()
          .skip_while(|step| step.at != call.at)

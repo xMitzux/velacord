@@ -1,5 +1,8 @@
 use std::{
-   collections::HashMap,
+   collections::{
+      HashMap,
+      hash_map::Entry,
+   },
    rc::Rc,
 };
 
@@ -54,38 +57,48 @@ impl Term {
    }
 
    pub(super) fn moved(&self, by: isize) -> Self {
-      match self {
-         Self::Unknown => Self::Unknown,
-         Self::Stack(at) => Self::Stack(at.wrapping_add(by)),
-         Self::Number(number) => Self::Number(number.wrapping_add_signed(by as i64)),
-         Self::Moved(base, already) => base.moved(already.wrapping_add(by)),
-         _ if by == 0 => self.clone(),
-         _ => Self::Moved(Rc::new(self.clone()), by),
+      let (base, by) = match self {
+         Self::Unknown => return Self::Unknown,
+         Self::Stack(at) => return Self::Stack(at.wrapping_add(by)),
+         Self::Number(number) => return Self::Number(number.wrapping_add_signed(by as i64)),
+         _ if by == 0 => return self.clone(),
+         Self::Moved(base, already) => (Rc::clone(base), already.wrapping_add(by)),
+         _ => (Rc::new(self.clone()), by),
+      };
+      if by == 0 {
+         Rc::unwrap_or_clone(base)
+      } else {
+         Self::Moved(base, by)
       }
    }
 
    pub(super) fn times(&self, factor: usize) -> Self {
-      match self {
-         Self::Unknown => Self::Unknown,
-         _ if factor == 1 => self.clone(),
-         Self::Number(number) => Self::Number(number.wrapping_mul(factor as u64)),
-         Self::Times(base, already) => base.times(already.saturating_mul(factor)),
-         _ => Self::Times(Rc::new(self.clone()), factor),
+      if factor == 1 {
+         return self.clone();
       }
+      let (base, factor) = match self {
+         Self::Unknown => return Self::Unknown,
+         Self::Number(number) => return Self::Number(number.wrapping_mul(factor as u64)),
+         Self::Times(base, already) => (Rc::clone(base), already.saturating_mul(factor)),
+         _ => (Rc::new(self.clone()), factor),
+      };
+      Self::Times(base, factor)
    }
 
    pub(super) fn plus(&self, other: &Self) -> Self {
-      match (self, other) {
-         (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
-         (term, Self::Number(number)) | (Self::Number(number), term) => {
-            isize::try_from(number.cast_signed()).map_or(Self::Unknown, |by| term.moved(by))
-         },
-         _ if self == other => self.times(2),
-         (term, Self::Times(same, count)) | (Self::Times(same, count), term) if **same == *term => {
-            term.times(count + 1)
-         },
-         _ => Self::Sum(Rc::new(self.clone()), Rc::new(other.clone())),
-      }
+      let folded = |term: &Self, add: &Self| {
+         match add {
+            Self::Unknown => Some(Self::Unknown),
+            Self::Number(by) => {
+               let by = isize::try_from(by.cast_signed());
+               Some(by.map_or(Self::Unknown, |by| term.moved(by)))
+            },
+            Self::Times(same, count) if **same == *term => Some(term.times(count + 1)),
+            _ => (add == term).then(|| term.times(2)),
+         }
+      };
+      let folded = folded(self, other).or_else(|| folded(other, self));
+      folded.unwrap_or_else(|| Self::Sum(Rc::new(self.clone()), Rc::new(other.clone())))
    }
 
    pub(super) fn field_of(&self, owner: &Self, size: u8) -> Option<isize> {
@@ -175,25 +188,18 @@ pub(super) fn evaluate<'a>(
    steps: &'a [Step],
    mut visit: impl FnMut(&Moment<'_>),
 ) {
-   let mut state = State {
-      regs:     std::array::from_fn(|reg| Term::Arg(reg.to_le_bytes()[0])),
-      stack:    HashMap::new(),
-      compared: None,
-   };
+   let mut live = Some(State::entry());
    let mut arriving = HashMap::<usize, State>::new();
-   let mut reachable = true;
    flow::walk(ix.isa, steps, |at, step, known| {
       if let Some(joined) = arriving.remove(&step.at) {
-         if reachable {
-            state.agree_with(&joined);
-         } else {
-            state = joined;
+         match &mut live {
+            Some(state) => state.agree_with(&joined),
+            None => live = Some(joined),
          }
-         reachable = true;
       }
-      if !reachable {
+      let Some(state) = &mut live else {
          return;
-      }
+      };
       for (term, value) in state.regs.iter_mut().zip(known) {
          if let Val::Stack(at) = value {
             *term = Term::Stack(*at);
@@ -203,16 +209,16 @@ pub(super) fn evaluate<'a>(
          ix,
          at,
          step,
-         state: &state,
+         state,
       };
       visit(&moment);
       let compared = moment.compared();
-      let ends_flags = moment.changes_flags();
+      let ends_flags = moment.sets_flags();
       let writes = moment.writes();
       if compared.is_some() || ends_flags {
          state.compared = compared;
       }
-      let calls = flow::calls(step) && !flow::probes_stack(ix.isa, steps, at);
+      let calls = flow::calls(step) && !flow::checks_stack(ix.isa, steps, at);
       state.advance(ix.isa, step, calls, writes);
       if calls {
          state.regs[usize::from(ix.isa.ret())] = Term::Returned(at);
@@ -220,17 +226,21 @@ pub(super) fn evaluate<'a>(
       if let Op::Fork(target) | Op::Jump(target) = step.op
          && target > step.at
       {
-         arriving
-            .entry(target)
-            .and_modify(|joined| joined.agree_with(&state))
-            .or_insert_with(|| state.clone());
+         match arriving.entry(target) {
+            Entry::Occupied(joined) => joined.into_mut().agree_with(state),
+            Entry::Vacant(first) => {
+               first.insert(state.clone());
+            },
+         }
       }
       let leaves = matches!(step.op, Op::Ret | Op::Jump(_));
       let leaves_unnamed = matches!(
          step.native,
          Native::Arm64(Insn::Br { .. }) | Native::X86(Mnemonic::Jmp)
       );
-      reachable = !(leaves || leaves_unnamed);
+      if leaves || leaves_unnamed {
+         live = None;
+      }
    });
 }
 
@@ -239,22 +249,30 @@ pub(super) fn evaluate_flat<'a>(
    func: &Func<'_>,
    visit: impl FnMut(&Moment<'_>),
 ) {
-   evaluate(ix, &func.flat_steps(), visit);
+   evaluate(ix, &func.plain_steps(), visit);
 }
 
 impl State {
-   fn agree_with(&mut self, other: &Self) {
-      for (mine, theirs) in self.regs.iter_mut().zip(&other.regs) {
-         if mine != theirs {
-            *mine = Term::Unknown;
-         }
+   fn entry() -> Self {
+      Self {
+         regs:     std::array::from_fn(|reg| Term::Arg(reg.to_le_bytes()[0])),
+         stack:    HashMap::new(),
+         compared: None,
       }
+   }
+
+   fn agree_with(&mut self, other: &Self) {
+      let regs = self.regs.iter_mut().zip(&other.regs);
+      for (lost, _) in regs.filter(|(mine, theirs)| *mine != *theirs) {
+         *lost = Term::Unknown;
+      }
+      let stack = &other.stack;
       self
          .stack
-         .retain(|slot, held| other.stack.get(slot) == Some(held));
-      self
-         .compared
-         .take_if(|compared| other.compared.as_ref() != Some(compared));
+         .retain(|slot, held| stack.get(slot) == Some(held));
+      if self.compared != other.compared {
+         self.compared = None;
+      }
    }
 
    fn advance(&mut self, isa: Isa, step: &Step, calls: bool, writes: Vec<(Reg, Term)>) {
@@ -434,7 +452,7 @@ impl Moment<'_> {
       }
    }
 
-   fn changes_flags(&self) -> bool {
+   fn sets_flags(&self) -> bool {
       if matches!(self.step.op, Op::Fork(_) | Op::Jump(_) | Op::Ret) || flow::calls(self.step) {
          return true;
       }
@@ -583,6 +601,30 @@ pub(super) fn gpr(register: Register) -> Option<Reg> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn sums_fold_from_either_side() {
+      let arg = Term::Arg(6);
+      let sums = [
+         (Term::Number(40), Term::Number(2), Term::Number(42)),
+         (Term::Unknown, arg.clone(), Term::Unknown),
+         (Term::Unknown, Term::Number(9), Term::Unknown),
+         (Term::Number(9), arg.clone(), arg.moved(9)),
+         (arg.times(4), arg.clone(), arg.times(5)),
+         (arg.times(3), arg.times(3), arg.times(6)),
+         (
+            arg.moved(5),
+            Term::Number(5_u64.wrapping_neg()),
+            arg.clone(),
+         ),
+      ];
+      for (left, right, sum) in sums {
+         assert_eq!(left.plus(&right), sum);
+         assert_eq!(right.plus(&left), sum);
+      }
+      assert_eq!(arg.times(1), arg);
+      assert_eq!(Term::Number(6).times(7), Term::Number(42));
+   }
 
    #[test]
    fn terms_fold_what_they_can() {

@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Icon,
    Spot,
@@ -29,7 +27,7 @@ const TROUBLE_MS: u64 = 30_000;
 const TROUBLE_MAX_MS: u64 = 10 * 60_000;
 
 const PREVIOUS_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M6 5h2.5v14H6zM19 5v14l-9.5-7z"/></svg>"##;
-const NEXT_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M15.5 5H18v14h-2.5zM5 5v14l9.5-7z"/></svg>"##;
+const ICON_FOR_NEXT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M15.5 5H18v14h-2.5zM5 5v14l9.5-7z"/></svg>"##;
 const PLAY_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M7 4.5v15L19.5 12z"/></svg>"##;
 const PAUSE_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>"##;
 const SHUFFLE_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M3 16h3.2l7.6-9H17V4l4.5 4-4.5 4V9h-2.3l-7.6 9H3zM3 6h4.1l2.6 3.1-1.3 1.6L6.2 8H3zM12.9 14.4l1.3-1.6 1.6 1.9H17v-3l4.5 4-4.5 4v-3h-2.1z"/></svg>"##;
@@ -123,8 +121,8 @@ struct State {
    said:       String,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 enum Fetched {
@@ -194,7 +192,7 @@ fn panel_for(track: &Track, at: u64) -> Panel {
          } else {
             button(Hook::PlayPause, "Play", PLAY_ICON, false)
          },
-         button(Hook::Next, "Next song", NEXT_ICON, false),
+         button(Hook::Next, "Next song", ICON_FOR_NEXT, false),
          button(
             Hook::Repeat,
             repeat_label,
@@ -232,36 +230,31 @@ fn note(text: String) {
    }
 }
 
-fn text_of(value: Option<Tree>) -> Option<String> {
+fn its_text(value: Option<Tree>) -> Option<String> {
    value.and_then(|value| value.as_text())
 }
 
-async fn discord_json(path: &str) -> Option<Tree> {
-   let response = rest::get(path.to_owned()).await.ok()?;
-   if !(200..300).contains(&response.status) {
-      note(format!(
-         "Discord answered {} for the Spotify connection",
-         response.status
-      ));
-      return None;
-   }
-   response.body.tree()
-}
-
 async fn fresh_token(refused: Option<&str>) -> Option<String> {
-   let connections = discord_json("/users/@me/connections").await?;
+   let connections = rest::load("/users/@me/connections", "your Spotify connection")
+      .await
+      .ok()?;
    let spotify = connections
       .items()
       .into_iter()
-      .find(|connection| text_of(connection.at("type")).as_deref() == Some("spotify"))?;
-   if let Some(token) = text_of(spotify.at("access_token"))
+      .find(|connection| its_text(connection.at("type")).as_deref() == Some("spotify"))?;
+   if let Some(token) = its_text(spotify.at("access_token"))
       .filter(|token| !token.is_empty() && Some(token.as_str()) != refused)
    {
       return Some(token);
    }
-   let id = text_of(spotify.at("id"))?;
-   let answer = discord_json(&format!("/users/@me/connections/spotify/{id}/access-token")).await?;
-   text_of(answer.at("access_token"))
+   let id = its_text(spotify.at("id"))?;
+   let answer = rest::load(
+      &format!("/users/@me/connections/spotify/{id}/access-token"),
+      "your Spotify connection",
+   )
+   .await
+   .ok()?;
+   its_text(answer.at("access_token"))
 }
 
 fn refuse(token: String) {
@@ -315,11 +308,11 @@ fn track_from(json: &Tree, at: u64) -> Option<Track> {
          artists
             .items()
             .into_iter()
-            .filter_map(|artist| text_of(artist.at("name")))
+            .filter_map(|artist| its_text(artist.at("name")))
             .collect::<Vec<_>>()
             .join(", ")
       })
-      .or_else(|| text_of(item.at("show").and_then(|show| show.at("name"))))
+      .or_else(|| its_text(item.at("show").and_then(|show| show.at("name"))))
       .unwrap_or_default();
    let images = item
       .at("album")
@@ -332,16 +325,16 @@ fn track_from(json: &Tree, at: u64) -> Option<Track> {
       .rev()
       .find(|image| image.id("width").is_some_and(|width| width >= 64))
       .or_else(|| images.first())
-      .and_then(|image| text_of(image.at("url")));
+      .and_then(|image| its_text(image.at("url")));
    Some(Track {
-      title: text_of(item.at("name")).unwrap_or_else(|| "Unknown song".to_owned()),
+      title: its_text(item.at("name")).unwrap_or_else(|| "Unknown song".to_owned()),
       artists,
       image,
       duration: item.id("duration_ms").unwrap_or(0),
       progress: json.id("progress_ms").unwrap_or(0),
       playing: json.truth("is_playing").unwrap_or(false),
       shuffle: json.truth("shuffle_state").unwrap_or(false),
-      repeat: Repeat::parse(&text_of(json.at("repeat_state")).unwrap_or_default()),
+      repeat: Repeat::parse(&its_text(json.at("repeat_state")).unwrap_or_default()),
       read_at: at,
    })
 }
@@ -355,7 +348,7 @@ async fn read_player(token: &str) -> Fetched {
    })
    .await;
    let Ok(response) = response else {
-      note("could not reach Spotify".to_owned());
+      note("Spotify doesn't answer".to_owned());
       return Fetched::Failed;
    };
    note(format!("Spotify answered {}", response.status));

@@ -1,10 +1,13 @@
 use std::{
    collections::HashMap,
+   fs,
+   io,
    path::{
       Path,
       PathBuf,
    },
    sync::{
+      LazyLock,
       Mutex,
       OnceLock,
       atomic::{
@@ -12,18 +15,35 @@ use std::{
          AtomicU32,
          Ordering,
       },
+      mpsc::Sender,
    },
+   thread,
+   time::Duration,
 };
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::voice_volume::sites;
 
-type CurveFn = extern "C" fn(f32) -> f32;
-type TopFn = extern "C" fn(*mut u8, f32, f32, f32) -> *mut u8;
-type ReadFn = extern "C" fn(*const u8, u64) -> f32;
-type SetFn = extern "C" fn(usize, usize, u64, u8, f32, u8, u8, usize);
-type KeepFn = extern "C" fn(*mut u8, usize, usize, usize, *mut u8, usize) -> *mut u8;
-type VolumesOfFn = extern "C" fn(usize) -> *mut u8;
+use crate::{
+   detour::Original,
+   located::{
+      self,
+      LazyMap,
+      OrWarn,
+   },
+   switches::{
+      Flag,
+      locked,
+   },
+   threads,
+};
+
+type CurveCall = extern "C" fn(f32) -> f32;
+type TopEntry = extern "C" fn(*mut u8, f32, f32, f32) -> *mut u8;
+type ReadCall = extern "C" fn(*const u8, u64) -> f32;
+type SetCall = extern "C" fn(usize, usize, u64, u8, f32, u8, u8, usize);
+type KeepCall = extern "C" fn(*mut u8, usize, usize, usize, *mut u8, usize) -> *mut u8;
+type VolumesOfCall = extern "C" fn(usize) -> *mut u8;
 type Key = (u64, bool);
 
 const SAVED: &str = "volume-boost.json";
@@ -38,150 +58,85 @@ const MIN_FACTOR: f32 = 1.0;
 const MAX_FACTOR: f32 = 5.0;
 
 static FACTOR: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
-static TO_SLIDER: OnceLock<CurveFn> = OnceLock::new();
-static TOP: OnceLock<TopFn> = OnceLock::new();
-static TO_VOLUME: OnceLock<CurveFn> = OnceLock::new();
-static READ_USER: OnceLock<ReadFn> = OnceLock::new();
-static READ_STREAM: OnceLock<ReadFn> = OnceLock::new();
-static SET: OnceLock<SetFn> = OnceLock::new();
-static KEEP: OnceLock<(KeepFn, usize, usize)> = OnceLock::new();
-static READY: AtomicBool = AtomicBool::new(false);
+static TO_SLIDER: Original<CurveCall> = Original::new();
+static TOP: Original<TopEntry> = Original::new();
+static TO_VOLUME: Original<CurveCall> = Original::new();
+static READ_USER: Original<ReadCall> = Original::new();
+static READ_STREAM: Original<ReadCall> = Original::new();
+static SET: Original<SetCall> = Original::new();
+static KEEP: Original<KeepCall> = Original::new();
+static KEPT: OnceLock<(usize, usize)> = OnceLock::new();
+static SAVER: OnceLock<Sender<()>> = OnceLock::new();
+static READY: Flag = Flag::off();
 static STEPPED: AtomicBool = AtomicBool::new(false);
-static VOLUMES_OF: OnceLock<VolumesOfFn> = OnceLock::new();
+static VOLUMES_OF: Original<VolumesOfCall> = Original::new();
 static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
-static DIRTY: AtomicBool = AtomicBool::new(false);
-static SEEN_SET: AtomicBool = AtomicBool::new(false);
-static SEEN_KEEP: AtomicBool = AtomicBool::new(false);
-static SEEN_READ: AtomicBool = AtomicBool::new(false);
-static LOUD: Mutex<Option<HashMap<Key, f32>>> = Mutex::new(None);
+static DIRTY: Flag = Flag::off();
+static SEEN_SET: Flag = Flag::off();
+static SEEN_KEEP: Flag = Flag::off();
+static SEEN_READ: Flag = Flag::off();
+static LOUD: LazyLock<Mutex<HashMap<Key, f32>>> = LazyLock::new(Mutex::default);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>, home: &Path) {
-   let found = match crate::located::get("voice_volume::sites", || sites(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("volume boost: {err}");
-         return;
-      },
-   };
-   let mut missed = 0;
-   for (site, detour) in [
-      (found.menu_to_slider, menu_position as *const () as usize),
-      (found.drawn_to_slider, to_slider as *const () as usize),
-      (found.keys_to_slider, to_slider as *const () as usize),
-   ] {
-      match unsafe {
-         crate::detour::hook_call::<CurveFn>(image, site, detour, "volume boost slider")
-      } {
-         Some(original) => drop(TO_SLIDER.set(original)),
-         None => missed += 1,
-      }
-   }
-   for (site, detour) in [
-      (found.keys_to_volume, to_volume as *const () as usize),
-      (found.dragged_to_volume, to_volume as *const () as usize),
-      (found.picked_to_volume, menu_volume as *const () as usize),
-   ] {
-      match unsafe {
-         crate::detour::hook_call::<CurveFn>(image, site, detour, "volume boost volume")
-      } {
-         Some(original) => drop(TO_VOLUME.set(original)),
-         None => missed += 1,
-      }
-   }
-   match unsafe {
-      crate::detour::hook_call::<TopFn>(
-         image,
-         found.menu_top,
-         menu_top as *const () as usize,
-         "volume boost top",
-      )
-   } {
-      Some(original) => drop(TOP.set(original)),
-      None => missed += 1,
-   }
-   let file = home.join(SAVED);
-   *LOUD
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(load(&file));
-   keep_in(file);
-   let _ = std::thread::Builder::new()
-      .name("volume-boost-save".to_owned())
-      .spawn(|| {
-         loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            if DIRTY.swap(false, Ordering::AcqRel) {
-               let list = LOUD
-                  .lock()
-                  .unwrap_or_else(std::sync::PoisonError::into_inner)
-                  .as_ref()
-                  .map(|loud| {
-                     loud
-                        .iter()
-                        .map(|(&(user, stream), &volume)| (user, stream, volume))
-                        .collect::<Vec<_>>()
-                  })
-                  .unwrap_or_default();
-               save(&list);
-            }
-         }
-      });
-   let _ = VOLUMES_OF.set(unsafe { std::mem::transmute::<usize, VolumesOfFn>(found.volumes_of) });
-   match unsafe {
-      crate::detour::hook_call::<KeepFn>(
-         image,
-         found.keep_user,
-         keep as *const () as usize,
-         "volume boost keep",
-      )
-   } {
-      Some(original) => drop(KEEP.set((original, found.kept_user, found.kept_volume))),
-      None => missed += 1,
-   }
-   match unsafe {
-      crate::hook::<ReadFn>(
-         image,
-         found.user_volume,
-         read_user as *const () as usize,
-         "volume boost user",
-      )
-   } {
-      Some(original) => drop(READ_USER.set(original)),
-      None => missed += 1,
-   }
-   match unsafe {
-      crate::hook::<ReadFn>(
-         image,
-         found.stream_volume,
-         read_stream as *const () as usize,
-         "volume boost stream",
-      )
-   } {
-      Some(original) => drop(READ_STREAM.set(original)),
-      None => missed += 1,
-   }
-   match unsafe {
-      crate::hook::<SetFn>(
-         image,
-         found.set_volume,
-         set as *const () as usize,
-         "volume boost set",
-      )
-   } {
-      Some(original) => drop(SET.set(original)),
-      None => missed += 1,
-   }
-   if missed > 0 {
-      log::warn!("volume boost: {missed} hooks missing, volumes stay as they are");
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>, home: &Path) {
+   const SLIDER: &str = "volume boost slider";
+   const VOLUME: &str = "volume boost volume";
+
+   let found = located::get("voice_volume::sites", || sites(ix));
+   let Some(found) = found.or_warn("volume boost", "") else {
       return;
+   };
+   let file = home.join(SAVED);
+   *locked(&LOUD) = load(&file);
+   keep_in(file);
+   if let Some(saver) = threads::queue("volume-boost-save", plan_saving).or_warn("volume boost", "")
+   {
+      SAVER.get_or_init(|| saver);
    }
-   READY.store(true, Ordering::Release);
+   KEPT.get_or_init(|| (found.kept_user, found.kept_volume));
+   VOLUMES_OF.point_at(found.volumes_of);
+   let hooked = unsafe {
+      [
+         TO_SLIDER.at_call(image, found.menu_to_slider, menu_position, SLIDER),
+         TO_SLIDER.at_call(image, found.drawn_to_slider, to_slider, SLIDER),
+         TO_SLIDER.at_call(image, found.keys_to_slider, to_slider, SLIDER),
+         TO_VOLUME.at_call(image, found.keys_to_volume, to_volume, VOLUME),
+         TO_VOLUME.at_call(image, found.dragged_to_volume, to_volume, VOLUME),
+         TO_VOLUME.at_call(image, found.picked_to_volume, menu_volume, VOLUME),
+         TOP.at_call(image, found.menu_top, menu_top, "volume boost top"),
+         KEEP.at_call(image, found.keep_user, keep, "volume boost keep"),
+         READ_USER.at_entry(image, found.user_volume, read_user, "volume boost user"),
+         READ_STREAM.at_entry(
+            image,
+            found.stream_volume,
+            read_stream,
+            "volume boost stream",
+         ),
+         SET.at_entry(image, found.set_volume, set, "volume boost set"),
+      ]
+   };
+   let missed = hooked.iter().filter(|&&hooked| !hooked).count();
+   if missed > 0 {
+      return log::warn!("volume boost: {missed} hooks missing, volumes stay as they are");
+   }
+   READY.turn(true);
    log::info!("volume boost: hooked {found:x?}");
 }
 
+fn plan_saving((): ()) {
+   thread::sleep(Duration::from_secs(1));
+   if DIRTY.turn(false) {
+      let loud = locked(&LOUD);
+      let list: Vec<_> = loud
+         .iter()
+         .map(|(&(user, stream), &volume)| (user, stream, volume))
+         .collect();
+      drop(loud);
+      save(&list);
+   }
+}
+
 fn keep_in(file: PathBuf) {
-   *FILE
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(file);
+   *locked(&FILE) = Some(file);
 }
 
 pub fn moved(home: &Path) {
@@ -201,41 +156,34 @@ fn load(file: &Path) -> HashMap<Key, f32> {
 }
 
 fn save(list: &[(u64, bool, f32)]) {
-   let Some(file) = FILE
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clone()
-   else {
+   let Some(file) = locked(&FILE).clone() else {
       return;
    };
-   match serde_json::to_string(list).map(|text| std::fs::write(file, text)) {
-      Ok(Ok(())) => log::info!("volume boost: kept {} volumes", list.len()),
-      Ok(Err(err)) => log::warn!("volume boost: could not save: {err}"),
+   let text = serde_json::to_string(list).map_err(io::Error::from);
+   match text.and_then(|text| fs::write(file, text)) {
+      Ok(()) => log::info!("volume boost: kept {} volumes", list.len()),
       Err(err) => log::warn!("volume boost: could not save: {err}"),
    }
 }
 
 fn remembered(key: Key) -> Option<f32> {
-   LOUD
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .as_ref()?
-      .get(&key)
-      .copied()
+   locked(&LOUD).get(&key).copied()
 }
 
 fn remember(key: Key, volume: f32) {
-   let mut guard = LOUD
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-   let loud = guard.get_or_insert_with(HashMap::new);
+   let mut loud = locked(&LOUD);
    let changed = if volume > SYNC_TOP {
       loud.insert(key, volume) != Some(volume)
    } else {
       loud.remove(&key).is_some()
    };
-   if changed {
-      DIRTY.store(true, Ordering::Release);
+   drop(loud);
+   if changed
+      && DIRTY.turn(true)
+      && let Some(saver) = SAVER.get()
+      && saver.send(()).is_err()
+   {
+      log::warn!("volume boost: could not save: its thread has ended");
    }
 }
 
@@ -260,7 +208,7 @@ fn synced(volume: f32, stepped: bool) -> f32 {
 
 fn boosted(key: Key, stored: f32) -> f32 {
    let volume = louder(stored, remembered(key), factor());
-   if volume > stored && !SEEN_READ.swap(true, Ordering::Relaxed) {
+   if volume > stored && SEEN_READ.turn(true) {
       log::info!("volume boost: restored {volume:.0}% over {stored:.0}%");
    }
    volume
@@ -274,16 +222,16 @@ extern "C" fn keep(
    change: *mut u8,
    location: usize,
 ) -> *mut u8 {
-   let Some(&(original, user_at, volume_at)) = KEEP.get() else {
+   let (Some(original), Some(&(user_at, volume_at))) = (KEEP.known(), KEPT.get()) else {
       return out;
    };
-   if READY.load(Ordering::Acquire) && !change.is_null() {
+   if READY.is_on() && !change.is_null() {
       unsafe {
          let user = change.add(user_at).cast::<u64>().read_unaligned();
          let at = change.add(volume_at).cast::<f32>();
          let volume = at.read_unaligned();
          if volume.is_finite() && volume >= 0.0 {
-            if !SEEN_KEEP.swap(true, Ordering::Relaxed) {
+            if SEEN_KEEP.turn(true) {
                log::info!("volume boost: first user volume change {volume:.0}%");
             }
             remember((user, false), volume);
@@ -295,14 +243,14 @@ extern "C" fn keep(
 }
 
 extern "C" fn read_user(settings: *const u8, user: u64) -> f32 {
-   let Some(original) = READ_USER.get() else {
+   let Some(original) = READ_USER.known() else {
       return 100.0;
    };
    boosted((user, false), original(settings, user))
 }
 
 extern "C" fn read_stream(settings: *const u8, user: u64) -> f32 {
-   let Some(original) = READ_STREAM.get() else {
+   let Some(original) = READ_STREAM.known() else {
       return 100.0;
    };
    boosted((user, true), original(settings, user))
@@ -319,14 +267,14 @@ extern "C" fn set(
    a7: u8,
    cx: usize,
 ) {
-   let Some(original) = SET.get() else {
+   let Some(original) = SET.known() else {
       return;
    };
    if !volume.is_finite() || volume < 0.0 {
       original(owner, slot, user, stream, volume, a6, a7, cx);
       return;
    }
-   if !SEEN_SET.swap(true, Ordering::Relaxed) {
+   if SEEN_SET.turn(true) {
       log::info!("volume boost: first volume change {volume:.0}%");
    }
    remember((user, stream != 0), volume);
@@ -335,7 +283,7 @@ extern "C" fn set(
       return;
    }
    original(owner, slot, user, stream, SYNC_TOP, a6, a7, cx);
-   if let Some(volumes_of) = VOLUMES_OF.get() {
+   if let Some(volumes_of) = VOLUMES_OF.known() {
       unsafe { keep_pending(volumes_of(cx), user, stream, volume) };
    }
 }
@@ -361,7 +309,7 @@ unsafe fn keep_pending(store: *mut u8, user: u64, stream: u8, volume: f32) {
 }
 
 pub fn set_factor(factor: f32) -> bool {
-   if !READY.load(Ordering::Acquire) {
+   if !READY.is_on() {
       return false;
    }
    let factor = if factor.is_finite() {
@@ -377,7 +325,7 @@ fn factor() -> f32 {
    f32::from_bits(FACTOR.load(Ordering::Acquire))
 }
 
-fn position_of(volume: f32, original: CurveFn) -> f32 {
+fn position_of(volume: f32, original: CurveCall) -> f32 {
    if factor() > MIN_FACTOR && volume > SLIDER_TOP {
       volume
    } else {
@@ -385,7 +333,7 @@ fn position_of(volume: f32, original: CurveFn) -> f32 {
    }
 }
 
-fn volume_of(position: f32, original: CurveFn) -> f32 {
+fn volume_of(position: f32, original: CurveCall) -> f32 {
    if factor() > MIN_FACTOR && position > SLIDER_TOP {
       position.min(SLIDER_TOP * factor())
    } else {
@@ -395,32 +343,32 @@ fn volume_of(position: f32, original: CurveFn) -> f32 {
 
 extern "C" fn menu_position(volume: f32) -> f32 {
    TO_SLIDER
-      .get()
-      .map_or(volume, |&original| position_of(volume, original))
+      .known()
+      .map_or(volume, |original| position_of(volume, original))
 }
 
 extern "C" fn menu_volume(position: f32) -> f32 {
    TO_VOLUME
-      .get()
-      .map_or(position, |&original| volume_of(position, original))
+      .known()
+      .map_or(position, |original| volume_of(position, original))
 }
 
 extern "C" fn menu_top(out: *mut u8, least: f32, most: f32, value: f32) -> *mut u8 {
-   let Some(original) = TOP.get() else {
+   let Some(original) = TOP.known() else {
       return out;
    };
    original(out, least, most * factor(), value)
 }
 
 extern "C" fn to_slider(volume: f32) -> f32 {
-   TO_SLIDER.get().map_or(volume, |&original| {
+   TO_SLIDER.known().map_or(volume, |original| {
       let factor = factor();
       position_of(volume, original).min(SLIDER_TOP * factor) / factor
    })
 }
 
 extern "C" fn to_volume(position: f32) -> f32 {
-   TO_VOLUME.get().map_or(position, |&original| {
+   TO_VOLUME.known().map_or(position, |original| {
       volume_of(position * factor(), original)
    })
 }

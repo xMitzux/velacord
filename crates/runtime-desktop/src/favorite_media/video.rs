@@ -6,8 +6,8 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::favorite_media::{
    FavoriteMedia,
-   VIDEO_DIV_CAP,
-   VideoStar,
+   StarOnVideo,
+   VIDEO_BOX_SPACE,
 };
 
 use super::{
@@ -29,16 +29,16 @@ use crate::{
       RawElement,
       Scratch,
    },
-   host::word_at,
+   host::nth_word,
 };
 
-type DrawFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
-type FinishFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
-type AddFn =
+type DrawCall = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
+type FinishCall = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
+type AddCall =
    unsafe extern "C" fn(longer: *mut u8, root: *mut u8, child: *mut RawElement) -> *mut u8;
 
-static DRAW: Original<DrawFn> = Original::new();
-static FINISH: Original<FinishFn> = Original::new();
+static DRAW: Original<DrawCall> = Original::new();
+static FINISH: Original<FinishCall> = Original::new();
 
 thread_local! {
    static DRAWN: Cell<Option<(*const u8, usize)>> = const { Cell::new(None) };
@@ -49,11 +49,16 @@ pub unsafe fn install(image: &Image<'static>, found: &FavoriteMedia) {
       return log::info!("favorite media: videos get no star on this build");
    };
    let is_hooked = unsafe {
-      FINISH.at_call(image, video.finish, finished, "favorite video finish")
-         && DRAW.at_builder(image, video.draw, video_drawn, "favorite video render")
+      FINISH.at_call(image, video.finish, finished, "end of a favorite video")
+         && DRAW.at_builder(
+            image,
+            video.draw,
+            video_drawn,
+            "drawing of a favorite video",
+         )
    };
    if is_hooked {
-      log::info!("favorite media: video star hooks installed");
+      log::info!("star on videos: ready");
    }
 }
 
@@ -84,15 +89,15 @@ unsafe fn star_on(
    component: *const u8,
    app: usize,
    found: &FavoriteMedia,
-   video: &VideoStar,
+   video: &StarOnVideo,
 ) -> Option<RawElement> {
    unsafe {
       let place = component.add(video.place.at);
       if place.cast::<u32>().read_unaligned() == video.place.nowhere {
          return None;
       }
-      let id = word_at(component, video.id);
-      if word_at(component, video.favorite) != NONE {
+      let id = nth_word(component, video.id);
+      if nth_word(component, video.favorite) != NONE {
          return star(place, component.add(video.favorite), id, app, found);
       }
       let src = http_text(component.add(video.src))?;
@@ -102,10 +107,10 @@ unsafe fn star_on(
    }
 }
 
-unsafe fn add(root: *mut u8, mut star: RawElement, video: &VideoStar) {
-   let mut longer = Scratch::<VIDEO_DIV_CAP>::zeroed();
+unsafe fn add(root: *mut u8, mut star: RawElement, video: &StarOnVideo) {
+   let mut longer = Scratch::<VIDEO_BOX_SPACE>::zeroed();
    unsafe {
-      function_at::<AddFn>(video.add)(longer.as_mut_ptr(), root, &raw mut star);
+      function_at::<AddCall>(video.add)(longer.as_mut_ptr(), root, &raw mut star);
       ptr::copy_nonoverlapping(longer.as_ptr(), root, video.div_bytes);
    }
 }

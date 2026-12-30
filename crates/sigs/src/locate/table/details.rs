@@ -13,6 +13,7 @@ use crate::{
       Isa,
    },
    locate::{
+      account_in_front,
       body_layout,
       call_idle as idle,
       channel,
@@ -26,7 +27,6 @@ use crate::{
       fields,
       folder_icon,
       folder_menu as folder,
-      front_account,
       gif_menu,
       gpui,
       gpui_layout::{
@@ -43,12 +43,13 @@ use crate::{
       menu,
       message,
       modal,
+      name_in_voice as voice,
       pending,
       rail,
       reactions,
       ready::{
          self as ready_event,
-         ReadySource,
+         SourceOfReady,
       },
       rows,
       scale_fade,
@@ -61,9 +62,9 @@ use crate::{
       titlebar,
       user_panel as panel,
       views as named_views,
-      voice_name as voice,
       voice_request,
       voice_slot,
+      wheel,
    },
 };
 
@@ -82,23 +83,23 @@ pub(super) fn with_entry<T: Debug>(
 }
 
 fn layouts(ix: &CodeMap<'_>) -> Found<GpuiLayout> {
-   gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)
+   gpui_layout::all_shapes(ix, &gpui::gpui(ix)?)
 }
 
-pub(super) fn gateway_handler(ix: &CodeMap<'_>, event: &str) -> Found<usize> {
+pub(super) fn event_handler(ix: &CodeMap<'_>, event: &str) -> Found<usize> {
    let events = ix.registry()?;
    let id = events
       .id(event)
-      .ok_or_else(|| format!("the registry has no {event}"))?;
+      .ok_or_else(|| format!("{event} isn't in the registry"))?;
    Ok(events.entry(id).handler)
 }
 
-pub(super) fn ready_source(ix: &CodeMap<'_>) -> Found<ReadySource> {
-   ready_event::source(ix, gateway_handler(ix, "READY")?)
+pub(super) fn source_of_ready(ix: &CodeMap<'_>) -> Found<SourceOfReady> {
+   ready_event::source(ix, event_handler(ix, "READY")?)
 }
 
 pub(super) fn ready(ix: &CodeMap<'_>) -> Found<String> {
-   let source = ready_source(ix)?;
+   let source = source_of_ready(ix)?;
    let [handler, text] = [source.handler, source.text].map(|func| hookable(ix, func));
    Ok(format!("{} (text {})", handler?, text?))
 }
@@ -121,21 +122,21 @@ pub(super) fn text_styles(ix: &CodeMap<'_>) -> Found<String> {
    };
    let family = style.text.family;
    Ok(format!(
-      "family +{family:#x}, weight +{weight:#x}, style +{slant:#x}, underline {underline:x?}, \
-       strikethrough {strike:x?}"
+      "font: family +{family:#x}, weight +{weight:#x}, slant +{slant:#x}, under {underline:x?}, \
+       through {strike:x?}"
    ))
 }
 
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
-pub(super) fn composer_buttons(ix: &CodeMap<'_>) -> Found<String> {
-   let bar = composer::composer_buttons(ix)?;
-   let emoji = composer::composer_emoji(ix, bar)?;
-   let emoji = emoji.map(|emoji| format!(", emoji button {emoji:#x}"));
+pub(super) fn buttons_of_composer(ix: &CodeMap<'_>) -> Found<String> {
+   let bar = composer::buttons_of_composer(ix)?;
+   let emoji = composer::emoji_button(ix, bar)?;
+   let emoji = emoji.map(|emoji| format!(", the button for emojis {emoji:#x}"));
    Ok(format!("{bar:#x}{}", emoji.unwrap_or_default()))
 }
 
-pub(super) fn text_fields(ix: &CodeMap<'_>) -> Found<String> {
-   let found = fields::text_fields(ix)?;
+pub(super) fn fields_with_text(ix: &CodeMap<'_>) -> Found<String> {
+   let found = fields::fields_with_text(ix)?;
    let addresses = [
       ("single", found.line.state),
       ("multi", found.area.state),
@@ -146,9 +147,9 @@ pub(super) fn text_fields(ix: &CodeMap<'_>) -> Found<String> {
    ];
    let addresses = addresses.map(|(name, func)| format!("{name}={func:#x}"));
    let value = match found.write.takes {
-      fields::ValueArg::Borrowed => "",
-      fields::ValueArg::Promoted => " (data, len)",
-      fields::ValueArg::Windowless => " (no window)",
+      fields::ArgumentForValue::Borrowed => "",
+      fields::ArgumentForValue::Promoted => " as data and len",
+      fields::ArgumentForValue::Windowless => " and no window",
    };
    let places = [found.state.waiting, found.state.entities, found.weak.at];
    Ok(format!(
@@ -177,7 +178,7 @@ pub(super) fn super_entry(ix: &CodeMap<'_>) -> Found<String> {
    let found = reactions::super_entry(ix, &reactions::reaction_checks(ix)?)?;
    let entry = hookable(ix, found.entry)?;
    Ok(format!(
-      "entry {entry}, has reacted {}",
+      "entry at {entry}, own reaction at {}",
       hookable(ix, found.has_reacted)?
    ))
 }
@@ -214,7 +215,7 @@ pub(super) fn stream_shape(ix: &CodeMap<'_>) -> Found<String> {
 }
 
 pub(super) fn stream_menus(ix: &CodeMap<'_>) -> Found<String> {
-   let menu = menu::message_context_menu(ix)?;
+   let menu = menu::menu_for_message(ix)?;
    let found = stream_menu::stream_menus(ix, menu.item.bytes, menu.calls.make)?;
    let (quality, camera, start) = (found.quality?, found.camera?, found.start?);
    entries(ix, [quality.rows, camera.rows, start.boxed])?;
@@ -225,9 +226,9 @@ pub(super) fn stream_menus(ix: &CodeMap<'_>) -> Found<String> {
 }
 
 fn server_menu(ix: &CodeMap<'_>) -> Found<(usize, menu::ItemMenu)> {
-   let item = menu::message_context_menu(ix)?.item.bytes;
-   let server = menu::target_menus(ix, item)?.guild?;
-   let items = server.plain.ok_or("the server menu has no item rows")?;
+   let item = menu::menu_for_message(ix)?.item.bytes;
+   let server = menu::menus_on_target(ix, item)?.guild?;
+   let items = server.plain.ok_or("no rows in the server menu")?;
    Ok((server.build, items))
 }
 
@@ -245,18 +246,19 @@ pub(super) fn stream_upscaler(ix: &CodeMap<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn target_menus(ix: &CodeMap<'_>) -> Found<String> {
-   let item = menu::message_context_menu(ix)?.item.bytes;
-   let menus = menu::target_menus(ix, item)?;
+pub(super) fn menus_on_target(ix: &CodeMap<'_>) -> Found<String> {
+   let item = menu::menu_for_message(ix)?.item.bytes;
+   let menus = menu::menus_on_target(ix, item)?;
    let refusals = [
       ("person", menus.user.as_ref().err()),
       ("channel", menus.channel.as_ref().err()),
       ("server", menus.guild.as_ref().err()),
    ];
-   for (target, refusal) in refusals {
-      if let Some(err) = refusal {
-         return Err(format!("{target} menu: {err}"));
-      }
+   let refusals = refusals.iter();
+   let refusals = refusals.filter_map(|(target, err)| Some(format!("{target} menu: {}", (*err)?)));
+   let refusals = refusals.collect::<Vec<_>>();
+   if !refusals.is_empty() {
+      return Err(refusals.join("; "));
    }
    shown(Ok(menus))
 }
@@ -284,20 +286,20 @@ pub(super) fn builtin_lists(ix: &CodeMap<'_>) -> Found<String> {
 }
 
 pub(super) fn member_node_row(ix: &CodeMap<'_>) -> Found<String> {
-   let row = rows::member_row(ix)?;
+   let row = rows::row_of_member(ix)?;
    match row.name {
-      rows::NameSpot::Calls { .. } => shown(rows::node_row(ix, row.func)),
-      rows::NameSpot::Builder { .. } => Ok("rows are nodes".to_owned()),
-      rows::NameSpot::Closure { .. } => Ok("not located on arm64".to_owned()),
+      rows::NameSpot::Calls { .. } => shown(rows::row_as_node(ix, row.func)),
+      rows::NameSpot::Builder { .. } => Ok("this build makes rows out of nodes".to_owned()),
+      rows::NameSpot::Closure { .. } => Ok("nobody looked this up on arm64".to_owned()),
    }
 }
 
-pub(super) fn message_json(ix: &CodeMap<'_>) -> Found<String> {
-   let value = match message::message_json(ix) {
+pub(super) fn json_of_message(ix: &CodeMap<'_>) -> Found<String> {
+   let value = match message::json_of_message(ix) {
       Ok(found) => return shown(Ok(found)),
       Err(err) => err,
    };
-   match message::message_writer(ix) {
+   match message::writer_to_message(ix) {
       Ok(found) => Ok(format!("writer {found:x?}")),
       Err(writer) => Err(format!("{value}; {writer}")),
    }
@@ -305,7 +307,7 @@ pub(super) fn message_json(ix: &CodeMap<'_>) -> Found<String> {
 
 pub(super) fn window_decorations(ix: &CodeMap<'_>) -> Found<String> {
    if ix.image.format != Format::Elf {
-      return Ok(titlebar::ONLY_LINUX.to_owned());
+      return Ok(wheel::ONLY_LINUX.to_owned());
    }
    let found = titlebar::decorations(ix)?;
    let wayland = hookable(ix, found.wayland)?;
@@ -316,9 +318,9 @@ pub(super) fn window_decorations(ix: &CodeMap<'_>) -> Found<String> {
 }
 
 pub(super) fn shortcuts(ix: &CodeMap<'_>) -> Found<String> {
-   let found = gpui::keystroke_dispatch(ix)?;
+   let found = gpui::dispatch_of_keys(ix)?;
    Ok(format!(
-      "dispatch {:#x}, drop {:#x}",
+      "dispatches at {:#x}, drops at {:#x}",
       found.handler, found.drop_event
    ))
 }
@@ -331,16 +333,16 @@ pub(super) fn window_validation(ix: &CodeMap<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn settings_label(ix: &CodeMap<'_>) -> Found<String> {
-   let found = settings::settings_label(ix)?;
+pub(super) fn label_in_settings(ix: &CodeMap<'_>) -> Found<String> {
+   let found = settings::label_in_settings(ix)?;
    Ok(format!(
-      "{:#x} (id {:#x}, suffix {:#x})",
+      "{:#x}, id at {:#x}, suffix at {:#x}",
       found.name, found.id.whole, found.id.brand
    ))
 }
 
-pub(super) fn settings_visibility(ix: &CodeMap<'_>) -> Found<String> {
-   let guards = settings::settings_visibility(ix)?;
+pub(super) fn sight_in_settings(ix: &CodeMap<'_>) -> Found<String> {
+   let guards = settings::sight_in_settings(ix)?;
    let guards = guards.iter().map(|guard| {
       let (byte, page) = (guard.imm8(), guard.page());
       format!("{:#x} (imm8 {byte:#x}, page {page})", guard.cmp)
@@ -348,11 +350,11 @@ pub(super) fn settings_visibility(ix: &CodeMap<'_>) -> Found<String> {
    Ok(guards.collect::<Vec<_>>().join(", "))
 }
 
-pub(super) fn settings_section(ix: &CodeMap<'_>) -> Found<String> {
-   let found = settings::settings_section(ix)?;
+pub(super) fn section_in_settings(ix: &CodeMap<'_>) -> Found<String> {
+   let found = settings::section_in_settings(ix)?;
    let captured = match found.args {
-      settings::SectionArgs::Captured => ", captured arguments",
-      settings::SectionArgs::Direct => "",
+      settings::ArgsOfSection::Captured => ", captured arguments",
+      settings::ArgsOfSection::Direct => "",
    };
    Ok(format!(
       "{:#x} (page +{:#x}{captured})",
@@ -360,9 +362,9 @@ pub(super) fn settings_section(ix: &CodeMap<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn sidebar_rows(ix: &CodeMap<'_>) -> Found<String> {
-   let page = settings::settings_section(ix)?.page_at;
-   let rows = settings::settings_sidebar_rows(ix, page)?;
+pub(super) fn rows_of_sidebar(ix: &CodeMap<'_>) -> Found<String> {
+   let page = settings::section_in_settings(ix)?.page_at;
+   let rows = settings::rows_in_sidebar(ix, page)?;
    let sidebar = hookable(ix, rows.draw)?;
    let selected = match (hookable(ix, rows.selected.map), rows.selected.slot, ix.isa) {
       (Ok(selected), ..) => selected,
@@ -377,27 +379,28 @@ pub(super) fn sidebar_rows(ix: &CodeMap<'_>) -> Found<String> {
    Ok(format!("{rows:x?}, hooks {sidebar}, {selected}, {push}"))
 }
 
-pub(super) fn settings_title(ix: &CodeMap<'_>) -> Found<String> {
-   let page = settings::settings_section(ix)?.page_at;
-   let found = settings::settings_title(ix, page)?;
+pub(super) fn title_in_settings(ix: &CodeMap<'_>) -> Found<String> {
+   let page = settings::section_in_settings(ix)?.page_at;
+   let found = settings::title_in_settings(ix, page)?;
    let header = hookable(ix, found.header.draw)?;
-   let takes = if found.header.page.is_page {
+   let takes = if found.header.page.shows_page {
       "page"
    } else {
       "state"
    };
    Ok(format!(
-      "name {:#x}, translate {:#x}, header {header}, call {:#x}, {takes} arg {}",
+      "name at {:#x}, translate at {:#x}, header at {header}, its call at {:#x} with {takes}, \
+       argument {}",
       found.name.func, found.name.translate, found.name.call, found.header.page.argument
    ))
 }
 
-pub(super) fn page_select(ix: &CodeMap<'_>) -> Found<String> {
-   let page = settings::settings_section(ix)?.page_at;
+pub(super) fn select_on_page(ix: &CodeMap<'_>) -> Found<String> {
+   let page = settings::section_in_settings(ix)?.page_at;
    let changed = settings::page_switched(ix, page)?;
-   let found = settings::page_select(ix, page, changed)?;
+   let found = settings::select_on_page(ix, page, changed)?;
    Ok(format!(
-      "setter {:#x}, select {}",
+      "sets at {:#x}, selects {}",
       found.set_page,
       hookable(ix, found.click_row)?
    ))
@@ -413,8 +416,8 @@ pub(super) fn mana_theme(ix: &CodeMap<'_>) -> Found<String> {
       .transpose()?;
    let pool_set = pool_set.unwrap_or_else(|| "none".to_owned());
    Ok(format!(
-      "set_global {set_global}, pool {:#x}, pool_set {pool_set}, sync {:#x}, drop {:#x}, size \
-       {:#x}, get_mut {:#x}, colors {:#x} of {:#x}, {:x?}",
+      "set_global at {set_global}, pool at {:#x}, pool_set at {pool_set}, sync at {:#x}, drop at \
+       {:#x}, {:#x} bytes, get_mut at {:#x}, {:#x} colors from {:#x}, {:x?}",
       found.sync.pool,
       found.sync.theme,
       found.theme.drop,
@@ -426,8 +429,8 @@ pub(super) fn mana_theme(ix: &CodeMap<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn scene_draw(ix: &CodeMap<'_>) -> Found<String> {
-   let found = theme::scene_draw(ix)?;
+pub(super) fn draws_scene(ix: &CodeMap<'_>) -> Found<String> {
+   let found = theme::draws_scene(ix)?;
    let entry = if found.entry == found.draw {
       None
    } else {
@@ -445,13 +448,14 @@ pub(super) fn scene_draw(ix: &CodeMap<'_>) -> Found<String> {
       list.unwrap_or_else(|| "off".to_owned())
    });
    Ok(format!(
-      "draw {draw}, entry {entry}, quads +{:#x}, shadows {shadows}, clips {clips}, layers {layers}",
+      "drawn at {draw}, entered at {entry}, quads from +{:#x}, shadows {shadows}, clips {clips}, \
+       layers {layers}",
       found.quads
    ))
 }
 
-pub(super) fn optimistic_delete(ix: &CodeMap<'_>) -> Found<String> {
-   let found = settings::optimistic_delete_of(ix)?;
+pub(super) fn early_delete(ix: &CodeMap<'_>) -> Found<String> {
+   let found = settings::early_delete_in(ix)?;
    let deletes = found.remover.funcs.iter().map(|func| format!("{func:#x}"));
    let deletes = deletes.collect::<Vec<_>>().join(", ");
    let [own, other] = [found.remover.drops_local, found.sibling.drops_local]
@@ -487,8 +491,8 @@ pub(super) fn views(ix: &CodeMap<'_>) -> Found<String> {
    let known = known.collect::<Found<Vec<_>>>()?.join(", ");
    let entities = found.named.iter().filter(|entry| entry.entity).count();
    Ok(format!(
-      "{} named ({entities} entities, {} checked), {} unnamed of {} calls, cached {:#x}, \
-       placeholder {:#x}, update {:#x}; {known}",
+      "{} have a name ({entities} entities, {} looked at), {} of {} calls have none, cached at \
+       {:#x}, placeholder at {:#x}, update at {:#x}; {known}",
       found.named.len(),
       found.checked,
       found.unnamed.len(),
@@ -499,12 +503,12 @@ pub(super) fn views(ix: &CodeMap<'_>) -> Found<String> {
    ))
 }
 
-fn user_panels(ix: &CodeMap<'_>) -> Found<panel::UserPanel> {
-   panel::user_panels(ix, modal::div_id(ix)?)
+fn panels_by_user(ix: &CodeMap<'_>) -> Found<panel::UserPanel> {
+   panel::panels_by_user(ix, modal::box_name_call(ix)?)
 }
 
 pub(super) fn user_panel(ix: &CodeMap<'_>) -> Found<String> {
-   let found = user_panels(ix)?;
+   let found = panels_by_user(ix)?;
    let render = hookable(ix, found.render)?;
    let pair = if found.account_pair {
       "in a Div"
@@ -512,14 +516,15 @@ pub(super) fn user_panel(ix: &CodeMap<'_>) -> Found<String> {
       "elsewhere, own row"
    };
    Ok(format!(
-      "render {render} ({} args), wrap call {:#x} to {:#x}, anchor {}, account pair {pair}",
+      "drawn at {render} with {} args, wrapped at {:#x} by {:#x}, anchor {}, pair of accounts \
+       {pair}",
       found.args, found.wrap, found.wrapper, found.anchor
    ))
 }
 
-pub(super) fn front_session(ix: &CodeMap<'_>) -> Found<String> {
-   let panel = user_panels(ix)?;
-   let found = front_account::front_session(ix, panel.render, panel.args)?;
+pub(super) fn session_in_front(ix: &CodeMap<'_>) -> Found<String> {
+   let panel = panels_by_user(ix)?;
+   let found = account_in_front::session_in_front(ix, panel.render, panel.args)?;
    Ok(format!(
       "accessor {:#x} (window field {:#x}, args {} and {}), reads {:?}",
       found.accessor, found.field, found.window, found.app, found.reads
@@ -527,7 +532,7 @@ pub(super) fn front_session(ix: &CodeMap<'_>) -> Found<String> {
 }
 
 pub(super) fn user_panel_slot(ix: &CodeMap<'_>) -> Found<String> {
-   let found = voice_slot::voice_slot(ix, user_panels(ix)?.render)?;
+   let found = voice_slot::voice_slot(ix, panels_by_user(ix)?.render)?;
    let gate = if found.gate.is_none() {
       "needs"
    } else {
@@ -544,16 +549,19 @@ pub(super) fn mention_colors(ix: &CodeMap<'_>) -> Found<String> {
    shown(Ok(found))
 }
 
-pub(super) fn voice_name(ix: &CodeMap<'_>) -> Found<String> {
-   let found = voice::voice_name(ix)?;
+pub(super) fn name_in_voice(ix: &CodeMap<'_>) -> Found<String> {
+   let found = voice::name_in_voice(ix)?;
    if found.model.is_none() {
       return Err("the names in voice have no known style".to_owned());
    }
    shown(Ok(found))
 }
 
-pub(super) fn plugin_requests(ix: &CodeMap<'_>) -> Found<String> {
-   shown(http::plugin_requests(ix, &http::http_transport(ix)?))
+pub(super) fn requests_by_plugins(ix: &CodeMap<'_>) -> Found<String> {
+   shown(http::requests_by_plugins(
+      ix,
+      &http::transport_for_http(ix)?,
+   ))
 }
 
 pub(super) fn voice_join_request(ix: &CodeMap<'_>) -> Found<String> {
@@ -561,21 +569,21 @@ pub(super) fn voice_join_request(ix: &CodeMap<'_>) -> Found<String> {
 }
 
 pub(super) fn call_idle(ix: &CodeMap<'_>) -> Found<String> {
-   let (dm, afk) = (idle::dm_idle(ix)?, idle::guild_afk(ix)?);
+   let (dm, afk) = (idle::direct_call_idle(ix)?, idle::server_call_idle(ix)?);
    let polls = [dm, afk.move_check, afk.leave_check].map(|poll| hookable(ix, poll));
    let [dm, moves, disconnects] = polls;
    Ok(format!(
-      "dm {}, afk move {}, afk disconnect {}",
+      "in DMs {}, moved when away {}, hung up when away {}",
       dm?, moves?, disconnects?
    ))
 }
 
-pub(super) fn pending_counts(ix: &CodeMap<'_>) -> Found<String> {
-   let found = counts::pending_counts(ix)?;
+pub(super) fn open_tallies(ix: &CodeMap<'_>) -> Found<String> {
+   let found = counts::open_tallies(ix)?;
    let badges = entries(ix, found.badges.funcs())?;
    let friends = hookable(ix, found.counters.friends)?;
    Ok(format!(
-      "badges {badges}, friend requests {friends}, message requests {:#x}",
+      "badges at {badges}, friends asking at {friends}, messages asking at {:#x}",
       found.counters.requests
    ))
 }
@@ -601,7 +609,7 @@ pub(super) fn emoji_menu(ix: &CodeMap<'_>) -> Found<String> {
 pub(super) fn emoji_picker_menu(ix: &CodeMap<'_>) -> Found<String> {
    let (_, items) = server_menu(ix)?;
    let found = emoji::picker_menu(ix, items.make, items.bytes)?;
-   entries(ix, [found.rows, found.emoji_picked, found.sticker_picked])?;
+   entries(ix, [found.rows, found.took_emoji, found.took_sticker])?;
    shown(Ok(found))
 }
 
@@ -633,7 +641,7 @@ pub(super) fn dm_list_rows(ix: &CodeMap<'_>) -> Found<String> {
 }
 
 pub(super) fn picture_fit(ix: &CodeMap<'_>) -> Found<String> {
-   let builders = image::img_builders(ix, layouts(ix)?.div.interactivity.bytes)?;
+   let builders = image::img_parts(ix, layouts(ix)?.div.interactivity.bytes)?;
    hex(
       builders
          .fit
@@ -641,8 +649,8 @@ pub(super) fn picture_fit(ix: &CodeMap<'_>) -> Found<String> {
    )
 }
 
-pub(super) fn folder_grid(ix: &CodeMap<'_>) -> Found<String> {
-   let found = folder_icon::folder_grid(ix)?;
+pub(super) fn grid_of_folder(ix: &CodeMap<'_>) -> Found<String> {
+   let found = folder_icon::grid_of_folder(ix)?;
    let fade = found.check(ix.isa, || Ok(scale_fade::scale_fade(ix)?.layout))?;
    let grid = hookable(ix, found.draw)?;
    let folder = found.make_id.map(|at| format!("{at:#x}"));
@@ -657,7 +665,7 @@ pub(super) fn server_list_heights(ix: &CodeMap<'_>) -> Found<String> {
    let found = rail::list(ix)?;
    let render = hookable(ix, found.render)?;
    Ok(format!(
-      "render {render}, list at self+{:#x} (borrow +{:#x}), remeasure {:#x}",
+      "drawn at {render}, its list +{:#x} (borrowed +{:#x}), measured at {:#x}",
       found.field, found.borrow, found.measure_anew
    ))
 }
@@ -666,7 +674,7 @@ pub(super) fn server_tooltip(ix: &CodeMap<'_>) -> Found<String> {
    let found = tooltip::tooltip(ix)?;
    let render = hookable(ix, found.render)?;
    Ok(format!(
-      "render {render}, server id at self+{:#x}",
+      "drawn at {render}, the server's id is +{:#x}",
       found.guild
    ))
 }
@@ -682,10 +690,10 @@ pub(super) fn channel_column(ix: &CodeMap<'_>) -> Found<String> {
    let gate = match found.gate {
       channel::ResizeGate::Field(patch) => {
          let code = &patch.patched[..patch.len];
-         format!("covered flag {:#x} -> {code:x?}", patch.site)
+         format!("covered: {:#x} turns into {code:x?}", patch.site)
       },
       channel::ResizeGate::Call { covered, site } => {
-         format!("covered {} (call {site:#x})", hookable(ix, covered)?)
+         format!("covered: {}, called at {site:#x}", hookable(ix, covered)?)
       },
    };
    let inline = found
@@ -695,7 +703,7 @@ pub(super) fn channel_column(ix: &CodeMap<'_>) -> Found<String> {
    let hooks = [found.width, found.column, found.publish].map(|func| hookable(ix, func));
    let [width, column, publish] = hooks;
    Ok(format!(
-      "width {}, column {} (call {:#x}), publish {}{inline}, {gate}, rail {:#x}",
+      "width at {}, column at {} (called at {:#x}), told at {}{inline}, {gate}, rail at {:#x}",
       width?, column?, found.column_at, publish?, found.rail
    ))
 }
@@ -706,7 +714,7 @@ pub(super) fn channel_row(ix: &CodeMap<'_>) -> Found<String> {
    if ix.isa == Isa::Aarch64 {
       "sp".clone_into(&mut frame);
       entry = format!(
-         ", setter {}, name [sp+{:#x}]",
+         ", sets at {}, its name is at sp+{:#x}",
          hookable(ix, found.naming.func)?,
          found.name
       );
@@ -717,7 +725,7 @@ pub(super) fn channel_row(ix: &CodeMap<'_>) -> Found<String> {
       .map(|args| format!("window +{:#x}, app +{:#x}", args.window, args.app));
    let args = args.unwrap_or_else(|| "no window".to_owned());
    Ok(format!(
-      "{} (label call {:#x}, channel [{frame}+{:#x}], label +{:#x}, {args}{entry})",
+      "{} (label at {:#x}, channel in [{frame}+{:#x}], label from +{:#x}, {args}{entry})",
       hookable(ix, found.draw)?,
       found.naming.call,
       found.state.channel,
@@ -745,14 +753,14 @@ pub(super) fn channel_buttons(ix: &CodeMap<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn channel_row_start(ix: &CodeMap<'_>) -> Found<String> {
-   let found = channel::channel_row_start(ix)?;
+pub(super) fn start_of_channel_row(ix: &CodeMap<'_>) -> Found<String> {
+   let found = channel::start_of_channel_row(ix)?;
    Ok(format!("call {:#x}, slot +{:#x}", found.call, found.slot))
 }
 
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
-pub(super) fn channel_toolbar(ix: &CodeMap<'_>) -> Found<String> {
-   let found = channel::channel_toolbar(ix)?;
+pub(super) fn toolbar_of_channel(ix: &CodeMap<'_>) -> Found<String> {
+   let found = channel::toolbar_of_channel(ix)?;
    let (button, append) = (hookable(ix, found.button.make)?, hookable(ix, found.add)?);
    let flag = if found.button.takes_flag {
       "with flag"
@@ -760,7 +768,8 @@ pub(super) fn channel_toolbar(ix: &CodeMap<'_>) -> Found<String> {
       "no flag"
    };
    Ok(format!(
-      "button {button}, append {append}, id {:#x}, sizes {:#x}/{:#x}, click +{:#x}, {flag}",
+      "button at {button}, added at {append}, its id at {:#x}, bytes {:#x}/{:#x}, click from \
+       +{:#x}, {flag}",
       found.members, found.button.bytes, found.bytes, found.button.click
    ))
 }

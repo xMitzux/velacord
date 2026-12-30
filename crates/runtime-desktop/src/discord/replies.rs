@@ -11,22 +11,22 @@ use phoenix_runtime::discord::{
    Checked,
    PendingCall,
    check_response,
-   log_response_headers,
-   run_response_hooks,
-   take_response,
+   claim_response,
+   note_response_headers,
+   tell_response_watchers,
 };
 use phoenix_sigs::locate::http::{
-   HttpTransport,
    PIECES_BODY,
    PIECES_HEADERS,
    PIECES_RESULT_SIZE,
-   ResponseLayout,
+   ShapeOfResponse,
+   TransportForHttp,
    WHOLE_RESULT_SIZE,
 };
 
 use super::{
    bytes::Bytes,
-   headers::HeaderMap,
+   headers::HeaderTable,
    memory::{
       Boxed,
       Object,
@@ -41,7 +41,7 @@ use crate::detour::{
 
 #[repr(C)]
 pub struct Whole {
-   headers: HeaderMap,
+   headers: HeaderTable,
    body:    VecParts,
    status:  u16,
    _rest:   [u8; 6],
@@ -82,7 +82,7 @@ impl Streamed {
       is_stream.then_some(self.body)
    }
 
-   pub const unsafe fn headers(&self) -> &HeaderMap {
+   pub const unsafe fn headers(&self) -> &HeaderTable {
       unsafe { &*ptr::from_ref(self).byte_add(PIECES_HEADERS).cast() }
    }
 
@@ -96,13 +96,13 @@ impl Streamed {
    }
 }
 
-type WholeFn = unsafe fn(*mut c_void, *mut c_void) -> Whole;
-pub type StreamedFn = unsafe fn(*mut c_void, *mut c_void) -> Streamed;
+type WholeCall = unsafe fn(*mut c_void, *mut c_void) -> Whole;
+pub type StreamedCall = unsafe fn(*mut c_void, *mut c_void) -> Streamed;
 
 #[derive(Clone, Copy)]
 pub enum Replies {
-   Whole(WholeFn),
-   Streamed { poll: StreamedFn, status: usize },
+   Whole(WholeCall),
+   Streamed { poll: StreamedCall, status: usize },
 }
 
 static REPLIES: OnceLock<Replies> = OnceLock::new();
@@ -111,35 +111,35 @@ pub fn known() -> Option<Replies> {
    REPLIES.get().copied()
 }
 
-pub fn find(found: &HttpTransport) {
+pub fn find(found: &TransportForHttp) {
    let replies = match &found.response {
-      Ok(ResponseLayout::Buffered) => Replies::Whole(function_at(found.poll.func)),
-      Ok(ResponseLayout::Streamed { status }) => {
+      Ok(ShapeOfResponse::Buffered) => Replies::Whole(function_at(found.poll.func)),
+      Ok(ShapeOfResponse::Streamed { status }) => {
          Replies::Streamed {
             poll:   function_at(found.poll.func),
             status: *status,
          }
       },
-      Err(err) => return log::warn!("discord desktop: responses are left alone: {err}"),
+      Err(err) => return log::warn!("answers: left as they are: {err}"),
    };
    REPLIES.get_or_init(|| replies);
 }
 
 pub fn watch(image: &Image<'static>, slots: &[usize]) {
    let detour = match known() {
-      Some(Replies::Whole(_)) => address_of::<WholeFn>(whole),
-      Some(Replies::Streamed { .. }) => address_of::<StreamedFn>(streamed),
+      Some(Replies::Whole(_)) => address_of::<WholeCall>(whole),
+      Some(Replies::Streamed { .. }) => address_of::<StreamedCall>(streamed),
       None => return,
    };
    let slots = Vec::from_iter(slots.iter().map(|&slot| (slot, detour)));
-   match unsafe { image.swap_words(&slots) } {
+   match unsafe { image.exchange_words(&slots) } {
       Ok(_) => {
          log::info!(
-            "discord desktop: hooked HTTP send and {} poll vtable slots",
+            "answers: following what is sent and {} places that poll",
             slots.len()
          );
       },
-      Err(err) => log::error!("discord desktop: failed to hook HTTP transport: {err}"),
+      Err(err) => log::error!("answers: can't follow Discord's HTTP code: {err}"),
    }
 }
 
@@ -159,7 +159,7 @@ unsafe fn whole(future: *mut c_void, cx: *mut c_void) -> Whole {
    if reply.tag() == Whole::WAITING {
       return reply;
    }
-   let asked = take_response(future.addr() as u64);
+   let asked = claim_response(future.addr() as u64);
    if let Some(asked) = asked.filter(|_| reply.tag() != Whole::FAILED) {
       checked(|| unsafe { ask_plugins(&mut reply, asked) });
    }
@@ -167,12 +167,12 @@ unsafe fn whole(future: *mut c_void, cx: *mut c_void) -> Whole {
 }
 
 unsafe fn ask_plugins(reply: &mut Whole, asked: PendingCall) {
-   log_response_headers(&asked, &unsafe { reply.headers.read() });
+   note_response_headers(&asked, &unsafe { reply.headers.read() });
    let body = unsafe { reply.body.read() };
-   let (status, changed) = run_response_hooks(asked, reply.status.into(), body.to_vec());
+   let (status, changed) = tell_response_watchers(asked, reply.status.into(), body.to_vec());
    reply.status = u16::try_from(status).unwrap_or(reply.status);
    if changed != body && !unsafe { reply.body.set(&changed) } {
-      log::warn!("discord onResponse: cannot grow response body without host allocator");
+      log::warn!("answers: a longer body needs Discord's memory functions");
    }
 }
 
@@ -184,13 +184,13 @@ unsafe fn streamed(future: *mut c_void, cx: *mut c_void) -> Streamed {
    if reply.tag == Streamed::WAITING {
       return reply;
    }
-   let asked = take_response(future.addr() as u64);
+   let asked = claim_response(future.addr() as u64);
    if let Some(asked) = asked.filter(|_| reply.tag != Streamed::FAILED) {
       let status = unsafe { reply.status(status) }.into();
       if let Some(stream) = reply.stream() {
          reply.body = Gathering::over(stream, asked, status);
       } else {
-         checked(|| run_response_hooks(asked, status, Vec::new()));
+         checked(|| tell_response_watchers(asked, status, Vec::new()));
       }
    }
    reply
@@ -314,7 +314,7 @@ impl Gathering {
                };
                if !asked.waits_for_plugins() {
                   let status = self.status;
-                  checked(|| run_response_hooks(asked, status, body.clone()));
+                  checked(|| tell_response_watchers(asked, status, body.clone()));
                   return Item::of(body);
                }
                self.stage = Stage::Asking(check_response(asked, self.status, body));
@@ -340,7 +340,7 @@ impl Gathering {
 impl Drop for Gathering {
    fn drop(&mut self) {
       if let Some(Unread { asked, body }) = self.unread.take() {
-         checked(|| run_response_hooks(asked, self.status, body));
+         checked(|| tell_response_watchers(asked, self.status, body));
       }
    }
 }
@@ -381,9 +381,9 @@ pub mod tests {
    use phoenix_runtime::{
       discord::{
          CallFilter,
-         add_response_hook,
-         remove_response_hook,
-         watch_response,
+         expect_response,
+         unwatch_responses,
+         watch_responses,
       },
       permissions::{
          Permission,
@@ -408,12 +408,12 @@ pub mod tests {
             body,
             _rest: [0; 7],
          };
-         let headers = HeaderMap::build(&[], &mut Blocks::default()).unwrap();
+         let headers = HeaderTable::build(&[], &mut Blocks::default()).unwrap();
          let place = ptr::from_mut(&mut reply).cast::<c_void>();
          unsafe {
             place
                .byte_add(PIECES_HEADERS)
-               .cast::<HeaderMap>()
+               .cast::<HeaderTable>()
                .write(headers);
             place.byte_add(STATUS).cast::<u16>().write(status);
          }
@@ -486,9 +486,9 @@ pub mod tests {
       };
       let permissions = Permissions([Permission::DiscordRead].into());
       let hook = u64::MAX;
-      add_response_hook(hook, filter, Arc::new(permissions), Permission::DiscordRead);
-      let asked = watch_response("GET", &format!("https://discord.com/api/v9{path}")).unwrap();
-      remove_response_hook(hook);
+      watch_responses(hook, filter, Arc::new(permissions), Permission::DiscordRead);
+      let asked = expect_response("GET", &format!("https://discord.com/api/v9{path}")).unwrap();
+      unwatch_responses(hook);
       (Gathering::over(source, asked, 200), ended)
    }
 

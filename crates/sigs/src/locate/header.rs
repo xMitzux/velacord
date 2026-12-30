@@ -3,6 +3,7 @@ use crate::{
    index::{
       Body,
       CodeMap,
+      Func,
       Line,
       Value,
       flow::{
@@ -20,7 +21,7 @@ mod style;
 mod svg;
 mod text;
 
-pub(crate) use self::text::takes_nothing;
+pub(crate) use self::text::needs_no_argument;
 pub use self::{
    badges::Badges,
    nodes::{
@@ -29,34 +30,34 @@ pub use self::{
       node_image,
       node_tooltip,
    },
-   sites::HeaderSite,
+   sites::SpotInHeader,
    style::{
       NameFont,
       NameHeight,
-      NameStyle,
-      name_color,
-      name_style,
+      StyleForName,
+      color_for_name,
+      style_for_name,
    },
-   svg::NodeSvg,
+   svg::SvgInNode,
    text::{
-      NodeText,
-      node_text,
+      TextInNode,
+      text_in_node,
    },
 };
 
-pub const MAX_HEADER_BUILDERS: usize = 3;
+pub const BUILDER_LIMIT: usize = 3;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct MessageHeader {
-   pub sites:     Vec<HeaderSite>,
+pub struct HeaderOfMessage {
+   pub sites:     Vec<SpotInHeader>,
    pub badges:    Option<Badges>,
    pub add_child: usize,
-   pub svg:       NodeSvg,
+   pub svg:       SvgInNode,
 }
 
-impl MessageHeader {
+impl HeaderOfMessage {
    #[must_use]
-   pub fn shared_producer(&self) -> Option<usize> {
+   pub fn common_source(&self) -> Option<usize> {
       let producers = self.sites.iter().map(|site| site.make_name);
       let uses = |wanted: &usize| {
          producers
@@ -72,42 +73,40 @@ impl MessageHeader {
    }
 }
 
-pub fn message_header(ix: &CodeMap<'_>) -> Found<MessageHeader> {
-   let templates = ix.text(b"\x0fheader-app-tag-\xc0\x00").into_iter();
-   let template = templates.single("header app tag template")?;
-   let builders = ix.flat_loaders(template..template + 1);
-   if !(2..=MAX_HEADER_BUILDERS).contains(&builders.len()) {
-      return Err(format!(
-         "{} functions build a header app tag",
-         builders.len()
-      ));
+pub fn header_of_message(ix: &CodeMap<'_>) -> Found<HeaderOfMessage> {
+   let template = ix.only_text(
+      b"\x0fheader-app-tag-\xc0\x00",
+      "template of the app tag beside a name",
+   )?;
+   let builders = ix.plain_loaders(template..template + 1);
+   let (starts, count) = (builders.starts(), builders.len());
+   if !(2..=BUILDER_LIMIT).contains(&count) {
+      return Err(format!("{count} functions build a header app tag"));
    }
-   let bodies = builders.iter().map(|func| (func.start, func.flat_body()));
-   let bodies = bodies.collect::<Vec<_>>();
-   let callees = bodies.iter().flat_map(|(_, body)| body.calls());
-   let callees = callees.map(|(_, callee)| callee).settled().into_iter();
-   let child_node = callees
-      .filter(|&callee| is_child_node(ix, callee))
-      .single("header child_node")?;
-   let starts = builders.starts();
+   let bodies = builders.iter().map(Func::flat_body).collect::<Vec<_>>();
+   let callees = bodies
+      .iter()
+      .flat_map(|body| body.calls().map(|(_, callee)| callee));
+   let mut child_nodes = callees.settled();
+   child_nodes.retain(|&callee| comes_from_child(ix, callee));
+   let child_node = child_nodes.into_iter().single("header child_node")?;
    let search = sites::Search {
       ix,
       builders: &starts,
       child_node,
       template,
    };
-   let sites = bodies
-      .iter()
-      .map(|(builder, body)| search.site(*builder, body));
-   Ok(MessageHeader {
+   let sites = starts.iter().zip(&bodies);
+   let sites = sites.map(|(&builder, body)| search.site(builder, body));
+   Ok(HeaderOfMessage {
       sites:     sites.collect::<Found<_>>()?,
       badges:    badges::badges(ix, &starts, child_node),
       add_child: child_node,
-      svg:       svg::node_svg(ix, child_node)?,
+      svg:       svg::svg_in_node(ix, child_node)?,
    })
 }
 
-fn is_child_node(ix: &CodeMap<'_>, func: usize) -> bool {
+fn comes_from_child(ix: &CodeMap<'_>, func: usize) -> bool {
    const HEAD: usize = 20;
    const CHILD_IN_LEAF: isize = 8;
    let (Ok(func), Some(child)) = (ix.func(func), ix.isa.arg(1)) else {

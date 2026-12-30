@@ -1,36 +1,24 @@
 use velacord_sdk::{
    ToJson as _,
    build,
+   clock,
+   commands::Slash,
+   friends,
+   names,
+   options::OptionRow,
+   page,
 };
-mod cache;
-mod clock;
 mod opts;
-mod page;
-mod presence;
 
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Spot,
    app,
-   commands::{
-      self,
-      Call,
-      Command,
-      Form,
-   },
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   commands,
+   commands::Call,
+   events,
+   events::Heard,
    options,
    screen,
    store,
@@ -73,17 +61,15 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
-   open:    HashMap<(u64, String), usize>,
-   music:   bool,
-   search:  String,
+   open:   HashMap<(u64, String), usize>,
+   music:  bool,
+   search: String,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static ENTRIES: RefCell<Option<Vec<Entry>>> = const { RefCell::new(None) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   ENTRIES: Option<Vec<Entry>>;
+   SAVING: Cell<bool>;
 }
 
 fn with_entries<R>(work: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
@@ -101,7 +87,7 @@ fn with_entries<R>(work: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -127,12 +113,12 @@ fn save_now() {
    }
 }
 
-fn wanted(act: &presence::Act) -> bool {
-   act.kind != presence::LISTENING || STATE.with_borrow(|state| state.music)
+fn wanted(act: &friends::Act) -> bool {
+   act.kind != friends::LISTENING || STATE.with_borrow(|state| state.music)
 }
 
-async fn on_seen(seen: presence::Seen) {
-   if !presence::is_friend(seen.user) {
+async fn on_seen(seen: friends::Seen) {
+   if !friends::is_friend(seen.user) {
       return;
    }
    let at = app::clock();
@@ -149,7 +135,7 @@ async fn on_seen(seen: presence::Seen) {
          if drop_short && index + 1 == with_entries(|entries| entries.len()) {
             with_entries(|entries| entries.pop());
          }
-         save_soon();
+         write_shortly();
       }
    }
    for act in seen.started() {
@@ -160,7 +146,7 @@ async fn on_seen(seen: presence::Seen) {
       if STATE.with_borrow(|state| state.open.contains_key(&key)) {
          continue;
       }
-      let name = cache::user_name(seen.user).await;
+      let name = names::person(seen.user).await;
       let late = seen.seeding || !act.fresh();
       let start = match act.started {
          Some(started) if started <= at => started,
@@ -180,16 +166,16 @@ async fn on_seen(seen: presence::Seen) {
          entries.len() - 1
       });
       STATE.with_borrow_mut(|state| state.open.insert(key, index));
-      save_soon();
+      write_shortly();
    }
 }
 
 fn verb(kind: i64) -> &'static str {
    match kind {
-      presence::STREAMING => "streamed",
-      presence::LISTENING => "listened to",
-      presence::WATCHING => "watched",
-      presence::COMPETING => "competed in",
+      friends::STREAMING => "streamed",
+      friends::LISTENING => "listened to",
+      friends::WATCHING => "watched",
+      friends::COMPETING => "competed in",
       _ => "played",
    }
 }
@@ -228,14 +214,14 @@ fn build() -> Option<Node> {
          day = Some(entry_day);
          build::add(
             &column,
-            build::text(&clock::date(entry.start), Lettering::Title),
+            build::text(&clock::short_date(entry.start), Lettering::Title),
          );
       }
       let running = entry.end == 0;
       let end = if running { app::clock() } else { entry.end };
       let accent = match entry.kind {
-         presence::LISTENING => PINK,
-         presence::STREAMING => RED,
+         friends::LISTENING => PINK,
+         friends::STREAMING => RED,
          _ => VIOLET,
       };
       let card = build::card(
@@ -306,7 +292,7 @@ async fn wipe() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    with_entries(Vec::clear);
@@ -328,54 +314,38 @@ struct ActivityLog;
 impl Plugin for ActivityLog {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::switch(
-            "music",
-            "Also music",
-            "Also log songs your friends listen to. This makes the log much longer",
+         OptionRow::switch(
+            [
+               "music",
+               "Also music",
+               "Also log songs your friends listen to. This makes the log much longer",
+            ],
             false,
          ),
-         opts::button(
+         OptionRow::button([
             "open",
             "Open the activity log",
             "Shows what your friends did and when",
-         ),
-         opts::button(
+         ]),
+         OptionRow::button([
             "wipe",
             "Delete the activity log",
             "Deletes everything logged so far",
-         ),
+         ]),
       ]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in presence::EVENTS {
-         match events::listen(HOOK_PRESENCE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(friends::EVENTS.map(|event| (HOOK_PRESENCE, event))) {
          return Err("This Discord version doesn't share what friends are doing".to_owned());
       }
-      let command = commands::add(
-         COMMAND,
-         "activitylog",
-         "See what your friends played and when",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /activitylog: {err:?}")))
-      .ok();
+      Slash::new("activitylog", "See what your friends played and when").offer(COMMAND);
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
          state.music = opts::flag("music", false);
       });
-      presence::load_friends().await;
+      friends::load().await;
       Ok(())
    }
 
    async fn heard(_tag: u32, payload: &Heard) {
-      for seen in presence::handle(&payload.name.clone(), payload) {
+      for seen in friends::handle(&payload.name, payload) {
          on_seen(seen).await;
       }
    }
@@ -398,10 +368,10 @@ impl Plugin for ActivityLog {
    }
 
    async fn pressed(key: String) {
-      match key.as_str() {
-         "open" => open(),
-         "wipe" => wipe().await,
-         _ => {},
+      if key == "wipe" {
+         wipe().await;
+      } else {
+         open();
       }
    }
 

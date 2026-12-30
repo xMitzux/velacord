@@ -9,14 +9,14 @@ use super::actions::Action;
 use super::{
    fields::FORM,
    spec::{
-      OnPress,
       OnText,
+      WhenPressed,
    },
    stage::{
       self,
       Content,
    },
-   work::page_work,
+   work::do_for_page,
 };
 #[cfg(any(x86_desktop, target_os = "macos"))]
 use crate::detour::guarded;
@@ -55,24 +55,18 @@ impl Form {
          button,
          is_new: true,
          status: Status::Idle,
-         unreadable: "Could not read the text field",
+         unreadable: "The text in the field can't be read",
          submit,
       }
    }
 }
 
 #[derive(Clone)]
-pub struct SettingField {
+pub struct FieldForSetting {
    pub title:  String,
    pub plugin: String,
    pub key:    String,
-   pub then:   Option<OnPress>,
-}
-
-#[derive(Clone)]
-pub struct Prompt {
-   pub title:     String,
-   pub on_submit: OnText,
+   pub then:   Option<WhenPressed>,
 }
 
 pub fn submit(app: *mut c_void) {
@@ -85,7 +79,7 @@ pub fn submit(app: *mut c_void) {
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
-pub fn submit_on_enter(app: *mut c_void) -> bool {
+pub fn enter_sends(app: *mut c_void) -> bool {
    let action = match stage::opened() {
       Some(Content::Form(form)) if !matches!(form.status, Status::Working(_)) => {
          Some(Action::Here(submit))
@@ -109,10 +103,10 @@ fn close() {
 
 fn install(url: String) {
    if url.is_empty() {
-      let what = "Enter an https:// link to a .wasm plugin file";
+      let what = "A link has to start with https:// and end in .wasm";
       return stage::show_status(Status::failed(what));
    }
-   let what = "Downloading and installing plugin...";
+   let what = "Getting and adding the plugin...";
    stage::show_status(Status::Working(what.to_owned()));
    thread::spawn(move || {
       match phoenix_runtime::install(&url) {
@@ -126,19 +120,19 @@ fn install(url: String) {
    });
 }
 
-pub fn open_install_url() {
-   let title = "Install Plugin from URL".to_owned();
+pub fn ask_where_from() {
+   let title = "Add a plugin from a link".to_owned();
    let about = "Paste an https:// link to a .wasm plugin for Velacord.".to_owned();
    stage::show_alone(Content::Form(Form {
       subtitle: Some(about),
       hint: "https://example.com/plugin.wasm",
-      unreadable: "Could not read URL field",
+      unreadable: "The link can't be read",
       ..Form::new(title, "Install Plugin", Arc::new(install))
    }));
 }
 
-pub fn open_setting_editor(field: SettingField) {
-   let SettingField {
+pub fn open_setting_editor(field: FieldForSetting) {
+   let FieldForSetting {
       title,
       plugin,
       key,
@@ -149,7 +143,7 @@ pub fn open_setting_editor(field: SettingField) {
       phoenix_runtime::set_setting(&plugin, &key, phoenix_runtime::Chosen::Text(text));
       stage::close_open();
       if let Some(then) = then.clone() {
-         page_work(move || then());
+         do_for_page(move || then());
       }
    };
    stage::show_over_open_page(Content::Form(Form {
@@ -159,14 +153,15 @@ pub fn open_setting_editor(field: SettingField) {
    }));
 }
 
-pub fn open_prompt(prompt: Prompt) {
-   let Prompt { title, on_submit } = prompt;
+pub fn ask_for_text(title: &str, answered: impl Fn(String) + Send + Sync + 'static) {
+   let answered = Arc::new(answered);
    let send = move |text: String| {
       if !text.is_empty() {
          stage::close_open();
-         let on_submit = Arc::clone(&on_submit);
-         thread::spawn(move || on_submit(text));
+         let answered = Arc::clone(&answered);
+         thread::spawn(move || answered(text));
       }
    };
-   stage::show_alone(Content::Form(Form::new(title, "Send", Arc::new(send))));
+   let form = Form::new(title.to_owned(), "Send", Arc::new(send));
+   stage::show_alone(Content::Form(form));
 }

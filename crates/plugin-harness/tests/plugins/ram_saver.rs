@@ -20,7 +20,7 @@ fn programs_started_from_discord_do_not_count() {
       app.wait(Duration::from_secs(2));
       assert_eq!(app.button(ButtonSpot::ServerList).label(), "186 MB");
       assert_eq!(app.toasts(), [
-         "Discord: 186 MB \u{2192} 186 MB (nothing to free right now)"
+         "Discord: 186 MB \u{2192} 186 MB (all of it is in use)"
       ]);
    });
 }

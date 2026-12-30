@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::{
    DAY,
-   utc,
+   NOVEMBER_23,
 };
 use crate::detect::{
    fold::fold_name,
@@ -20,7 +20,7 @@ use crate::detect::{
 };
 
 fn now() -> i64 {
-   utc(2026, 11, 23)
+   NOVEMBER_23
 }
 
 fn friends() -> HashMap<String, String> {
@@ -303,25 +303,13 @@ fn file_risks() {
 
 #[test]
 fn staff_impersonation_names() {
-   for name in [
-      "Discord Support",
-      "D1scord Trust & Safety",
-      "discord_staff",
-      "HypeSquad Events",
-      "DISCORD",
-      "D\u{456}scord Official",
-   ] {
-      assert!(looks_like_discord_staff(name), "{name}");
-   }
-   for name in [
-      "Max",
-      "discordfan",
-      "Support Bot",
-      "Server Staff",
-      "Discordia",
-   ] {
-      assert!(!looks_like_discord_staff(name), "{name}");
-   }
+   let staff = "Discord Support/D1scord Trust & Safety/discord_staff/HypeSquad Events/DISCORD/D\u{456}scord Official";
+   assert!(staff.split('/').all(looks_like_discord_staff), "{staff}");
+   let people = "Max/discordfan/Support Bot/Server Staff/Discordia";
+   let mistaken = people
+      .split('/')
+      .find(|name| looks_like_discord_staff(name));
+   assert_eq!(mistaken, None);
    assert_eq!(fold_name("M@x_1"), "maxi");
 }
 

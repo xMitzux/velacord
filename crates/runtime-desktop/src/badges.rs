@@ -9,10 +9,11 @@ use crate::{
       guarded,
    },
    gpui,
-   host::text_at,
+   host::words_at,
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
 };
 
@@ -29,20 +30,16 @@ type Fetch =
 static FETCH: Original<Fetch> = Original::new();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = located::get("locate::media_fetch", || {
-      let fetch = locate::media_fetch(ix)?;
+   let found = located::get("locate::fetch_of_media", || {
+      let fetch = locate::fetch_of_media(ix)?;
       Ok(fetch.start)
    });
-   let target = match found {
-      Ok(target) => target,
-      Err(err) => {
-         log::warn!("desktop badges: {err}, custom badge icons disabled");
-         return;
-      },
+   let Some(target) = found.or_warn("desktop badges", "badges keep Discord's pictures") else {
+      return;
    };
-   let what = "desktop badges: media_fetch hook failed";
+   let what = "badges: can't follow picture downloads";
    if unsafe { FETCH.at_entry(image, target, fetch, what) } {
-      log::info!("desktop badges: hooked libdiscord_media::fetch @ {target:#x}");
+      log::info!("badges: following picture downloads at {target:#x}");
    }
 }
 
@@ -65,7 +62,7 @@ unsafe fn fetch(
 ) -> Pending {
    let real = guarded(|| {
       let len = Some(len).filter(|len| (BADGE.len() + 1..=LONGEST).contains(len))?;
-      let real = real_url(unsafe { text_at(url, len) }?)?;
+      let real = real_url(unsafe { words_at(url, len) }?)?;
       Some(gpui::intern_str(&real))
    });
    let (url, len) = real

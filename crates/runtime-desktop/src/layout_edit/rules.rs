@@ -104,7 +104,12 @@ impl Sides for Rect {
 }
 
 pub const fn rect(left: f32, top: f32, wide: f32, tall: f32) -> Rect {
-   Rect { left, top, wide, tall }
+   Rect {
+      left,
+      top,
+      wide,
+      tall,
+   }
 }
 
 pub const fn usual_edge(part: ScreenPart) -> Option<Edge> {
@@ -180,7 +185,10 @@ const fn usual(part: ScreenPart) -> ScreenPiece {
 pub fn guess(pieces: &[ScreenPiece], [wide, tall]: [f32; 2]) -> Rects {
    let mut rects = Rects::default();
    let mut rest = rect(0.0, 0.0, wide, tall);
-   for piece in pieces.iter().filter(|piece| !piece.hidden && in_order(piece.part)) {
+   for piece in pieces
+      .iter()
+      .filter(|piece| !piece.hidden && in_order(piece.part))
+   {
       let found = match (piece.place, usual_edge(piece.part)) {
          (ScreenPlace::Free(spot), _) => of_spot(spot, [wide, tall]),
          (ScreenPlace::Docked(dock), _) => cut(&mut rest, piece.part, dock),
@@ -196,7 +204,10 @@ pub fn guess(pieces: &[ScreenPiece], [wide, tall]: [f32; 2]) -> Rects {
       rects[at(piece.part)] = Some(found);
    }
    for part in [ScreenPart::Panel, ScreenPart::Chat, ScreenPart::MessageBox] {
-      let Some(piece) = pieces.iter().find(|piece| piece.part == part && !piece.hidden) else {
+      let Some(piece) = pieces
+         .iter()
+         .find(|piece| piece.part == part && !piece.hidden)
+      else {
          continue;
       };
       let mut around = if part == ScreenPart::MessageBox {
@@ -224,7 +235,11 @@ pub fn guess(pieces: &[ScreenPiece], [wide, tall]: [f32; 2]) -> Rects {
 
 fn cut(rest: &mut Rect, part: ScreenPart, dock: Dock) -> Rect {
    let room = [rest.wide, rest.tall];
-   let size = if dock.size > 0.0 { dock.size } else { across(part, dock.edge) };
+   let size = if dock.size > 0.0 {
+      dock.size
+   } else {
+      across(part, dock.edge)
+   };
    let size = size.min(room[usize::from(!upright(dock.edge))]);
    let strip = match dock.edge {
       Edge::Left => rect(rest.left, rest.top, size, rest.tall),
@@ -245,8 +260,19 @@ fn cut(rest: &mut Rect, part: ScreenPart, dock: Dock) -> Rect {
    if dock.hold == Hold::Fill {
       return strip;
    }
-   let full = if upright(dock.edge) { strip.tall } else { strip.wide };
-   let length = full * if dock.length > 0.0 { dock.length } else { along(part) }.min(100.0) / 100.0;
+   let full = if upright(dock.edge) {
+      strip.tall
+   } else {
+      strip.wide
+   };
+   let length = full
+      * if dock.length > 0.0 {
+         dock.length
+      } else {
+         along(part)
+      }
+      .min(100.0)
+      / 100.0;
    let skip = match dock.hold {
       Hold::Fill | Hold::Start => 0.0,
       Hold::Center => (full - length) / 2.0,
@@ -261,7 +287,12 @@ fn cut(rest: &mut Rect, part: ScreenPart, dock: Dock) -> Rect {
 
 pub fn of_spot(spot: Spot, [wide, tall]: [f32; 2]) -> Rect {
    let (wide, tall) = (wide / 100.0, tall / 100.0);
-   rect(spot.across * wide, spot.down * tall, spot.wide * wide, spot.tall * tall)
+   rect(
+      spot.across * wide,
+      spot.down * tall,
+      spot.wide * wide,
+      spot.tall * tall,
+   )
 }
 
 pub fn to_spot(area: Rect, [wide, tall]: [f32; 2]) -> Spot {
@@ -279,8 +310,12 @@ pub fn inside(part: ScreenPart, area: Rect, around: Rect) -> Rect {
    let wide = area.wide.max(least_wide).min(around.wide.max(1.0));
    let tall = area.tall.max(least_tall).min(around.tall.max(1.0));
    rect(
-      area.left.clamp(around.left, (around.right() - wide).max(around.left)),
-      area.top.clamp(around.top, (around.bottom() - tall).max(around.top)),
+      area
+         .left
+         .clamp(around.left, (around.right() - wide).max(around.left)),
+      area
+         .top
+         .clamp(around.top, (around.bottom() - tall).max(around.top)),
       wide,
       tall,
    )
@@ -297,13 +332,24 @@ pub struct Zone {
 impl Zone {
    pub fn label(&self) -> String {
       self.after.map_or_else(
-         || format!("{}, {}", edge_name(self.edge), hold_name(self.edge, self.hold).to_lowercase()),
+         || {
+            format!(
+               "{}, {}",
+               edge_name(self.edge),
+               hold_name(self.edge, self.hold).to_lowercase()
+            )
+         },
          |part| format!("Next to {}", name(part).to_lowercase()),
       )
    }
 }
 
-pub fn zones(moving: ScreenPart, pieces: &[ScreenPiece], rects: &Rects, window: [f32; 2]) -> Vec<Zone> {
+pub fn zones(
+   moving: ScreenPart,
+   pieces: &[ScreenPiece],
+   rects: &Rects,
+   window: [f32; 2],
+) -> Vec<Zone> {
    let mut zones = Vec::with_capacity(20);
    let around = home(moving, rects, window);
    let (wide, tall) = (around.wide, around.tall);
@@ -314,13 +360,33 @@ pub fn zones(moving: ScreenPart, pieces: &[ScreenPiece], rects: &Rects, window: 
       } else {
          (0.0, wide)
       };
-      let strip = |near: f32, thick: f32, from: f32, long: f32| match edge {
-         Edge::Left => rect(around.left + near, around.top + from, thick, long),
-         Edge::Right => rect(around.right() - near - thick, around.top + from, thick, long),
-         Edge::Top => rect(around.left + from, around.top + near, long, thick),
-         Edge::Bottom => rect(around.left + from, around.bottom() - near - thick, long, thick),
+      let strip = |near: f32, thick: f32, from: f32, long: f32| {
+         match edge {
+            Edge::Left => rect(around.left + near, around.top + from, thick, long),
+            Edge::Right => {
+               rect(
+                  around.right() - near - thick,
+                  around.top + from,
+                  thick,
+                  long,
+               )
+            },
+            Edge::Top => rect(around.left + from, around.top + near, long, thick),
+            Edge::Bottom => {
+               rect(
+                  around.left + from,
+                  around.bottom() - near - thick,
+                  long,
+                  thick,
+               )
+            },
+         }
       };
-      let (lane, lanes) = if upright(edge) { (SIDE_LANE, SIDE_LANES) } else { (LANE, LANES) };
+      let (lane, lanes) = if upright(edge) {
+         (SIDE_LANE, SIDE_LANES)
+      } else {
+         (LANE, LANES)
+      };
       zones.push(Zone {
          area: strip(0.0, lane, start, full),
          edge,
@@ -328,7 +394,11 @@ pub fn zones(moving: ScreenPart, pieces: &[ScreenPiece], rects: &Rects, window: 
          after: None,
       });
       let third = full / 3.0;
-      for (hold, skip) in [(Hold::Start, 0.0), (Hold::Center, third), (Hold::End, 2.0 * third)] {
+      for (hold, skip) in [
+         (Hold::Start, 0.0),
+         (Hold::Center, third),
+         (Hold::End, 2.0 * third),
+      ] {
          zones.push(Zone {
             area: strip(lane, lanes - lane, start + skip, third),
             edge,
@@ -412,16 +482,27 @@ pub fn moved(
    window: [f32; 2],
 ) -> (Rect, Vec<Line>) {
    let around = home(part, rects, window);
-   let wanted = rect(start.left + by[0], start.top + by[1], start.wide, start.tall);
+   let wanted = rect(
+      start.left + by[0],
+      start.top + by[1],
+      start.wide,
+      start.tall,
+   );
    let mut area = inside(part, wanted, around);
    let mut lines = Vec::new();
    if snaps {
       let [across, down] = marks(part, rects, window);
-      if let Some((off, line)) = snap(&[area.left + area.wide / 2.0, area.left, area.right()], &across) {
+      if let Some((off, line)) = snap(
+         &[area.left + area.wide / 2.0, area.left, area.right()],
+         &across,
+      ) {
          area.left += off;
          lines.push(Line::Upright(line));
       }
-      if let Some((off, line)) = snap(&[area.top + area.tall / 2.0, area.top, area.bottom()], &down) {
+      if let Some((off, line)) = snap(
+         &[area.top + area.tall / 2.0, area.top, area.bottom()],
+         &down,
+      ) {
          area.top += off;
          lines.push(Line::Flat(line));
       }
@@ -441,9 +522,18 @@ pub fn grips(piece: &ScreenPiece) -> Vec<Grip> {
       (ScreenPlace::Docked(dock), _) => (dock.edge, dock.hold),
       (ScreenPlace::Usual, Some(edge)) => (edge, Hold::Fill),
       _ => {
-         return [(0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)]
-            .map(|(x, y)| Grip { x, y })
-            .to_vec();
+         return [
+            (0, -1),
+            (0, 1),
+            (-1, 0),
+            (1, 0),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+         ]
+         .map(|(x, y)| Grip { x, y })
+         .to_vec();
       },
    };
    let inner = match edge {
@@ -452,9 +542,15 @@ pub fn grips(piece: &ScreenPiece) -> Vec<Grip> {
    };
    let grip = |across: i8, along: i8| {
       if upright(edge) {
-         Grip { x: across, y: along }
+         Grip {
+            x: across,
+            y: along,
+         }
       } else {
-         Grip { x: along, y: across }
+         Grip {
+            x: along,
+            y: across,
+         }
       }
    };
    let ends: &[i8] = match hold {
@@ -466,7 +562,12 @@ pub fn grips(piece: &ScreenPiece) -> Vec<Grip> {
    std::iter::once(grip(inner, 0))
       .filter(|_| piece.part != ScreenPart::TitleBar)
       .chain(ends.iter().map(|&end| grip(0, end)))
-      .chain(ends.iter().filter(|_| piece.part != ScreenPart::TitleBar).map(|&end| grip(inner, end)))
+      .chain(
+         ends
+            .iter()
+            .filter(|_| piece.part != ScreenPart::TitleBar)
+            .map(|&end| grip(inner, end)),
+      )
       .collect()
 }
 
@@ -483,18 +584,31 @@ pub fn resized(
    rects: &Rects,
    window: [f32; 2],
 ) -> (ScreenPlace, Vec<Line>) {
-   let Pull { grip, start, mut by, snaps } = *pull;
+   let Pull {
+      grip,
+      start,
+      mut by,
+      snaps,
+   } = *pull;
    let mut lines = Vec::new();
    if snaps {
       let [across, down] = marks(piece.part, rects, window);
-      let side = if grip.x < 0 { start.left } else { start.right() };
+      let side = if grip.x < 0 {
+         start.left
+      } else {
+         start.right()
+      };
       if grip.x != 0
          && let Some((off, line)) = snap(&[side + by[0]], &across)
       {
          by[0] += off;
          lines.push(Line::Upright(line));
       }
-      let side = if grip.y < 0 { start.top } else { start.bottom() };
+      let side = if grip.y < 0 {
+         start.top
+      } else {
+         start.bottom()
+      };
       if grip.y != 0
          && let Some((off, line)) = snap(&[side + by[1]], &down)
       {
@@ -536,7 +650,11 @@ pub fn resized(
             window[1],
          );
          let around = rect(0.0, 0.0, window[0], window[1]);
-         let area = inside(piece.part, rect(left, top, right - left, bottom - top), around);
+         let area = inside(
+            piece.part,
+            rect(left, top, right - left, bottom - top),
+            around,
+         );
          ScreenPlace::Free(to_spot(area, window))
       },
       ScreenPlace::Usual => ScreenPlace::Usual,
@@ -547,7 +665,12 @@ pub fn resized(
 fn span([start, end]: [f32; 2], side: i8, by: f32, least: f32, room: f32) -> (f32, f32) {
    match side {
       -1 => ((start + by).clamp(0.0, (end - least).max(0.0)), end),
-      1 => (start, (end + by).clamp(start + least, room.max(start + least))),
+      1 => {
+         (
+            start,
+            (end + by).clamp(start + least, room.max(start + least)),
+         )
+      },
       _ => (start, end),
    }
 }
@@ -574,7 +697,10 @@ fn limited(part: ScreenPart, dock: Dock, window: [f32; 2]) -> Dock {
    };
    Dock {
       size: if dock.size > 0.0 {
-         dock.size.clamp(thin, (across * MOST_ACROSS).max(thin)).round()
+         dock
+            .size
+            .clamp(thin, (across * MOST_ACROSS).max(thin))
+            .round()
       } else {
          0.0
       },
@@ -598,13 +724,17 @@ fn keeps_usual_size(piece: &ScreenPiece) -> bool {
 
 fn solid(piece: &ScreenPiece, area: Rect, window: [f32; 2]) -> ScreenPlace {
    match (piece.place, usual_edge(piece.part)) {
-      (ScreenPlace::Usual, Some(edge)) => ScreenPlace::Docked(Dock {
-         edge,
-         hold: Hold::Fill,
-         size: if upright(edge) { area.wide } else { area.tall },
-         length: 0.0,
-      }),
-      (ScreenPlace::Usual, None) => ScreenPlace::Free(to_spot(whole_window(piece.part, area, window), window)),
+      (ScreenPlace::Usual, Some(edge)) => {
+         ScreenPlace::Docked(Dock {
+            edge,
+            hold: Hold::Fill,
+            size: if upright(edge) { area.wide } else { area.tall },
+            length: 0.0,
+         })
+      },
+      (ScreenPlace::Usual, None) => {
+         ScreenPlace::Free(to_spot(whole_window(piece.part, area, window), window))
+      },
       (ScreenPlace::Docked(dock), _) => {
          let sides = if upright(dock.edge) {
             [area.wide, area.tall]
@@ -662,7 +792,9 @@ impl Work {
 
    pub fn undo(&mut self) {
       if let Some(before) = self.past.pop() {
-         self.future.push(std::mem::replace(&mut self.pieces, before));
+         self
+            .future
+            .push(std::mem::replace(&mut self.pieces, before));
       }
       self.same = None;
    }
@@ -703,7 +835,11 @@ impl Work {
    }
 
    fn index(&self, part: ScreenPart) -> usize {
-      self.pieces.iter().position(|piece| piece.part == part).unwrap_or(0)
+      self
+         .pieces
+         .iter()
+         .position(|piece| piece.part == part)
+         .unwrap_or(0)
    }
 
    fn place(&mut self, part: ScreenPart, place: ScreenPlace) {
@@ -735,7 +871,10 @@ impl Work {
    }
 
    pub fn free(&mut self, part: ScreenPart, area: Rect, window: [f32; 2]) {
-      self.place(part, ScreenPlace::Free(to_spot(whole_window(part, area, window), window)));
+      self.place(
+         part,
+         ScreenPlace::Free(to_spot(whole_window(part, area, window), window)),
+      );
    }
 
    pub fn hold(&mut self, part: ScreenPart, hold: Hold, window: [f32; 2]) {
@@ -794,7 +933,9 @@ impl Work {
       let found = |same: bool| {
          let fits = |at: &usize| {
             let piece = &self.pieces[*at];
-            !piece.hidden && in_order(piece.part) && edge_of(piece).is_some_and(|known| !same || known == edge)
+            !piece.hidden
+               && in_order(piece.part)
+               && edge_of(piece).is_some_and(|known| !same || known == edge)
          };
          if outward {
             (0..index).rev().find(fits)
@@ -833,7 +974,14 @@ impl Work {
       }
    }
 
-   pub fn nudge(&mut self, part: ScreenPart, measure: Measure, by: f32, area: Rect, window: [f32; 2]) {
+   pub fn nudge(
+      &mut self,
+      part: ScreenPart,
+      measure: Measure,
+      by: f32,
+      area: Rect,
+      window: [f32; 2],
+   ) {
       if !self.can(part, measure) {
          return;
       }
@@ -855,7 +1003,11 @@ impl Work {
                if keeps_usual_size(&self.pieces[index]) {
                   dock.size = 0.0;
                }
-               let side = if upright(dock.edge) { area.tall } else { area.wide };
+               let side = if upright(dock.edge) {
+                  area.tall
+               } else {
+                  area.wide
+               };
                dock.length += share(&dock, side, window) * by;
             }
             ScreenPlace::Docked(limited(part, dock, window))
@@ -876,10 +1028,21 @@ impl Work {
       self.change(same, |pieces| pieces[index].place = place);
    }
 
-   pub fn arrow(&mut self, part: ScreenPart, [x, y]: Point, resize: bool, area: Rect, window: [f32; 2]) {
+   pub fn arrow(
+      &mut self,
+      part: ScreenPart,
+      [x, y]: Point,
+      resize: bool,
+      area: Rect,
+      window: [f32; 2],
+   ) {
       let sideways = y == 0.0;
       let by = if sideways { x } else { y };
-      let size = if sideways { Measure::Wide } else { Measure::Tall };
+      let size = if sideways {
+         Measure::Wide
+      } else {
+         Measure::Tall
+      };
       if resize {
          self.nudge(part, size, by, area, window);
          return;
@@ -888,12 +1051,20 @@ impl Work {
          if self.piece(part).place == ScreenPlace::Usual {
             self.free(part, area, window);
          }
-         let place = if sideways { Measure::Left } else { Measure::Top };
+         let place = if sideways {
+            Measure::Left
+         } else {
+            Measure::Top
+         };
          self.nudge(part, place, by, area, window);
          return;
       };
       if upright(edge) == sideways {
-         let by = if matches!(edge, Edge::Left | Edge::Top) { by } else { -by };
+         let by = if matches!(edge, Edge::Left | Edge::Top) {
+            by
+         } else {
+            -by
+         };
          self.nudge(part, size, by, area, window);
       } else if let ScreenPlace::Docked(dock) = self.piece(part).place {
          let hold = match (dock.hold, by > 0.0) {
@@ -926,7 +1097,12 @@ fn dock_for(piece: &ScreenPiece, edge: Edge, hold: Hold, window: [f32; 2]) -> Do
    limited(piece.part, dock, window)
 }
 
-pub fn put(pieces: &[ScreenPiece], part: ScreenPart, zone: &Zone, window: [f32; 2]) -> Vec<ScreenPiece> {
+pub fn put(
+   pieces: &[ScreenPiece],
+   part: ScreenPart,
+   zone: &Zone,
+   window: [f32; 2],
+) -> Vec<ScreenPiece> {
    let mut pieces = pieces.to_vec();
    let Some(index) = pieces.iter().position(|piece| piece.part == part) else {
       return pieces;
@@ -971,7 +1147,10 @@ mod tests {
       ];
       let pieces = whole(&given);
       assert_eq!(pieces.len(), 7);
-      assert_eq!(pieces.iter().find(|piece| piece.part == ScreenPart::Chat), Some(&given[0]));
+      assert_eq!(
+         pieces.iter().find(|piece| piece.part == ScreenPart::Chat),
+         Some(&given[0])
+      );
       for part in ScreenPart::ALL {
          assert_eq!(pieces.iter().filter(|piece| piece.part == part).count(), 1);
       }
@@ -1000,15 +1179,21 @@ mod tests {
       let zones = zones(ScreenPart::Members, &pieces, &rects, WINDOW);
       let hit = |point: Point| zones.iter().find(|zone| zone.area.holds(point)).copied();
       let found = hit([5.0, 400.0]).expect("left edge");
-      assert_eq!((found.edge, found.hold, found.after), (Edge::Left, Hold::Fill, None));
+      assert_eq!(
+         (found.edge, found.hold, found.after),
+         (Edge::Left, Hold::Fill, None)
+      );
       let found = hit([670.0, 860.0]).expect("bottom edge");
       assert_eq!((found.edge, found.hold), (Edge::Bottom, Hold::Fill));
       let found = hit([670.0, 845.0]).expect("bottom middle");
       assert_eq!((found.edge, found.hold), (Edge::Bottom, Hold::Center));
       let found = hit([25.0, 800.0]).expect("left end");
       assert_eq!((found.edge, found.hold), (Edge::Left, Hold::End));
-      let found = hit([80.0, 400.0]).expect("next to the servers");
-      assert_eq!((found.edge, found.after), (Edge::Left, Some(ScreenPart::Servers)));
+      let found = hit([80.0, 400.0]).expect("beside the server list");
+      assert_eq!(
+         (found.edge, found.after),
+         (Edge::Left, Some(ScreenPart::Servers))
+      );
       let found = hit([670.0, 45.0]).expect("under the title bar");
       assert_eq!(found.after, Some(ScreenPart::TitleBar));
       assert_eq!(hit([670.0, 400.0]), None);
@@ -1033,13 +1218,19 @@ mod tests {
    #[test]
    fn dropping_decides_the_order() {
       let mut work = Work::new(&[]);
-      let zone = |edge, after| Zone {
-         area: Rect::default(),
-         edge,
-         hold: Hold::Fill,
-         after,
+      let zone = |edge, after| {
+         Zone {
+            area: Rect::default(),
+            edge,
+            hold: Hold::Fill,
+            after,
+         }
       };
-      work.put(ScreenPart::Members, &zone(Edge::Left, Some(ScreenPart::Servers)), WINDOW);
+      work.put(
+         ScreenPart::Members,
+         &zone(Edge::Left, Some(ScreenPart::Servers)),
+         WINDOW,
+      );
       assert_eq!(area(&work, ScreenPart::Members).left, 72.0);
       assert_eq!(area(&work, ScreenPart::Channels).left, 72.0 + 264.0);
       work.put(ScreenPart::Servers, &zone(Edge::Bottom, None), WINDOW);
@@ -1056,13 +1247,34 @@ mod tests {
    fn moving_snaps_to_the_middle_and_to_other_areas() {
       let rects = guess(&whole(&[]), WINDOW);
       let start = rect(300.0, 300.0, 240.0, 100.0);
-      let (found, lines) = moved(ScreenPart::Panel, start, [255.0, 41.0], true, &rects, WINDOW);
+      let (found, lines) = moved(
+         ScreenPart::Panel,
+         start,
+         [255.0, 41.0],
+         true,
+         &rects,
+         WINDOW,
+      );
       assert_eq!(found.left + found.wide / 2.0, 670.5);
       assert!(lines.contains(&Line::Upright(670.5)));
-      let (found, lines) = moved(ScreenPart::Panel, start, [255.0, 41.0], false, &rects, WINDOW);
+      let (found, lines) = moved(
+         ScreenPart::Panel,
+         start,
+         [255.0, 41.0],
+         false,
+         &rects,
+         WINDOW,
+      );
       assert_eq!((found.left, found.top), (555.0, 341.0));
       assert!(lines.is_empty());
-      let (found, _) = moved(ScreenPart::Panel, start, [9000.0, -9000.0], true, &rects, WINDOW);
+      let (found, _) = moved(
+         ScreenPart::Panel,
+         start,
+         [9000.0, -9000.0],
+         true,
+         &rects,
+         WINDOW,
+      );
       assert_eq!((found.right(), found.top), (1341.0, 0.0));
    }
 
@@ -1072,7 +1284,13 @@ mod tests {
       assert_eq!(grips(&piece), [Grip { x: 1, y: 0 }]);
       piece.place = ScreenPlace::Free(Spot::default());
       assert_eq!(grips(&piece).len(), 8);
-      let piece = docked(ScreenPart::Channels, Edge::Bottom, Hold::Center, 100.0, 300.0);
+      let piece = docked(
+         ScreenPart::Channels,
+         Edge::Bottom,
+         Hold::Center,
+         100.0,
+         300.0,
+      );
       let found = grips(&piece);
       assert_eq!(found.len(), 5);
       assert!(found.contains(&Grip { x: 0, y: -1 }) && found.contains(&Grip { x: 1, y: -1 }));
@@ -1080,7 +1298,12 @@ mod tests {
 
    #[test]
    fn docking_alone_keeps_the_usual_size() {
-      let dock = dock_for(&usual(ScreenPart::Channels), Edge::Right, Hold::Fill, WINDOW);
+      let dock = dock_for(
+         &usual(ScreenPart::Channels),
+         Edge::Right,
+         Hold::Fill,
+         WINDOW,
+      );
       assert_eq!(dock.size, 0.0);
       let piece = docked(ScreenPart::Servers, Edge::Bottom, Hold::Center, 0.0, 50.0);
       let rects = guess(&whole(std::slice::from_ref(&piece)), WINDOW);
@@ -1097,17 +1320,21 @@ mod tests {
    #[test]
    fn resizing_stays_within_limits() {
       let rects = guess(&whole(&[]), WINDOW);
-      let pull = |start: Rect, x: i8, by: f32| Pull {
-         grip: Grip { x, y: 0 },
-         start,
-         by: [by, 0.0],
-         snaps: false,
+      let pull = |start: Rect, x: i8, by: f32| {
+         Pull {
+            grip: Grip { x, y: 0 },
+            start,
+            by: [by, 0.0],
+            snaps: false,
+         }
       };
       let start = rects[at(ScreenPart::Members)].expect("shown");
       let piece = usual(ScreenPart::Members);
-      let size = |by: f32| match resized(&piece, &pull(start, -1, by), &rects, WINDOW).0 {
-         ScreenPlace::Docked(dock) => dock.size,
-         other => panic!("{other:?}"),
+      let size = |by: f32| {
+         match resized(&piece, &pull(start, -1, by), &rects, WINDOW).0 {
+            ScreenPlace::Docked(dock) => dock.size,
+            other => panic!("{other:?}"),
+         }
       };
       assert_eq!(size(-36.0), 300.0);
       assert_eq!(size(5000.0), 160.0);
@@ -1116,7 +1343,9 @@ mod tests {
       let pieces = whole(std::slice::from_ref(&centered));
       let start = guess(&pieces, WINDOW)[at(ScreenPart::Members)].expect("shown");
       let (place, _) = resized(&centered, &pull(start, 1, 50.0), &rects, WINDOW);
-      assert!(matches!(place, ScreenPlace::Docked(dock) if (dock.length - 30.0 * (start.wide + 100.0) / start.wide).abs() < 0.1 && dock.size == 150.0));
+      assert!(
+         matches!(place, ScreenPlace::Docked(dock) if (dock.length - 30.0 * (start.wide + 100.0) / start.wide).abs() < 0.1 && dock.size == 150.0)
+      );
    }
 
    #[test]
@@ -1140,7 +1369,10 @@ mod tests {
             };
             let found = of_spot(spot, WINDOW);
             assert!(found.left >= 0.0 && found.top >= 0.0, "{found:?}");
-            assert!(found.right() <= 1341.1 && found.bottom() <= 873.1, "{found:?}");
+            assert!(
+               found.right() <= 1341.1 && found.bottom() <= 873.1,
+               "{found:?}"
+            );
             assert!(found.wide >= 47.9 && found.tall >= 47.9, "{found:?}");
          }
       }
@@ -1229,7 +1461,14 @@ mod tests {
          assert!(zone.area.top >= chat.top && zone.area.bottom() <= chat.bottom() + 0.1);
       }
       let own = rects[at(ScreenPart::MessageBox)].expect("shown");
-      let (found, _) = moved(ScreenPart::MessageBox, own, [-900.0, -900.0], true, &rects, WINDOW);
+      let (found, _) = moved(
+         ScreenPart::MessageBox,
+         own,
+         [-900.0, -900.0],
+         true,
+         &rects,
+         WINDOW,
+      );
       assert_eq!((found.left, found.top), (chat.left, chat.top));
    }
 

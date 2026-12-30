@@ -6,7 +6,7 @@ use std::collections::{
 use super::{
    PIECES_BODY,
    PIECES_RESULT_SIZE,
-   ResponseLayout,
+   ShapeOfResponse,
    WHOLE_RESULT_SIZE,
 };
 use crate::{
@@ -161,7 +161,7 @@ fn pointer(ix: &CodeMap<'_>, line: Line<'_>, at: isize) -> Option<impl Fn(Reg) -
    }
 }
 
-pub(super) fn response_layout(ix: &CodeMap<'_>, steps: Vec<Step>) -> Found<ResponseLayout> {
+pub(super) fn shape_of_response(ix: &CodeMap<'_>, steps: Vec<Step>) -> Found<ShapeOfResponse> {
    const STATUSES: usize = PIECES_BODY + 0x28;
    let result = Followed::new(ix, steps, ix.isa.returns_through()?);
    let writes = writes(ix, &result.body, |value| result.offset(value));
@@ -171,9 +171,9 @@ pub(super) fn response_layout(ix: &CodeMap<'_>, steps: Vec<Step>) -> Found<Respo
    });
    let writes = writes.collect::<Vec<_>>();
    let size = writes.iter().map(|(at, len, _)| at + len).max();
-   let size = size.ok_or("poll stores nothing through its result slot")?;
+   let size = size.ok_or("polling leaves the result slot empty")?;
    if size <= WHOLE_RESULT_SIZE {
-      return Ok(ResponseLayout::Buffered);
+      return Ok(ShapeOfResponse::Buffered);
    }
    let word = |index: usize| {
       let at = PIECES_BODY + index * WORD;
@@ -194,7 +194,7 @@ pub(super) fn response_layout(ix: &CodeMap<'_>, steps: Vec<Step>) -> Found<Respo
    if !status.is_multiple_of(2) {
       return Err(format!("the response status is at {status:#x}"));
    }
-   Ok(ResponseLayout::Streamed { status })
+   Ok(ShapeOfResponse::Streamed { status })
 }
 
 fn is_stream(ix: &CodeMap<'_>, at: usize) -> bool {
@@ -203,7 +203,7 @@ fn is_stream(ix: &CodeMap<'_>, at: usize) -> bool {
    let Some(((vtable, next), _)) = ix.vtable(at).zip(next).zip(hint) else {
       return false;
    };
-   ix.image.is_code(vtable.drop)
+   ix.image.is_made_of_code(vtable.drop)
       && ix.image.is_function(next)
       && (1..=LARGEST).contains(&vtable.size)
       && vtable.align <= 64

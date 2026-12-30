@@ -1,21 +1,17 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
    app,
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
 };
 
@@ -33,8 +29,8 @@ struct Marks {
    people:    BTreeMap<u64, (String, u32)>,
 }
 
-thread_local! {
-   static MARKS: RefCell<Marks> = RefCell::default();
+velacord_sdk::memory! {
+   MARKS: Marks;
 }
 
 pub fn start(tag: u32, chat: Option<&str>, lists: &[Which]) {
@@ -161,12 +157,5 @@ pub fn has(user: u64) -> bool {
 
 pub fn render(user: u64) -> Option<Drawing> {
    let (text, color) = MARKS.with_borrow(|marks| marks.people.get(&user).cloned())?;
-   Some(Drawing {
-      pieces: vec![Piece {
-         text,
-         color: Some(color),
-         symbols: Vec::new(),
-      }],
-      wash:   None,
-   })
+   Some(Drawing::words(text, color))
 }

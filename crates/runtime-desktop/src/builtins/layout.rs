@@ -5,7 +5,7 @@ use phoenix_sigs::{
       CommandCode,
       CommandRunner,
       CommandTable,
-      OptionLayout,
+      OptionShape,
       entry,
    },
 };
@@ -19,12 +19,12 @@ pub fn check(
    table: &CommandTable,
    code: &CommandCode,
    run: &CommandRunner,
-   layout: Option<&OptionLayout>,
+   layout: Option<&OptionShape>,
    choices: Option<&CommandChoices>,
 ) -> Found<()> {
    if !code.command.size.is_multiple_of(WORD) || code.command.id_at + TEXT > code.command.size {
       return Err(format!(
-         "a command of {:#x} bytes can't hold its id at {:#x}",
+         "a command takes {:#x} bytes, too few for an id at {:#x}",
          code.command.size, code.command.id_at
       ));
    }
@@ -32,26 +32,30 @@ pub fn check(
       (table.field.key_at + (entry::FLAGS + 1) * WORD).max(table.field.name_at + 2 * WORD);
    if last_field > table.rows.stride {
       return Err(format!(
-         "a {:#x}-byte built-in can't hold its fields",
+         "{:#x} bytes are too few for the fields of a command",
          table.rows.stride
       ));
    }
-   let action = if run.result.ok_tag.is_some() { WORD } else { 0 };
+   let action = if run.result.tag_for_ok.is_some() {
+      WORD
+   } else {
+      0
+   };
    if action + ACTION > run.result.size {
       return Err(format!(
-         "a {:#x}-byte result can't hold an action at {action:#x}",
+         "a result of {:#x} bytes ends before its action at {action:#x}",
          run.result.size
       ));
    }
    match (choices, layout) {
       (Some(choices), _) if !holds_choices(choices) => {
          Err(format!(
-            "converted options don't hold their choices: {choices:x?}"
+            "no choices inside the converted options: {choices:x?}"
          ))
       },
       (Some(choices), Some(layout)) if !holds_bounds(choices.option.size, layout) => {
          Err(format!(
-            "converted options of {:#x} bytes don't hold {layout:x?}",
+            "{:#x} bytes of converted options are too few for {layout:x?}",
             choices.option.size
          ))
       },
@@ -65,7 +69,7 @@ const fn holds_choices(choices: &CommandChoices) -> bool {
       && 7 * WORD <= choices.choice.size
 }
 
-fn holds_bounds(option_size: usize, layout: &OptionLayout) -> bool {
+fn holds_bounds(option_size: usize, layout: &OptionShape) -> bool {
    let values = [
       (layout.value.min, 8),
       (layout.value.max, 8),
@@ -124,11 +128,11 @@ pub mod tests {
       }
    }
 
-   pub const fn bounds() -> OptionLayout {
+   pub const fn bounds() -> OptionShape {
       const fn bound(at: usize, width: u8) -> Bound {
          Bound { at, width }
       }
-      OptionLayout {
+      OptionShape {
          value:      Span {
             min: bound(0, 8),
             max: bound(0x10, 8),
@@ -177,8 +181,8 @@ pub mod tests {
       runner:  NOWHERE,
       clear:   Clear::Direct(0),
       result:  ResultShape {
-         size:   0x38,
-         ok_tag: None,
+         size:       0x38,
+         tag_for_ok: None,
       },
    };
 
@@ -235,11 +239,11 @@ pub mod tests {
 
    #[test]
    fn a_tagged_result_needs_one_more_word() {
-      let run = |result_size, ok_tag| {
+      let run = |result_size, tag_for_ok| {
          CommandRunner {
             result: ResultShape {
                size: result_size,
-               ok_tag,
+               tag_for_ok,
             },
             ..RUN
          }
@@ -253,7 +257,7 @@ pub mod tests {
 
    #[test]
    fn options_have_to_hold_choices_and_bounds() {
-      let wide = OptionLayout {
+      let wide = OptionShape {
          types_at: 0x120,
          ..bounds()
       };

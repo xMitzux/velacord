@@ -1,330 +1,217 @@
-pub const TRIES: u32 = 4;
+use crate::{
+   Tree,
+   app,
+   coding,
+   proto::{
+      self,
+      Draft,
+      Proto,
+   },
+   rest::{
+      self,
+      Method,
+   },
+};
 
-const STATUS_BLOCK: u64 = 11;
+const TRIES: u8 = 4;
+const BLOCK: u64 = 11;
 const STATUS: u64 = 1;
 const CUSTOM: u64 = 2;
 const ENDS_AT: u64 = 4;
 const SET_AT: u64 = 5;
+const USUAL: &str = "online";
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+pub enum Custom {
+   Keep,
+   Put(Vec<u8>),
+   Stop,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wire<'a> {
-   Number(u64),
-   Bytes(&'a [u8]),
+pub enum Moment {
+   Sending,
+   Waiting,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Field<'a> {
-   pub number: u64,
-   pub wire:   Wire<'a>,
-   whole:      &'a [u8],
-}
-
-#[must_use]
-pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
-   let mut out = Vec::with_capacity(text.len() * 3 / 4);
-   let mut buffer = 0u32;
-   let mut bits = 0;
-   for byte in text.bytes() {
-      let value = match byte {
-         b'=' => break,
-         b'A'..=b'Z' => byte - b'A',
-         b'a'..=b'z' => byte - b'a' + 26,
-         b'0'..=b'9' => byte - b'0' + 52,
-         b'+' | b'-' => 62,
-         b'/' | b'_' => 63,
-         b'\n' | b'\r' | b' ' => continue,
-         _ => return None,
-      };
-      buffer = (buffer << 6) | u32::from(value);
-      bits += 6;
-      if bits >= 8 {
-         bits -= 8;
-         out.push(u8::try_from((buffer >> bits) & 0xFF).ok()?);
-      }
-   }
-   Some(out)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+   Set,
+   Stopped,
+   Unread,
+   Refused,
+   Offline,
 }
 
 #[must_use]
-pub fn encode_base64(bytes: &[u8]) -> String {
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let joined = chunk.iter().enumerate().fold(0u32, |acc, (at, byte)| {
-         acc | (u32::from(*byte) << (16 - 8 * at))
-      });
-      for at in 0..4 {
-         if at <= chunk.len() {
-            let index = (joined >> (18 - 6 * at)) & 0x3F;
-            out.push(char::from(ALPHABET[index as usize]));
-         } else {
-            out.push('=');
-         }
-      }
+pub fn label(status: &str) -> &str {
+   match status {
+      "online" => "Online",
+      "idle" => "Idle",
+      "dnd" => "Do Not Disturb",
+      "invisible" => "Invisible",
+      other => other,
    }
-   out
 }
 
-fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
-   let mut value = 0u64;
-   for shift in (0..64).step_by(7) {
-      let byte = *bytes.get(*at)?;
-      *at += 1;
-      value |= u64::from(byte & 0x7F) << shift;
-      if byte & 0x80 == 0 {
-         return Some(value);
-      }
-   }
-   None
-}
-
-#[must_use]
-pub fn fields(bytes: &[u8]) -> Option<Vec<Field<'_>>> {
-   let mut at = 0;
-   let mut found = Vec::new();
-   while at < bytes.len() {
-      let start = at;
-      let key = varint(bytes, &mut at)?;
-      let fixed = |at: &mut usize, size: usize| {
-         let raw = bytes.get(*at..at.checked_add(size)?)?;
-         *at += size;
-         let mut whole = [0; 8];
-         whole[..size].copy_from_slice(raw);
-         Some(Wire::Number(u64::from_le_bytes(whole)))
-      };
-      let wire = match key & 7 {
-         0 => Wire::Number(varint(bytes, &mut at)?),
-         1 => fixed(&mut at, 8)?,
-         2 => {
-            let length = usize::try_from(varint(bytes, &mut at)?).ok()?;
-            let end = at.checked_add(length)?;
-            let body = bytes.get(at..end)?;
-            at = end;
-            Wire::Bytes(body)
-         },
-         5 => fixed(&mut at, 4)?,
-         _ => return None,
-      };
-      found.push(Field {
-         number: key >> 3,
-         wire,
-         whole: &bytes[start..at],
-      });
-   }
-   Some(found)
-}
-
-#[must_use]
-pub fn bytes_of<'a>(list: &[Field<'a>], wanted: u64) -> Option<&'a [u8]> {
-   list.iter().rev().find_map(|field| {
-      match field.wire {
-         Wire::Bytes(body) if field.number == wanted => Some(body),
-         _ => None,
-      }
+fn chosen(settings: &str) -> Option<Option<String>> {
+   proto::open(settings, |settings| {
+      let status = settings.part(BLOCK)?.part(STATUS)?.text(1)?;
+      Some(status).filter(|status| !status.is_empty())
    })
 }
 
 #[must_use]
-pub fn number_of(list: &[Field<'_>], wanted: u64) -> Option<u64> {
-   list.iter().rev().find_map(|field| {
-      match field.wire {
-         Wire::Number(value) if field.number == wanted => Some(value),
-         _ => None,
-      }
+pub fn of(settings: &str) -> Option<String> {
+   Some(chosen(settings)?.unwrap_or_else(|| USUAL.to_owned()))
+}
+
+#[must_use]
+pub fn custom_of(settings: &str) -> Option<Vec<u8>> {
+   proto::open(settings, |settings| {
+      let custom = settings.part(BLOCK)?.bytes(CUSTOM)?;
+      Some(custom.to_vec())
    })
+   .map(Option::unwrap_or_default)
 }
 
-fn push_varint(out: &mut Vec<u8>, mut value: u64) {
-   loop {
-      let byte = u8::try_from(value & 0x7F).unwrap_or(0);
-      value >>= 7;
-      if value == 0 {
-         out.push(byte);
-         return;
-      }
-      out.push(byte | 0x80);
+#[must_use]
+pub fn at_start(ready: &Tree) -> Option<String> {
+   of(&ready.text("user_settings_proto")?)
+}
+
+#[must_use]
+pub fn after_change(update: &Tree) -> Option<String> {
+   if update.id("settings/type") != Some(1) {
+      return None;
    }
+   chosen(&update.text("settings/proto")?)?
+      .or_else(|| (!update.yes("partial")).then(|| USUAL.to_owned()))
 }
 
-pub fn push_bytes(out: &mut Vec<u8>, number: u64, body: &[u8]) {
-   push_varint(out, (number << 3) | 2);
-   push_varint(out, body.len() as u64);
-   out.extend_from_slice(body);
+pub async fn current() -> Option<String> {
+   of(&proto::my_settings_text().await?)
 }
 
-pub fn push_fixed64(out: &mut Vec<u8>, number: u64, value: u64) {
-   push_varint(out, (number << 3) | 1);
-   out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn block(settings: &str) -> Option<Vec<u8>> {
-   let bytes = decode_base64(settings)?;
-   Some(
-      bytes_of(&fields(&bytes)?, STATUS_BLOCK)
-         .unwrap_or_default()
-         .to_vec(),
-   )
-}
-
-#[must_use]
-pub fn status_in(settings: &str) -> Option<Option<String>> {
-   let block = block(settings)?;
-   let Some(wrapper) = bytes_of(&fields(&block)?, STATUS) else {
-      return Some(None);
-   };
-   Some(bytes_of(&fields(wrapper)?, 1).map(|text| String::from_utf8_lossy(text).into_owned()))
-}
-
-#[must_use]
-pub fn custom_in(settings: &str) -> Option<Vec<u8>> {
-   Some(
-      bytes_of(&fields(&block(settings)?)?, CUSTOM)
-         .unwrap_or_default()
-         .to_vec(),
-   )
-}
-
-#[must_use]
-pub fn change(settings: &str, status: &str, custom: Option<&[u8]>, now: u64) -> Option<String> {
-   let old = block(settings)?;
-   let mut wrapper = Vec::new();
-   push_bytes(&mut wrapper, 1, status.as_bytes());
-   let mut new = Vec::new();
-   push_bytes(&mut new, STATUS, &wrapper);
+fn changed(settings: &str, status: &str, custom: Option<&[u8]>, now: u64) -> Option<Vec<u8>> {
+   let settings = coding::from_base64(settings)?;
+   let settings = Proto::read(&settings)?;
+   let old = Proto::read(settings.bytes(BLOCK).unwrap_or_default())?;
+   let mut new = Draft::default().bytes(STATUS, Draft::default().bytes(1, status));
    if let Some(custom) = custom.filter(|custom| !custom.is_empty()) {
-      push_bytes(&mut new, CUSTOM, custom);
+      new = new.bytes(CUSTOM, custom);
    }
-   for field in fields(&old)? {
-      let replaced = matches!(field.number, STATUS | ENDS_AT | SET_AT)
-         || (field.number == CUSTOM && custom.is_some());
-      if !replaced {
-         new.extend_from_slice(field.whole);
-      }
-   }
-   let mut set_at = vec![1 << 3];
-   push_varint(&mut set_at, now);
-   push_bytes(&mut new, SET_AT, &set_at);
-   let mut top = Vec::new();
-   push_bytes(&mut top, STATUS_BLOCK, &new);
-   Some(format!("{{\"settings\":\"{}\"}}", encode_base64(&top)))
+   let new = new
+      .rest(&old, |field| {
+         !matches!(field, STATUS | ENDS_AT | SET_AT) && (field != CUSTOM || custom.is_none())
+      })
+      .bytes(SET_AT, Draft::default().number(1, now));
+   Some(Draft::default().bytes(BLOCK, new).done())
 }
 
-#[must_use]
-pub fn retry_after(answer: &str) -> u32 {
-   let wait = answer
-      .split_once("\"retry_after\"")
-      .and_then(|(_, rest)| rest.trim_start().strip_prefix(':'))
-      .and_then(|rest| {
-         let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
-         let rest = rest.trim_start();
-         let (whole, rest) = rest.split_at(digits(rest));
-         let part = rest.strip_prefix('.').unwrap_or_default();
-         let part = &part[..digits(part).min(3)];
-         let seconds = whole.parse::<u32>().ok()?;
-         Some(seconds.min(60) * 1000 + format!("{part:0<3}").parse::<u32>().ok()?)
-      })
-      .unwrap_or(5000);
-   wait.clamp(500, 60_000) + 250
+pub async fn set(
+   status: &str,
+   custom: impl Fn(&str) -> Custom,
+   mut goes_on: impl FnMut(Moment) -> bool,
+) -> Outcome {
+   let account = app::me();
+   for _ in 0..TRIES {
+      let new = proto::my_settings_text().await.and_then(|old| {
+         let custom = match custom(&old) {
+            Custom::Keep => None,
+            Custom::Put(custom) => Some(custom),
+            Custom::Stop => return None,
+         };
+         changed(&old, status, custom.as_deref(), app::clock())
+      });
+      let Some(new) = new else {
+         app::warn("your settings could not be read, your status stays as it is");
+         return Outcome::Unread;
+      };
+      if app::me() != account || !goes_on(Moment::Sending) {
+         return Outcome::Stopped;
+      }
+      let body = format!(r#"{{"settings":"{}"}}"#, coding::base64(&new));
+      let sent = rest::send(Method::Patch, proto::MY_SETTINGS.to_owned(), Some(body)).await;
+      match sent {
+         Ok(answer) if answer.went_well() => return Outcome::Set,
+         Ok(answer) if answer.status == 429 => {
+            if !goes_on(Moment::Waiting) {
+               return Outcome::Stopped;
+            }
+            app::sleep(answer.wait()).await;
+         },
+         Ok(answer) => {
+            app::warn(&format!(
+               "setting your status: Discord answered {}",
+               answer.status
+            ));
+            return Outcome::Refused;
+         },
+         Err(trouble) => {
+            app::warn(&format!("setting your status: {}", trouble.name()));
+            return Outcome::Offline;
+         },
+      }
+   }
+   app::warn("setting your status: Discord kept asking to wait");
+   Outcome::Refused
 }
 
 #[cfg(test)]
 mod tests {
    use super::*;
 
-   const NOW: u64 = 1_797_963_018_858;
+   const NOW: u64 = 1_800_000_000_123;
 
-   fn settings(status: &str) -> String {
-      let mut wrapper = Vec::new();
-      push_bytes(&mut wrapper, 1, status.as_bytes());
-      let mut custom = Vec::new();
-      push_bytes(&mut custom, 1, "gone fishing".as_bytes());
-      let mut block = Vec::new();
-      push_bytes(&mut block, STATUS, &wrapper);
-      push_bytes(&mut block, CUSTOM, &custom);
-      push_bytes(&mut block, 3, &[]);
-      push_fixed64(&mut block, ENDS_AT, 1234);
-      push_bytes(&mut block, SET_AT, &[8, 1]);
-      push_bytes(&mut block, 9, b"later");
-      let mut top = Vec::new();
-      push_bytes(&mut top, 1, b"unrelated");
-      push_bytes(&mut top, STATUS_BLOCK, &block);
-      encode_base64(&top)
+   fn block() -> Draft {
+      Draft::default()
+         .bytes(STATUS, Draft::default().bytes(1, "idle"))
+         .bytes(CUSTOM, Draft::default().bytes(1, "back at 8"))
+         .bytes(3, [])
+         .fixed(ENDS_AT, 77)
+         .bytes(SET_AT, Draft::default().number(1, 5))
+         .number(12, 9)
    }
 
-   fn sent(body: &str) -> String {
-      body
-         .trim_start_matches("{\"settings\":\"")
-         .trim_end_matches("\"}")
-         .to_owned()
+   fn settings(block: Draft) -> String {
+      let all = Draft::default()
+         .bytes(2, "something else")
+         .bytes(BLOCK, block);
+      coding::base64(all.as_ref())
    }
 
-   fn numbers(settings: &str) -> Vec<u64> {
-      let mut found = fields(&block(settings).unwrap())
-         .unwrap()
-         .iter()
-         .map(|field| field.number)
-         .collect::<Vec<_>>();
-      found.sort_unstable();
-      found
+   fn after(custom: Option<&[u8]>) -> (Vec<u8>, String) {
+      let new = changed(&settings(block()), "dnd", custom, NOW).expect("a change");
+      let letters = coding::base64(&new);
+      let block = Proto::read(&new).and_then(|new| Some(new.bytes(BLOCK)?.to_vec()));
+      (block.expect("the block"), letters)
    }
 
    #[test]
-   fn a_new_status_keeps_the_text_and_the_activity_choice() {
-      let old = settings("online");
-      let new = sent(&change(&old, "dnd", None, NOW).unwrap());
-      assert_eq!(status_in(&new), Some(Some("dnd".to_owned())));
-      assert_eq!(custom_in(&new), custom_in(&old));
-      assert_eq!(numbers(&new), [1, 2, 3, 5, 9]);
+   fn only_the_status_and_its_times_change() {
+      let (block, letters) = after(None);
+      let block = Proto::read(&block).expect("a whole message");
+      assert_eq!(of(&letters).as_deref(), Some("dnd"));
+      assert_eq!(custom_of(&letters), custom_of(&settings(self::block())));
+      assert_eq!(block.part_number(SET_AT), Some(NOW));
+      assert_eq!((block.bytes(3), block.number(12)), (Some(&[][..]), Some(9)));
+      assert_eq!(block.number(ENDS_AT), None);
    }
 
    #[test]
-   fn the_time_of_the_change_is_sent_along() {
-      let new = sent(&change(&settings("online"), "dnd", None, NOW).unwrap());
-      let block = block(&new).unwrap();
-      let set_at = bytes_of(&fields(&block).unwrap(), SET_AT).unwrap().to_vec();
-      assert_eq!(number_of(&fields(&set_at).unwrap(), 1), Some(NOW));
+   fn a_custom_status_is_replaced_or_cleared() {
+      let new = Draft::default().bytes(1, "busy").done();
+      assert_eq!(custom_of(&after(Some(&new)).1), Some(new));
+      assert_eq!(custom_of(&after(Some(&[])).1), Some(Vec::new()));
    }
 
    #[test]
-   fn a_preset_replaces_or_clears_the_text_only() {
-      let old = settings("idle");
-      let mut custom = Vec::new();
-      push_bytes(&mut custom, 1, b"busy");
-      let new = sent(&change(&old, "dnd", Some(&custom), NOW).unwrap());
-      assert_eq!(custom_in(&new), Some(custom));
-      assert_eq!(numbers(&new), [1, 2, 3, 5, 9]);
-      let cleared = sent(&change(&old, "dnd", Some(&[]), NOW).unwrap());
-      assert_eq!(numbers(&cleared), [1, 3, 5, 9]);
-   }
-
-   #[test]
-   fn settings_without_a_status_work_and_broken_ones_are_refused() {
-      let new = sent(&change("", "idle", None, NOW).unwrap());
-      assert_eq!(status_in(&new), Some(Some("idle".to_owned())));
-      assert_eq!(status_in(""), Some(None));
-      assert_eq!(change("!", "idle", None, NOW), None);
-      assert_eq!(change("Wv//", "idle", None, NOW), None);
-   }
-
-   #[test]
-   fn the_wait_comes_from_the_answer() {
-      assert_eq!(
-         retry_after(r#"{"message": "slow down", "retry_after": 1.682, "global": false}"#),
-         1932
-      );
-      assert_eq!(retry_after(r#"{"retry_after":11}"#), 11_250);
-      assert_eq!(retry_after(r#"{"retry_after":900}"#), 60_250);
-      assert_eq!(retry_after("nothing here"), 5250);
-   }
-
-   #[test]
-   fn base64_goes_both_ways() {
-      for text in ["", "a", "ab", "abc", "abcd"] {
-         assert_eq!(
-            decode_base64(&encode_base64(text.as_bytes())).as_deref(),
-            Some(text.as_bytes())
-         );
-      }
+   fn nothing_is_sent_for_settings_that_make_no_sense() {
+      assert!(changed("?", "dnd", None, NOW).is_none());
+      assert!(changed("Wv8=", "dnd", None, NOW).is_none());
+      let first = changed("", "dnd", None, NOW).map(|new| coding::base64(&new));
+      assert_eq!(first.and_then(|new| of(&new)).as_deref(), Some("dnd"));
+      assert_eq!(of("").as_deref(), Some(USUAL));
+      assert_eq!(of("?"), None);
    }
 }

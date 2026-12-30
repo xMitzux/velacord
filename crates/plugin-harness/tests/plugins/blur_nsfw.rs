@@ -19,7 +19,7 @@ fn blurred_in(app: &App, channel: u64) -> Vec<String> {
       .file("photo.png")
       .file("clip.mp4")
       .file("notes.txt");
-   let shown = app.passes_on(&media).expect("Discord takes the message");
+   let shown = app.send_in(&media).expect("Discord lets the message in");
 
    let names = shown.each("/attachments", "filename");
    assert_eq!(names, ["photo.png", "clip.mp4", "notes.txt"]);

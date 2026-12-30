@@ -160,8 +160,8 @@ fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Discord {
    fn new() -> Self {
       let mut world = World::default();
-      let server = world.add_server();
-      let channel = world.add_channel(server);
+      let server = world.with_new_server();
+      let channel = world.with_new_channel(server);
       let friend = world.add_person();
       world.add_member(server, friend);
       world.say(channel, friend, "hello from the harness");
@@ -280,7 +280,7 @@ fn serve_on(listener: &TcpListener) -> io::Result<()> {
    Ok(())
 }
 
-pub fn sign_in(data: &Path) -> io::Result<()> {
+pub fn log_on(data: &Path) -> io::Result<()> {
    let account = json!({
       "id": ME.to_string(),
       "username": username(ME),

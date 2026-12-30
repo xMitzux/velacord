@@ -3,11 +3,11 @@ use std::collections::HashSet;
 use super::{
    Callee,
    CommandTable,
+   arity_at,
    at_most,
-   reached_arity,
    reads_x8,
    table::{
-      convert_of,
+      conversion_for,
       listing,
    },
 };
@@ -63,25 +63,25 @@ pub fn command_code(ix: &CodeMap<'_>, table: &CommandTable) -> Found<CommandCode
       .last()
       .ok_or("getBuiltInCommands collects nothing")?;
    let collect = ix.func(collect)?;
-   let convert = convert_of(ix, &collect).ok_or("nothing converts a built-in command")?;
+   let convert = conversion_for(ix, &collect).ok_or("nothing converts a built-in command")?;
    let convert = ix.func(convert)?;
    let matcher = ix.funcs(ix.uses(table.rows.start));
    let matcher =
       matcher.filter(|func| func.start != listing.start && func.calls().contains(&convert.start));
-   let matcher = matcher.one("matcher of built-in commands")?;
+   let matcher = matcher.one("matching what was typed with the commands Discord brings")?;
    let known = [vec![collect.start, matcher.start], collect.calls()].concat();
    let by_id = ix.funcs(ix.call_sites(convert.start));
    let by_id = by_id
       .filter(|func| !known.contains(&func.start))
       .one("lookup of built-in commands by id")?;
 
-   let command_size = command_size(&matcher.flat_steps())?;
-   let extra_args = reached_arity(ix, &matcher) == Some(LOOKUP_EXTRA_ARGS);
+   let command_size = command_size(&matcher.plain_steps())?;
+   let extra_args = arity_at(ix, &matcher) == Some(LOOKUP_EXTRA_ARGS);
    let expected = LOOKUP_ARGS + if extra_args { 2 } else { 0 };
    at_most(ix, collect.start, 2, "collector")?;
    at_most(ix, convert.start, 5, "converter")?;
    at_most(ix, matcher.start, expected, "matcher")?;
-   at_most(ix, by_id.start, LOOKUP_ARGS, "lookup by id")?;
+   at_most(ix, by_id.start, LOOKUP_ARGS, "finding a command by its id")?;
    let matcher = Callee::of(ix, &matcher);
    Ok(CommandCode {
       collect: Callee::of(ix, &collect),
@@ -105,7 +105,7 @@ fn takes_state(ix: &CodeMap<'_>, convert: &Func<'_>, key_at: usize) -> Found<boo
    const APART: isize = 1 << 30;
    let first = usize::from(!reads_x8(ix, convert));
    let given = [(ix.isa.takes(first)?, 0), (ix.isa.takes(first + 1)?, APART)];
-   let body = Body::given(ix, convert.flat_steps(), &given);
+   let body = Body::given(ix, convert.plain_steps(), &given);
    let loads = body.lines().flat_map(|line| {
       let loads = line.op().loads();
       loads.filter_map(move |(_, from)| line.in_given(from))
@@ -132,7 +132,7 @@ fn id_at(ix: &CodeMap<'_>, matcher: Callee, command_size: usize) -> Found<usize>
    let slot = matcher.slot(ix)?;
    let mut ids = Vec::new();
    for caller in ix.funcs(ix.call_sites(matcher.at)).iter() {
-      let steps = caller.flat_steps();
+      let steps = caller.plain_steps();
       let calls = steps.iter().enumerate();
       for (at, _) in calls.filter(|(_, step)| step.op == Op::Call(matcher.at)) {
          let (before, after) = (&steps[..at], &steps[at + 1..]);

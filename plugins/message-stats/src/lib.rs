@@ -1,37 +1,29 @@
 use velacord_sdk::{
+   Hold,
    ToJson as _,
-   build,
-};
-mod clock;
-mod names;
-mod page;
-
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
-use velacord_sdk::{
    Tree,
    app,
+   build,
+   clock,
+   clock::{
+      Date,
+      Moment,
+   },
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   names,
+   options,
+   options::OptionRow,
+   page,
    screen,
    store,
    view::{
@@ -40,9 +32,8 @@ use velacord_sdk::{
       Node,
       Touch,
    },
+   wording,
 };
-
-use crate::page::Page;
 
 const DAY_LIMIT: i64 = 60;
 const SERVER_LIMIT: usize = 300;
@@ -53,14 +44,13 @@ const CHANNELS_SHOWN: usize = 10;
 const HOURS_SHOWN: usize = 3;
 const RECENT_LIMIT: usize = 200;
 const SAVE_DELAY_MS: u32 = 5000;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
-const HOUR_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 86_400_000;
-
 const HOOK_MESSAGE: u32 = 1;
 const HOOK_SAVE: u32 = 2;
 const COMMAND: u32 = 3;
 const PAGE_ROOT: u32 = 10;
+const VIOLET: u32 = 0x7C_5CF6;
+const BLUE: u32 = 0x5B_8DEF;
+const GREEN: u32 = 0x57_F287;
 const COPY_TEXT: u32 = 11;
 const RESET: u32 = 12;
 
@@ -108,17 +98,10 @@ struct Stats {
    last_day: i64,
 }
 
-struct Held {
-   _hooks:   Vec<Listener>,
-   _command: Option<Command>,
-}
-
-thread_local! {
-   static DATA: RefCell<Option<(u64, Stats)>> = const { RefCell::new(None) };
-   static RECENT: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   DATA: Option<(u64, Stats)>;
+   RECENT: Vec<u64>;
+   SAVING: Cell<bool>;
 }
 
 fn storage_key(me: u64) -> String {
@@ -159,7 +142,7 @@ fn by_count(list: &mut [Spot]) {
    list.sort_by_key(|spot| std::cmp::Reverse(spot.count));
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -182,26 +165,16 @@ fn save_now() {
    }
 }
 
-fn define_settings() {
-   options::show(&[OptionRow {
-      key:     "open".to_owned(),
-      title:   "Open message stats".to_owned(),
-      about:   Some(
-         "See how many messages you send per day, where and when. You can also type /messagestats"
-            .to_owned(),
-      ),
-      control: Control::Button(None),
-   }]);
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   value?.as_id()
+fn set_up_settings() {
+   options::show(&[OptionRow::button([
+      "open",
+      "Open message stats",
+      "See how many messages you send per day, where and when. You can also type /messagestats",
+   ])]);
 }
 
 fn hour_of(at: u64) -> usize {
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   let local = i64::try_from(at).unwrap_or(0).saturating_add(offset);
-   usize::try_from(local.rem_euclid(DAY_MS) / HOUR_MS).unwrap_or(0)
+   Moment::here(at).hour()
 }
 
 fn seen_before(id: u64) -> bool {
@@ -239,7 +212,7 @@ async fn on_message(json: &Tree) {
    let Some(me) = app::me() else {
       return;
    };
-   if json.at("author").and_then(|author| id_of(author.at("id"))) != Some(me) {
+   if json.author() != Some(me) {
       return;
    }
    if json
@@ -248,7 +221,7 @@ async fn on_message(json: &Tree) {
    {
       return;
    }
-   let (Some(id), Some(channel)) = (id_of(json.at("id")), id_of(json.at("channel_id"))) else {
+   let (Some(id), Some(channel)) = (json.id("id"), json.channel()) else {
       return;
    };
    if seen_before(id) {
@@ -259,7 +232,7 @@ async fn on_message(json: &Tree) {
       .filter(|guild| guild.sort() != data::Kind::Nothing)
       .and_then(|guild| guild.as_id())
       .unwrap_or(0);
-   let at = (id >> 22) + DISCORD_EPOCH;
+   let at = clock::made(id);
    let words = json
       .text("content")
       .map_or(0, |content| content.split_whitespace().count());
@@ -269,17 +242,17 @@ async fn on_message(json: &Tree) {
          stats.servers.iter().any(|spot| spot.id == guild),
       )
    });
-   let channel_name = if known_channel {
+   let name_of_channel = if known_channel {
       None
    } else {
-      Some(names::chat_label(channel, Some(me)).await.1)
+      Some(names::chat(channel, Some(me)).await.1)
    };
    let server_name = if known_server {
       None
    } else if guild == 0 {
       Some("Direct messages".to_owned())
    } else {
-      names::server_name(guild).await
+      names::server(guild).await
    };
    let today = clock::day(at);
    let hour = hour_of(at);
@@ -305,7 +278,7 @@ async fn on_message(json: &Tree) {
          &mut stats.channels,
          channel,
          guild,
-         channel_name,
+         name_of_channel,
          CHANNEL_LIMIT,
       );
       if today != stats.last_day {
@@ -320,7 +293,7 @@ async fn on_message(json: &Tree) {
          stats.longest = stats.longest.max(stats.current);
       }
    });
-   save_soon();
+   write_shortly();
    refresh_page();
 }
 
@@ -342,7 +315,7 @@ fn current_streak(stats: &Stats) -> u64 {
 }
 
 fn messages(count: u64) -> String {
-   page::plural(count, "message", "messages")
+   wording::count(count, "message", "messages")
 }
 
 fn summary(stats: &Stats) -> String {
@@ -353,7 +326,7 @@ fn summary(stats: &Stats) -> String {
    format!(
       "{} and {} in total. {} today, {} in the last 7 days.",
       messages(stats.total),
-      page::plural(stats.words, "word", "words"),
+      wording::count(stats.words, "word", "words"),
       messages(count_on(stats, today)),
       messages(week)
    )
@@ -367,16 +340,7 @@ fn day_rows(stats: &Stats) -> Vec<(String, String)> {
          let label = match back {
             0 => "Today".to_owned(),
             1 => "Yesterday".to_owned(),
-            _ => {
-               let (year, month, day_of_month) = clock::civil(day);
-               format!(
-                  "{day_of_month} {} {year}",
-                  [
-                     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
-                     "Dec"
-                  ][month]
-               )
-            },
+            _ => Date::of(day).short(),
          };
          (label, messages(count_on(stats, day)))
       })
@@ -418,41 +382,41 @@ fn content_node(stats: &Stats) -> Option<Node> {
       .map(|back| count_on(stats, today - back))
       .sum::<u64>();
    let current = current_streak(stats);
-   if let Some(overview) = build::card(Some("Overview"), Some(page::VIOLET)) {
+   if let Some(overview) = build::card(Some("Overview"), Some(VIOLET)) {
       page::tiles(&overview, &[
          (
             "Messages",
-            page::count_or_dash(stats.total),
-            Some(page::plural(stats.words, "word", "words")),
-            Some(page::VIOLET),
+            wording::or_dash(stats.total),
+            Some(wording::count(stats.words, "word", "words")),
+            Some(VIOLET),
          ),
          (
             "Today",
-            page::count_or_dash(count_on(stats, today)),
+            wording::or_dash(count_on(stats, today)),
             Some(messages(week) + " this week"),
-            Some(page::BLUE),
+            Some(BLUE),
          ),
          (
             "Daily streak",
             if current == 0 {
                "\u{2014}".to_owned()
             } else {
-               page::plural(current, "day", "days")
+               wording::count(current, "day", "days")
             },
             Some(if stats.longest == 0 {
                "no streak yet".to_owned()
             } else {
-               format!("longest {}", page::plural(stats.longest, "day", "days"))
+               format!("longest {}", wording::count(stats.longest, "day", "days"))
             }),
-            Some(page::GREEN),
+            Some(GREEN),
          ),
       ]);
-      page::body(&overview, &summary(stats));
-      page::muted(
+      page::plain(&overview, &summary(stats));
+      page::quiet(
          &overview,
          &format!(
             "Counting since {}. Messages you send from any device count.",
-            clock::date(stats.since)
+            clock::short_date(stats.since)
          ),
       );
       column.put(&overview, None);
@@ -489,54 +453,44 @@ fn content_node(stats: &Stats) -> Option<Node> {
          (spot.name, detail)
       })
       .collect::<Vec<_>>();
-   page::listing(&column, "Top channels", None, "No channels yet.", &channels);
+   page::listing(
+      &column,
+      "Top channels",
+      None,
+      "There are no channels so far.",
+      &channels,
+   );
    page::actions(&column, &[
-      (COPY_TEXT, "Copy as text", ButtonLook::Second),
+      (COPY_TEXT, "Copy it as text", ButtonLook::Second),
       (RESET, "Reset message stats", ButtonLook::Danger),
    ]);
    Some(column)
 }
 
 fn refresh_page() {
-   if PAGE.with_borrow(Option::is_none) {
-      return;
-   }
-   let Some(stats) = current_stats() else {
-      return;
-   };
-   let Some(fresh) = content_node(&stats) else {
-      return;
-   };
-   PAGE.with_borrow_mut(|page| {
-      if let Some(page) = page.as_mut() {
-         page.fill(fresh);
-      }
-   });
+   page::refresh(|| content_node(&current_stats()?));
 }
 
 fn open_stats() {
-   PAGE.set(None);
    if app::me().is_none() {
+      page::close();
       screen::toast("Message stats are not ready yet, try again in a moment");
-      return;
-   }
-   match Page::open("Message stats", PAGE_ROOT) {
-      Some(page) => {
-         PAGE.set(Some(page));
-         refresh_page();
-      },
-      None => screen::toast("Couldn't open message stats"),
+   } else if page::open("Message stats", PAGE_ROOT) {
+      refresh_page();
    }
 }
 
 fn as_text(stats: &Stats) -> String {
    let mut lines = vec![
-      format!("Message stats, counting since {}", clock::date(stats.since)),
+      format!(
+         "Message stats, counting since {}",
+         clock::short_date(stats.since)
+      ),
       summary(stats),
       format!(
          "Daily streak: longest {}, current {}",
-         page::plural(stats.longest, "day", "days"),
-         page::plural(current_streak(stats), "day", "days")
+         wording::count(stats.longest, "day", "days"),
+         wording::count(current_streak(stats), "day", "days")
       ),
       String::new(),
    ];
@@ -566,7 +520,7 @@ async fn reset() {
    )
    .await
    {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    let Some(me) = app::me() else {
@@ -593,22 +547,14 @@ struct MessageStats;
 )]
 impl Plugin for MessageStats {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       let all = Only::ALL;
-      let hook = events::listen(HOOK_MESSAGE, events::Event::MessageCreate, all)?;
-      let command = commands::add(
-         COMMAND,
+      events::listen(HOOK_MESSAGE, events::Event::MessageCreate, all).hold()?;
+      Slash::new(
          "messagestats",
          "Shows how many messages you send, where and when",
-         None,
-         &Form::Words,
       )
-      .inspect_err(|err| app::note(&format!("message-stats: no /messagestats: {err:?}")))
-      .ok();
-      HELD.set(Some(Held {
-         _hooks:   vec![hook],
-         _command: command,
-      }));
+      .offer(COMMAND);
       if let Some(me) = app::me() {
          with_stats(me, |_| ());
       }
@@ -642,7 +588,7 @@ impl Plugin for MessageStats {
 
    async fn touched(tag: u32, event: Touch, _place: velacord_sdk::Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (PAGE_ROOT, Touch::Closed) => page::close(),
          (COPY_TEXT, Touch::Pressed) => {
             if let Some(stats) = current_stats() {
                screen::copy(&as_text(&stats));

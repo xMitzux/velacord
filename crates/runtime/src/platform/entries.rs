@@ -1,6 +1,6 @@
 use crate::{
    IconChoice,
-   RowLook,
+   LookOfRow,
    arguments::{
       ArgumentRule,
       Subcommand,
@@ -8,7 +8,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuTarget {
+pub enum WhereInMenu {
    Camera,
    Channel,
    Folder,
@@ -21,12 +21,12 @@ pub enum MenuTarget {
 }
 
 #[derive(Clone, Debug)]
-pub struct WasmAction {
+pub struct PluginAction {
    pub id:          u64,
-   pub target:      MenuTarget,
+   pub target:      WhereInMenu,
    pub plugin:      String,
-   pub row:         RowLook,
-   pub children:    Vec<RowLook>,
+   pub row:         LookOfRow,
+   pub children:    Vec<LookOfRow>,
    pub conditional: bool,
    pub priority:    i32,
 }
@@ -37,7 +37,7 @@ macro_rules! picker_rows {
          #[derive(Clone, Debug)]
          pub struct $name {
             pub id:     u64,
-            pub row:    RowLook,
+            pub row:    LookOfRow,
             pub plugin: String,
          }
       )*
@@ -58,7 +58,7 @@ pub struct PickedEmoji {
 }
 
 #[derive(Clone, Debug)]
-pub struct PickedGif {
+pub struct ChosenGif {
    pub width:  u32,
    pub height: u32,
    pub src:    Option<String>,

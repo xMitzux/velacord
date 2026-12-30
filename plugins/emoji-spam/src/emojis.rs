@@ -1,3 +1,5 @@
+use velacord_sdk::emoji::Custom;
+
 const JOINER: char = '\u{200D}';
 const KEYCAP: char = '\u{20E3}';
 
@@ -36,18 +38,6 @@ const fn belongs_to_previous(letter: char) -> bool {
    )
 }
 
-fn custom_emoji(text: &str) -> Option<(String, usize)> {
-   let end = text.find('>')?;
-   let inside = text.get(1..end)?;
-   let named = inside
-      .strip_prefix("a:")
-      .or_else(|| inside.strip_prefix(':'))?;
-   let (name, id) = named.split_once(':')?;
-   let is_valid =
-      !name.is_empty() && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
-   is_valid.then(|| (named.to_owned(), end + 1))
-}
-
 fn standard_emoji(text: &str) -> &str {
    let mut letters = text.char_indices().peekable();
    let first = letters.next().map(|(_, letter)| letter);
@@ -69,7 +59,10 @@ pub fn split(text: &str) -> Vec<String> {
    let mut rest = text.trim_start();
    while !rest.is_empty() {
       let (emoji, length) = if rest.starts_with('<') {
-         custom_emoji(rest).unwrap_or_else(|| (String::new(), 1))
+         Custom::at_start(rest).map_or_else(
+            || (String::new(), 1),
+            |(emoji, length)| (format!("{}:{}", emoji.name, emoji.id), length),
+         )
       } else {
          let found = standard_emoji(rest);
          let is_emoji =

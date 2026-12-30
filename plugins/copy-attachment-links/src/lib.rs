@@ -1,32 +1,21 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
    screen,
 };
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "includeEmbeds",
-      title = "Include pictures and videos from link previews",
-      about = "Also copy the picture or video links of previews under the message",
-      usual = false
-   )]
-   include_embeds: bool,
+velacord_sdk::options! {
+   include_embeds = switch(off),
+      "Include pictures and videos from link previews",
+      "Also copy the picture or video links of previews under the message";
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static INCLUDE_EMBEDS: RefCell<Option<bool>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   INCLUDE_EMBEDS: Option<bool>;
 }
 
 fn include_embeds() -> bool {
@@ -64,18 +53,11 @@ struct CopyAttachmentLinks;
 )]
 impl Plugin for CopyAttachmentLinks {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Copy file links".to_owned(),
-            icon:   Some(Icon::Named("Link".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         0u32,
+         Menu::Message,
+         Row::new("Copy file links", "Link").asking(),
+      )?;
       Ok(())
    }
 

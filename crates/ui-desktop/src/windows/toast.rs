@@ -35,7 +35,7 @@ use crate::{
 };
 
 const APP: &str = "tools.velacord.Velacord";
-const APP_KEY: &str = r"Software\Classes\AppUserModelId\tools.velacord.Velacord";
+const KEY_OF_APP: &str = r"Software\Classes\AppUserModelId\tools.velacord.Velacord";
 const GROUP: &str = "velacord";
 
 const MANAGER: GUID = GUID::from_u128(0x50AC103F_D235_4598_BBEF_98FE4D1A3AD4);
@@ -77,7 +77,7 @@ fn work<T: Send + 'static>(
 fn start() -> Option<Sender<Job>> {
    let (jobs, waiting) = mpsc::channel::<Job>();
    let (ready, is_ready) = mpsc::channel();
-   crate::in_background("velacord-toast", move || {
+   crate::run_beside("velacord-toast", move || {
       let toasts = Toasts::new().inspect_err(|err| log::info!("notifications: {err}"));
       let told = ready.send(toasts.is_ok());
       if let (Ok(mut toasts), Ok(())) = (toasts, told) {
@@ -135,18 +135,17 @@ pub fn progress(progress: &Progress<'_>) -> bool {
 }
 
 fn escaped(text: &str) -> String {
-   let mut out = String::with_capacity(text.len());
-   for letter in text.chars() {
-      match letter {
-         '&' => out.push_str("&amp;"),
-         '<' => out.push_str("&lt;"),
-         '>' => out.push_str("&gt;"),
-         '"' => out.push_str("&quot;"),
-         '\'' => out.push_str("&apos;"),
-         _ => out.push(letter),
-      }
-   }
-   out
+   [
+      ('&', "&amp;"),
+      ('<', "&lt;"),
+      ('>', "&gt;"),
+      ('"', "&quot;"),
+      ('\'', "&apos;"),
+   ]
+   .into_iter()
+   .fold(text.to_owned(), |text, (letter, name)| {
+      text.replace(letter, name)
+   })
 }
 
 fn page(content: &str, buttons: &[(&str, &str)]) -> String {
@@ -169,7 +168,7 @@ fn page(content: &str, buttons: &[(&str, &str)]) -> String {
 impl Toasts {
    fn new() -> Result<Self, Failed> {
       winrt::start()?;
-      registry::write(APP_KEY, "DisplayName", "Velacord").map_err(|err| {
+      registry::write(KEY_OF_APP, "DisplayName", "Velacord").map_err(|err| {
          log::info!("notifications: {err}");
          Failed::at("Registering Velacord")
       })?;
@@ -236,7 +235,7 @@ impl Toasts {
 
       let clicked = {
          let tag = tag.clone();
-         winrt::listener(WHEN_CLICKED, move |click| on_click(&tag, click))
+         winrt::listener(WHEN_CLICKED, move |click| called_on_click(&tag, click))
       };
       let mut token = 0_i64;
       check("Activated", unsafe {
@@ -266,7 +265,7 @@ impl Toasts {
    }
 }
 
-fn on_click(tag: &str, click: *mut c_void) {
+fn called_on_click(tag: &str, click: *mut c_void) {
    let button = unsafe { Object::borrowed(click) }.and_then(|click| {
       let click = click.wanted_as(&CLICK).ok()?;
       let mut button = Text::new("").ok()?;

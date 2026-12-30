@@ -1,9 +1,5 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    app,
    chat,
    screen::{
@@ -21,27 +17,18 @@ struct FirstClick {
    at:      u64,
 }
 
-thread_local! {
-   static HOOK: RefCell<Option<chat::Watch>> = const { RefCell::new(None) };
-   static FIRST: Cell<Option<FirstClick>> = const { Cell::new(None) };
+velacord_sdk::memory! {
+   FIRST: Cell<Option<FirstClick>>;
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "windowMs",
-      title = "Double-click window (ms)",
-      about = "How far apart your two clicks may be, in milliseconds. 1000 is one second, 5000 is the most",
-      usual = 500.0
-   )]
-   window_ms: f64,
-   #[option(
-      key = "showHint",
-      title = "Show hint on single click",
-      about = "Reminds you with a short message when one click didn't join the channel",
-      usual = false
-   )]
-   show_hint: bool,
+velacord_sdk::options! {
+   window_ms = number(500.0),
+      "Time for the second click (ms)",
+      "How far apart your two clicks may be, in milliseconds. 1000 is one second, 5000 is the most";
+
+   show_hint = switch(off),
+      "Explain it on a single click",
+      "Reminds you with a short message when one click didn't join the channel";
 }
 
 impl Options {
@@ -67,13 +54,9 @@ struct DoubleClickVoiceChannel;
 )]
 impl Plugin for DoubleClickVoiceChannel {
    async fn start() -> Result<(), String> {
-      let hook = chat::watch_joins(JOIN).map_err(|err| {
-         format!(
-            "Voice channels still join with one click, this Discord version isn't supported: {}",
-            err.name()
-         )
-      })?;
-      HOOK.set(Some(hook));
+      chat::watch_joins(JOIN).needed(
+         "Voice channels still join with one click, this Discord version isn't supported",
+      )?;
       Ok(())
    }
 

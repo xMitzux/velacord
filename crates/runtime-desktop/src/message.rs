@@ -1,13 +1,13 @@
 use std::sync::OnceLock;
 
 use phoenix_sigs::locate::message::{
-   MessageJson,
-   message_json,
+   JsonOfMessage,
+   json_of_message,
 };
 
 use crate::{
    detour::{
-      X86_CODE,
+      X86_STUB,
       function_at,
       guarded,
    },
@@ -26,11 +26,11 @@ use value::{
    Value,
 };
 
-static FOUND: OnceLock<MessageJson> = OnceLock::new();
+static FOUND: OnceLock<JsonOfMessage> = OnceLock::new();
 static ENTRY: OnceLock<Entry> = OnceLock::new();
 
 pub fn install(ix: &LazyMap<'_>) {
-   match located::get("message::message_json", || message_json(ix)) {
+   match located::get("message::json_of_message", || json_of_message(ix)) {
       Ok(found) => {
          log::info!("message json: to_value @ {:#x}", found.read);
          FOUND.get_or_init(|| found);
@@ -46,7 +46,7 @@ pub unsafe fn json(message: *const u8, id: u64) -> Option<String> {
    type Read = unsafe extern "C" fn(*mut Root, *const u8);
    type Free = unsafe extern "C" fn(*mut Root);
 
-   let Some(found) = FOUND.get().filter(|_| X86_CODE) else {
+   let Some(found) = FOUND.get().filter(|_| X86_STUB) else {
       return unsafe { writer::json(message, id) };
    };
    let read: Read = function_at(found.read);

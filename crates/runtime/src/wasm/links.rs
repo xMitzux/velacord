@@ -7,7 +7,7 @@ use serde_json::Value as Json;
 
 use super::{
    lock,
-   seen::SeenUrls,
+   seen::UrlsSeen,
 };
 use crate::permissions::{
    LinkHost,
@@ -17,7 +17,7 @@ use crate::permissions::{
 
 const DEEPEST: usize = 127;
 
-static FROM_DISCORD: LazyLock<Mutex<SeenUrls>> = LazyLock::new(Mutex::default);
+static FROM_DISCORD: LazyLock<Mutex<UrlsSeen>> = LazyLock::new(Mutex::default);
 
 fn came_from_discord(url: &str) -> bool {
    lock(&FROM_DISCORD).contains(url)
@@ -40,7 +40,7 @@ impl Vouched {
       before: impl FnOnce() -> Links,
       after: &str,
    ) -> Option<LinkHost> {
-      if permissions.points_anywhere() {
+      if permissions.reaches_everything() {
          self.links = None;
          return None;
       }
@@ -75,7 +75,7 @@ mod tests {
    fn stranger(before: &str, after: &str) -> bool {
       let nothing = Permissions::default();
       Vouched::default()
-         .stranger(&nothing, || Links::in_payload(before), after)
+         .stranger(&nothing, || Links::inside_payload(before), after)
          .is_some()
    }
 

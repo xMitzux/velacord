@@ -1,37 +1,31 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
    Tree,
    Trouble,
    app,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
    screen,
+   stay,
 };
 
-const FRESH_MS: u64 = 24 * 60 * 60_000;
-const RETRY_MS: u64 = 60 * 60_000;
+const FRESH_FOR: u64 = 24 * 60 * 60_000;
+const NEXT_TRY: u64 = 60 * 60_000;
 const PAUSE_MS: u32 = 1_000;
 const HOUR_MS: u64 = 60 * 60_000;
 const PER_HOUR: usize = 40;
@@ -47,37 +41,21 @@ enum Hook {
    Worker,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Format {
-   #[offer(value = "lowercase", label = "Lowercase")]
-   Lowercase,
-   #[offer(value = "asWritten", label = "As written")]
-   AsWritten,
-}
+velacord_sdk::options! {
+   look_up = switch(on),
+      "Look up pronouns",
+      "Load the profile of people in chat to find their pronouns. When off, only profiles you open are used.";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "lookUp",
-      title = "Look up pronouns",
-      about = "Load the profile of people in chat to find their pronouns. When off, only profiles you open are used.",
-      usual = true
-   )]
-   look_up:  bool,
-   #[option(
-      key = "showOwn",
-      title = "Show my own pronouns",
-      about = "Also show pronouns next to your own name",
-      usual = true
-   )]
-   show_own: bool,
-   #[option(
-      key = "format",
-      title = "Pronoun format",
-      about = "Show pronouns in lowercase or the way the person wrote them",
-      usual = Format::Lowercase
-   )]
-   format:   Format,
+   show_own = switch(on),
+      "Your own pronouns too",
+      "Also show pronouns next to your own name";
+
+   format = one_of Format {
+      *Lowercase "Lowercase",
+      AsWritten as "asWritten" "As written",
+   },
+      "Pronoun format",
+      "Show pronouns in lowercase or the way the person wrote them";
 }
 
 type Place = (u64, u64);
@@ -87,15 +65,14 @@ struct Known {
    until:    u64,
 }
 
-thread_local! {
-   static HEADER: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static WATCH: RefCell<Option<rest::Watch>> = const { RefCell::new(None) };
-   static KNOWN: RefCell<HashMap<Place, Known>> = RefCell::new(HashMap::new());
-   static BOTS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
-   static QUEUED: RefCell<VecDeque<Place>> = const { RefCell::new(VecDeque::new()) };
-   static WAITING: RefCell<HashSet<Place>> = RefCell::new(HashSet::new());
-   static ASKED: RefCell<VecDeque<u64>> = const { RefCell::new(VecDeque::new()) };
-   static WORKING: Cell<bool> = const { Cell::new(false) };
+velacord_sdk::memory! {
+   HEADER: Option<Marker>;
+   KNOWN: HashMap<Place, Known>;
+   BOTS: HashSet<u64>;
+   QUEUED: VecDeque<Place>;
+   WAITING: HashSet<Place>;
+   ASKED: VecDeque<u64>;
+   WORKING: Cell<bool>;
 }
 
 fn remember(place: Place, pronouns: &str, keep_for: u64) {
@@ -118,11 +95,10 @@ fn redraw(user: u64) {
    });
 }
 
-fn text_at(profile: &Tree, section: &str) -> Option<String> {
+fn text_found_at(profile: &Tree, section: &str) -> Option<String> {
    profile
       .field(section)?
-      .at("pronouns")?
-      .as_text()
+      .text("pronouns")
       .map(|pronouns| pronouns.trim().to_owned())
       .filter(|pronouns| !pronouns.is_empty())
 }
@@ -134,11 +110,11 @@ fn learn_profile(guild: u64, profile: &Tree) -> Option<u64> {
       BOTS.with_borrow_mut(|bots| bots.insert(user));
       return Some(user);
    }
-   let own = text_at(profile, "user_profile").unwrap_or_default();
-   remember((NO_SERVER, user), &own, FRESH_MS);
+   let own = text_found_at(profile, "user_profile").unwrap_or_default();
+   remember((NO_SERVER, user), &own, FRESH_FOR);
    if guild != NO_SERVER {
-      let in_server = text_at(profile, "guild_member_profile").unwrap_or(own);
-      remember((guild, user), &in_server, FRESH_MS);
+      let is_on_that_server = text_found_at(profile, "guild_member_profile").unwrap_or(own);
+      remember((guild, user), &is_on_that_server, FRESH_FOR);
    }
    Some(user)
 }
@@ -211,7 +187,7 @@ async fn look_up(place: Place) -> Option<u32> {
             .tree()
             .and_then(|profile| learn_profile(place.0, &profile));
          if learned.is_none() {
-            remember(place, "", RETRY_MS);
+            remember(place, "", NEXT_TRY);
          }
          redraw(place.1);
          None
@@ -232,7 +208,7 @@ async fn look_up(place: Place) -> Option<u32> {
       },
       Err(Trouble::NotReady) => Some(10_000),
       Ok(_) | Err(_) => {
-         remember(place, "", RETRY_MS);
+         remember(place, "", NEXT_TRY);
          None
       },
    }
@@ -309,10 +285,10 @@ impl Plugin for UserMessagesPronouns {
       let header = marks::add(Hook::Header, marks::Place::AuthorName, 0)
          .map_err(|err| err.name().to_owned())?;
       HEADER.set(Some(header));
-      WATCH.set(Some(rest::follow(
+      stay(rest::follow(
          Hook::Profiles,
          &Route::to(Endpoint::Profile).only(Method::Get),
-      )));
+      ));
       Ok(())
    }
 
@@ -335,14 +311,7 @@ impl Plugin for UserMessagesPronouns {
       if pronouns.is_empty() {
          return None;
       }
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    formatted(&pronouns, options.format),
-            color:   Some(MUTED),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(formatted(&pronouns, options.format), MUTED))
    }
 
    async fn later(tag: Hook, _id: u64) {

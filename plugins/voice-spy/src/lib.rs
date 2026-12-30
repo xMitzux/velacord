@@ -1,43 +1,41 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
+   Hold,
    Spot,
    Tree,
    app,
+   clock,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   options,
    options::{
-      self,
       Control,
       OptionRow,
-      Switch,
       Value,
    },
    past,
+   past::Cell,
    rest,
+   screen,
    screen::{
-      self,
       Note,
       Panel,
       PanelButton,
       Shown,
       UserPanel,
    },
+   view,
    view::{
-      self,
       Align,
       Button,
       ButtonLook,
@@ -59,9 +57,9 @@ const NOTIFY_MUTE: &str = "notifyMute";
 const NOTIFY_DEAFEN: &str = "notifyDeafen";
 const NOTIFY_STREAM: &str = "notifyStream";
 const SYSTEM_NOTIFICATIONS: &str = "desktopNotifications";
-const SHOW_PANEL: &str = "showPanel";
+const BRING_PANEL: &str = "showPanel";
 const HISTORY_LIMIT: &str = "historyLimit";
-const SHOW_HISTORY: &str = "showHistory";
+const REVEAL_HISTORY: &str = "showHistory";
 const CLEAR_HISTORY: &str = "clearHistory";
 const FRIEND: i64 = 1;
 const FRIEND_TRIES: u32 = 12;
@@ -126,7 +124,6 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
    friends: HashSet<u64>,
    names:   HashMap<u64, String>,
    voices:  HashMap<u64, Voice>,
@@ -137,109 +134,106 @@ struct State {
    page:    Option<Shown>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
-fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Switch(Switch {
-         on:    default,
-         holds: None,
-      }),
-   }
-}
-
-fn button_spec(key: &str, title: &str, description: &str) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Button(None),
-   }
-}
-
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      switch(
-         ONLY_FRIENDS,
-         "Only Friends",
-         "Only track friends (otherwise track all known users)",
+      OptionRow::switch(
+         [
+            ONLY_FRIENDS,
+            "Only Friends",
+            "Only track friends (otherwise track all known users)",
+         ],
          true,
       ),
-      switch(
-         NOTIFY_JOIN,
-         "Notify Join",
-         "Show a toast when someone joins a voice channel",
+      OptionRow::switch(
+         [
+            NOTIFY_JOIN,
+            "Notify Join",
+            "Show a toast when someone joins a voice channel",
+         ],
          true,
       ),
-      switch(
-         NOTIFY_LEAVE,
-         "Notify Leave",
-         "Show a toast when someone leaves a voice channel",
+      OptionRow::switch(
+         [
+            NOTIFY_LEAVE,
+            "Notify Leave",
+            "Show a toast when someone leaves a voice channel",
+         ],
          true,
       ),
-      switch(
-         NOTIFY_MOVE,
-         "Notify Move",
-         "Show a toast when someone moves between voice channels",
+      OptionRow::switch(
+         [
+            NOTIFY_MOVE,
+            "Notify Move",
+            "Show a toast when someone moves between voice channels",
+         ],
          true,
       ),
-      switch(
-         NOTIFY_MUTE,
-         "Notify Mute",
-         "Show a toast when someone mutes or unmutes",
+      OptionRow::switch(
+         [
+            NOTIFY_MUTE,
+            "Notify Mute",
+            "Show a toast when someone mutes or unmutes",
+         ],
          false,
       ),
-      switch(
-         NOTIFY_DEAFEN,
-         "Notify Deafen",
-         "Show a toast when someone deafens or undeafens",
+      OptionRow::switch(
+         [
+            NOTIFY_DEAFEN,
+            "Notify Deafen",
+            "Show a toast when someone deafens or undeafens",
+         ],
          false,
       ),
-      switch(
-         NOTIFY_STREAM,
-         "Notify Stream",
-         "Show a toast when someone starts or stops streaming",
+      OptionRow::switch(
+         [
+            NOTIFY_STREAM,
+            "Notify Stream",
+            "Show a toast when someone starts or stops streaming",
+         ],
          true,
       ),
-      switch(
-         SYSTEM_NOTIFICATIONS,
-         "Desktop Notifications",
-         "Also send an OS notification alongside the toast",
+      OptionRow::switch(
+         [
+            SYSTEM_NOTIFICATIONS,
+            "Desktop Notifications",
+            "Also send an OS notification alongside the toast",
+         ],
          false,
       ),
-      OptionRow {
-         key:     HISTORY_LIMIT.to_owned(),
-         title:   "History Limit".to_owned(),
-         about:   Some("How many events to keep in the internal log".to_owned()),
-         control: Control::Number(200.0),
-      },
-      switch(
-         IGNORE_SELF,
-         "Ignore Self",
-         "Ignore your own voice events",
+      OptionRow::of(
+         [
+            HISTORY_LIMIT,
+            "History Limit",
+            "How many events to keep in the internal log",
+         ],
+         Control::Number(200.0),
+      ),
+      OptionRow::switch(
+         [IGNORE_SELF, "Ignore Self", "Ignore your own voice events"],
          true,
       ),
-      switch(
-         SHOW_PANEL,
-         "Latest Activity Panel",
-         "Show the latest voice activity above your account, with a button to open the history",
+      OptionRow::switch(
+         [
+            BRING_PANEL,
+            "Latest Activity Panel",
+            "Show the latest voice activity above your account, with a button to open the history",
+         ],
          false,
       ),
-      button_spec(
-         SHOW_HISTORY,
+      OptionRow::button([
+         REVEAL_HISTORY,
          "Show voice history",
          "Open the list of recent voice activity.",
-      ),
-      button_spec(
+      ]),
+      OptionRow::button([
          CLEAR_HISTORY,
          "Clear history",
          "Forget all recent voice activity.",
-      ),
+      ]),
    ]);
 }
 
@@ -257,31 +251,8 @@ fn history_limit() -> usize {
    }
 }
 
-fn id(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
-}
-
-fn truthy(json: &Tree, key: &str) -> bool {
-   json
-      .field(key)
-      .and_then(|value| value.as_truth())
-      .unwrap_or(false)
-}
-
-fn text(json: &Tree, key: &str) -> Option<String> {
-   json.field(key)?.as_text().filter(|text| !text.is_empty())
-}
-
-fn user_name(user: &Tree) -> Option<String> {
-   text(user, "global_name").or_else(|| text(user, "username"))
-}
-
-fn cell_text(cell: &past::Cell) -> Option<String> {
-   match cell {
-      past::Cell::Text(text) => Some(text.clone()),
-      past::Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
+fn name_of_user(user: &Tree) -> Option<String> {
+   user.word("global_name").or_else(|| user.word("username"))
 }
 
 async fn stored_name(table: &str, path: &str, key: u64) -> Option<String> {
@@ -296,11 +267,11 @@ async fn stored_name(table: &str, path: &str, key: u64) -> Option<String> {
    rows
       .rows
       .into_iter()
-      .find_map(|row| row.first().and_then(cell_text))
+      .find_map(|row| row.first().and_then(Cell::any_text))
       .filter(|name| !name.is_empty())
 }
 
-async fn guild_name(guild: u64) -> Option<String> {
+async fn how_server_is_called(guild: u64) -> Option<String> {
    if let Some(name) = STATE.with_borrow(|state| state.guilds.get(&guild).cloned()) {
       return Some(name);
    }
@@ -323,12 +294,12 @@ async fn channel_label(channel: u64, guild: Option<u64>) -> String {
       && (200..300).contains(&response.status)
       && let Some(found) = response.body.tree()
    {
-      name = text(&found, "name");
-      guild = guild.or_else(|| id(&found, "guild_id"));
+      name = found.word("name");
+      guild = guild.or_else(|| found.guild());
    }
    let label = match (name, guild) {
       (Some(name), Some(guild)) => {
-         match guild_name(guild).await {
+         match how_server_is_called(guild).await {
             Some(server) => format!("{name} ({server})"),
             None => name,
          }
@@ -349,14 +320,14 @@ fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<(Tree, Option<u64>)>
          }
       },
       data::Kind::Object => {
-         let guild = id(json, "guild_id").or(guild);
+         let guild = json.guild().or(guild);
          if json.at("user_id").is_some() {
             if let Some(state) = json.at("") {
                found.push((state, guild));
             }
             return;
          }
-         let inner = id(json, "id").or(guild);
+         let inner = json.id("id").or(guild);
          for key in ["voice_states", "guilds"] {
             if let Some(list) = json.field(key) {
                collect(&list, if key == "guilds" { None } else { inner }, found);
@@ -371,8 +342,8 @@ fn remember_name(user: u64, state: &Tree) {
    let name = state.at("member").and_then(|member| {
       member
          .at("user")
-         .and_then(|user| user_name(&user))
-         .or_else(|| text(&member, "nick"))
+         .and_then(|user| name_of_user(&user))
+         .or_else(|| member.word("nick"))
    });
    if let Some(name) = name {
       STATE.with_borrow_mut(|state| {
@@ -420,11 +391,11 @@ fn apply(user: u64, now_in: Option<Voice>) -> Vec<Change> {
 
 fn voice_of(state: &Tree, guild: Option<u64>) -> Option<Voice> {
    Some(Voice {
-      channel: id(state, "channel_id")?,
+      channel: state.channel()?,
       guild,
-      mute: truthy(state, "self_mute"),
-      deaf: truthy(state, "self_deaf"),
-      stream: truthy(state, "self_stream"),
+      mute: state.yes("self_mute"),
+      deaf: state.yes("self_deaf"),
+      stream: state.yes("self_stream"),
    })
 }
 
@@ -432,14 +403,14 @@ fn seed(json: &Tree) {
    let mut found = Vec::new();
    collect(json, None, &mut found);
    for (state, guild) in found {
-      if let Some(user) = id(&state, "user_id") {
+      if let Some(user) = state.id("user_id") {
          remember_name(user, &state);
          let _ = apply(user, voice_of(&state, guild));
       }
    }
 }
 
-async fn display_name(user: u64) -> String {
+async fn name_shown(user: u64) -> String {
    if let Some(name) = STATE.with_borrow(|state| state.names.get(&user).cloned()) {
       return name;
    }
@@ -471,7 +442,7 @@ async fn describe(name: &str, change: Change, guild: Option<u64>) -> String {
       },
       Change::Moved(from, to) => {
          format!(
-            "\u{21AA}\u{FE0F} {name} moved from {} \u{2192} {}",
+            "\u{21AA}\u{FE0F} {name} changed rooms: {} \u{2192} {}",
             channel_label(from, guild).await,
             channel_label(to, guild).await
          )
@@ -507,18 +478,6 @@ async fn describe(name: &str, change: Change, guild: Option<u64>) -> String {
    }
 }
 
-fn clock(at: u64) -> String {
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   let local = at.checked_add_signed(offset).unwrap_or(at) / 1000;
-   let seconds = local % 86_400;
-   format!(
-      "{:02}:{:02}:{:02}",
-      seconds / 3600,
-      seconds % 3600 / 60,
-      seconds % 60
-   )
-}
-
 fn panel(latest: &str) -> Panel {
    Panel {
       picture:  None,
@@ -534,7 +493,7 @@ fn panel(latest: &str) -> Panel {
    }
 }
 
-fn show_panel(on: bool) {
+fn bring_panel(on: bool) {
    if !on {
       STATE.with_borrow_mut(|state| state.panel = None);
       return;
@@ -574,7 +533,7 @@ fn announce(text: String) {
 }
 
 async fn handle(state: &Tree, guild: Option<u64>) {
-   let Some(user) = id(state, "user_id") else {
+   let Some(user) = state.id("user_id") else {
       return;
    };
    remember_name(user, state);
@@ -593,7 +552,7 @@ async fn report(user: u64, changes: Vec<Change>, guild: Option<u64>) {
    if wanted.is_empty() {
       return;
    }
-   let name = display_name(user).await;
+   let name = name_shown(user).await;
    for change in wanted {
       let text = describe(&name, change, guild).await;
       announce(text);
@@ -608,13 +567,14 @@ fn read_friends(list: &Tree) {
          continue;
       }
       let user = relationship.at("user");
-      let Some(friend) =
-         id(&relationship, "id").or_else(|| user.as_ref().and_then(|user| id(user, "id")))
+      let Some(friend) = relationship
+         .id("id")
+         .or_else(|| user.as_ref().and_then(|user| user.id("id")))
       else {
          continue;
       };
       friends.insert(friend);
-      if let Some(name) = user.as_ref().and_then(user_name) {
+      if let Some(name) = user.as_ref().and_then(name_of_user) {
          names.push((friend, name));
       }
    }
@@ -658,16 +618,9 @@ async fn retry_friends() {
    screen::toast("VoiceSpy couldn't load your friends list. Restart Discord to try again.");
 }
 
-fn text_node(value: &str, style: Lettering) -> Result<Node, String> {
-   Node::new(
-      Hook::PageRoot.into(),
-      &Part::Words(Words {
-         text:      value.to_owned(),
-         lettering: style,
-         color:     None,
-      }),
-   )
-   .map_err(|err| err.name().to_owned())
+fn node_with_text(value: &str, style: Lettering) -> Result<Node, String> {
+   Node::new(Hook::PageRoot.into(), &Part::from(Words::new(value, style)))
+      .map_err(|err| err.name().to_owned())
 }
 
 fn stack(gap: Gap, align: Align, wrap: bool) -> Stack {
@@ -688,7 +641,7 @@ fn open_history() -> Result<(), String> {
          .history
          .iter()
          .rev()
-         .map(|entry| (clock(entry.at), entry.text.clone()))
+         .map(|entry| (clock::seconds(entry.at), entry.text.clone()))
          .collect::<Vec<_>>()
    });
    if lines.is_empty() {
@@ -697,7 +650,7 @@ fn open_history() -> Result<(), String> {
    }
    let root = layout(&Part::Column(stack(Gap::Medium, Align::Stretch, false)))?;
    root.put(
-      &text_node(
+      &node_with_text(
          &format!("{} events, kept while Discord is open", lines.len()),
          Lettering::Quiet,
       )?,
@@ -706,20 +659,14 @@ fn open_history() -> Result<(), String> {
    let list = layout(&Part::Column(stack(Gap::Small, Align::Stretch, false)))?;
    for (time, line) in &lines {
       let entry = layout(&Part::Row(stack(Gap::Medium, Align::Start, false)))?;
-      entry.put(&text_node(time, Lettering::Quiet)?, None);
-      entry.put(&text_node(line, Lettering::Normal)?, None);
+      entry.put(&node_with_text(time, Lettering::Quiet)?, None);
+      entry.put(&node_with_text(line, Lettering::Normal)?, None);
       list.put(&entry, None);
    }
    root.put(&list, None);
    let clear = Node::new(
       Hook::PageClear.into(),
-      &Part::Button(Button {
-         label:    "Clear history".to_owned(),
-         icon:     None,
-         look:     ButtonLook::Second,
-         active:   false,
-         disabled: false,
-      }),
+      &Part::from(Button::new("Clear history", ButtonLook::Second)),
    )
    .map_err(|err| err.name())?;
    root.put(&clear, None);
@@ -738,13 +685,13 @@ fn clear_history() {
       }
       count
    });
-   screen::toast(&format!("History cleared ({count} events)"));
+   screen::toast(&format!("All {count} events are gone"));
 }
 
-fn show_history() {
+fn reveal_history() {
    if let Err(reason) = open_history() {
       app::warn(&format!("history page: {reason}"));
-      screen::toast("Could not open the voice history");
+      screen::toast("The voice history didn't open");
    }
 }
 
@@ -758,10 +705,10 @@ struct VoiceSpy;
 )]
 impl Plugin for VoiceSpy {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(Hook::Voice, Event::VoiceStateUpdate, all)?];
-      for (hook, event) in [
+      events::listen(Hook::Voice, Event::VoiceStateUpdate, all).hold()?;
+      events::watch([
          (Hook::Batch, Event::VoiceStateUpdateBatch),
          (Hook::Passive, Event::PassiveUpdateV2),
          (Hook::Ready, Event::Ready),
@@ -769,14 +716,8 @@ impl Plugin for VoiceSpy {
          (Hook::GuildCreate, Event::GuildCreate),
          (Hook::RelationshipAdd, Event::RelationshipAdd),
          (Hook::RelationshipRemove, Event::RelationshipRemove),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{} is not followed: {err:?}", event.name())),
-         }
-      }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
-      show_panel(flag(SHOW_PANEL, false));
+      ]);
+      bring_panel(flag(BRING_PANEL, false));
       if !load_friends().await {
          app::later(Hook::FriendsRetry, 0);
       }
@@ -793,7 +734,7 @@ impl Plugin for VoiceSpy {
       let json = payload;
       match tag {
          Hook::Voice => {
-            let guild = id(&json, "guild_id");
+            let guild = json.guild();
             handle(&json, guild).await;
          },
          Hook::Batch => {
@@ -804,7 +745,7 @@ impl Plugin for VoiceSpy {
             }
          },
          Hook::Passive => {
-            let guild = id(&json, "guild_id");
+            let guild = json.guild();
             for state in json.list("updated_voice_states") {
                handle(&state, guild).await;
             }
@@ -833,9 +774,9 @@ impl Plugin for VoiceSpy {
          Hook::Supplemental | Hook::GuildCreate => seed(&json),
          Hook::RelationshipAdd => {
             if json.whole("type") == Some(FRIEND)
-               && let Some(friend) = id(&json, "id")
+               && let Some(friend) = json.id("id")
             {
-               let name = json.at("user").and_then(|user| user_name(&user));
+               let name = json.at("user").and_then(|user| name_of_user(&user));
                STATE.with_borrow_mut(|state| {
                   state.friends.insert(friend);
                   if let Some(name) = name {
@@ -845,7 +786,7 @@ impl Plugin for VoiceSpy {
             }
          },
          Hook::RelationshipRemove => {
-            if let Some(user) = id(&json, "id") {
+            if let Some(user) = json.id("id") {
                STATE.with_borrow_mut(|state| state.friends.remove(&user));
             }
          },
@@ -858,7 +799,7 @@ impl Plugin for VoiceSpy {
          return;
       }
       match tag {
-         Hook::PanelHistory => show_history(),
+         Hook::PanelHistory => reveal_history(),
          Hook::PageClear => clear_history(),
          _ => {},
       }
@@ -866,7 +807,7 @@ impl Plugin for VoiceSpy {
 
    async fn changed(key: String, _value: Value) {
       match key.as_str() {
-         SHOW_PANEL => show_panel(flag(SHOW_PANEL, false)),
+         BRING_PANEL => bring_panel(flag(BRING_PANEL, false)),
          HISTORY_LIMIT => {
             let limit = history_limit();
             STATE.with_borrow_mut(|state| {
@@ -881,7 +822,7 @@ impl Plugin for VoiceSpy {
 
    async fn pressed(key: String) {
       match key.as_str() {
-         SHOW_HISTORY => show_history(),
+         REVEAL_HISTORY => reveal_history(),
          CLEAR_HISTORY => clear_history(),
          _ => {},
       }

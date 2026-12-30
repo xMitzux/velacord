@@ -22,22 +22,22 @@ pub struct Badges {
 
 pub(super) fn badges(ix: &CodeMap<'_>, builders: &[usize], child_node: usize) -> Option<Badges> {
    let builders = builders.iter().filter_map(|&builder| ix.func(builder).ok());
-   let parents = builders.flat_map(|builder| builder.flat_callers().starts());
+   let parents = builders.flat_map(|builder| builder.plain_callers().starts());
    let parents = parents.settled();
    let found = if let Some(&parent) = parents.first() {
-      let steps = ix.func(parent).ok()?.flat_steps();
+      let steps = ix.func(parent).ok()?.plain_steps();
       let callees = steps.iter().filter_map(|step| step.op.callee()).settled();
       let beside = callees
          .into_iter()
          .filter_map(|callee| ix.func(callee).ok())
-         .filter(|func| func.flat_callers().starts() == parents);
+         .filter(|func| func.plain_callers().starts() == parents);
       beside
          .filter_map(|func| fields(&func, child_node))
          .collect::<Vec<_>>()
    } else {
       let rows = ix.literal(b"compact-avatar");
-      let users = ix.func(child_node).ok()?.flat_callers();
-      let in_rows = users.filter(|func| !func.flat_callers().and(&rows).is_empty());
+      let users = ix.func(child_node).ok()?.plain_callers();
+      let in_rows = users.filter(|func| !func.plain_callers().and(&rows).is_empty());
       in_rows
          .iter()
          .filter_map(|func| fields(func, child_node))
@@ -49,7 +49,7 @@ pub(super) fn badges(ix: &CodeMap<'_>, builders: &[usize], child_node: usize) ->
 fn fields(func: &Func<'_>, child_node: usize) -> Option<Badges> {
    const FIELDS: [isize; 4] = [0, WORD, 2 * WORD, 3 * WORD];
    let item = func.index().isa.arg(0)?;
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    let adds = steps
       .iter()
       .any(|step| step.op.goes_to() == Some(child_node));

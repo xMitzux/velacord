@@ -1,24 +1,18 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    Tree,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
    screen,
-   web::{
-      self,
-      WebTrouble,
-   },
+   web,
+   web::WebTrouble,
 };
 
-const MAX_BYTES: usize = 1024 * 1024;
+const BYTES_AT_MOST: usize = 1024 * 1024;
 
 const TEXT_TYPES: [&str; 8] = [
    "text/",
@@ -86,10 +80,6 @@ const TEXT_EXTENSIONS: [&str; 52] = [
    "srt",
 ];
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-}
-
 struct TextFile {
    name: String,
    url:  String,
@@ -137,13 +127,7 @@ async fn pick(files: Vec<TextFile>) -> Option<TextFile> {
    }
    let rows = files
       .iter()
-      .map(|file| {
-         Choice {
-            label:  file.name.clone(),
-            icon:   None,
-            danger: false,
-         }
-      })
+      .map(|file| Choice::new(file.name.clone()))
       .collect();
    let picked = screen::ask(Some("Copy which file?".to_owned()), None, rows).await?;
    files.into_iter().nth(usize::try_from(picked).ok()?)
@@ -167,7 +151,7 @@ async fn download(url: String) -> Result<String, &'static str> {
    if !(200..300).contains(&response.status) {
       return Err("Could not download the file");
    }
-   if response.body.len() > MAX_BYTES {
+   if response.body.len() > BYTES_AT_MOST {
       return Err("This file is too large to copy");
    }
    String::from_utf8(response.body).map_err(|_| "This file does not contain plain text")
@@ -183,18 +167,11 @@ struct CopyFileContents;
 )]
 impl Plugin for CopyFileContents {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Copy file contents".to_owned(),
-            icon:   Some(Icon::Named("Copy".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         0u32,
+         Menu::Message,
+         Row::new("Copy file contents", "Copy").asking(),
+      )?;
       Ok(())
    }
 

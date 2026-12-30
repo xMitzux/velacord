@@ -1,23 +1,20 @@
 mod shared;
-use std::cell::RefCell;
 
 use velacord_sdk::{
    Spot,
-   app::{
-      self,
-      Level,
-   },
+   app,
+   app::Level,
    build,
+   clock,
+   clock::Moment,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   past,
+   screen,
+   screen::Shown,
    view::{
       ButtonLook,
       Gap,
@@ -35,12 +32,8 @@ use crate::shared::{
    LIST_CAP,
    VIOLET,
    YELLOW,
-   cell_text,
    created_on,
-   date,
-   month_of,
    more_line,
-   rows,
    span_words,
 };
 
@@ -68,36 +61,27 @@ struct Page {
    shown:        Vec<u64>,
 }
 
-thread_local! {
-   static REGISTERED: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 async fn my_servers(me: u64) -> Vec<Server> {
-   let found = rows(
-      "SELECT g.k, json_extract(CAST(g.v AS TEXT), '$.properties.name'), \
+   let found = past::rows("SELECT g.k, json_extract(CAST(g.v AS TEXT), '$.properties.name'), \
        json_extract(CAST(g.v AS TEXT), '$.name'), json_extract(CAST(g.v AS TEXT), '$.properties.owner_id'), \
        json_extract(CAST(g.v AS TEXT), '$.owner_id'), json_extract(CAST(m.v AS TEXT), '$.joined_at'), \
        json_extract(CAST(g.v AS TEXT), '$.joined_at'), json_extract(CAST(g.v AS TEXT), '$.properties.joined_at') \
-       FROM guilds g LEFT JOIN members m ON m.k = g.k || ':' || ?",
-      vec![format!("{me:020}")],
-   )
+       FROM guilds g LEFT JOIN members m ON m.k = g.k || ':' || ?", vec![format!("{me:020}")])
    .await;
    found
       .iter()
       .filter_map(|row| {
-         let id = cell_text(row.first())?
-            .parse::<u64>()
-            .ok()
-            .filter(|id| *id != 0)?;
-         let name = cell_text(row.get(1))
-            .or_else(|| cell_text(row.get(2)))
+         let id = row.number::<u64>(0).filter(|id| *id != 0)?;
+         let name = row
+            .text(1)
+            .or_else(|| row.text(2))
             .unwrap_or_else(|| format!("Server {id}"));
-         let owner = cell_text(row.get(3)).or_else(|| cell_text(row.get(4)));
-         let joined = [row.get(5), row.get(6), row.get(7)]
-            .into_iter()
-            .filter_map(cell_text)
-            .find_map(|text| shared::iso_ms(&text));
+         let owner = row.text(3).or_else(|| row.text(4));
+         let joined = (5..8).find_map(|at| clock::read(&row.text(at)?));
          Some(Server {
             id,
             name,
@@ -124,7 +108,7 @@ fn server_node(server: &Server, index: u32) -> Option<Node> {
       Some(joined) => {
          format!(
             "Joined {} · there for {}",
-            date(joined),
+            clock::long_date(joined),
             span_words(app::clock().saturating_sub(joined))
          )
       },
@@ -229,16 +213,16 @@ fn stats_node(servers: &[Server]) -> Option<Node> {
          &grid,
          build::stat(
             "Newest membership",
-            &date(*joined),
+            &clock::long_date(*joined),
             Some(&server.name),
             None,
          ),
       );
    }
-   let this_year = month_of(app::clock()).0;
+   let this_year = Moment::here(app::clock()).date().year;
    let joined_this_year = known
       .iter()
-      .filter(|(joined, _)| month_of(*joined).0 == this_year)
+      .filter(|(joined, _)| Moment::here(*joined).date().year == this_year)
       .count();
    build::add(
       &grid,
@@ -315,15 +299,11 @@ struct ServerTimeline;
 )]
 impl Plugin for ServerTimeline {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
+      Slash::new(
          "servertimeline",
          "Show your servers by the day you joined them",
-         None,
-         &Form::Words,
       )
-      .map_err(|err| format!("no /servertimeline: {}", err.name()))?;
-      REGISTERED.set(Some(command));
+      .needed(COMMAND)?;
       Ok(())
    }
 

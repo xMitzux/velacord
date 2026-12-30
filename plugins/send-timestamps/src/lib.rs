@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
@@ -13,10 +12,6 @@ use velacord_sdk::{
 
 const OUTGOING: u32 = 1;
 const DAY_SECONDS: i64 = 24 * 60 * 60;
-
-thread_local! {
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-}
 
 struct NoTimeZone;
 
@@ -136,7 +131,7 @@ struct SendTimestamps;
 )]
 impl Plugin for SendTimestamps {
    async fn start() -> Result<(), String> {
-      HOOK.set(Some(typing::follow(OUTGOING, Moment::Send)?));
+      typing::follow(OUTGOING, Moment::Send).hold()?;
       Ok(())
    }
 

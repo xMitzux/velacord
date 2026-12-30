@@ -1,16 +1,14 @@
+use std::ops::Range;
+
 use crate::{
    Found,
-   index::{
-      CodeMap,
-      Op,
-   },
-   one,
+   index::CodeMap,
+   pick::Pick,
 };
 
 const NAME: &[u8] = b"mana_gpui::components::blob_mask::BlobMask";
 const MOST_BYTES: usize = 0x200;
-const LEAST_SIZE: usize = 0x80;
-const MOST_SIZE: usize = 0x800;
+const SIZES: Range<usize> = 0x80..0x800;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlobMask {
@@ -19,32 +17,18 @@ pub struct BlobMask {
 }
 
 pub fn blob_mask(ix: &CodeMap<'_>) -> Found<BlobMask> {
-   let third = ix.isa.arg(2).ok_or("no third argument register")?;
-   let mut found = ix
-      .text(NAME)
-      .into_iter()
-      .flat_map(|name| {
-         ix.loaders(name..name + 1)
-            .iter()
-            .filter(|func| func.size() <= MOST_BYTES)
-            .filter_map(|func| {
-               let size = func.steps().iter().find_map(|step| {
-                  match step.op {
-                     Op::Imm { reg, value } if reg == third => usize::try_from(value).ok(),
-                     _ => None,
-                  }
-               })?;
-               (LEAST_SIZE..MOST_SIZE).contains(&size).then_some(BlobMask {
-                  build: func.start,
-                  size,
-               })
-            })
-            .collect::<Vec<_>>()
-      })
-      .collect::<Vec<_>>();
-   found.sort_unstable_by_key(|found| found.build);
-   found.dedup();
-   let found = one("BlobMask::into_any_element", &found)?;
-   crate::locate::entry_hookable(ix, found.build)?;
-   Ok(found)
+   let third = ix.isa.takes(2)?;
+   let names = ix.text(NAME).into_iter();
+   let builders = names.flat_map(|name| ix.loaders(name..name + 1));
+   let builders = builders.filter(|func| func.size() <= MOST_BYTES);
+   let masks = builders.filter_map(|func| {
+      let steps = func.steps();
+      let mut numbers = steps.iter().filter_map(|step| step.op.constant());
+      let (_, size) = numbers.find(|&(reg, _)| reg == third)?;
+      let size = usize::try_from(size).ok()?;
+      SIZES.contains(&size).then_some((func.start, size))
+   });
+   let (build, size) = masks.agreed("BlobMask::into_any_element")?;
+   crate::locate::check_entry_for_hook(ix, build)?;
+   Ok(BlobMask { build, size })
 }

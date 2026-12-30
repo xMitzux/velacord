@@ -63,7 +63,7 @@ fn down(key: VIRTUAL_KEY) -> bool {
 }
 
 #[must_use]
-pub fn alt_gr_down() -> bool {
+pub fn is_alt_gr_pressed() -> bool {
    down(VK_RMENU) && down(VK_LCONTROL) && !down(VK_LMENU) && !down(VK_RCONTROL)
 }
 
@@ -118,11 +118,11 @@ unsafe extern "system" fn on_message(code: i32, removed: WPARAM, message: LPARAM
 }
 
 fn is_ours(key: WPARAM, held: bool) -> bool {
-   if key == WPARAM::from(VK_F1) && keys::f1_taken() {
+   if key == WPARAM::from(VK_F1) && keys::is_f1_ours() {
       return true;
    }
    let letter = u8::try_from(key).ok().filter(u8::is_ascii_alphanumeric);
-   let Some(key) = letter.filter(|_| !held && !alt_gr_down()) else {
+   let Some(key) = letter.filter(|_| !held && !is_alt_gr_pressed()) else {
       return false;
    };
    let shortcut = Shortcut {
@@ -138,7 +138,7 @@ fn is_ours(key: WPARAM, held: bool) -> bool {
       alt:   false,
    };
    if shortcut == devtools {
-      tray::open_devtools();
+      tray::bring_up_devtools();
       return true;
    }
    keys::taken_by_plugin(shortcut)

@@ -1,38 +1,23 @@
-use velacord_sdk::ToJson as _;
-mod clock;
-
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      BTreeMap,
-      HashMap,
-   },
+use std::collections::{
+   BTreeMap,
+   HashMap,
 };
 
 use velacord_sdk::{
+   ToJson as _,
    Tree,
    app,
+   clock,
    data,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   options,
+   options::OptionRow,
    screen,
    store,
 };
@@ -50,13 +35,12 @@ const SECTION: u32 = 4;
 struct State {
    online:  HashMap<u64, bool>,
    seen:    HashMap<u64, u64>,
-   _hooks:  Vec<Listener>,
    section: Option<Marker>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static SAVING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   SAVING: Cell<bool>;
 }
 
 fn load_seen() -> HashMap<u64, u64> {
@@ -67,7 +51,7 @@ fn load_seen() -> HashMap<u64, u64> {
       .collect()
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -93,21 +77,18 @@ fn save_now() {
    }
 }
 
-fn define_settings() {
-   options::show(&[OptionRow {
-      key:     "forget".to_owned(),
-      title:   "Forget all last seen times".to_owned(),
-      about:   Some("Deletes every last seen time saved on this device".to_owned()),
-      control: Control::Button(None),
-   }]);
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   value?.as_id()
+fn set_up_settings() {
+   options::show(&[OptionRow::button([
+      "forget",
+      "Forget all last seen times",
+      "Deletes every last seen time saved on this device",
+   ])]);
 }
 
 fn presence_user(presence: &Tree) -> Option<u64> {
-   id_of(presence.at("user_id")).or_else(|| id_of(presence.at("user")?.at("id")))
+   presence
+      .id("user_id")
+      .or_else(|| presence.at("user")?.id("id"))
 }
 
 fn is_online(status: &str) -> bool {
@@ -136,7 +117,7 @@ fn observe(user: u64, status: &str) {
       (went_offline, online && before != Some(true))
    });
    if went_offline {
-      save_soon();
+      write_shortly();
    }
    if went_offline || came_online {
       invalidate(user);
@@ -185,12 +166,12 @@ fn seed_all(json: &Tree) {
    }
 }
 
-fn section_text(user: u64) -> Option<String> {
+fn words_of_section(user: u64) -> Option<String> {
    STATE.with_borrow(|state| {
       if state.online.get(&user) == Some(&true) {
          return None;
       }
-      state.seen.get(&user).map(|&at| clock::stamp(at))
+      state.seen.get(&user).map(|&at| clock::short_recent(at))
    })
 }
 
@@ -202,7 +183,7 @@ async fn forget_all() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    STATE.with_borrow_mut(|state| state.seen.clear());
@@ -226,28 +207,19 @@ struct LastSeen;
 )]
 impl Plugin for LastSeen {
    async fn start() -> Result<(), String> {
-      define_settings();
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (tag, event) in [
+      set_up_settings();
+      if !events::watch([
          (HOOK_UPDATE, "PRESENCE_UPDATE"),
          (HOOK_SEED, "PRESENCES_REPLACE"),
          (HOOK_SEED, events::Event::ReadySupplemental.name()),
-      ] {
-         match events::listen(tag, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("last-seen: no {event}: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
-         return Err("no presence events in this build".to_owned());
+      ]) {
+         return Err("who comes online can't be followed here".to_owned());
       }
       let section = marks::add_section(SECTION, "Last seen", 62)
-         .map_err(|err| format!("no profile section: {}", err.name()))?;
+         .map_err(|err| format!("the profile stays without its section: {}", err.name()))?;
       let seen = load_seen();
       STATE.with_borrow_mut(|state| {
          state.seen = seen;
-         state._hooks = hooks;
          state.section = Some(section);
       });
       Ok(())
@@ -285,14 +257,7 @@ impl Plugin for LastSeen {
    async fn changed(_key: String, _value: options::Value) {}
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
-      let text = section_text(id)?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: None,
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      let text = words_of_section(id)?;
+      Some(Drawing::words(text, None))
    }
 }

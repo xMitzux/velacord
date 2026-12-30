@@ -1,10 +1,4 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Icon,
@@ -52,9 +46,9 @@ use crate::{
    node,
    pad,
    roles_of,
-   row_value,
    stack,
    unpad,
+   value_of_row,
 };
 
 pub const ROOT: u32 = 100;
@@ -68,7 +62,7 @@ const SIDE: u32 = 210;
 const HEIGHT: u32 = 460;
 const PANE_HEIGHT: u32 = 380;
 const MOST_IDS: usize = 100;
-const SETTLE_MS: u32 = 200;
+const CALM_DOWN: u32 = 200;
 const PROFILE_GAP_MS: u32 = 600;
 const NO_COLOR: u32 = 0x99_AAB5;
 const MUTED: u32 = 0x94_9BA4;
@@ -138,10 +132,10 @@ struct View {
    mounted: Option<Shown>,
 }
 
-thread_local! {
-   static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
-   static OPENING: Cell<bool> = const { Cell::new(false) };
-   static CARDS: Cell<bool> = const { Cell::new(false) };
+velacord_sdk::memory! {
+   VIEW: Option<View>;
+   OPENING: Cell<bool>;
+   CARDS: Cell<bool>;
 }
 
 pub const fn owns(tag: u32) -> bool {
@@ -153,11 +147,7 @@ fn hex(color: u32) -> String {
 }
 
 fn choice(label: &str, icon: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   Some(Icon::Named(icon.to_owned())),
-      danger: false,
-   }
+   Choice::new(label).icon(icon)
 }
 
 #[derive(Clone, Copy)]
@@ -170,9 +160,12 @@ enum RoleAction {
 fn role_actions(role: &Role) -> Vec<(RoleAction, Choice)> {
    let mut actions = vec![(RoleAction::Members, choice("View members", "Group"))];
    if role.color != 0 {
-      actions.push((RoleAction::Color, choice("Copy role color", "PaintPalette")));
+      actions.push((
+         RoleAction::Color,
+         choice("Copy the Role's Color", "PaintPalette"),
+      ));
    }
-   actions.push((RoleAction::Id, choice("Copy role ID", "Id")));
+   actions.push((RoleAction::Id, choice("Copy the Role's ID", "Id")));
    actions
 }
 
@@ -205,13 +198,7 @@ fn scroll(height: u32) -> Result<Node, String> {
 fn button(tag: u32, label: &str) -> Result<Node, String> {
    Node::new(
       tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     Some(Icon::Named("Copy".to_owned())),
-         look:     ButtonLook::Bare,
-         active:   false,
-         disabled: false,
-      }),
+      &Part::from(Button::new(label, ButtonLook::Bare).named("Copy")),
    )
    .map_err(failed)
 }
@@ -306,7 +293,7 @@ fn count_line(holders: &Holders) -> String {
    format!("{line}\nClick someone to open their profile.")
 }
 
-fn member_list(
+fn members_listed(
    role: &Role,
    guild: u64,
    holders: Option<&Holders>,
@@ -355,7 +342,7 @@ fn draw(view: &mut View) -> Result<(), String> {
    }
    column.put(&bar, None);
    let body = if view.people {
-      let (list, rows) = member_list(role, view.guild, view.holders.get(&role.id))?;
+      let (list, rows) = members_listed(role, view.guild, view.holders.get(&role.id))?;
       view.persons = rows;
       list
    } else {
@@ -414,16 +401,6 @@ fn role_at(index: usize) -> Option<Role> {
    VIEW.with_borrow(|view| view.as_ref()?.roles.get(index).cloned())
 }
 
-fn cell_text(cell: Option<&past::Cell>) -> Option<String> {
-   match cell? {
-      past::Cell::Text(text) => Some(text.clone()),
-      past::Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      past::Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
 fn avatar_of(guild: u64, user: u64, server: Option<String>, own: Option<String>) -> String {
    match (server, own) {
       (Some(hash), _) => {
@@ -466,14 +443,14 @@ async fn people(
    let mut people = rows
       .rows
       .iter()
-      .filter(|row| role.is_none_or(|role| listed(cell_text(row.get(6)), role)))
+      .filter(|row| role.is_none_or(|role| listed(row.text(6), role)))
       .filter_map(|row| {
-         let id = unpad(&cell_text(row.first())?);
-         let name = (1..=3).find_map(|column| cell_text(row.get(column)))?;
+         let id = unpad(&row.text(0)?);
+         let name = (1..=3).find_map(|column| row.text(column))?;
          Some(Person {
             id,
             name: Name::Known(name),
-            avatar: avatar_of(guild, id, cell_text(row.get(4)), cell_text(row.get(5))),
+            avatar: avatar_of(guild, id, row.text(4), row.text(5)),
          })
       })
       .collect::<Vec<_>>();
@@ -601,7 +578,7 @@ async fn load_people() {
    if !waiting(guild, role) {
       return;
    }
-   app::sleep(SETTLE_MS).await;
+   app::sleep(CALM_DOWN).await;
    if !waiting(guild, role) {
       return;
    }
@@ -683,8 +660,7 @@ async fn show_name(guild: u64, role: u64, id: u64) {
       profile
          .as_ref()?
          .field(part)?
-         .field(field)?
-         .as_text()
+         .text(field)
          .filter(|text| !text.is_empty())
    };
    let name = text("guild_member", "nick")
@@ -735,7 +711,7 @@ fn copy_color(role: &Role) {
 
 fn copy_id(role: &Role) {
    screen::copy(&role.id.to_string());
-   screen::toast("Copied role ID");
+   screen::toast("The role's ID is copied");
 }
 
 fn index_of(tag: u32, first: u32) -> Option<usize> {
@@ -763,7 +739,7 @@ pub async fn event(tag: u32, event: Touch) {
       (MEMBERS.., Touch::Typed(_)) => {
          if let Some((_, _, person)) = member_at(tag) {
             screen::copy(&person.id.to_string());
-            screen::toast("Copied user ID");
+            screen::toast("The user ID is copied");
          }
       },
       (MEMBERS.., Touch::Pressed) => {
@@ -804,17 +780,8 @@ pub async fn event(tag: u32, event: Touch) {
    }
 }
 
-fn server_name(guild: &Tree) -> Option<String> {
-   guild
-      .at("properties")
-      .and_then(|properties| properties.at("name"))
-      .or_else(|| guild.at("name"))
-      .and_then(|name| name.as_text())
-      .filter(|name| !name.is_empty())
-}
-
 pub async fn show(guild: u64) -> Result<(), String> {
-   let info = row_value("guilds", &pad(guild))
+   let info = value_of_row("guilds", &pad(guild))
       .await?
       .ok_or("Discord hasn't loaded this server yet. Open it once and try again.")?;
    let mut roles = roles_of(&info);
@@ -847,10 +814,13 @@ pub async fn show(guild: u64) -> Result<(), String> {
    let pane = node(&Part::Column(stack(Gap::None, Align::Stretch)))?;
    root.put(&pane, None);
 
-   let title = server_name(&info).map_or_else(
-      || "Permissions".to_owned(),
-      |name| format!("Permissions · {name}"),
-   );
+   let title = info
+      .word("properties/name")
+      .or_else(|| info.word("name"))
+      .map_or_else(
+         || "Permissions".to_owned(),
+         |name| format!("Permissions · {name}"),
+      );
    let mut view = View {
       guild,
       roles,

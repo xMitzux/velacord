@@ -1,30 +1,22 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Icon,
    Spot,
    Tree,
    app,
+   build,
+   screen,
    screen::{
-      self,
+      Shown,
       Tab,
    },
    view::{
-      Align,
-      Button,
       ButtonLook,
-      Card,
       Gap,
       Lettering,
       Node,
-      Part,
-      Picture,
-      Stack,
       Touch,
-      Words,
    },
    web,
 };
@@ -33,7 +25,7 @@ const VIOLET: u32 = 0x7C5CF6;
 const RED: u32 = 0xED4245;
 const LIST_URL: &str = "https://usrbg.is-hardly.online/users";
 const HOW_TO_URL: &str = "https://github.com/AutumnVN/usrbg#how-to-request-your-own-usrbg-banner";
-const FRESH_MS: u64 = 60 * 60_000;
+const FRESH_FOR: u64 = 60 * 60_000;
 const BANNER_WIDTH: u32 = 600;
 const BANNER_HEIGHT: u32 = 240;
 
@@ -51,17 +43,11 @@ struct Banners {
    loaded: u64,
 }
 
-struct Shown {
-   _root:    Node,
-   _parts:   Vec<Node>,
-   _mounted: screen::Shown,
-}
-
-thread_local! {
-   static TAB: RefCell<Option<Tab>> = const { RefCell::new(None) };
-   static BANNERS: RefCell<Option<Banners>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static LAST_USER: RefCell<Option<u64>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   TAB: Option<Tab>;
+   BANNERS: Option<Banners>;
+   SHOWN: Option<Shown>;
+   LAST_USER: Option<u64>;
 }
 
 fn parse_banners(body: &[u8]) -> Option<Banners> {
@@ -107,7 +93,7 @@ async fn ensure_banners() -> Result<(), String> {
    let fresh = BANNERS.with_borrow(|banners| {
       banners
          .as_ref()
-         .is_some_and(|banners| app::clock().saturating_sub(banners.loaded) < FRESH_MS)
+         .is_some_and(|banners| app::clock().saturating_sub(banners.loaded) < FRESH_FOR)
    });
    if fresh {
       return Ok(());
@@ -123,108 +109,38 @@ fn banner_url(user: u64) -> Option<String> {
    })
 }
 
-fn text(value: &str, style: Lettering) -> Result<Node, String> {
-   Node::new(
-      Hook::Part.into(),
-      &Part::Words(Words {
-         text:      value.to_owned(),
-         lettering: style,
-         color:     None,
-      }),
-   )
-   .map_err(|err| err.name().to_owned())
-}
-
-fn button(tag: Hook, label: &str) -> Result<Node, String> {
-   Node::new(
-      tag.into(),
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     ButtonLook::Second,
-         active:   false,
-         disabled: false,
-      }),
-   )
-   .map_err(|err| err.name().to_owned())
-}
-
-fn card(title: &str, accent: u32) -> Result<Node, String> {
-   Node::new(
-      Hook::Part.into(),
-      &Part::Card(Card {
-         title: Some(title.to_owned()),
-         edge:  Some(accent),
-      }),
-   )
-   .or_else(|_| {
-      let fallback = Node::new(
-         Hook::Part.into(),
-         &Part::Column(Stack {
-            gap:   Gap::Small,
-            align: Align::Stretch,
-            wraps: false,
-         }),
-      )
-      .map_err(|err| err.name().to_owned())?;
-      fallback.put(&text(title, Lettering::Title)?, None);
-      Ok(fallback)
-   })
+fn banner_page(user: u64, problem: Option<&str>) -> Option<Node> {
+   let link = banner_url(user).filter(|_| problem.is_none());
+   let (title, edge, about) = match (problem, &link) {
+      (Some(problem), _) => ("Banners unavailable", RED, problem),
+      (None, Some(_)) => ("USRBG banner", VIOLET, "This banner comes from USRBG."),
+      (None, None) => ("No banner yet", VIOLET, "This person has no USRBG banner."),
+   };
+   let card = build::card(Some(title), Some(edge))?;
+   if let Some(link) = link {
+      card.put(&build::picture(&link, BANNER_WIDTH, BANNER_HEIGHT)?, None);
+   }
+   card.put(&build::text(about, Lettering::Quiet)?, None);
+   if problem.is_some() {
+      let again = build::button(Hook::Reload.into(), "Try again", ButtonLook::Second);
+      build::add(&card, again);
+   }
+   let page = build::column(Hook::Part.into(), Gap::Medium)?;
+   page.put(&card, None);
+   let how_to = build::button(
+      Hook::HowTo.into(),
+      "Get your own banner",
+      ButtonLook::Second,
+   );
+   page.put(&how_to?, None);
+   Some(page)
 }
 
 fn show(user: u64, problem: Option<&str>) -> Result<(), String> {
-   let root = Node::new(
-      Hook::Part.into(),
-      &Part::Column(Stack {
-         gap:   Gap::Medium,
-         align: Align::Stretch,
-         wraps: false,
-      }),
-   )
-   .map_err(|err| err.name().to_owned())?;
-   let mut parts = Vec::new();
-   let section = if let Some(problem) = problem {
-      let section = card("Banners unavailable", RED)?;
-      parts.push(text(problem, Lettering::Quiet)?);
-      parts.push(button(Hook::Reload, "Try again")?);
-      section
-   } else if let Some(url) = banner_url(user) {
-      let section = card("USRBG banner", VIOLET)?;
-      parts.push(
-         Node::new(
-            Hook::Part.into(),
-            &Part::Picture(Picture {
-               url,
-               width: BANNER_WIDTH,
-               height: BANNER_HEIGHT,
-            }),
-         )
-         .map_err(|err| err.name().to_owned())?,
-      );
-      parts.push(text("This banner comes from USRBG.", Lettering::Quiet)?);
-      section
-   } else {
-      let section = card("No banner yet", VIOLET)?;
-      parts.push(text("This person has no USRBG banner.", Lettering::Quiet)?);
-      section
-   };
-   for part in &parts {
-      section.put(part, None);
-   }
-   root.put(&section, None);
-   let how_to = button(Hook::HowTo, "Get your own banner")?;
-   root.put(&how_to, None);
-   parts.push(how_to);
-   parts.push(section);
-   let mounted = TAB
-      .with_borrow(|tab| tab.as_ref().map(|tab| tab.show(user, &root)))
-      .ok_or("the banner tab is missing")?
-      .map_err(|err| err.name().to_owned())?;
-   SHOWN.set(Some(Shown {
-      _root:    root,
-      _parts:   parts,
-      _mounted: mounted,
-   }));
+   let page = banner_page(user, problem).ok_or("no part of the page can be drawn")?;
+   let shown = TAB.with_borrow(|tab| Some(tab.as_ref()?.show(user, &page)));
+   let shown = shown.ok_or("the banner tab is missing")?;
+   SHOWN.set(Some(shown.map_err(|err| err.name().to_owned())?));
    Ok(())
 }
 
@@ -235,7 +151,7 @@ async fn open_for(user: u64) {
    });
    if let Err(err) = show(user, problem) {
       app::warn(&format!("usrbg: {err}"));
-      screen::toast("The banner could not be shown");
+      screen::toast("The banner didn't open");
    }
 }
 

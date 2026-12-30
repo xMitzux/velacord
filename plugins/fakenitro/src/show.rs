@@ -1,9 +1,6 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   VecDeque,
 };
 
 use velacord_sdk::{
@@ -47,8 +44,8 @@ impl Turned {
    }
 }
 
-thread_local! {
-   static TURNED: RefCell<Turned> = RefCell::new(Turned::default());
+velacord_sdk::memory! {
+   TURNED: Turned;
 }
 
 pub fn forget() {

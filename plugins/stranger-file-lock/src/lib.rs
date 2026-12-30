@@ -1,34 +1,25 @@
-mod cache;
 mod friends;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      VecDeque,
-   },
-};
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
+   ToJson,
    Tree,
    app,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
+   names,
+   recent::Recent,
    screen,
 };
 
@@ -108,50 +99,18 @@ enum Hook {
    Show,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "archives",
-      title = "Also hold back archives",
-      about = "Treat ZIP, RAR, 7z and other archives like programs, since they often carry them",
-      usual = false
-   )]
-   archives: bool,
-   #[option(
-      key = "groups",
-      title = "Also in group chats",
-      about = "Hold back risky files from non-friends in group chats too",
-      usual = true
-   )]
-   groups:   bool,
+velacord_sdk::options! {
+   archives = switch(off),
+      "Also hold back archives",
+      "Treat ZIP, RAR, 7z and other archives like programs, since they often carry them";
+
+   groups = switch(on),
+      "Also in group chats",
+      "Hold back risky files from non-friends in group chats too";
 }
 
-#[derive(Default)]
-struct State {
-   originals: HashMap<u64, String>,
-   order:     VecDeque<u64>,
-   hooks:     Vec<Listener>,
-   actions:   Vec<Entry>,
-}
-
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn quote(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
+velacord_sdk::memory! {
+   ORIGINALS: Recent<String> = Recent::at_least(MOST_KEPT);
 }
 
 fn risky(name: &str, archives: bool) -> bool {
@@ -180,10 +139,10 @@ fn held_back(json: &Tree, options: &Options) -> Option<(u64, String)> {
    {
       return None;
    }
-   if !options.groups && json.whole("channel_type") == Some(cache::GROUP_DM) {
+   if !options.groups && json.whole("channel_type") == Some(names::GROUP_CHAT) {
       return None;
    }
-   let author = json.id("author/id")?;
+   let author = json.author()?;
    if Some(author) == app::me() || !friends::loaded() || friends::is_friend(author) {
       return None;
    }
@@ -222,23 +181,10 @@ fn held_back(json: &Tree, options: &Options) -> Option<(u64, String)> {
    } else {
       format!("{content}\n{note}")
    };
-   if !json.change("content", &quote(&fresh)) {
+   if !json.change("content", &fresh.to_json()) {
       return None;
    }
    Some((id, original))
-}
-
-fn remember(id: u64, original: String) {
-   STATE.with_borrow_mut(|state| {
-      if state.originals.insert(id, original).is_none() {
-         state.order.push_back(id);
-      }
-      while state.order.len() > MOST_KEPT {
-         if let Some(old) = state.order.pop_front() {
-            state.originals.remove(&old);
-         }
-      }
-   });
 }
 
 struct StrangerFileLock;
@@ -254,69 +200,49 @@ struct StrangerFileLock;
 impl Plugin for StrangerFileLock {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![events::listen_first(
-         Hook::Messages,
-         Event::MessageCreate,
-         all,
-      )?];
-      for event in friends::EVENTS {
-         match events::listen(Hook::Relations, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => {
-               app::note(&format!(
-                  "stranger-file-lock: no {event} events: {}",
-                  err.name()
-               ))
-            },
-         }
-      }
-      let action = menus::add(Hook::Show, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Show held back files".to_owned(),
-            icon:   Some(Icon::Named("EyeSlash".to_owned())),
-            danger: true,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })?;
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.actions = vec![action];
-      });
+      events::listen_first(Hook::Messages, Event::MessageCreate, all).hold()?;
+      events::watch(friends::EVENTS.map(|event| (Hook::Relations, event)));
+      menus::add(
+         Hook::Show,
+         Menu::Message,
+         &Row::new("Show held back files", "EyeSlash")
+            .risky()
+            .asking(),
+      )
+      .hold()?;
       friends::load().await;
       Ok(())
    }
 
    fn passes(_tag: Hook, payload: &Heard) -> bool {
       if let Some((id, original)) = held_back(payload, &Options::load()) {
-         remember(id, original);
+         ORIGINALS.with_borrow_mut(|kept| kept.keep(id, original));
       }
       true
    }
 
    async fn heard(tag: Hook, payload: &Heard) {
       if tag == Hook::Relations {
-         friends::handle(&payload.name.clone(), payload);
+         friends::handle(&payload.name, payload);
       }
    }
 
    fn message_fits(_tag: Hook, message: &Message) -> bool {
       message
          .id("id")
-         .is_some_and(|id| STATE.with_borrow(|state| state.originals.contains_key(&id)))
+         .is_some_and(|id| ORIGINALS.with_borrow(|kept| kept.has(id)))
    }
 
    async fn message_chosen(_tag: Hook, _child: Option<u32>, message: &Message) {
       let Some(id) = message.id("id") else {
          return;
       };
-      let Some(original) = STATE.with_borrow(|state| state.originals.get(&id).cloned()) else {
+      let Some(original) = ORIGINALS.with_borrow(|kept| kept.get(id).cloned()) else {
          return;
       };
       match events::feed(Event::MessageUpdate, &original) {
          Ok(()) => {
-            STATE.with_borrow_mut(|state| state.originals.remove(&id));
+            ORIGINALS.with_borrow_mut(|kept| kept.forget(id));
             screen::toast("The files are shown again. Only open them if you trust the sender");
          },
          Err(err) => {

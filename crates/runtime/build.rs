@@ -14,7 +14,7 @@ fn main() {
       let is_number = run.len() <= 10 && run.bytes().all(|byte| byte.is_ascii_digit());
       assert!(
          is_number,
-         "VELACORD_PRERELEASE must be a run number, not {run:?}"
+         "VELACORD_PRERELEASE holds {run:?}, that isn't the number of a run"
       );
       version = format!("{version}-pre.{run}");
    }

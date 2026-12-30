@@ -1,38 +1,40 @@
+use crate::shared::until;
+
 pub const LIMIT: usize = 64 << 20;
-pub const TIMEOUT_MS: i32 = 15_000;
+pub const WAIT_LIMIT_MS: i32 = 15_000;
 
 const MOST_REDIRECTS: usize = 10;
 const PRIVATE_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
 
 #[derive(Debug, flub::Error)]
-pub enum FetchError {
-   #[error(transparent)]
-   Backend(Box<dyn std::error::Error + Send + Sync>),
-   #[error("{url}: not an HTTP URL")]
+pub enum FetchTrouble {
+   #[error("{url} doesn't start with http:// or https://")]
    NotHttp { url: String },
-   #[error("{url}: phoenix has not started")]
+   #[error("{url} has to wait until Discord is up")]
    NotStarted { url: String },
    #[error("{url}: {message}")]
    Platform { url: String, message: String },
-   #[error("{url}: redirected to {to}, which the plugin may not reach")]
+   #[error("{url} leads on to {to}, that's out of reach for this plugin")]
    Redirected { url: String, to: String },
    #[error("{url}: HTTP {status}")]
    Status { url: String, status: i32 },
-   #[error("{url}: larger than {LIMIT} bytes")]
+   #[error("{url} holds over {LIMIT} bytes")]
    TooLarge { url: String },
 }
+
+pub type Headers = Vec<(String, String)>;
 
 pub struct Request {
    pub method:    String,
    pub url:       String,
-   pub headers:   Vec<(String, String)>,
+   pub headers:   Headers,
    pub body:      Option<Vec<u8>>,
    pub redirects: bool,
 }
 
 pub struct Response {
    pub body:    Vec<u8>,
-   pub headers: Vec<(String, String)>,
+   pub headers: Headers,
    pub status:  i32,
 }
 
@@ -49,21 +51,19 @@ impl Response {
    }
 }
 
-pub fn send(request: &Request) -> Result<Response, FetchError> {
-   match crate::platform() {
-      Some(platform) => platform.send(request),
-      None => {
-         let url = request.url.clone();
-         Err(FetchError::NotStarted { url })
-      },
-   }
+pub fn send(request: &Request) -> Result<Response, FetchTrouble> {
+   let platform = crate::platform().ok_or_else(|| {
+      let url = request.url.clone();
+      FetchTrouble::NotStarted { url }
+   });
+   platform?.send(request)
 }
 
-pub fn get(url: &str) -> Result<Vec<u8>, FetchError> {
-   get_with(url, Vec::new())
+pub fn get(url: &str) -> Result<Vec<u8>, FetchTrouble> {
+   get_using(url, Vec::new())
 }
 
-pub fn get_with(url: &str, headers: Vec<(String, String)>) -> Result<Vec<u8>, FetchError> {
+pub fn get_using(url: &str, headers: Headers) -> Result<Vec<u8>, FetchTrouble> {
    let request = Request {
       method: "GET".to_owned(),
       url: url.to_owned(),
@@ -75,7 +75,7 @@ pub fn get_with(url: &str, headers: Vec<(String, String)>) -> Result<Vec<u8>, Fe
    if response.is_success() {
       return Ok(response.body);
    }
-   Err(FetchError::Status {
+   Err(FetchTrouble::Status {
       status: response.status,
       url:    request.url,
    })
@@ -84,7 +84,7 @@ pub fn get_with(url: &str, headers: Vec<(String, String)>) -> Result<Vec<u8>, Fe
 pub fn send_checked(
    mut request: Request,
    allowed: impl Fn(&str) -> bool,
-) -> Result<Response, FetchError> {
+) -> Result<Response, FetchTrouble> {
    request.redirects = false;
    for _ in 0..=MOST_REDIRECTS {
       let response = send(&request)?;
@@ -100,7 +100,7 @@ pub fn send_checked(
       let to = resolve(&request.url, to);
       let (old, new) = (Address::of(&request.url), Address::of(&to));
       if !allowed(&to) || (old.is_secure() && !new.is_secure()) {
-         return Err(FetchError::Redirected {
+         return Err(FetchTrouble::Redirected {
             url: request.url,
             to,
          });
@@ -118,8 +118,8 @@ pub fn send_checked(
       }
       request.url = to;
    }
-   Err(FetchError::Platform {
-      message: format!("more than {MOST_REDIRECTS} redirects"),
+   Err(FetchTrouble::Platform {
+      message: format!("it was sent on more than {MOST_REDIRECTS} times"),
       url:     request.url,
    })
 }
@@ -131,24 +131,20 @@ struct Address<'a> {
    query:  &'a str,
 }
 
-fn split_before<'a>(text: &'a str, signs: &[char]) -> (&'a str, &'a str) {
-   text.split_at(text.find(signs).unwrap_or(text.len()))
-}
-
 impl<'a> Address<'a> {
    fn of(url: &'a str) -> Self {
       let (scheme, rest) = match url.split_once("://") {
          Some((scheme, rest)) => (Some(scheme), rest),
          None => (None, url),
       };
-      let (rest, _) = split_before(rest, &['#']);
-      let (rest, query) = split_before(rest, &['?']);
-      let (host, path) = split_before(rest, &['/']);
+      let rest = until(rest, &['#']);
+      let place = until(rest, &['?']);
+      let host = until(place, &['/']);
       Self {
          scheme,
          host,
-         path,
-         query,
+         path: &place[host.len()..],
+         query: &rest[place.len()..],
       }
    }
 
@@ -194,19 +190,22 @@ mod tests {
 
    #[test]
    fn redirects_resolve_like_links() {
-      for (base, to, expected) in [
-         ("https://a.b/c/d?e=1#f", "http://x/y", "http://x/y"),
-         ("https://a.b/c/d?e=1#f", "//x/y", "https://x/y"),
-         ("https://a.b/c/d?e=1#f", "/y?z", "https://a.b/y?z"),
-         ("https://a.b/c/d?e=1#f", "y/z", "https://a.b/c/y/z"),
-         ("https://a.b/c/d?e=1#f", "?y", "https://a.b/c/d?y"),
-         ("https://a.b/c/d?e=1#f", "#y", "https://a.b/c/d?e=1#y"),
-         ("https://a.b/c/d?e=1#f", "", "https://a.b/c/d?e=1"),
-         ("https://a.b", "y", "https://a.b/y"),
-         ("https://a.b?q=/x", "y", "https://a.b/y"),
+      let page = "https://shop.example/catalog/list?page=2#top";
+      for (to, expected) in [
+         ("http://other.example/", "http://other.example/"),
+         ("//cdn.example/x.png", "https://cdn.example/x.png"),
+         ("/cart?step=1", "https://shop.example/cart?step=1"),
+         ("item.html", "https://shop.example/catalog/item.html"),
+         ("?page=3", "https://shop.example/catalog/list?page=3"),
+         ("#end", "https://shop.example/catalog/list?page=2#end"),
+         ("", "https://shop.example/catalog/list?page=2"),
       ] {
-         assert_eq!(resolve(base, to), expected, "{base} {to}");
+         assert_eq!(resolve(page, to), expected);
       }
+      assert_eq!(
+         resolve("http://[::1]:80?next=/a/b", "c"),
+         "http://[::1]:80/c"
+      );
    }
 
    #[test]

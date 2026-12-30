@@ -1,27 +1,19 @@
 use std::{
    ffi::c_void,
-   ptr,
    sync::{
-      Arc,
       Mutex,
       OnceLock,
-      PoisonError,
-      RwLock,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
    },
+   thread,
    time::Duration,
 };
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    Denied,
-   IconChoice,
+   LookOfRow,
    PickedEmoji,
    PickedSticker,
-   RowLook,
    WasmEmojiAction,
    WasmStickerAction,
 };
@@ -32,142 +24,146 @@ use phoenix_sigs::{
          EmojiShape,
          PickerMenu,
       },
-      menu::ItemMenu,
+      menu::{
+         AddRow,
+         ItemMenu,
+      },
    },
 };
 use serde_json::Value as Json;
 
 use crate::{
    context_menu,
+   detour::{
+      Original,
+      function_at,
+      guarded,
+   },
    discord::memory::VecParts,
-   gif_menu,
+   gif_menu::{
+      self,
+      Row,
+   },
    gpui::{
       self,
       ClosureTable,
+      Make2,
+      Make3,
       Scratch,
    },
+   located::{
+      self,
+      LazyMap,
+      OrWarn as _,
+   },
+   switches::{
+      Added,
+      Owned,
+      locked,
+   },
+   threads,
 };
 
-type BuildMenuFn = unsafe extern "C" fn(*mut u8, *const u8, *const u8, usize, usize) -> *mut u8;
-type ShapeFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize, usize, usize) -> *mut u8;
-type RowsFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
-type PickedFn = unsafe extern "C" fn(*const u8, *const u8, *mut c_void, usize);
+type BuildMenuCall = unsafe extern "C" fn(*mut u8, *const u8, *const u8, usize, usize) -> *mut u8;
+type ShapeCall = unsafe extern "C" fn(*mut u8, *const u8, usize, usize, usize, usize) -> *mut u8;
+type RowsCall = Make2<u8, *const u8, usize>;
+type PickedCall = unsafe extern "C" fn(*const u8, *const u8, *mut c_void, usize);
 type Text = [u64; 3];
-type ItemNewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const Text) -> *mut u8;
-type TextFn = unsafe extern "C" fn(*mut Text, *const u8, usize) -> *mut Text;
-type ItemPushFn = unsafe extern "C" fn(*mut u8, *mut u8);
 
 struct Picker {
    found: PickerMenu,
-   new:   ItemNewFn,
-   text:  TextFn,
-   push:  ItemPushFn,
+   new:   Make3<u8, *const u8, usize, *const Text>,
+   text:  Make2<Text, *const u8, usize>,
+   push:  unsafe extern "C" fn(*mut u8, *mut u8),
 }
 
-#[derive(Clone)]
-struct Row {
-   action: u64,
-   label:  String,
-   icon:   Option<String>,
+impl Owned for Row {
+   fn id(&self) -> u64 {
+      self.action
+   }
 }
 
-struct Rows {
-   rows:   RwLock<Vec<Row>>,
-   active: AtomicBool,
+struct Kind<T> {
+   prefix: &'static str,
+   rows:   Added<Row>,
+   shown:  Mutex<Option<T>>,
+   picked: Original<PickedCall>,
 }
 
-struct Click {
-   action: u64,
-   emoji:  Arc<PickedEmoji>,
-}
+type Click = (u64, PickedEmoji);
 
-static BUILD: OnceLock<BuildMenuFn> = OnceLock::new();
+static BUILD: Original<BuildMenuCall> = Original::new();
 static SHAPE: OnceLock<EmojiShape> = OnceLock::new();
-static SHAPE_ORIG: OnceLock<ShapeFn> = OnceLock::new();
+static SHAPE_ORIG: Original<ShapeCall> = Original::new();
 static PENDING: Mutex<Option<PickedEmoji>> = Mutex::new(None);
-static EMOJI_ROWS: Rows = Rows::new();
-static STICKER_ROWS: Rows = Rows::new();
+static EMOJIS: Kind<PickedEmoji> = Kind::new("velacord-emoji-");
+static STICKERS: Kind<PickedSticker> = Kind::new("velacord-sticker-");
 static PICKER: OnceLock<Picker> = OnceLock::new();
-static ROWS_ORIG: OnceLock<RowsFn> = OnceLock::new();
-static EMOJI_PICKED_ORIG: OnceLock<PickedFn> = OnceLock::new();
-static STICKER_PICKED_ORIG: OnceLock<PickedFn> = OnceLock::new();
-static SHOWN_EMOJI: Mutex<Option<PickedEmoji>> = Mutex::new(None);
-static SHOWN_STICKER: Mutex<Option<PickedSticker>> = Mutex::new(None);
+static ROWS_BEFORE: Original<RowsCall> = Original::new();
 
-static CLICK_VTBL: ClosureTable = ClosureTable {
-   drop_in_place: free_click as *const c_void,
-   size:          size_of::<u64>(),
-   align:         align_of::<u64>(),
-   run_once:      pressed as *const c_void,
-   run_again:     pressed as *const c_void,
-   call:          pressed as *const c_void,
-   extra:         ptr::null(),
-};
+static TABLE_FOR_CLICKS: ClosureTable = ClosureTable::owning::<Click>(pressed as *const c_void);
 
-const MAX_TEXT: usize = 256;
-const MAX_ROWS: usize = 64;
-const EMOJI_ID: &str = "velacord-emoji-";
-const STICKER_ID: &str = "velacord-sticker-";
-const INLINE_ID: u8 = 0x18;
+const LETTERS_AT_MOST: usize = 256;
+const ROWS_AT_MOST: usize = 64;
+const INLINE_NUMBER: u8 = 0x18;
 const GUILD_STICKER: u64 = 2;
 const MENU_GONE: Duration = Duration::from_millis(80);
 const PICKER_GONE: Duration = Duration::from_millis(150);
 
-impl Rows {
-   const fn new() -> Self {
+impl<T: Clone + Send + 'static> Kind<T> {
+   const fn new(prefix: &'static str) -> Self {
       Self {
-         rows:   RwLock::new(Vec::new()),
-         active: AtomicBool::new(false),
+         prefix,
+         rows: Added::none(),
+         shown: Mutex::new(None),
+         picked: Original::new(),
       }
    }
 
-   fn active(&self) -> bool {
-      self.active.load(Ordering::Acquire)
-   }
-
-   fn all(&self) -> Vec<Row> {
-      self
+   fn add(&self, action: u64, look: &LookOfRow) -> Result<(), Denied> {
+      let is_added = self
          .rows
-         .read()
-         .map_or_else(|_| Vec::new(), |rows| rows.clone())
+         .put(Row::new(action, look), |rows| rows.len() <= ROWS_AT_MOST);
+      is_added.then_some(()).ok_or(Denied::Failed)
    }
 
-   fn action(&self, slot: usize) -> Option<u64> {
-      self
-         .rows
-         .read()
-         .ok()
-         .and_then(|rows| rows.get(slot).map(|row| row.action))
+   fn offer(&self, picker: &Picker, out: *mut u8, item: Option<T>) {
+      let is_ours = item.is_some();
+      *locked(&self.shown) = item;
+      if !is_ours {
+         return;
+      }
+      let rows = self.rows.items().clone();
+      for (slot, row) in rows.iter().enumerate() {
+         let id = format!("{}{slot}", self.prefix);
+         let mut label: Text = [0; 3];
+         let mut item = Scratch::<SCRATCH_BYTES>::zeroed();
+         unsafe {
+            (picker.text)(&raw mut label, row.label.as_ptr(), row.label.len());
+            (picker.new)(item.as_mut_ptr(), id.as_ptr(), id.len(), &raw const label);
+         }
+         if let Some(icon) = context_menu::match_icon(row.icon.as_deref()) {
+            item.put(picker.found.icon, icon);
+         }
+         unsafe { (picker.push)(out, item.as_mut_ptr()) };
+      }
    }
 
-   fn add(&self, action: u64, row: &RowLook) -> Result<(), Denied> {
-      let icon = match &row.icon {
-         Some(IconChoice::Mana(name)) => Some(name.clone()),
-         Some(IconChoice::Svg(_) | IconChoice::Url(_)) | None => None,
+   unsafe fn press(&self, id: *const u8, tell: fn(u64, T)) -> bool {
+      let Some(slot) = (unsafe { picked_slot(id, self.prefix) }) else {
+         return false;
       };
-      let mut rows = self.rows.write().unwrap_or_else(PoisonError::into_inner);
-      if rows.len() >= MAX_ROWS {
-         return Err(Denied::Failed);
+      let action = self.rows.items().get(slot).map(|row| row.action);
+      let shown = locked(&self.shown).clone();
+      if let Some((action, shown)) = action.zip(shown) {
+         after_picker(move || tell(action, shown));
       }
-      self.active.store(true, Ordering::Release);
-      rows.push(Row {
-         action,
-         label: row.label.clone(),
-         icon,
-      });
-      drop(rows);
-      Ok(())
-   }
-
-   fn remove(&self, action: u64) {
-      let mut rows = self.rows.write().unwrap_or_else(PoisonError::into_inner);
-      rows.retain(|row| row.action != action);
-      self.active.store(!rows.is_empty(), Ordering::Release);
+      true
    }
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   if !crate::X86_CODE {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   if !crate::X86_STUB {
       return;
    }
    install_shape(image, ix);
@@ -176,139 +172,95 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
       log::warn!("emoji menu: the GIF menu items were not found");
       return;
    }
-   let found = match crate::located::EMOJI_MENU.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("emoji menu: {err}");
-         return;
-      },
-   };
-   let Some(orig) = (unsafe {
-      crate::hook::<BuildMenuFn>(
-         image,
-         found.build,
-         build as *const () as usize,
-         "emoji menu: hook failed",
-      )
-   }) else {
-      return;
-   };
-   let _ = BUILD.set(orig);
-   log::info!("emoji menu: hooked {found:x?}");
-}
-
-fn install_shape(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::EMOJI_SHAPE.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("emoji menu: emoji shape: {err}");
-         return;
-      },
-   };
-   let _ = SHAPE.set(found);
-   let Some(orig) = (unsafe {
-      crate::hook::<ShapeFn>(
-         image,
-         found.build,
-         shaped as *const () as usize,
-         "emoji menu: emoji shape hook failed",
-      )
-   }) else {
-      return;
-   };
-   let _ = SHAPE_ORIG.set(orig);
-   log::info!("emoji menu: hooked {found:x?}");
-}
-
-fn install_picker(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let (found, items) = match crate::located::PICKER_MENU
-      .get(ix)
-      .and_then(|found| Ok((found, server_items(ix)?)))
+   if let Some(found) = located::EMOJI_MENU.get(ix).or_warn("emoji menu", "")
+      && unsafe { BUILD.at_entry(image, found.build, build, "emoji menu: can't follow it") }
    {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("emoji menu: picker: {err}");
-         return;
-      },
+      log::info!("emoji menu: hooked {found:x?}");
+   }
+}
+
+fn install_shape(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::EMOJI_SHAPE.get(ix);
+   if let Some(found) = found.or_warn("emoji menu: emoji shape", "") {
+      let what = "emoji menu: emoji shape hook failed";
+      SHAPE.get_or_init(|| found);
+      if unsafe { SHAPE_ORIG.at_entry(image, found.build, shaped, what) } {
+         log::info!("emoji menu: hooked {found:x?}");
+      }
+   }
+}
+
+fn install_picker(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::PICKER_MENU
+      .get(ix)
+      .and_then(|found| Ok((found, server_items(ix)?)));
+   let Some((found, items)) = found.or_warn("emoji menu: picker", "") else {
+      return;
+   };
+   let AddRow::Push(push) = items.add else {
+      log::warn!("emoji menu: the picker pushes its rows itself");
+      return;
    };
    if items.bytes > SCRATCH_BYTES || found.icon + 2 > items.bytes {
       log::warn!("emoji menu: picker item is {:#x} bytes", items.bytes);
       return;
    }
-   let picker = unsafe {
+   PICKER.get_or_init(|| {
       Picker {
          found,
-         new: std::mem::transmute::<usize, ItemNewFn>(items.make),
-         text: std::mem::transmute::<usize, TextFn>(items.label),
-         push: std::mem::transmute::<usize, ItemPushFn>(items.add),
+         new: function_at(items.make),
+         text: function_at(items.label),
+         push: function_at(push),
       }
-   };
-   let _ = PICKER.set(picker);
-   let Some(emoji) = (unsafe {
-      crate::hook::<PickedFn>(
-         image,
-         found.emoji_picked,
-         emoji_picked as *const () as usize,
-         "emoji menu: picker click hook failed",
-      )
-   }) else {
-      return;
-   };
-   let _ = EMOJI_PICKED_ORIG.set(emoji);
-   let sticker = unsafe {
-      crate::hook::<PickedFn>(
-         image,
-         found.sticker_picked,
-         sticker_picked as *const () as usize,
-         "emoji menu: sticker click hook failed",
-      )
-   };
-   if let Some(sticker) = sticker {
-      let _ = STICKER_PICKED_ORIG.set(sticker);
+   });
+   let click = "emoji menu: picker click hook failed";
+   let sticker = "emoji menu: sticker click hook failed";
+   let rows = "emoji menu: picker rows hook failed";
+   unsafe {
+      let hooked = EMOJIS
+         .picked
+         .at_entry(image, found.took_emoji, took_emoji, click);
+      if !hooked {
+         return;
+      }
+      STICKERS
+         .picked
+         .at_entry(image, found.took_sticker, took_sticker, sticker);
+      if ROWS_BEFORE.at_entry(image, found.rows, picker_rows, rows) {
+         log::info!("emoji menu: hooked the picker {found:x?}");
+      }
    }
-   let Some(rows) = (unsafe {
-      crate::hook::<RowsFn>(
-         image,
-         found.rows,
-         picker_rows as *const () as usize,
-         "emoji menu: picker rows hook failed",
-      )
-   }) else {
-      return;
-   };
-   let _ = ROWS_ORIG.set(rows);
-   log::info!("emoji menu: hooked the picker {found:x?}");
 }
 
-fn server_items(ix: &crate::located::LazyMap<'_>) -> phoenix_sigs::Found<ItemMenu> {
-   crate::located::TARGET_MENUS
+fn server_items(ix: &LazyMap<'_>) -> phoenix_sigs::Found<ItemMenu> {
+   located::TARGET_MENUS
       .get(ix)?
       .guild?
       .plain
-      .ok_or_else(|| "the server menu has no item rows".to_owned())
+      .ok_or_else(|| "no rows in the server menu".to_owned())
 }
 
 pub fn added(action: &WasmEmojiAction) -> Result<(), Denied> {
-   let shown = BUILD.get().is_some() || ROWS_ORIG.get().is_some();
-   if SHAPE_ORIG.get().is_none() || !shown || !gpui::located() {
+   let shown = BUILD.is_hooked() || ROWS_BEFORE.is_hooked();
+   if !SHAPE_ORIG.is_hooked() || !shown || !gpui::located() {
       return Err(Denied::NotFoundInThisBuild);
    }
-   EMOJI_ROWS.add(action.id, &action.row)
+   EMOJIS.add(action.id, &action.row)
 }
 
 pub fn removed(action: u64) {
-   EMOJI_ROWS.remove(action);
+   EMOJIS.rows.remove(action);
 }
 
 pub fn sticker_added(action: &WasmStickerAction) -> Result<(), Denied> {
-   if ROWS_ORIG.get().is_none() || STICKER_PICKED_ORIG.get().is_none() || !gpui::located() {
+   if !ROWS_BEFORE.is_hooked() || !STICKERS.picked.is_hooked() || !gpui::located() {
       return Err(Denied::NotFoundInThisBuild);
    }
-   STICKER_ROWS.add(action.id, &action.row)
+   STICKERS.add(action.id, &action.row)
 }
 
 pub fn sticker_removed(action: u64) {
-   STICKER_ROWS.remove(action);
+   STICKERS.rows.remove(action);
 }
 
 unsafe extern "C" fn shaped(
@@ -319,14 +271,13 @@ unsafe extern "C" fn shaped(
    fifth: usize,
    sixth: usize,
 ) -> *mut u8 {
-   if EMOJI_ROWS.active()
+   if !EMOJIS.rows.is_empty()
       && !emoji.is_null()
       && let Some(shape) = SHAPE.get()
    {
-      let picked = unsafe { emoji_at(shape, emoji) };
-      *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = picked;
+      *locked(&PENDING) = unsafe { emoji_at(shape, emoji) };
    }
-   unsafe { SHAPE_ORIG.wait()(out, emoji, third, fourth, fifth, sixth) }
+   unsafe { SHAPE_ORIG.function()(out, emoji, third, fourth, fifth, sixth) }
 }
 
 unsafe fn emoji_at(shape: &EmojiShape, emoji: *const u8) -> Option<PickedEmoji> {
@@ -334,19 +285,12 @@ unsafe fn emoji_at(shape: &EmojiShape, emoji: *const u8) -> Option<PickedEmoji> 
    if word(shape.tag) == 0 || word(shape.unicode) != 0 {
       return None;
    }
-   let name = unsafe { text_at(emoji.add(shape.name)) }.filter(|name| !name.is_empty())?;
+   let name = unsafe { words_at(emoji.add(shape.name)) }.filter(|name| !name.is_empty())?;
    Some(PickedEmoji {
       id: word(shape.id),
       name,
       animated: unsafe { emoji.add(shape.animated).read() } != 0,
    })
-}
-
-fn pending() -> Option<PickedEmoji> {
-   PENDING
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .take()
 }
 
 unsafe extern "C" fn build(
@@ -356,91 +300,57 @@ unsafe extern "C" fn build(
    state: usize,
    location: usize,
 ) -> *mut u8 {
-   let emoji = (EMOJI_ROWS.active() && !context.is_null() && !out.is_null())
-      .then(pending)
-      .flatten();
-   let ret = unsafe { BUILD.wait()(out, context, link, state, location) };
+   let wanted = !EMOJIS.rows.is_empty() && !context.is_null() && !out.is_null();
+   let emoji = wanted.then(|| locked(&PENDING).take()).flatten();
+   let menu = unsafe { BUILD.function()(out, context, link, state, location) };
    if let Some(emoji) = emoji {
-      let _ = std::panic::catch_unwind(|| append(out, emoji));
+      guarded(|| append(out, &emoji));
    }
-   ret
+   menu
 }
 
-fn append(out: *mut u8, emoji: PickedEmoji) {
-   let emoji = Arc::new(emoji);
-   for (slot, row) in EMOJI_ROWS.all().iter().enumerate() {
-      let click = Box::new(Click {
-         action: row.action,
-         emoji:  Arc::clone(&emoji),
-      });
-      let Some(rc) = gpui::alloc_rc_box(click) else {
-         return;
-      };
-      let id = format!("velacord-emoji-action-{slot}");
-      gif_menu::push_row(out, &id, &row.label, row.icon.as_deref(), rc, &CLICK_VTBL);
+fn append(out: *mut u8, emoji: &PickedEmoji) {
+   let rows = EMOJIS.rows.items().clone();
+   for (
+      slot,
+      Row {
+         action,
+         label,
+         icon,
+      },
+   ) in rows.into_iter().enumerate()
+   {
+      let click: Box<Click> = Box::new((action, emoji.clone()));
+      if let Some(click) = gpui::new_rc_box(click) {
+         let id = format!("velacord-emoji-action-{slot}");
+         gif_menu::push_row(out, &id, &label, icon.as_deref(), click, &TABLE_FOR_CLICKS);
+      }
    }
 }
 
 unsafe extern "C" fn picker_rows(out: *mut u8, context: *const u8, link: usize) -> *mut u8 {
-   let ret = unsafe { ROWS_ORIG.wait()(out, context, link) };
-   if !context.is_null()
-      && !out.is_null()
-      && let Some(picker) = PICKER.get()
+   let rows = unsafe { ROWS_BEFORE.function()(out, context, link) };
+   if let Some(picker) = PICKER.get()
+      && !(context.is_null() || out.is_null())
    {
-      let _ = std::panic::catch_unwind(|| unsafe { add_picker_rows(picker, out, context) });
+      guarded(|| unsafe { add_picker_rows(picker, out, context) });
    }
-   ret
+   rows
 }
 
 unsafe fn add_picker_rows(picker: &Picker, out: *mut u8, context: *const u8) {
-   let sticker = unsafe { context.add(picker.found.sticker).read() } == 1;
-   if sticker {
-      if !STICKER_ROWS.active() {
-         return;
-      }
-      let id = unsafe {
-         context
-            .add(picker.found.sticker_id)
-            .cast::<u64>()
-            .read_unaligned()
-      };
-      let found = guild_sticker(id);
-      let shown = found.is_some();
-      *SHOWN_STICKER.lock().unwrap_or_else(PoisonError::into_inner) = found;
-      if shown {
-         append_picker(picker, out, &STICKER_ROWS, STICKER_ID);
-      }
-      return;
-   }
-   if !EMOJI_ROWS.active() {
-      return;
-   }
-   let emoji = pending();
-   let shown = emoji.is_some();
-   *SHOWN_EMOJI.lock().unwrap_or_else(PoisonError::into_inner) = emoji;
-   if shown {
-      append_picker(picker, out, &EMOJI_ROWS, EMOJI_ID);
-   }
-}
-
-fn append_picker(picker: &Picker, out: *mut u8, rows: &Rows, prefix: &str) {
-   for (slot, row) in rows.all().iter().enumerate() {
-      let id = format!("{prefix}{slot}");
-      let mut label: Text = [0; 3];
-      let mut item = Scratch::<SCRATCH_BYTES>::zeroed();
-      unsafe {
-         (picker.text)(&raw mut label, row.label.as_ptr(), row.label.len());
-         (picker.new)(item.as_mut_ptr(), id.as_ptr(), id.len(), &raw const label);
-      }
-      if let Some(icon) = context_menu::map_icon(row.icon.as_deref()) {
-         item.put(picker.found.icon, icon);
-      }
-      unsafe { (picker.push)(out, item.as_mut_ptr()) };
+   let is_sticker = unsafe { context.add(picker.found.sticker).read() } == 1;
+   if is_sticker && !STICKERS.rows.is_empty() {
+      let id = unsafe { context.add(picker.found.id_of_sticker).cast::<u64>() };
+      let id = unsafe { id.read_unaligned() };
+      STICKERS.offer(picker, out, guild_sticker(id));
+   } else if !is_sticker && !EMOJIS.rows.is_empty() {
+      EMOJIS.offer(picker, out, locked(&PENDING).take());
    }
 }
 
 fn guild_sticker(id: u64) -> Option<PickedSticker> {
-   let files = phoenix_runtime::state()?.files_dir();
+   let files = phoenix_runtime::state()?.folder_for_files();
    let database = phoenix_runtime::store::database(&files).ok()?;
    let found = phoenix_runtime::store::query(
       &database,
@@ -479,56 +389,33 @@ fn sticker_of(sticker: &Json, id: u64) -> Option<PickedSticker> {
    })
 }
 
-unsafe extern "C" fn emoji_picked(
-   capture: *const u8,
-   id: *const u8,
-   cx: *mut c_void,
-   extra: usize,
-) {
-   let Some(slot) = (unsafe { picked_slot(id, EMOJI_ID) }) else {
-      unsafe { EMOJI_PICKED_ORIG.wait()(capture, id, cx, extra) };
-      return;
-   };
-   let emoji = SHOWN_EMOJI
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
-   if let (Some(action), Some(emoji)) = (EMOJI_ROWS.action(slot), emoji) {
-      after_picker(move || phoenix_runtime::wasm_emoji_press(action, emoji));
+unsafe extern "C" fn took_emoji(capture: *const u8, id: *const u8, cx: *mut c_void, extra: usize) {
+   if !unsafe { EMOJIS.press(id, phoenix_runtime::wasm_emoji_press) } {
+      unsafe { EMOJIS.picked.function()(capture, id, cx, extra) };
    }
 }
 
-unsafe extern "C" fn sticker_picked(
+unsafe extern "C" fn took_sticker(
    capture: *const u8,
    id: *const u8,
    cx: *mut c_void,
    extra: usize,
 ) {
-   let Some(slot) = (unsafe { picked_slot(id, STICKER_ID) }) else {
-      unsafe { STICKER_PICKED_ORIG.wait()(capture, id, cx, extra) };
-      return;
-   };
-   let sticker = SHOWN_STICKER
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
-   if let (Some(action), Some(sticker)) = (STICKER_ROWS.action(slot), sticker) {
-      after_picker(move || phoenix_runtime::wasm_sticker_press(action, sticker));
+   if !unsafe { STICKERS.press(id, phoenix_runtime::wasm_sticker_press) } {
+      unsafe { STICKERS.picked.function()(capture, id, cx, extra) };
    }
 }
 
 fn after_picker(press: impl FnOnce() + Send + 'static) {
-   let spawned = std::thread::Builder::new()
-      .name("velacord-picker-close".to_owned())
-      .spawn(move || {
-         std::thread::sleep(MENU_GONE);
-         if crate::system::press_escape() {
-            std::thread::sleep(PICKER_GONE);
-         }
-         press();
-      });
-   if let Err(err) = spawned {
-      log::warn!("emoji menu: starting the press thread: {err}");
+   let started = threads::spawn("velacord-picker-close", move || {
+      thread::sleep(MENU_GONE);
+      if crate::system::press_escape() {
+         thread::sleep(PICKER_GONE);
+      }
+      press();
+   });
+   if let Err(err) = started {
+      log::warn!("emoji menu: its thread didn't start: {err}");
    }
 }
 
@@ -537,7 +424,7 @@ unsafe fn picked_slot(id: *const u8, prefix: &str) -> Option<usize> {
       return None;
    }
    let len = unsafe { id.read() };
-   if len >= INLINE_ID {
+   if len >= INLINE_NUMBER {
       return None;
    }
    let bytes = unsafe { std::slice::from_raw_parts(id.add(1), usize::from(len)) };
@@ -548,16 +435,13 @@ unsafe fn picked_slot(id: *const u8, prefix: &str) -> Option<usize> {
       .ok()
 }
 
-unsafe fn text_at(field: *const u8) -> Option<String> {
+unsafe fn words_at(field: *const u8) -> Option<String> {
    let text = unsafe { field.cast::<VecParts>().read_unaligned() };
-   let is_readable =
-      text.cap <= isize::MAX as usize && text.len <= text.cap.min(MAX_TEXT) && !text.ptr.is_null();
+   let is_readable = text.cap <= isize::MAX as usize
+      && text.len <= text.cap.min(LETTERS_AT_MOST)
+      && !text.ptr.is_null();
    let bytes = is_readable.then(|| unsafe { std::slice::from_raw_parts(text.ptr, text.len) });
    String::from_utf8(bytes?.to_vec()).ok()
-}
-
-unsafe extern "C" fn free_click(kept: *mut *mut Click) {
-   drop(unsafe { Box::from_raw(kept.read()) });
 }
 
 unsafe extern "C" fn pressed(
@@ -566,26 +450,7 @@ unsafe extern "C" fn pressed(
    window: *mut c_void,
    app: *mut c_void,
 ) {
-   let Click { action, emoji } = unsafe { &*kept.read() };
-   let (action, emoji) = (*action, (**emoji).clone());
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   let closed = unsafe { crate::gpui_shortcuts::press(window, app, b"e") };
-   #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   let closed = {
-      let _ = (window, app);
-      false
-   };
-   if !closed {
-      phoenix_runtime::wasm_emoji_press(action, emoji);
-      return;
-   }
-   let spawned = std::thread::Builder::new()
-      .name("velacord-emoji-press".to_owned())
-      .spawn(move || {
-         std::thread::sleep(PICKER_GONE);
-         phoenix_runtime::wasm_emoji_press(action, emoji);
-      });
-   if let Err(err) = spawned {
-      log::warn!("emoji menu: starting the press thread: {err}");
-   }
+   let (action, emoji) = unsafe { &*kept.read() }.clone();
+   let tell = move || phoenix_runtime::wasm_emoji_press(action, emoji);
+   unsafe { gif_menu::after_closing("emoji", b"e", [window, app], tell) };
 }

@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
@@ -18,16 +17,10 @@ use velacord_sdk::{
 const OUTGOING: u32 = 1;
 const ARROW: &str = "=>";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "rules",
-      title = "Rules",
-      about = "One rule per line: what you type, then =>, then what gets sent. Between slashes, like /colou?r/gi=>hue, the first part is a regex. A rule can't add a link to another site",
-      usual = "",
-      lines
-   )]
-   rules: String,
+velacord_sdk::options! {
+   rules = lines,
+      "Rules",
+      "One rule per line: what you type, then =>, then what gets sent. Between slashes, like /colou?r/gi=>hue, the first part is a regex. A rule can't add a link to another site";
 }
 
 enum Search {
@@ -69,11 +62,10 @@ impl Rule {
 #[derive(Default)]
 struct State {
    rules: Vec<Rule>,
-   hook:  Option<typing::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn between_slashes(typed: &str) -> Option<(&str, &str)> {
@@ -134,8 +126,7 @@ struct TextReplace;
 impl Plugin for TextReplace {
    async fn start() -> Result<(), String> {
       load_rules(&Options::load());
-      let hook = typing::follow(OUTGOING, Moment::Send)?;
-      STATE.with_borrow_mut(|state| state.hook = Some(hook));
+      typing::follow(OUTGOING, Moment::Send).hold()?;
       Ok(())
    }
 
@@ -156,7 +147,7 @@ impl Plugin for TextReplace {
    async fn changed(_key: OptionsKey, options: Options) {
       let broken = load_rules(&options);
       if broken > 0 {
-         screen::toast(&format!("{broken} rule(s) have an invalid regex"));
+         screen::toast(&format!("{broken} of your rules can't be read as a regex"));
       }
    }
 }

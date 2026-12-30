@@ -9,10 +9,10 @@ use std::{
 pub use links::{
    LinkHost,
    Links,
-   badge_target,
-   url_host,
-   url_hosts,
-   web_url,
+   host_in_url,
+   hosts_in_urls,
+   is_web_address,
+   where_badge_leads,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,33 +39,33 @@ const EVERY: [(Permission, Words); 14] = [
    (Permission::Gateway, [
       "gateway",
       "Gateway events",
-      "every event and the message cache",
+      "sees all that Discord receives, and the messages it keeps",
    ]),
    (Permission::Rewrite, [
       "rewrite",
       "Event rewrites",
-      "change or drop events",
+      "changes events or holds them back",
    ]),
    (Permission::Outgoing, [
       "gateway-send",
       "Gateway sends",
-      "change or drop what Discord sends, like presence and voice",
+      "changes what Discord sends or holds it back, your status and calls too",
    ]),
    (Permission::DiscordRead, [
       "discord-read",
-      "Discord API reads",
-      "read anything as you",
+      "Reading from Discord's API",
+      "sees all your account can see",
    ]),
    (Permission::DiscordWrite, [
       "discord-write",
-      "Discord API writes",
-      "change anything as you",
+      "Writing to Discord's API",
+      "does all your account can do",
    ]),
    (Permission::Http, ["http", "Web requests", "any host"]),
    (Permission::Messages, [
       "messages",
       "Messages",
-      "read and rewrite",
+      "sees and changes them",
    ]),
    (Permission::Hooks, ["hooks", "Hooks", "full access"]),
    (Permission::Audio, [
@@ -132,7 +132,7 @@ const DISCORDS: [&str; 4] = [
    "discordapp.net",
 ];
 
-fn is_discords(host: &str) -> bool {
+fn belongs_to_discord(host: &str) -> bool {
    let belongs = |domain: &str| {
       let before = host.strip_suffix(domain);
       before.is_some_and(|before| before.is_empty() || before.ends_with('.'))
@@ -159,31 +159,31 @@ impl Permissions {
    }
 
    #[must_use]
-   pub fn points_anywhere(&self) -> bool {
+   pub fn reaches_everything(&self) -> bool {
       self.allows(Permission::Http)
    }
 
    #[must_use]
    pub fn host(&self, host: &str) -> bool {
-      self.points_anywhere() || is_discords(host)
+      self.reaches_everything() || belongs_to_discord(host)
    }
 
    fn reaches(&self, host: &LinkHost) -> bool {
       match host {
          LinkHost::Named(name) => self.host(name),
-         LinkHost::Unreadable => self.points_anywhere(),
+         LinkHost::Unreadable => self.reaches_everything(),
       }
    }
 
    #[must_use]
    pub fn fetch(&self, url: &str) -> bool {
-      self.points_anywhere() && url_hosts(url).is_some()
+      self.reaches_everything() && hosts_in_urls(url).is_some()
    }
 
    #[must_use]
    pub fn link(&self, url: &str) -> bool {
       let reaches = |hosts: BTreeSet<LinkHost>| hosts.iter().all(|host| self.reaches(host));
-      url.starts_with("discord://") || url_hosts(url).is_some_and(reaches)
+      url.starts_with("discord://") || hosts_in_urls(url).is_some_and(reaches)
    }
 
    #[must_use]
@@ -204,9 +204,11 @@ impl Permissions {
 
    #[must_use]
    pub fn foreign(&self, links: &Links, known: impl Fn(&str) -> bool) -> Option<LinkHost> {
-      let unknown = links.each().filter(|(url, _)| !known(url));
-      let mut hosts = unknown.flat_map(|(_, hosts)| hosts);
-      hosts.find(|host| !self.reaches(host)).cloned()
+      let refused = links.each().find_map(|(url, hosts)| {
+         let host = hosts.iter().find(|host| !self.reaches(host))?;
+         (!known(url)).then_some(host)
+      });
+      refused.cloned()
    }
 
    #[must_use]

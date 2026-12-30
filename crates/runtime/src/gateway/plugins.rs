@@ -31,7 +31,7 @@ pub(super) fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
    let done = panic::catch_unwind(AssertUnwindSafe(work));
    RUNNING.set(outer);
    if done.is_err() {
-      log::error!("a gateway hook panicked, the event went through unmodified");
+      log::error!("events: Velacord's part crashed, Discord gets the event unchanged");
    }
    done.ok()
 }
@@ -71,7 +71,7 @@ impl Heard {
    }
 }
 
-pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
+pub fn look_for_early_delete(channel_id: u64, message_id: u64) -> bool {
    let Some(heard) = super::event("MESSAGE_DELETE").and_then(Heard::now) else {
       return false;
    };
@@ -86,7 +86,10 @@ pub fn intercept(event: EventNumber, data: &str) -> Option<String> {
       Before::Replace(json) => Some(json),
       Before::Keep => None,
       Before::Drop => {
-         log::warn!("gateway: {} cannot be dropped, it went through", heard.name);
+         log::warn!(
+            "events: {} has to reach Discord, so it wasn't held back",
+            heard.name
+         );
          None
       },
    };

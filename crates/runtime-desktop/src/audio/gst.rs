@@ -23,6 +23,8 @@ use std::{
    },
 };
 
+use crate::library::Library;
+
 const OPEN_MOST: Duration = Duration::from_secs(3);
 const STEP_NS: u64 = 100_000_000;
 const STATE_NULL: c_int = 1;
@@ -62,43 +64,40 @@ struct Gst {
    free:     unsafe extern "C" fn(*mut c_void),
 }
 
-unsafe fn symbol<F: Copy>(lib: *mut c_void, name: &CStr) -> Option<F> {
-   const { assert!(size_of::<F>() == size_of::<*mut c_void>()) };
-   let found = unsafe { libc::dlsym(lib, name.as_ptr()) };
-   if found.is_null() {
-      log::warn!("sound: libgstreamer has no {}", name.to_string_lossy());
-      return None;
-   }
-   Some(unsafe { std::mem::transmute_copy(&found) })
-}
-
 impl Gst {
    fn load() -> Option<Self> {
-      let gst = unsafe {
-         let lib = libc::dlopen(c"libgstreamer-1.0.so.0".as_ptr(), libc::RTLD_NOW);
-         if lib.is_null() {
-            log::info!("sound: no libgstreamer, command line players take over");
-            return None;
-         }
-         Self {
-            init:     symbol(lib, c"gst_init_check")?,
-            make:     symbol(lib, c"gst_element_factory_make")?,
-            uri:      symbol(lib, c"gst_filename_to_uri")?,
-            set:      symbol(lib, c"gst_util_set_object_arg")?,
-            state:    symbol(lib, c"gst_element_set_state")?,
-            bus:      symbol(lib, c"gst_element_get_bus")?,
-            pop:      symbol(lib, c"gst_bus_timed_pop_filtered")?,
-            sink:     symbol(lib, c"gst_object_ref_sink")?,
-            unref:    symbol(lib, c"gst_object_unref")?,
-            drop_msg: symbol(lib, c"gst_mini_object_unref")?,
-            free:     symbol(lib, c"g_free")?,
-         }
+      let Some(library) = Library::open(c"libgstreamer-1.0.so.0") else {
+         log::info!("sound: no libgstreamer, command line players take over");
+         return None;
       };
+      let gst = unsafe { Self::of(&library) }
+         .map_err(|name| {
+            log::warn!("sound: libgstreamer has no {}", name.to_string_lossy());
+         })
+         .ok()?;
       if unsafe { (gst.init)(ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) } == 0 {
          log::warn!("sound: GStreamer did not start");
          return None;
       }
       Some(gst)
+   }
+
+   unsafe fn of(library: &Library) -> Result<Self, &'static CStr> {
+      unsafe {
+         Ok(Self {
+            init:     library.get(c"gst_init_check")?,
+            make:     library.get(c"gst_element_factory_make")?,
+            uri:      library.get(c"gst_filename_to_uri")?,
+            set:      library.get(c"gst_util_set_object_arg")?,
+            state:    library.get(c"gst_element_set_state")?,
+            bus:      library.get(c"gst_element_get_bus")?,
+            pop:      library.get(c"gst_bus_timed_pop_filtered")?,
+            sink:     library.get(c"gst_object_ref_sink")?,
+            unref:    library.get(c"gst_object_unref")?,
+            drop_msg: library.get(c"gst_mini_object_unref")?,
+            free:     library.get(c"g_free")?,
+         })
+      }
    }
 
    fn get() -> Option<&'static Self> {
@@ -115,11 +114,7 @@ pub struct Stream {
 }
 
 impl Stream {
-   pub fn start(
-      path: &Path,
-      volume: u8,
-      stop: &AtomicBool,
-   ) -> Option<Result<Self, &'static str>> {
+   pub fn start(path: &Path, volume: u8, stop: &AtomicBool) -> Option<Result<Self, &'static str>> {
       let gst = Gst::get()?;
       Some(Self::open(gst, path, volume, stop))
    }
@@ -130,7 +125,8 @@ impl Stream {
       volume: u8,
       stop: &AtomicBool,
    ) -> Result<Self, &'static str> {
-      let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| "not a file name")?;
+      let path =
+         CString::new(path.as_os_str().as_bytes()).map_err(|_| "the path can't be passed on")?;
       let volume = CString::new(format!("{:.2}", f32::from(volume.min(100)) / 100.0))
          .map_err(|_| "not a volume")?;
       let mut stream = unsafe {
@@ -140,7 +136,12 @@ impl Stream {
          }
          (gst.sink)(player);
          let bus = (gst.bus)(player);
-         Self { gst, player, bus, ended: false }
+         Self {
+            gst,
+            player,
+            bus,
+            ended: false,
+         }
       };
       if stream.bus.is_null() {
          return Err("playbin has no bus");
@@ -148,14 +149,18 @@ impl Stream {
       unsafe {
          let uri = (gst.uri)(path.as_ptr(), ptr::null_mut());
          if uri.is_null() {
-            return Err("the file has no address");
+            return Err("no address could be made for it");
          }
          (gst.set)(stream.player, c"uri".as_ptr(), uri);
          (gst.free)(uri.cast());
-         (gst.set)(stream.player, c"flags".as_ptr(), c"audio+soft-volume".as_ptr());
+         (gst.set)(
+            stream.player,
+            c"flags".as_ptr(),
+            c"audio+soft-volume".as_ptr(),
+         );
          (gst.set)(stream.player, c"volume".as_ptr(), volume.as_ptr());
          if (gst.state)(stream.player, STATE_PLAYING) == STATE_FAILED {
-            return Err("it did not start");
+            return Err("playback never began");
          }
       }
       let started = Instant::now();

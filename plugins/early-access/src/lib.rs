@@ -1,45 +1,36 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   rest,
    rest::{
-      self,
       Method,
       Request,
       Route,
       Target,
    },
+   stay,
 };
 
 const CONTROL: i64 = 0;
 const NOT_IN_ROLLOUT: i64 = -1;
 const FIRST_TREATMENT: i64 = 1;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "outsideRollout",
-      title = "Also experiments you are not part of",
-      about = "Switch on features Discord has not rolled out to your account at all. These break more often",
-      usual = false
-   )]
-   outside_rollout: bool,
-   #[option(
-      key = "leaveAlone",
-      title = "Experiments to leave alone",
-      about = "Names of experiments to keep as Discord set them, separated by commas, for example 2026-05_new_chat_bar",
-      usual = ""
-   )]
-   leave_alone:     String,
+velacord_sdk::options! {
+   outside_rollout = switch(off),
+      "Also experiments you are not part of",
+      "Switch on features Discord has not rolled out to your account at all. These break more often";
+
+   leave_alone = line,
+      "Experiments to leave alone",
+      "Names of experiments to keep as Discord set them, separated by commas, for example 2026-05_new_chat_bar";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -48,15 +39,8 @@ enum Hook {
    Assignments,
 }
 
-#[derive(Default)]
-struct Held {
-   _ready:     Option<Listener>,
-   _responses: Option<rest::Watch>,
-}
-
-thread_local! {
-   static HELD: RefCell<Held> = RefCell::default();
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
 }
 
 fn with_options<T>(read: impl FnOnce(&Options) -> T) -> T {
@@ -174,16 +158,11 @@ struct EarlyAccess;
 )]
 impl Plugin for EarlyAccess {
    async fn start() -> Result<(), String> {
-      let ready = events::listen_first(Hook::Ready, Event::Ready, Only::ALL)
-         .map_err(|err| err.name().to_owned())?;
-      let responses = rest::hold_answers(
+      events::listen_first(Hook::Ready, Event::Ready, Only::ALL).hold()?;
+      stay(rest::hold_answers(
          Hook::Assignments,
          &Route::to(Target::Path("/experiments".to_owned())).only(Method::Get),
-      );
-      HELD.with_borrow_mut(|held| {
-         held._ready = Some(ready);
-         held._responses = Some(responses);
-      });
+      ));
       Ok(())
    }
 

@@ -1,8 +1,8 @@
 use std::{
+   collections::BTreeMap,
    ffi::c_void,
    sync::{
       Mutex,
-      OnceLock,
       atomic::{
          AtomicUsize,
          Ordering,
@@ -12,11 +12,7 @@ use std::{
       Context,
       Waker,
    },
-   thread,
-   time::{
-      Duration,
-      Instant,
-   },
+   time::Duration,
 };
 
 use phoenix_hook::image::Image;
@@ -26,20 +22,29 @@ use phoenix_runtime::{
 };
 use phoenix_sigs::locate::commands::{
    Commands,
-   client_new,
+   make_client,
 };
 use serde::Deserialize;
 
+#[cfg(any(x86_desktop, target_os = "macos"))]
+use crate::redraw::{
+   self,
+   Target,
+};
 use crate::{
-   detour::{
-      Original,
-      function_at,
+   account_in_front,
+   detour::Original,
+   discord::memory::{
+      Boxed,
+      Object,
+      ObjectTable,
    },
-   front_account,
+   gpui::Make2,
    host::{
       Heap,
       Parts,
       peek,
+      words_at,
    },
    located::{
       self,
@@ -47,20 +52,13 @@ use crate::{
    },
    os,
    switches::locked,
+   threads,
 };
 
 #[repr(C)]
-struct BoxedFuture {
-   state: *mut u8,
-   table: *const FutureTable,
-}
-
-#[repr(C)]
 struct FutureTable {
-   drop:  Option<unsafe fn(*mut u8)>,
-   size:  usize,
-   align: usize,
-   poll:  unsafe fn(*mut u8, *mut Context<'_>) -> Parts,
+   object: ObjectTable,
+   poll:   unsafe fn(*mut c_void, *mut Context<'_>) -> Parts,
 }
 
 const STILL_WAITING: usize = usize::MAX;
@@ -72,20 +70,16 @@ struct NewClient {
    client: usize,
 }
 
-type PickRunnerFn = unsafe fn(*const usize, *const u8, usize) -> BoxedFuture;
-type PendingReplyFn = unsafe extern "C" fn(*mut u8, *const usize, u64) -> *mut u8;
-type ClientNewFn = unsafe fn(*mut u8, *mut c_void) -> NewClient;
+type PickRunnerCall = unsafe fn(*const usize, *const u8, usize) -> Object;
+type PendingReplyCall = Make2<u8, *const usize, u64>;
+type ClientNewCall = unsafe fn(*mut u8, *mut c_void) -> NewClient;
 
-static RUNNER: OnceLock<PickRunnerFn> = OnceLock::new();
-static PENDING_REPLY: Original<PendingReplyFn> = Original::new();
-static CLIENT_NEW: Original<ClientNewFn> = Original::new();
+static RUNNER: Original<PickRunnerCall> = Original::new();
+static PENDING_REPLY: Original<PendingReplyCall> = Original::new();
+static MAKE_CLIENT: Original<ClientNewCall> = Original::new();
 
-struct Client {
-   arc:  usize,
-   user: Option<String>,
-}
-
-static CLIENTS: Mutex<Vec<Client>> = Mutex::new(Vec::new());
+static CLIENTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static USERS: Mutex<BTreeMap<usize, String>> = Mutex::new(BTreeMap::new());
 static ON_SCREEN: AtomicUsize = AtomicUsize::new(0);
 
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -113,13 +107,13 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
       Err(err) if err.contains("no JSON command dispatcher") => log::info!("commands: {err}"),
       Err(err) => log::warn!("commands: {err}, plugins fall back to the UI"),
    }
-   match located::get("commands::client_new", || client_new(ix)) {
+   match located::get("commands::make_client", || make_client(ix)) {
       Ok(poll) => unsafe {
-         CLIENT_NEW.at_entry(
+         MAKE_CLIENT.at_entry(
             image,
             poll,
             client_made,
-            "commands: Client::new hook failed",
+            "commands: can't follow the start of a client",
          );
       },
       Err(err) => log::warn!("commands: {err}, the client comes from the chat bar"),
@@ -127,7 +121,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
 }
 
 fn use_runner(image: &Image<'static>, found: &Commands) {
-   RUNNER.get_or_init(|| function_at(found.runner));
+   RUNNER.point_at(found.runner);
    log::info!("commands: runner @ {:#x}", found.runner);
    let Some(getter) = found.pending_get else {
       return log::warn!(
@@ -139,10 +133,14 @@ fn use_runner(image: &Image<'static>, found: &Commands) {
 }
 
 unsafe fn client_made(future: *mut u8, cx: *mut c_void) -> NewClient {
-   let made = unsafe { (CLIENT_NEW.function())(future, cx) };
-   if made.failed == 0 && made.client != 0 {
-      keep(made.client);
-      log::info!("commands: a client is ready");
+   let made = unsafe { (MAKE_CLIENT.function())(future, cx) };
+   if let NewClient {
+      failed: 0,
+      client: client @ 1..,
+   } = made
+   {
+      keep(client);
+      log::info!("commands: Discord's client is up");
    }
    made
 }
@@ -161,15 +159,15 @@ fn chat_bar_uses(arc: usize, channel: u64) {
       keep(arc);
       ON_SCREEN.store(arc, Ordering::Release);
       log::debug!("commands: the account on screen's client took over");
-      account::nudge_now();
+      account::wake_up_now();
    }
    #[cfg(any(x86_desktop, target_os = "macos"))]
    if let Some(view) = crate::composer::active_view() {
-      let target = crate::redraw::Target::Composer {
+      let target = Target::Composer {
          client: arc,
          channel,
       };
-      crate::redraw::register(target, view);
+      redraw::register(target, view);
    }
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    let _ = channel;
@@ -177,29 +175,29 @@ fn chat_bar_uses(arc: usize, channel: u64) {
 
 fn keep(arc: usize) {
    let mut clients = locked(&CLIENTS);
-   if clients.iter().all(|client| client.arc != arc) {
+   if !clients.contains(&arc) {
       let strong = std::ptr::with_exposed_provenance::<AtomicUsize>(arc);
       unsafe { (*strong).fetch_add(1, Ordering::Relaxed) };
-      clients.push(Client { arc, user: None });
+      clients.push(arc);
    }
 }
 
 fn kept() -> Vec<usize> {
-   locked(&CLIENTS).iter().map(|client| client.arc).collect()
+   locked(&CLIENTS).clone()
 }
 
 pub fn clients_kept() -> bool {
-   CLIENT_NEW.is_hooked() || PENDING_REPLY.is_hooked()
+   MAKE_CLIENT.is_hooked() || PENDING_REPLY.is_hooked()
 }
 
 fn main_account() -> Option<String> {
-   store::main_account(&phoenix_runtime::state()?.files_dir())
+   store::main_account(&phoenix_runtime::state()?.folder_for_files())
 }
 
 #[cfg(any(windows, target_os = "linux"))]
 fn likely_users() -> impl Iterator<Item = u64> {
    let main = main_account().and_then(|user| user.parse().ok());
-   account::current_user().into_iter().chain(main)
+   account::person_signed_in().into_iter().chain(main)
 }
 
 fn client() -> Option<usize> {
@@ -210,34 +208,27 @@ fn client() -> Option<usize> {
 }
 
 fn client_in_front(kept: &[usize]) -> Option<usize> {
-   let on_screen = front_account::user()
+   let on_screen = account_in_front::user()
       .and_then(|user| kept.iter().copied().find(|&arc| holds_user(arc, user)));
    on_screen.or_else(|| client_of(kept, &main_account()?))
 }
 
 fn client_of(kept: &[usize], user: &str) -> Option<usize> {
-   let known = locked(&CLIENTS)
-      .iter()
-      .find(|client| client.user.as_deref() == Some(user))
-      .map(|client| client.arc);
-   known.or_else(|| {
-      let belongs = |&arc: &usize| user_of(arc).as_deref() == Some(user);
+   let whose = |person_in: &dyn Fn(usize) -> Option<String>| {
+      let belongs = |&arc: &usize| person_in(arc).as_deref() == Some(user);
       kept.iter().copied().find(belongs)
-   })
+   };
+   whose(&known_user).or_else(|| whose(&person_in))
 }
 
-fn user_of(arc: usize) -> Option<String> {
-   let known = locked(&CLIENTS)
-      .iter()
-      .find(|client| client.arc == arc)
-      .and_then(|client| client.user.clone());
-   known.or_else(|| {
+fn known_user(arc: usize) -> Option<String> {
+   locked(&USERS).get(&arc).cloned()
+}
+
+fn person_in(arc: usize) -> Option<String> {
+   known_user(arc).or_else(|| {
       let user = ask_for_user(arc)?;
-      let mut clients = locked(&CLIENTS);
-      if let Some(client) = clients.iter_mut().find(|client| client.arc == arc) {
-         client.user = Some(user.clone());
-      }
-      drop(clients);
+      locked(&USERS).insert(arc, user.clone());
       Some(user)
    })
 }
@@ -249,13 +240,13 @@ fn ask_for_user(arc: usize) -> Option<String> {
 }
 
 pub fn front() -> Front {
-   if RUNNER.get().is_none() {
+   if !RUNNER.is_hooked() {
       return Front::Unknown("the command runner is not located");
    }
    if !clients_kept() {
       return Front::Unknown("neither Client::new nor the chat bar's client is hooked");
    }
-   match client().map(user_of) {
+   match client().map(person_in) {
       None => Front::NotReady,
       Some(Some(user)) => Front::User(user),
       Some(None) => Front::Unknown("the client's get_state names no user"),
@@ -301,21 +292,21 @@ pub fn user_in(arc: usize) -> Option<u64> {
 }
 
 pub fn holds_user(arc: usize, user: u64) -> bool {
-   !credentials_in(arc, user).is_empty()
+   !login_inside(arc, user).is_empty()
 }
 
-pub fn credentials_of(user: &str) -> Vec<Vec<u8>> {
+pub fn login_from(user: &str) -> Vec<Vec<u8>> {
    user.parse().map_or_else(
       |_| Vec::new(),
       |user| {
-         let held = kept().into_iter().map(|arc| credentials_in(arc, user));
+         let held = kept().into_iter().map(|arc| login_inside(arc, user));
          held.flatten().collect()
       },
    )
 }
 
-pub fn credentials_in(arc: usize, user: u64) -> Vec<Vec<u8>> {
-   let Some(client) = os::read_memory(arc, CLIENT_BYTES) else {
+pub fn login_inside(arc: usize, user: u64) -> Vec<Vec<u8>> {
+   let Some(client) = os::copy_from_process(arc, CLIENT_BYTES) else {
       return Vec::new();
    };
    let words = client.as_chunks::<8>().0;
@@ -329,77 +320,58 @@ pub fn credentials_in(arc: usize, user: u64) -> Vec<Vec<u8>> {
 }
 
 fn shared_text(address: usize) -> Option<Vec<u8>> {
-   if address == 0 || !address.is_multiple_of(8) {
-      return None;
-   }
+   let address = Some(address).filter(|&address| address != 0 && address.is_multiple_of(8))?;
    let [strong, weak, cap, ptr, len] = peek(address)?;
-   let text = counted([strong, weak]) && ptr != 0 && len <= cap;
-   if !text || !(1..=LONGEST_CREDENTIAL).contains(&len) {
-      return None;
-   }
-   os::read_memory(ptr, len).filter(|bytes| bytes.len() == len)
+   let is_text =
+      counted([strong, weak]) && ptr != 0 && (1..=cap.min(LONGEST_CREDENTIAL)).contains(&len);
+   let bytes = is_text.then(|| os::copy_from_process(ptr, len))??;
+   (bytes.len() == len).then_some(bytes)
 }
 
 pub fn run(request: &str) -> Result<String, Error> {
    let arc = client_soon().ok_or(Error::Unavailable)?;
-   let reply = run_on(arc, request)?;
-   if let Some(channel) = replied_in(request, &reply) {
-      draw_reply(arc, channel);
-   }
-   Ok(reply)
+   run_on(arc, request).inspect(|reply| {
+      let channel = replied_in(request, reply);
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      if let Some(channel) = channel {
+         let client = arc;
+         redraw::redraw_somehow(&[Target::Composer { client, channel }]);
+      }
+      #[cfg(not(any(x86_desktop, target_os = "macos")))]
+      if channel.is_some() {
+         crate::accessories::redraw_all_windows();
+      }
+   })
 }
 
 fn client_soon() -> Option<usize> {
-   RUNNER.get()?;
-   let started = Instant::now();
-   loop {
-      let client = client();
-      if client.is_some() || started.elapsed() >= PATIENCE {
-         return client;
-      }
-      thread::sleep(PAUSE);
-   }
+   RUNNER.known()?;
+   threads::wait_for(PATIENCE, PAUSE, client)
 }
 
 fn run_on(arc: usize, request: &str) -> Result<String, Error> {
-   let runner = RUNNER.get().ok_or(Error::Unavailable)?;
+   let runner = RUNNER.known().ok_or(Error::Unavailable)?;
+   let future = Boxed(unsafe { runner(&raw const arc, request.as_ptr(), request.len()) });
+   let Object { data, table } = future.0;
+   if data.is_null() || table.is_null() {
+      return Err(Error::Unavailable);
+   }
    let answer = unsafe {
-      let future = runner(&raw const arc, request.as_ptr(), request.len());
-      let table = future.table.as_ref().ok_or(Error::Unavailable)?;
-      if future.state.is_null() {
-         return Err(Error::Unavailable);
-      }
-      let answer = (table.poll)(future.state, &mut Context::from_waker(Waker::noop()));
-      if let Some(drop) = table.drop {
-         drop(future.state);
-      }
-      if let Some(heap) = Heap::discord() {
-         heap.free(future.state, table.size, table.align);
-      }
-      answer
+      let poll = (*table.cast::<FutureTable>()).poll;
+      poll(data, &mut Context::from_waker(Waker::noop()))
    };
+   drop(future);
    if answer.cap == STILL_WAITING {
       return Err(Error::Pending);
    }
-   let bytes = if answer.ptr == 0 || answer.len == 0 {
-      Vec::new()
-   } else {
-      unsafe { std::slice::from_raw_parts(answer.start(), answer.len) }.to_vec()
+   let text = match answer.ptr.min(answer.len) {
+      0 => Some(String::new()),
+      _ => unsafe { words_at(answer.start(), answer.len) }.map(str::to_owned),
    };
    if let Some(heap) = Heap::discord() {
       unsafe { heap.free_text(answer) };
    }
-   String::from_utf8(bytes).map_err(|_| Error::Reply)
-}
-
-#[cfg(any(x86_desktop, target_os = "macos"))]
-fn draw_reply(client: usize, channel: u64) {
-   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Composer { client, channel }]);
-}
-
-#[cfg(not(any(x86_desktop, target_os = "macos")))]
-fn draw_reply(_client: usize, _channel: u64) {
-   crate::accessories::invalidate_discord_windows();
+   text.ok_or(Error::Reply)
 }
 
 #[derive(Deserialize)]
@@ -477,7 +449,7 @@ mod tests {
       r#"{"type":"set_pending_reply","channel_id":"9007199254740993","reply":null}"#;
    const DONE: &str = r#"{"ok":null}"#;
 
-   fn with_channel(channel: &str) -> String {
+   fn set_to_channel(channel: &str) -> String {
       format!(r#"{{"type":"set_pending_reply","channel_id":{channel}}}"#)
    }
 
@@ -490,7 +462,7 @@ mod tests {
       let arc = client.as_ptr().expose_provenance();
       for (user, held) in [(42, true), (43, true), (7, false), (1, false)] {
          let expected = if held { vec![b"a-1".to_vec()] } else { vec![] };
-         assert_eq!(credentials_in(arc, user), expected, "{user}");
+         assert_eq!(login_inside(arc, user), expected, "{user}");
          assert_eq!(holds_user(arc, user), held);
       }
    }
@@ -507,7 +479,7 @@ mod tests {
    #[test]
    fn a_set_reply_names_its_channel() {
       assert_eq!(replied_in(REPLY, DONE), Some(9_007_199_254_740_993));
-      let largest = with_channel("18446744073709551615");
+      let largest = set_to_channel("18446744073709551615");
       let answer = r#" {"ok":{"updated":true}} "#;
       assert_eq!(replied_in(&largest, answer), Some(u64::MAX));
    }
@@ -522,7 +494,11 @@ mod tests {
          r#""18446744073709551616""#,
          r#""1","channel_id":"2""#,
       ] {
-         assert_eq!(replied_in(&with_channel(channel), DONE), None, "{channel}");
+         assert_eq!(
+            replied_in(&set_to_channel(channel), DONE),
+            None,
+            "{channel}"
+         );
       }
       for request in [
          r#"{"type":"get_pending_reply","channel_id":"1"}"#,

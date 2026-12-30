@@ -9,13 +9,11 @@ use std::{
    },
    ffi::c_void,
    mem::MaybeUninit,
-   panic::{
-      self,
-      AssertUnwindSafe,
-   },
+   panic,
    ptr,
    sync::{
       Arc,
+      LazyLock,
       Mutex,
       OnceLock,
       PoisonError,
@@ -24,7 +22,7 @@ use std::{
          AtomicU64,
          Ordering,
       },
-      mpsc,
+      mpsc::Sender,
    },
    time::{
       Duration,
@@ -35,35 +33,50 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::lists::{
    DmEvent,
+   DmHeading,
+   DmLayout,
    HeadingAction,
+   RuleError,
 };
 use phoenix_sigs::locate::dm_list::DmList;
 
 use crate::{
+   detour::{
+      Original,
+      function_at,
+      guarded,
+   },
    gpui::{
       self,
+      BareBox,
       ClosureTable,
-      RawDiv,
       RawElement,
-      argb_to_hsla,
+      append_any,
+      append_box,
+      argb_as_hsla,
+      bare_box,
+      chrome::faded,
       gpui_px,
-      push_any,
-      push_div,
-      raw_div,
+      pile_up,
       share_done,
-      str_to_any,
-      style_div,
-      v_stack,
-      write_any,
+      store_any,
+      words_as_any,
+   },
+   located::{
+      self,
+      LazyMap,
+      OrWarn as _,
    },
    mana_theme::{
-      color_to_hsla,
+      color_as_hsla,
       velacord_palette,
    },
    modal::{
       self,
       MouseButton,
    },
+   switches::Counter,
+   threads,
 };
 
 pub const MOST_HEADINGS: usize = 64;
@@ -77,16 +90,14 @@ const NO_DM: u32 = u32::MAX;
 const REST: u16 = u16::MAX;
 const NO_MENU: u64 = u64::MAX;
 const MENU_FRESH: Duration = Duration::from_secs(2);
-const FONT_PX: f32 = 12.0;
-const LINE_PX: f32 = 16.0;
+const FONT_HEIGHT: f32 = 12.0;
+const LINE_HEIGHT_PX: f32 = 16.0;
 const ARROW_PX: f32 = 12.0;
 const SEMIBOLD: f32 = 600.0;
 const PAD_TOP: f32 = 16.0;
 const PAD_BOTTOM: f32 = 4.0;
 const PAD_SIDE: f32 = 8.0;
-const GAP_PX: f32 = 4.0;
-const ALIGN_CENTER: u8 = 4;
-const CURSOR_POINTING_HAND: u8 = 5;
+const ROOM_BETWEEN: f32 = 4.0;
 const MENU_FONT_PX: f32 = 13.0;
 const MENU_LINE_PX: f32 = 18.0;
 const MENU_PAD_Y: f32 = 6.0;
@@ -96,17 +107,25 @@ const MENU_RADIUS: f32 = 4.0;
 const RULE_PX: f32 = 1.0;
 const RULE_PAD_TOP: f32 = 12.0;
 const MEDIUM: f32 = 500.0;
-const MENU_ITEMS: [(&str, HeadingAction); 5] = [
-   ("Rename", HeadingAction::Rename),
-   ("Change color", HeadingAction::ChangeColor),
-   ("Move up", HeadingAction::MoveUp),
-   ("Move down", HeadingAction::MoveDown),
-   ("Delete category", HeadingAction::Delete),
+const MENU_ITEMS: [(&str, &str, HeadingAction); 5] = [
+   ("velacord-dm-menu-0", "Rename", HeadingAction::Rename),
+   (
+      "velacord-dm-menu-1",
+      "Change color",
+      HeadingAction::ChangeColor,
+   ),
+   ("velacord-dm-menu-2", "Move up", HeadingAction::MoveUp),
+   ("velacord-dm-menu-3", "Move down", HeadingAction::MoveDown),
+   (
+      "velacord-dm-menu-4",
+      "Delete category",
+      HeadingAction::Delete,
+   ),
 ];
 const OPEN_ARROW: &str = "icons/ChevronSmallDown.svg";
 const SHUT_ARROW: &str = "icons/ChevronSmallRight.svg";
 
-type RowFn = unsafe extern "C" fn(
+type RowCall = unsafe extern "C" fn(
    *mut RawElement,
    *mut u8,
    *mut u8,
@@ -115,34 +134,12 @@ type RowFn = unsafe extern "C" fn(
    *mut u8,
    *const usize,
 ) -> *mut RawElement;
-type ChannelsFn = unsafe extern "Rust" fn(*mut u8, usize) -> (usize, usize);
-type LookupFn = unsafe extern "Rust" fn(*mut u8, *mut u8, usize, usize) -> (u64, u64);
+type ChannelsCall = unsafe extern "Rust" fn(*mut u8, usize) -> (usize, usize);
+type LookupCall = unsafe extern "Rust" fn(*mut u8, *mut u8, usize, usize) -> (u64, u64);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Heading {
-   pub id:        u64,
-   pub at:        usize,
-   pub title:     String,
-   pub color:     Option<u32>,
-   pub collapsed: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Plan {
-   pub hidden:   Vec<u64>,
-   pub order:    Vec<u64>,
-   pub headings: Vec<Heading>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum PlanError {
-   TooMany,
-}
-
-struct Hooks {
-   row:      RowFn,
-   lookup:   LookupFn,
-   channels: ChannelsFn,
+struct Lists {
+   lookup:   LookupCall,
+   channels: ChannelsCall,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,14 +174,15 @@ struct Cache {
    version: u64,
    ids:     Vec<u64>,
    offset:  Option<usize>,
-   plan:    Option<Arc<Plan>>,
+   plan:    Option<Arc<DmLayout>>,
    layout:  Layout,
 }
 
-static HOOKS: OnceLock<Hooks> = OnceLock::new();
+static ROW: Original<RowCall> = Original::new();
+static LISTS: OnceLock<Lists> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static VERSION: AtomicU64 = AtomicU64::new(1);
-static PLAN: Mutex<Option<Arc<Plan>>> = Mutex::new(None);
+static VERSION: Counter = Counter::from(1);
+static PLAN: Mutex<Option<Arc<DmLayout>>> = Mutex::new(None);
 static WATCH: AtomicBool = AtomicBool::new(false);
 static MENU: AtomicU64 = AtomicU64::new(NO_MENU);
 static PICKED: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
@@ -195,56 +193,45 @@ thread_local! {
    static MENU_DRAWN: Cell<bool> = const { Cell::new(false) };
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   if !gpui::supports_push_any() {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   if !gpui::can_append_any() {
       log::warn!("dm list: GPUI push primitives unavailable, the DM list stays as it is");
       return;
    }
-   let found: DmList = match crate::located::DM_LIST.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("dm list: {err}, the DM list stays as it is");
-         return;
-      },
-   };
-   let Some(row) = (unsafe {
-      crate::hook_sret::<RowFn>(
-         image,
-         found.row,
-         row_detour as *const () as usize,
-         "dm list rows",
-      )
-   }) else {
+   let found = located::DM_LIST.get(ix);
+   let Some(DmList {
+      row,
+      lookup,
+      channels,
+      ..
+   }) = found.or_warn("dm list", "the DM list stays as it is")
+   else {
       return;
    };
-   let hooks = unsafe {
-      Hooks {
-         row,
-         lookup: std::mem::transmute::<usize, LookupFn>(found.lookup),
-         channels: std::mem::transmute::<usize, ChannelsFn>(found.channels),
+   LISTS.get_or_init(|| {
+      Lists {
+         lookup:   function_at(lookup),
+         channels: function_at(channels),
       }
-   };
-   if HOOKS.set(hooks).is_ok() {
+   });
+   if unsafe { ROW.at_builder(image, row, row_detour, "rows of the DM list") } {
       log::info!(
-         "dm list: hooked the rows @ {:#x} (lookup {:#x}, channels {:#x})",
-         found.row,
-         found.lookup,
-         found.channels
+         "dm list: hooked the rows @ {row:#x} (lookup {lookup:#x}, channels {channels:#x})"
       );
    }
 }
 
 #[must_use]
 pub fn hooked() -> bool {
-   HOOKS.get().is_some()
+   ROW.is_hooked()
 }
 
-fn clean(mut plan: Plan) -> Result<Plan, PlanError> {
+fn clean(mut plan: DmLayout) -> Result<DmLayout, RuleError> {
    if plan.headings.len() > MOST_HEADINGS
       || plan.order.len() > MOST_ORDERED
       || plan.hidden.len() > MOST_HIDDEN
    {
-      return Err(PlanError::TooMany);
+      return Err(RuleError::TooMany);
    }
    plan.hidden.sort_unstable();
    plan.hidden.dedup();
@@ -267,7 +254,7 @@ fn clean(mut plan: Plan) -> Result<Plan, PlanError> {
    Ok(plan)
 }
 
-pub fn set_plan(plan: Plan) -> Result<(), PlanError> {
+pub fn set_plan(plan: DmLayout) -> Result<(), RuleError> {
    let plan = clean(plan)?;
    let empty = plan.hidden.is_empty() && plan.order.is_empty() && plan.headings.is_empty();
    let mut held = PLAN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -276,7 +263,7 @@ pub fn set_plan(plan: Plan) -> Result<(), PlanError> {
    }
    *held = (!empty).then(|| Arc::new(plan));
    ACTIVE.store(held.is_some(), Ordering::Release);
-   VERSION.fetch_add(1, Ordering::AcqRel);
+   VERSION.step();
    drop(held);
    redraw();
    Ok(())
@@ -309,27 +296,14 @@ pub fn picked() -> Option<u64> {
 }
 
 fn send(event: DmEvent) {
-   crate::context_menu::thaw(None);
-   static WORKER: OnceLock<Option<mpsc::Sender<DmEvent>>> = OnceLock::new();
-   let worker = WORKER.get_or_init(|| {
-      let (tx, rx) = mpsc::channel::<DmEvent>();
-      let spawned = std::thread::Builder::new()
-         .name("velacord-dm-list".to_owned())
-         .spawn(move || {
-            while let Ok(event) = rx.recv() {
-               phoenix_runtime::wasm_dm_event(event);
-            }
-         });
-      match spawned {
-         Ok(_) => Some(tx),
-         Err(err) => {
-            log::warn!("dm list: no thread for heading events: {err}");
-            None
-         },
-      }
+   static EVENTS: LazyLock<Option<Sender<DmEvent>>> = LazyLock::new(|| {
+      threads::queue("velacord-dm-list", phoenix_runtime::wasm_dm_event)
+         .or_warn("dm list: no thread for heading events", "")
    });
-   if let Some(tx) = worker
-      && tx.send(event).is_err()
+   crate::context_menu::thaw(None);
+   if EVENTS
+      .as_ref()
+      .is_some_and(|events| events.send(event).is_err())
    {
       log::warn!("dm list: the heading event thread is gone");
    }
@@ -346,7 +320,7 @@ fn toggle(id: u64) {
    };
    heading.collapsed = !heading.collapsed;
    let collapsed = heading.collapsed;
-   VERSION.fetch_add(1, Ordering::AcqRel);
+   VERSION.step();
    drop(held);
    send(DmEvent::Toggled { id, collapsed });
    log::info!(
@@ -357,15 +331,14 @@ fn toggle(id: u64) {
 }
 
 fn redraw() {
-   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::DmList]);
-   crate::redraw::kick();
+   crate::redraw::now(crate::redraw::Target::DmList);
 }
 
 fn remember_view(window: *mut u8) {
    thread_local! {
-      static SEEN: Cell<Option<crate::redraw::EntityId>> = const { Cell::new(None) };
+      static SEEN: Cell<Option<crate::redraw::EntityNumber>> = const { Cell::new(None) };
    }
-   if let Some(view) = unsafe { crate::redraw::read_current_view(window.cast()) }
+   if let Some(view) = unsafe { crate::redraw::view_on_screen(window.cast()) }
       && SEEN.replace(Some(view)) != Some(view)
    {
       crate::redraw::register(crate::redraw::Target::DmList, view);
@@ -377,7 +350,7 @@ enum Item {
    Dm(u32),
 }
 
-fn arrange(ids: &[u64], plan: &Plan) -> Layout {
+fn arrange(ids: &[u64], plan: &DmLayout) -> Layout {
    let position = ids
       .iter()
       .enumerate()
@@ -458,8 +431,8 @@ fn pack(count: usize, items: &[Item]) -> Layout {
    layout
 }
 
-unsafe fn channels(hooks: &Hooks, view: *mut u8, cx: usize) -> Option<&'static [u64]> {
-   let (start, len) = unsafe { (hooks.channels)(view, cx) };
+unsafe fn channels(lists: &Lists, view: *mut u8, cx: usize) -> Option<&'static [u64]> {
+   let (start, len) = unsafe { (lists.channels)(view, cx) };
    if start == 0 || !start.is_multiple_of(align_of::<u64>()) || len > MOST_CHANNELS {
       return None;
    }
@@ -467,7 +440,7 @@ unsafe fn channels(hooks: &Hooks, view: *mut u8, cx: usize) -> Option<&'static [
 }
 
 unsafe fn find_offset(
-   hooks: &Hooks,
+   lists: &Lists,
    view: *mut u8,
    owner: *mut u8,
    cx: usize,
@@ -475,24 +448,24 @@ unsafe fn find_offset(
 ) -> Option<usize> {
    (0..MOST_TOP)
       .find_map(|index| {
-         let (found, id) = unsafe { (hooks.lookup)(view, owner, index, cx) };
+         let (found, id) = unsafe { (lists.lookup)(view, owner, index, cx) };
          (found & 1 != 0).then_some((index, id))
       })
       .and_then(|(index, id)| (id == first).then_some(index))
 }
 
-fn current_plan() -> Option<Arc<Plan>> {
+fn current_plan() -> Option<Arc<DmLayout>> {
    PLAN.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 fn slot_for(
-   hooks: &Hooks,
+   lists: &Lists,
    [view, owner]: [*mut u8; 2],
    index: usize,
    cx: usize,
-) -> Option<(Slot, usize, Option<u64>, Arc<Plan>)> {
-   let ids = unsafe { channels(hooks, view, cx) }?;
-   let version = VERSION.load(Ordering::Acquire);
+) -> Option<(Slot, usize, Option<u64>, Arc<DmLayout>)> {
+   let ids = unsafe { channels(lists, view, cx) }?;
+   let version = VERSION.now();
    CACHE.with_borrow_mut(|cache| {
       if cache.version != version || cache.ids.as_slice() != ids {
          cache.version = version;
@@ -500,7 +473,7 @@ fn slot_for(
          cache.ids.extend_from_slice(ids);
          cache.plan = current_plan();
          cache.offset = match ids.first() {
-            Some(&first) => unsafe { find_offset(hooks, view, owner, cx, first) },
+            Some(&first) => unsafe { find_offset(lists, view, owner, cx, first) },
             None => None,
          };
          cache.layout = cache
@@ -530,108 +503,100 @@ unsafe extern "C" fn row_detour(
    window: *mut u8,
    cx: *const usize,
 ) -> *mut RawElement {
-   let hooks = HOOKS.wait();
+   let row = ROW.function();
+   let theirs = |out, index| unsafe { row(out, view, owner, index, closure, window, cx) };
+   let build = |index| {
+      let mut built = MaybeUninit::<RawElement>::uninit();
+      theirs(built.as_mut_ptr(), index);
+      unsafe { built.assume_init() }
+   };
    remember_view(window);
    let active = ACTIVE.load(Ordering::Acquire);
    let watch = WATCH.load(Ordering::Acquire);
    if !active && !watch || view.is_null() || cx.is_null() {
-      return unsafe { (hooks.row)(out, view, owner, index, closure, window, cx) };
+      return theirs(out, index);
    }
+   let lists = LISTS.wait();
    if !active {
-      let (found, channel) = unsafe { (hooks.lookup)(view, owner, index, cx.read()) };
+      let (found, channel) = unsafe { (lists.lookup)(view, owner, index, cx.read()) };
       if found & 1 == 0 {
-         return unsafe { (hooks.row)(out, view, owner, index, closure, window, cx) };
+         return theirs(out, index);
       }
-      let mut built = MaybeUninit::<RawElement>::uninit();
-      let mut built = Some(unsafe {
-         (hooks.row)(built.as_mut_ptr(), view, owner, index, closure, window, cx);
-         built.assume_init()
-      });
-      let wrapped = panic::catch_unwind(AssertUnwindSafe(|| watched(&mut built, channel)));
-      match (wrapped, built) {
-         (Ok(Some(column)), _) => write_any(column, out),
-         (_, Some(built)) => unsafe { ptr::write(out, built) },
-         (_, None) => return unsafe { (hooks.row)(out, view, owner, index, closure, window, cx) },
-      }
-      return out;
+      let mut built = Some(build(index));
+      let wrapped = guarded(|| watched(&mut built, channel)).flatten();
+      let written = unsafe { write_row(out, wrapped, built) };
+      return if written { out } else { theirs(out, index) };
    }
-   let found = panic::catch_unwind(AssertUnwindSafe(|| {
-      slot_for(hooks, [view, owner], index, unsafe { cx.read() })
-   }));
-   let Ok(Some((slot, offset, channel, plan))) = found else {
-      return unsafe { (hooks.row)(out, view, owner, index, closure, window, cx) };
+   let found = guarded(|| slot_for(lists, [view, owner], index, unsafe { cx.read() }));
+   let Some((slot, offset, channel, plan)) = found.flatten() else {
+      return theirs(out, index);
    };
    let dm = (slot.dm != NO_DM).then(|| offset + slot.dm as usize);
    if slot.plain()
       && !watch
       && let Some(dm) = dm
    {
-      return unsafe { (hooks.row)(out, view, owner, dm, closure, window, cx) };
+      return theirs(out, dm);
    }
-   let mut built = dm.map(|dm| {
-      let mut built = MaybeUninit::<RawElement>::uninit();
-      unsafe {
-         (hooks.row)(built.as_mut_ptr(), view, owner, dm, closure, window, cx);
-         built.assume_init()
-      }
-   });
+   let mut built = dm.map(build);
    let channel = channel.filter(|_| watch);
-   let drawn = panic::catch_unwind(AssertUnwindSafe(|| {
+   let drawn = guarded(|| {
       let drawn = compose(&plan, slot, &mut built, channel);
       if MENU_DRAWN.take() {
          let app = ptr::with_exposed_provenance_mut(unsafe { cx.read() });
          modal::register_escape("velacord-dm-menu", window.cast(), app);
       }
       drawn
-   }));
-   match (drawn, built) {
-      (Ok(Some(column)), _) => write_any(column, out),
-      (_, Some(built)) => unsafe { ptr::write(out, built) },
-      (_, None) => {
-         if dm.is_some() || !write_empty(out) {
-            let row = dm.unwrap_or(index);
-            return unsafe { (hooks.row)(out, view, owner, row, closure, window, cx) };
-         }
-      },
+   });
+   let written = unsafe { write_row(out, drawn.flatten(), built) }
+      || dm.is_none() && unsafe { write_row(out, bare_box(), None) };
+   if written {
+      out
+   } else {
+      theirs(out, dm.unwrap_or(index))
    }
-   out
 }
 
-fn write_empty(out: *mut RawElement) -> bool {
-   let Some(empty) = raw_div() else {
-      return false;
-   };
-   write_any(empty, out);
+unsafe fn write_row(
+   out: *mut RawElement,
+   drawn: Option<BareBox>,
+   built: Option<RawElement>,
+) -> bool {
+   match (drawn, built) {
+      (Some(column), _) => store_any(column, out),
+      (None, Some(built)) => unsafe { ptr::write(out, built) },
+      (None, None) => return false,
+   }
    true
 }
 
-fn push_built(column: &mut RawDiv, built: &mut Option<RawElement>) -> bool {
+fn push_built(column: &mut BareBox, built: &mut Option<RawElement>) -> bool {
    let Some(mut element) = built.take() else {
       return false;
    };
-   if push_any(column, &mut element) {
+   if append_any(column, &mut element) {
       return true;
    }
    *built = Some(element);
    false
 }
 
-fn watched(built: &mut Option<RawElement>, channel: u64) -> Option<RawDiv> {
-   let mut column = v_stack(0.0)?;
+fn watched(built: &mut Option<RawElement>, channel: u64) -> Option<BareBox> {
+   let mut column = pile_up(0.0)?;
    if !push_built(&mut column, built) {
       return None;
    }
-   modal::listen_mouse_down(&mut column, channel as *mut u8, &DM_PRESS_VTBL);
+   modal::on_mouse_press(&mut column, channel as *mut u8, &DM_PRESS_VTBL);
    Some(column)
 }
 
 fn compose(
-   plan: &Plan,
+   plan: &DmLayout,
    slot: Slot,
    built: &mut Option<RawElement>,
    channel: Option<u64>,
-) -> Option<RawDiv> {
-   let mut column = v_stack(0.0)?;
+) -> Option<BareBox> {
+   let mut column = pile_up(0.0)?;
    let first = slot.first as usize;
    let lead = first + usize::from(slot.lead);
    let tail = lead + usize::from(slot.tail);
@@ -642,7 +607,7 @@ fn compose(
       match channel {
          Some(channel) => {
             let row = watched(built, channel)?;
-            column = push_div(column, row);
+            column = append_box(column, row);
          },
          None => {
             if !push_built(&mut column, built) {
@@ -654,160 +619,94 @@ fn compose(
    for at in lead..tail {
       column = match push_heading(column, plan, at) {
          Some(column) => column,
-         None => return v_stack(0.0),
+         None => return pile_up(0.0),
       };
    }
    Some(column)
 }
 
-fn push_heading(column: RawDiv, plan: &Plan, at: usize) -> Option<RawDiv> {
+fn push_heading(column: BareBox, plan: &DmLayout, at: usize) -> Option<BareBox> {
    let head = CACHE.with_borrow(|cache| cache.layout.heads.get(at).copied())?;
    if head == REST {
-      return Some(push_div(column, rule()?));
+      return Some(append_box(column, rule()?));
    }
    let heading = plan.headings.get(usize::from(head))?;
-   let column = push_div(column, heading_row(heading)?);
+   let column = append_box(column, heading_row(heading)?);
    if MENU.load(Ordering::Acquire) != heading.id {
       return Some(column);
    }
    let menu = heading_menu()?;
    MENU_DRAWN.set(true);
-   Some(push_div(column, menu))
+   Some(append_box(column, menu))
 }
 
-fn rule() -> Option<RawDiv> {
-   let palette = velacord_palette();
-   let mut wrap = raw_div()?;
-   style_div(&mut wrap, |s| {
-      s.length(s.at.padding[0], gpui_px(RULE_PAD_TOP));
-      s.length(s.at.padding[2], gpui_px(PAD_BOTTOM));
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(PAD_SIDE));
+fn rule() -> Option<BareBox> {
+   let line = bare_box()?.styled(|s| {
+      s.size([share_done(1.0), gpui_px(RULE_PX)]);
+      s.plain_ground(color_as_hsla(velacord_palette().border));
    });
-   let mut line = raw_div()?;
-   style_div(&mut line, |s| {
-      s.length(s.at.size[0], share_done(1.0));
-      s.length(s.at.size[1], gpui_px(RULE_PX));
-      s.solid_background(color_to_hsla(palette.border, None));
-   });
-   Some(push_div(wrap, line))
+   let around = [RULE_PAD_TOP, PAD_SIDE, PAD_BOTTOM, PAD_SIDE];
+   Some(bare_box()?.styled(|s| s.pad_sides(around)).with(line))
 }
-fn heading_row(heading: &Heading) -> Option<RawDiv> {
-   let palette = velacord_palette();
-   let color = heading
-      .color
-      .map_or_else(|| color_to_hsla(palette.quiet_text, None), argb_to_hsla);
-   let mut row = gpui::h_row(GAP_PX, false)?;
-   style_div(&mut row, |s| {
-      s.length(s.at.padding[0], gpui_px(PAD_TOP));
-      s.length(s.at.padding[2], gpui_px(PAD_BOTTOM));
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(PAD_SIDE));
-      s.set(s.at.flex.align, ALIGN_CENTER);
-      s.set(s.at.cursor, CURSOR_POINTING_HAND);
+
+fn heading_row(heading: &DmHeading) -> Option<BareBox> {
+   let quiet = || color_as_hsla(velacord_palette().quiet_text);
+   let color = heading.color.map_or_else(quiet, argb_as_hsla);
+   let mut row = gpui::line_up(ROOM_BETWEEN, false)?.styled(|s| {
+      s.pad_sides([PAD_TOP, PAD_SIDE, PAD_BOTTOM, PAD_SIDE]);
+      s.pointer();
    });
    let arrow = if heading.collapsed {
       SHUT_ARROW
    } else {
       OPEN_ARROW
    };
-   if let Some(mut arrow) = gpui::svg_any(arrow, gpui_px(ARROW_PX), color) {
-      push_any(&mut row, &mut arrow);
+   if let Some(mut arrow) = gpui::svg_as_any(arrow, gpui_px(ARROW_PX), color) {
+      append_any(&mut row, &mut arrow);
    }
-   let mut label = raw_div()?;
-   style_div(&mut label, |s| {
-      s.length(s.at.text.size, gpui_px(FONT_PX));
-      s.length(s.at.text.line_height, gpui_px(LINE_PX));
-      s.hsla(s.at.text.color, color);
-      if let Some(field) = s.at.text.weight {
-         s.float(field, SEMIBOLD);
-      }
+   let label = bare_box()?.styled(|s| {
+      s.letters([FONT_HEIGHT, LINE_HEIGHT_PX], color);
+      s.weight(Some(SEMIBOLD));
    });
-   let mut text = str_to_any(&heading.title)?;
-   if !push_any(&mut label, &mut text) {
-      return None;
-   }
-   row = push_div(row, label);
-   modal::listen_mouse_down(&mut row, heading.id as *mut u8, &PRESS_VTBL);
+   let mut row = row.with(label.holding(words_as_any(&heading.title)?)?);
+   modal::on_mouse_press(&mut row, heading.id as *mut u8, &PRESS_TABLE);
    Some(row)
 }
 
-fn heading_menu() -> Option<RawDiv> {
-   let palette = velacord_palette();
-   let mut wrap = raw_div()?;
-   style_div(&mut wrap, |s| {
-      s.length(s.at.padding[0], gpui_px(MENU_INSET));
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(PAD_SIDE));
+fn heading_menu() -> Option<BareBox> {
+   let card = pile_up(0.0)?.styled(|s| {
+      s.inset_both(0.0, MENU_INSET);
+      s.round(MENU_RADIUS);
+      s.plain_ground(color_as_hsla(velacord_palette().raised_back));
    });
-   let mut card = v_stack(0.0)?;
-   style_div(&mut card, |s| {
-      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(MENU_INSET));
-      s.lengths(&s.at.border.corners, gpui_px(MENU_RADIUS));
-      s.solid_background(color_to_hsla(palette.raised_back, None));
-   });
-   for (at, (label, action)) in MENU_ITEMS.iter().enumerate() {
-      let color = if *action == HeadingAction::Delete {
-         palette.danger
-      } else {
-         palette.text
-      };
-      if let Some(item) = menu_item(label, at, color_to_hsla(color, None)) {
-         card = push_div(card, item);
-      }
-   }
-   Some(push_div(wrap, card))
+   let card = card.with_all((0..MENU_ITEMS.len()).filter_map(entry_of_menu));
+   let around = [MENU_INSET, PAD_SIDE, 0.0, PAD_SIDE];
+   Some(bare_box()?.styled(|s| s.pad_sides(around)).with(card))
 }
 
-fn menu_item(label: &str, at: usize, color: [f32; 4]) -> Option<RawDiv> {
-   const IDS: [&str; 5] = [
-      "velacord-dm-menu-0",
-      "velacord-dm-menu-1",
-      "velacord-dm-menu-2",
-      "velacord-dm-menu-3",
-      "velacord-dm-menu-4",
-   ];
+fn entry_of_menu(at: usize) -> Option<BareBox> {
    let palette = velacord_palette();
-   let mut item = gpui::h_row(0.0, false)?;
-   style_div(&mut item, |s| {
-      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(MENU_PAD_Y));
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(MENU_PAD_X));
-      s.set(s.at.flex.align, ALIGN_CENTER);
-      s.set(s.at.cursor, CURSOR_POINTING_HAND);
-      s.length(s.at.text.size, gpui_px(MENU_FONT_PX));
-      s.length(s.at.text.line_height, gpui_px(MENU_LINE_PX));
-      s.hsla(s.at.text.color, color);
-      if let Some(field) = s.at.text.weight {
-         s.float(field, MEDIUM);
-      }
+   let (id, label, action) = MENU_ITEMS[at];
+   let color = if action == HeadingAction::Delete {
+      palette.danger
+   } else {
+      palette.text
+   };
+   let mut item = gpui::line_up(0.0, false)?.styled(|s| {
+      s.inset_both(MENU_PAD_X, MENU_PAD_Y);
+      s.pointer();
+      s.letters([MENU_FONT_PX, MENU_LINE_PX], color_as_hsla(color));
+      s.weight(Some(MEDIUM));
    });
-   if let Some(id) = IDS.get(at) {
-      gpui::hover_background(&mut item, id, color_to_hsla(palette.text, Some(0.06)));
-   }
-   let mut text = str_to_any(label)?;
-   if !push_any(&mut item, &mut text) {
-      return None;
-   }
-   modal::listen_mouse_down(&mut item, at as *mut u8, &MENU_PRESS_VTBL);
+   gpui::ground_on_hover(&mut item, id, faded(color_as_hsla(palette.text), 0.06));
+   let mut item = item.holding(words_as_any(label)?)?;
+   modal::on_mouse_press(&mut item, at as *mut u8, &MENU_PRESS_VTBL);
    Some(item)
 }
 
-type PressFn = unsafe fn(*const u8, *const c_void, u8, *const c_void, *const c_void, *mut u8);
-
-static PRESS_VTBL: ClosureTable = listener(heading_press);
-static MENU_PRESS_VTBL: ClosureTable = listener(menu_press);
-static DM_PRESS_VTBL: ClosureTable = listener(dm_press);
-
-const fn listener(call: PressFn) -> ClosureTable {
-   ClosureTable {
-      drop_in_place: keep_data as *const c_void,
-      size:          0,
-      align:         1,
-      run_once:      call as *const c_void,
-      run_again:     call as *const c_void,
-      call:          call as *const c_void,
-      extra:         ptr::null(),
-   }
-}
-
-const unsafe extern "C" fn keep_data(_data: *mut u8) {}
+static PRESS_TABLE: ClosureTable = ClosureTable::zst(heading_press as *const c_void);
+static MENU_PRESS_VTBL: ClosureTable = ClosureTable::zst(pressed_in_menu as *const c_void);
+static DM_PRESS_VTBL: ClosureTable = ClosureTable::zst(dm_press as *const c_void);
 
 fn pressed(
    event: *const c_void,
@@ -815,13 +714,13 @@ fn pressed(
    hit_area: *const c_void,
    window: *const c_void,
 ) -> Option<MouseButton> {
-   if phase != modal::PHASE_BUBBLE || !modal::hovered(hit_area, window) {
+   if phase != modal::BUBBLING || !modal::hovered(hit_area, window) {
       return None;
    }
    unsafe { modal::mouse_button(event) }
 }
 
-pub fn close_menu() -> bool {
+pub fn shut_menu() -> bool {
    let open = MENU.swap(NO_MENU, Ordering::AcqRel) != NO_MENU;
    if open {
       redraw();
@@ -841,7 +740,7 @@ unsafe fn heading_press(
       let id = data as u64;
       match pressed(event, phase, hit_area, window) {
          Some(MouseButton::Left) => {
-            close_menu();
+            shut_menu();
             toggle(id);
          },
          Some(MouseButton::Right) if WATCH.load(Ordering::Acquire) => {
@@ -856,7 +755,7 @@ unsafe fn heading_press(
    });
 }
 
-unsafe fn menu_press(
+unsafe fn pressed_in_menu(
    data: *const u8,
    event: *const c_void,
    phase: u8,
@@ -874,7 +773,7 @@ unsafe fn menu_press(
       }
       redraw();
       unsafe { modal::stop_propagation(app) };
-      let Some(&(_, action)) = MENU_ITEMS.get(data as usize) else {
+      let Some(&(_, _, action)) = MENU_ITEMS.get(data as usize) else {
          return;
       };
       log::info!("dm list: {action:?} on heading {id}");
@@ -891,10 +790,10 @@ unsafe fn dm_press(
    _app: *mut u8,
 ) {
    let _ = panic::catch_unwind(|| {
-      if phase != modal::PHASE_CAPTURE || !modal::hovered(hit_area, window) {
+      if phase != modal::CAPTURING || !modal::hovered(hit_area, window) {
          return;
       }
-      close_menu();
+      shut_menu();
       if unsafe { modal::mouse_button(event) } == Some(MouseButton::Right) {
          *PICKED.lock().unwrap_or_else(PoisonError::into_inner) =
             Some((data as u64, Instant::now()));
@@ -907,8 +806,8 @@ unsafe fn dm_press(
 mod tests {
    use super::*;
 
-   fn heading(id: u64, at: usize, collapsed: bool) -> Heading {
-      Heading {
+   fn heading(id: u64, at: usize, collapsed: bool) -> DmHeading {
+      DmHeading {
          id,
          at,
          title: format!("h{id}"),
@@ -940,8 +839,8 @@ mod tests {
       out
    }
 
-   fn plan(hidden: &[u64], order: &[u64], headings: Vec<Heading>) -> Plan {
-      clean(Plan {
+   fn plan(hidden: &[u64], order: &[u64], headings: Vec<DmHeading>) -> DmLayout {
+      clean(DmLayout {
          hidden: hidden.to_vec(),
          order: order.to_vec(),
          headings,
@@ -1035,7 +934,7 @@ mod tests {
    #[test]
    fn plans_are_cleaned_and_capped() {
       let cleaned = plan(&[3, 1, 3], &[5, 5, 6], vec![
-         Heading {
+         DmHeading {
             title: format!("  a\nb{}  ", "x".repeat(100)),
             ..heading(1, 9, false)
          },
@@ -1047,12 +946,12 @@ mod tests {
       assert_eq!(cleaned.headings.len(), 1);
       assert_eq!(cleaned.headings[0].at, 2);
       assert_eq!(cleaned.headings[0].title.chars().count(), MOST_TITLE_CHARS);
-      let too_many = Plan {
+      let too_many = DmLayout {
          headings: (0..=MOST_HEADINGS as u64)
             .map(|id| heading(id, 0, false))
             .collect(),
-         ..Plan::default()
+         ..DmLayout::default()
       };
-      assert_eq!(clean(too_many), Err(PlanError::TooMany));
+      assert_eq!(clean(too_many), Err(RuleError::TooMany));
    }
 }

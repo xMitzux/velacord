@@ -24,7 +24,7 @@ use phoenix_sigs::{
       CommandTable,
       LOOKUP_ARGS,
       LOOKUP_EXTRA_ARGS,
-      OptionLayout,
+      OptionShape,
       entry,
       option,
    },
@@ -44,16 +44,16 @@ use crate::{
       Original,
       function_at,
       guarded,
-      sret_wrap,
+      with_result_place,
    },
    host::{
       Heap,
       Parts,
       WORD,
+      glance_at_text,
       peek,
-      peek_text,
       put_word,
-      text_at,
+      words_at,
    },
    located::{
       self,
@@ -62,22 +62,23 @@ use crate::{
 };
 
 type Word = MaybeUninit<usize>;
-type CollectFn = unsafe extern "C" fn(*mut u8, *mut [usize; 2]) -> *mut u8;
-type ConvertFn = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, Word) -> *mut u8;
-type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
-type LookupExtraFn =
+type CollectCall = unsafe extern "C" fn(*mut u8, *mut [usize; 2]) -> *mut u8;
+type ConvertCall = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, Word) -> *mut u8;
+type LookupCall =
+   unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
+type LookupExtraCall =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, u8, Word, Word) -> *mut u8;
-type SendCommandFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
-type RunCommandFn =
+type SendCommandCall = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
+type RunCommandCall =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, *mut u8) -> *mut u8;
-type PickRunnerFn = unsafe extern "C" fn(Word, Word, *const u8, usize, Word, Word) -> Word;
-type ClearInputFn = unsafe extern "C" fn(Word, Word, Word) -> Word;
-type HandlersFn = unsafe extern "C" fn(*mut usize, usize) -> Word;
-type NameFn = unsafe fn(*const u8) -> Slice;
-type TypedFn = unsafe fn(*mut u8) -> Slice;
-type BrowseFn = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, Word, Word) -> *mut u8;
-type UsedFn = unsafe extern "C" fn(Word, Word, *const u8, *const u8, usize, Word);
-type PushFn = unsafe extern "C" fn(*mut u8, *const u8) -> Word;
+type PickRunnerCall = unsafe extern "C" fn(Word, Word, *const u8, usize, Word, Word) -> Word;
+type ClearInputCall = unsafe extern "C" fn(Word, Word, Word) -> Word;
+type HandlersCall = unsafe extern "C" fn(*mut usize, usize) -> Word;
+type NameEntry = unsafe fn(*const u8) -> Slice;
+type TypedCall = unsafe fn(*mut u8) -> Slice;
+type BrowseCall = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, Word, Word) -> *mut u8;
+type UsedCall = unsafe extern "C" fn(Word, Word, *const u8, *const u8, usize, Word);
+type PushCall = unsafe extern "C" fn(*mut u8, *const u8) -> Word;
 
 const _: () = assert!(LOOKUP_ARGS == 7 && LOOKUP_EXTRA_ARGS == 9);
 
@@ -92,18 +93,18 @@ const ID: &str = "-velacord-";
 const LONGEST_ID: usize = 32;
 const MOST_LISTED: usize = 256;
 
-static COLLECT: Original<CollectFn> = Original::new();
-static MATCHER: Original<LookupFn> = Original::new();
-static MATCHER_EXTRA: Original<LookupExtraFn> = Original::new();
-static BY_ID: Original<LookupFn> = Original::new();
-static SUBMIT: Original<SendCommandFn> = Original::new();
-static EXECUTE: Original<RunCommandFn> = Original::new();
-static RUNNER: Original<PickRunnerFn> = Original::new();
-static NAME: Original<NameFn> = Original::new();
-static TYPED: Original<TypedFn> = Original::new();
-static BROWSE: Original<BrowseFn> = Original::new();
-static USED: Original<UsedFn> = Original::new();
-static PUSH: [Original<PushFn>; 2] = [const { Original::new() }; 2];
+static COLLECT: Original<CollectCall> = Original::new();
+static MATCHER: Original<LookupCall> = Original::new();
+static MATCHER_EXTRA: Original<LookupExtraCall> = Original::new();
+static BY_ID: Original<LookupCall> = Original::new();
+static SUBMIT: Original<SendCommandCall> = Original::new();
+static EXECUTE: Original<RunCommandCall> = Original::new();
+static RUNNER: Original<PickRunnerCall> = Original::new();
+static NAME: Original<NameEntry> = Original::new();
+static TYPED: Original<TypedCall> = Original::new();
+static BROWSE: Original<BrowseCall> = Original::new();
+static USED: Original<UsedCall> = Original::new();
+static PUSH: [Original<PushCall>; 2] = [const { Original::new() }; 2];
 
 static SETUP: OnceLock<Setup> = OnceLock::new();
 static IDS: Trust = Trust::unknown();
@@ -114,15 +115,15 @@ thread_local! {
 }
 
 struct Setup {
-   table:    CommandTable,
-   code:     CommandCode,
-   choices:  Option<CommandChoices>,
-   layout:   Option<OptionLayout>,
-   sections: Option<CommandSections>,
-   convert:  ConvertFn,
-   clear:    ClearDraft,
-   ok_tag:   Option<usize>,
-   shrug:    String,
+   table:      CommandTable,
+   code:       CommandCode,
+   choices:    Option<CommandChoices>,
+   layout:     Option<OptionShape>,
+   sections:   Option<CommandSections>,
+   convert:    ConvertCall,
+   clear:      ClearDraft,
+   tag_for_ok: Option<usize>,
+   shrug:      String,
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
@@ -130,7 +131,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
       Ok(setup) => {
          SETUP.get_or_init(|| setup);
       },
-      Err(why) => log::warn!("built-in commands: {why}, so plugin commands are not listed"),
+      Err(why) => log::warn!("commands: {why}, so Discord's list stays without plugins"),
    }
 }
 
@@ -144,14 +145,14 @@ fn start(image: &Image<'static>, ix: &LazyMap<'_>) -> Found<Setup> {
    let choices = or_without(located::BUILTIN_CHOICES.get(ix), "they list no suggestions");
    let layout = or_without(
       located::BUILTIN_OPTIONS.get(ix),
-      "their options take no bounds or channel types",
+      "options can't carry limits or channel types",
    );
    let sections = or_without(located::BUILTIN_SECTIONS.get(ix), "they list as Built-In");
    layout::check(&table, &code, &run, layout.as_ref(), choices.as_ref())?;
    let convert = function_at(callable(code.convert.call)?);
    let clear = ClearDraft::new(run.clear)?;
-   let ok_tag = run.result.ok_tag.map(usize::try_from).transpose();
-   let ok_tag = ok_tag.map_err(|err| err.to_string())?;
+   let tag_for_ok = run.result.tag_for_ok.map(usize::try_from).transpose();
+   let tag_for_ok = tag_for_ok.map_err(|err| err.to_string())?;
    let at = |func| {
       Callee {
          at:     func,
@@ -179,7 +180,7 @@ fn start(image: &Image<'static>, ix: &LazyMap<'_>) -> Found<Setup> {
          && hook(image, &USED, analytics, used, "analytics")
    };
    if !hooked {
-      return Err("a hook failed".to_owned());
+      return Err("part of it couldn't be followed".to_owned());
    }
    let choices = choices.filter(|choices| unsafe {
       match choices.pushes[..] {
@@ -196,7 +197,7 @@ fn start(image: &Image<'static>, ix: &LazyMap<'_>) -> Found<Setup> {
          && hook(image, &TYPED, at(sections.typed), typed, "section name")
    });
    log::info!(
-      "built-in commands: listed from {:#x}, run at {:#x}, {} suggestions, {} section",
+      "commands: list at {:#x}, start at {:#x}, {} suggestions, {} section",
       code.collect.at,
       run.execute.at,
       if choices.is_some() { "with" } else { "without" },
@@ -216,20 +217,20 @@ fn start(image: &Image<'static>, ix: &LazyMap<'_>) -> Found<Setup> {
       sections,
       convert,
       clear,
-      ok_tag,
+      tag_for_ok,
       shrug: format!("-{kind}"),
    })
 }
 
 fn or_without<T>(found: Found<T>, then: &str) -> Option<T> {
    found
-      .inspect_err(|err| log::warn!("built-in commands: {err}, so {then}"))
+      .inspect_err(|err| log::warn!("trouble with the built-in commands: {err}, so {then}"))
       .ok()
 }
 
 fn callable(callee: Callee) -> Found<usize> {
    if callee.out_x8 {
-      return Ok(sret_wrap(callee.at)?);
+      return Ok(with_result_place(callee.at)?);
    }
    Ok(callee.at)
 }
@@ -241,7 +242,7 @@ unsafe fn hook<F: Copy>(
    detour: F,
    what: &str,
 ) -> bool {
-   let what = format!("built-in commands: {what} hook failed");
+   let what = format!("commands: can't follow {what}");
    unsafe {
       if callee.out_x8 {
          original.at_builder(image, callee.at, detour, &what)
@@ -253,9 +254,9 @@ unsafe fn hook<F: Copy>(
 
 #[derive(Clone, Copy)]
 enum ClearDraft {
-   Direct(ClearInputFn),
+   Direct(ClearInputCall),
    Handler {
-      handlers: HandlersFn,
+      handlers: HandlersCall,
       set_at:   usize,
       call_at:  usize,
    },
@@ -319,7 +320,7 @@ fn ready() -> Option<(&'static Setup, Heap)> {
 impl Setup {
    const unsafe fn id<'a>(&self, command: *const u8) -> Option<&'a str> {
       let id = unsafe { Parts::at(command.add(self.code.command.id_at)) };
-      unsafe { text_at(id.start(), id.len) }
+      unsafe { words_at(id.start(), id.len) }
    }
 
    unsafe fn is_ours(&self, command: *const u8) -> bool {
@@ -333,7 +334,7 @@ impl Setup {
 
    fn ids_are_where_expected(&self, list: *const u8) -> bool {
       let numbered = |command: usize| {
-         let id = peek_text(command + self.code.command.id_at, LONGEST_ID);
+         let id = glance_at_text(command + self.code.command.id_at, LONGEST_ID);
          id.is_some_and(|id| {
             let kind = id.strip_prefix('-').unwrap_or_default();
             !kind.is_empty() && kind.bytes().all(|byte| byte.is_ascii_digit())
@@ -348,8 +349,7 @@ impl Setup {
             && (0..len).all(|at| numbered(first + at * self.code.command.size));
          if !good {
             log::warn!(
-               "built-in commands: listed commands hold no id where expected, so plugin commands \
-                are not listed"
+               "commands: ids aren't where they belong, so Discord's list stays without plugins"
             );
          }
          Some(good)
@@ -389,7 +389,7 @@ impl Setup {
             (self.convert)(out, record, intl, intl_table, nothing, nothing);
          }
          if !self.give_id(heap, out, listed) {
-            log::warn!("built-in commands: /{} got no id", listed.command.name);
+            log::warn!("commands: no id could be made for /{}", listed.command.name);
          }
       }
    }
@@ -419,7 +419,7 @@ unsafe extern "C" fn collect(out: *mut u8, entries: *mut [usize; 2]) -> *mut u8 
    if let Some((setup, heap, listing)) = swapped.flatten()
       && guarded(|| unsafe { setup.give_ids(heap, listing, out) }) != Some(true)
    {
-      log::warn!("built-in commands: the plugin commands' ids are not set");
+      log::warn!("commands: plugins got no ids yet");
    }
    listed
 }
@@ -437,7 +437,7 @@ unsafe fn complete_option(list: *const u8, option: *const u8) -> Option<()> {
    let ours = listing::latest().and_then(|listing| listing.option(option.expose_provenance()));
    let Some((command, parameter)) = ours else {
       if unsafe { option.add(option::CHOICES).read() } != 0 {
-         CHOICES.learn(options::has_choices(choices, newest));
+         CHOICES.learn(options::offers_choices(choices, newest));
       }
       return None;
    };
@@ -465,7 +465,7 @@ unsafe extern "C" fn matcher(
    intl: Word,
    intl_table: Word,
 ) -> *mut u8 {
-   if unsafe { matches_ours(out, state, text_at(text, len), [intl, intl_table]) } {
+   if unsafe { matches_ours(out, state, words_at(text, len), [intl, intl_table]) } {
       return out;
    }
    unsafe { (MATCHER.function())(out, state, channel, text, len, intl, intl_table) }
@@ -482,7 +482,7 @@ unsafe extern "C" fn matcher_extra(
    intl: Word,
    intl_table: Word,
 ) -> *mut u8 {
-   if unsafe { matches_ours(out, state, text_at(text, len), [intl, intl_table]) } {
+   if unsafe { matches_ours(out, state, words_at(text, len), [intl, intl_table]) } {
       return out;
    }
    let original = MATCHER_EXTRA.function();
@@ -527,7 +527,7 @@ unsafe extern "C" fn by_id(
 ) -> *mut u8 {
    let picked = guarded(|| {
       let (setup, heap) = ready()?;
-      let name = unsafe { text_at(id, len) }?.strip_prefix(ID)?;
+      let name = unsafe { words_at(id, len) }?.strip_prefix(ID)?;
       Some((setup, heap, listing::current(&setup.table).named(name)?))
    });
    unsafe {
@@ -564,7 +564,7 @@ unsafe extern "C" fn execute(
 ) -> *mut u8 {
    let called = guarded(|| {
       let (setup, _) = ready()?;
-      let name = unsafe { text_at(letters, len) }?;
+      let name = unsafe { words_at(letters, len) }?;
       let command = &listing::current(&setup.table).named(name)?.command;
       let given = options::given(options.expose_provenance());
       Some((setup, command, run::meant(&command.name, given)))
@@ -573,11 +573,11 @@ unsafe extern "C" fn execute(
    if let Some((setup, command, arguments)) = called.flatten() {
       let answered = guarded(|| {
          let done = run::run(command, arguments);
-         unsafe { run::answer(Heap::discord()?, out, setup.ok_tag, &done) }
+         unsafe { run::answer(Heap::discord()?, out, setup.tag_for_ok, &done) }
       });
       match answered.flatten() {
          Some(clears) => CLEAR.set(clears),
-         None => log::warn!("built-in commands: /{} got no answer", command.name),
+         None => log::warn!("commands: /{} never answered", command.name),
       }
    }
    result
@@ -632,7 +632,7 @@ unsafe extern "C" fn browse(
          unsafe { setup.own_section()?.split_off(out, is_ours) }.then_some(())
       });
       if split.flatten().is_none() {
-         log::warn!("built-in commands: the Velacord section is not listed");
+         log::warn!("commands: no section named Velacord in the list");
       }
    }
    listed

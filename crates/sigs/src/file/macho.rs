@@ -24,8 +24,8 @@ use phoenix_hook::image::{
 };
 
 use super::{
-   Binary,
    Fault,
+   Loaded,
    Machine,
 };
 
@@ -40,7 +40,7 @@ fn is_fat(data: &[u8]) -> bool {
    data.starts_with(&macho::FAT_MAGIC.to_be_bytes())
 }
 
-pub(super) fn read<'a>(path: &str, data: &'a [u8]) -> Result<Binary<'a>, Fault> {
+pub(super) fn read<'a>(path: &str, data: &'a [u8]) -> Loaded<'a> {
    if !is_fat(data) {
       return load(path, data);
    }
@@ -67,7 +67,7 @@ struct Loader<'a> {
    linkedit: Option<(u64, u64)>,
 }
 
-fn load<'a>(path: &str, data: &'a [u8]) -> Result<Binary<'a>, Fault> {
+fn load<'a>(path: &str, data: &'a [u8]) -> Loaded<'a> {
    let header = Header::parse(data, 0)?;
    let endian = header.endian()?;
    let machine = match header.cputype(endian) {
@@ -117,18 +117,15 @@ fn load<'a>(path: &str, data: &'a [u8]) -> Result<Binary<'a>, Fault> {
    if let Some((disp, len)) = starts {
       loader.functions(disp, len)?;
    }
-   Ok(Binary {
-      image: loader.image,
-      machine,
-   })
+   Ok((loader.image, machine))
 }
 
 impl<'a> Loader<'a> {
    fn segment(&mut self, segment: &SegmentCommand, sections: &'a [u8]) -> Result<(), Fault> {
       let endian = self.endian;
       let allows = |flag: macho::VmProt| segment.initprot(endian).0 & flag.0 != 0;
-      let is_code = allows(macho::VM_PROT_EXECUTE);
-      if is_code || segment.filesize(endian) == 0 {
+      let is_made_of_code = allows(macho::VM_PROT_EXECUTE);
+      if is_made_of_code || segment.filesize(endian) == 0 {
          self.on_disk.push(None);
          return if segment.filesize(endian) == 0 {
             Ok(())

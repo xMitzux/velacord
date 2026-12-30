@@ -17,22 +17,22 @@ mod response;
 
 pub(crate) use self::allocator::frees;
 pub use self::{
-   allocator::host_allocator,
+   allocator::allocator_of_discord,
    plugin::{
-      ERROR_AT,
       ERROR_KIND,
-      PluginRequests,
-      arc_inner_size,
-      plugin_requests,
-      response_drop,
-      transport_arc,
-      transport_error,
+      ERROR_PLACE,
+      RequestsByPlugins,
+      arc_of_transport,
+      bytes_in_arc,
+      error_of_transport,
+      lets_response_go,
+      requests_by_plugins,
    },
 };
 
 pub const HEADERS_SIZE: usize = 0x60;
-pub const BODY_SIZE: usize = 0x38;
-pub const STRING_SIZE: usize = 0x18;
+pub const BODY_BYTES: usize = 0x38;
+pub const STRING_BYTES: usize = 0x18;
 pub const WHOLE_RESULT_SIZE: usize = 0x80;
 pub const PIECES_RESULT_SIZE: usize = 0x1C8;
 pub const PIECES_BODY: usize = 0x178;
@@ -42,7 +42,7 @@ const METHOD: usize = 24;
 const FUTURE: RangeInclusive<usize> = 0x100..=0x4000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RequestLayout {
+pub struct ShapeOfRequest {
    pub bytes:  usize,
    pub body:   BodyLayout,
    pub url:    usize,
@@ -73,7 +73,7 @@ pub struct RequestOptions {
 }
 
 impl RequestOptions {
-   pub fn of(request: RequestLayout) -> Found<Self> {
+   pub fn of(request: ShapeOfRequest) -> Found<Self> {
       const REDIRECT: usize = 0x18;
       const TIMEOUTS: usize = 0x30;
       const IDS: usize = 0x18;
@@ -88,12 +88,12 @@ impl RequestOptions {
       };
       take(HEADERS_SIZE);
       let redirect = take(REDIRECT);
-      let body = take(BODY_SIZE);
-      let url = take(STRING_SIZE);
+      let body = take(BODY_BYTES);
+      let url = take(STRING_BYTES);
       let limits_at = take(TIMEOUTS);
-      let method = take(STRING_SIZE);
+      let method = take(STRING_BYTES);
       let [ids, route, label, flags] = [IDS, ROUTE, LABEL, FLAGS].map(take);
-      let known = RequestLayout {
+      let known = ShapeOfRequest {
          bytes: end,
          body: BodyLayout {
             at: body,
@@ -117,17 +117,17 @@ impl RequestOptions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ResponseLayout {
+pub enum ShapeOfResponse {
    Buffered,
    Streamed { status: usize },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct HttpTransport {
+pub struct TransportForHttp {
    pub send:     VtableMethod,
-   pub request:  RequestLayout,
+   pub request:  ShapeOfRequest,
    pub poll:     VtableMethod,
-   pub response: Found<ResponseLayout>,
+   pub response: Found<ShapeOfResponse>,
    pub heap:     HostHeap,
 }
 
@@ -143,49 +143,49 @@ pub struct HostHeap {
    pub free:  Option<usize>,
 }
 
-pub fn http_transport(ix: &CodeMap<'_>) -> Found<HttpTransport> {
+pub fn transport_for_http(ix: &CodeMap<'_>) -> Found<TransportForHttp> {
    const TRANSPORT: RangeInclusive<usize> = 1..=0x2000;
    let users = ix.text_users(b"a host file body needs the host's transport");
    let sends = users.iter().map(|func| {
-      let slots = vtable_slots(ix, func.start, TRANSPORT);
+      let slots = slots_in_vtable(ix, func.start, TRANSPORT);
       (func, slots)
    });
    let (send, send_slots) = sends
       .filter(|(_, slots)| !slots.is_empty())
       .single("Transport method that loads the transport anchor")?;
    let future = send_future(ix, send)?;
-   let mut poll_slots = vtable_slots(ix, future.poll, FUTURE);
+   let mut poll_slots = slots_in_vtable(ix, future.poll, FUTURE);
    if !poll_slots.contains(&future.slot) {
       poll_slots.push(future.slot);
    }
    let poll = ix.func(future.poll);
    let heap = if matches!(ix.isa, Isa::X86_64 { .. }) {
-      allocator::x86_allocator(ix, send, future.boxed_by)
+      allocator::allocator_on_x86(ix, send, future.boxed_by)
    } else {
       HostHeap::default()
    };
-   Ok(HttpTransport {
+   Ok(TransportForHttp {
       send: VtableMethod {
          func:  send.start,
          slots: send_slots,
       },
-      request: request::request_layout(ix, &send.flat_steps())?,
+      request: request::shape_of_request(ix, &send.plain_steps())?,
       poll: VtableMethod {
          func:  future.poll,
          slots: poll_slots,
       },
-      response: poll.and_then(|poll| response::response_layout(ix, poll.flat_steps())),
+      response: poll.and_then(|poll| response::shape_of_response(ix, poll.plain_steps())),
       heap,
    })
 }
 
-pub(crate) fn vtable_slots(
+pub(crate) fn slots_in_vtable(
    ix: &CodeMap<'_>,
    method: usize,
    sizes: RangeInclusive<usize>,
 ) -> Vec<usize> {
    const WIDEST: usize = 64;
-   let slots = ix.image.pointers_to(method).into_iter();
+   let slots = ix.image.words_leading_to(method).into_iter();
    let slots = slots.filter(|slot| {
       let table = slot.checked_sub(METHOD).and_then(|at| ix.vtable(at));
       table.is_some_and(|table| {
@@ -205,10 +205,10 @@ fn send_future(ix: &CodeMap<'_>, send: &Func<'_>) -> Found<SendFuture> {
    const BOXER: usize = 0x80;
    const ALIGN: usize = 8;
    let futures = |func: &Func<'_>| {
-      let tables = func.loads().into_iter().filter_map(|at| {
+      let tables = func.loads().filter_map(|at| {
          let table = ix.vtable(at)?;
          let slot = at.checked_add(METHOD)?;
-         let poll = ix.image.read_usize(slot)?;
+         let poll = ix.image.one_word_from(slot)?;
          let is_future = FUTURE.contains(&table.size)
             && table.align == ALIGN
             && ix.image.is_function(table.drop)
@@ -239,7 +239,7 @@ mod tests {
    #[test]
    fn the_rest_of_a_request_lies_around_its_known_fields() {
       let of_size = |size| {
-         RequestOptions::of(RequestLayout {
+         RequestOptions::of(ShapeOfRequest {
             bytes:  size,
             body:   BodyLayout {
                at:    0x78,

@@ -174,7 +174,7 @@ fn share(channel: u8) -> f32 {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "a rounded share of 255 fits"
+   reason = "a rounded share stays below 256"
 )]
 fn channel(share: f32) -> u8 {
    (share.clamp(0.0, 1.0) * 255.0).round() as u8
@@ -194,15 +194,22 @@ impl Color {
       Self { r, g, b, a }
    }
 
+   const fn of([r, g, b, a]: [u8; 4]) -> Self {
+      Self { r, g, b, a }
+   }
+
+   const fn channels(self) -> [u8; 4] {
+      [self.r, self.g, self.b, self.a]
+   }
+
    #[must_use]
    pub const fn from_rgba_u32(word: u32) -> Self {
-      let [r, g, b, a] = word.to_be_bytes();
-      Self { r, g, b, a }
+      Self::of(word.to_be_bytes())
    }
 
    #[must_use]
    pub const fn to_rgba_u32(self) -> u32 {
-      u32::from_be_bytes([self.r, self.g, self.b, self.a])
+      u32::from_be_bytes(self.channels())
    }
 
    #[must_use]
@@ -226,8 +233,8 @@ impl Color {
    }
 
    #[must_use]
-   pub fn to_hsla(self) -> Hsla {
-      let [r, g, b, a] = [self.r, self.g, self.b, self.a].map(share);
+   pub fn into_hsla(self) -> Hsla {
+      let [r, g, b, a] = self.channels().map(share);
       let (most, least) = (r.max(g).max(b), r.min(g).min(b));
       let (l, spread) = (f32::midpoint(most, least), most - least);
       if self.r == self.g && self.g == self.b {
@@ -259,7 +266,7 @@ impl Color {
    }
 
    #[must_use]
-   pub fn from_hsla(Hsla { h, s, l, a }: Hsla) -> Self {
+   pub fn out_of_hsla(Hsla { h, s, l, a }: Hsla) -> Self {
       let top = if l < 0.5 {
          l * (1.0 + s)
       } else {
@@ -283,9 +290,9 @@ impl Color {
    }
 
    #[must_use]
-   pub fn shift_lightness(self, by: f32) -> Self {
-      let hsla = self.to_hsla();
-      Self::from_hsla(Hsla {
+   pub fn move_lightness(self, by: f32) -> Self {
+      let hsla = self.into_hsla();
+      Self::out_of_hsla(Hsla {
          l: (hsla.l + by).clamp(0.0, 1.0),
          ..hsla
       })
@@ -294,20 +301,15 @@ impl Color {
    #[must_use]
    pub fn mix(self, other: Self, amount: f32) -> Self {
       let amount = amount.clamp(0.0, 1.0);
-      let between = |from: u8, to: u8| {
-         let (from, to) = (f32::from(from), f32::from(to));
+      let (from, to) = (self.channels(), other.channels());
+      Self::of(std::array::from_fn(|at| {
+         let (from, to) = (f32::from(from[at]), f32::from(to[at]));
          channel((to - from).mul_add(amount, from) / 255.0)
-      };
-      Self::rgba(
-         between(self.r, other.r),
-         between(self.g, other.g),
-         between(self.b, other.b),
-         between(self.a, other.a),
-      )
+      }))
    }
 
    #[must_use]
-   pub fn relative_luminance(self) -> f32 {
+   pub fn how_bright(self) -> f32 {
       [(self.r, 0.2126), (self.g, 0.7152), (self.b, 0.0722)]
          .into_iter()
          .map(|(value, weight)| {
@@ -323,10 +325,10 @@ impl Color {
    }
 
    #[must_use]
-   pub fn readable_foreground(self) -> Self {
-      let own = self.relative_luminance() + 0.05;
-      let white = (Self::WHITE.relative_luminance() + 0.05) / own;
-      let ink = Self::INK.relative_luminance() + 0.05;
+   pub fn text_that_reads_on(self) -> Self {
+      let own = self.how_bright() + 0.05;
+      let white = (Self::WHITE.how_bright() + 0.05) / own;
+      let ink = Self::INK.how_bright() + 0.05;
       if white >= own.max(ink) / own.min(ink) {
          Self::WHITE
       } else {
@@ -375,7 +377,7 @@ impl Color {
                _ => return None,
             };
             let [s, l] = [second, third].map(|(value, _)| (value / 100.0).clamp(0.0, 1.0));
-            Some(Self::from_hsla(Hsla {
+            Some(Self::out_of_hsla(Hsla {
                h: (first.0 / turn).rem_euclid(1.0),
                s,
                l,
@@ -481,7 +483,7 @@ mod tests {
    fn colors_survive_the_way_through_hue_and_lightness() {
       for word in (0..=0xFF_FFFF_u32).step_by(251) {
          let color = Color::from_rgba_u32(word << 8 | word & 0xFF);
-         assert_eq!(Color::from_hsla(color.to_hsla()), color);
+         assert_eq!(Color::out_of_hsla(color.into_hsla()), color);
          assert_eq!(Color::from_css(&color.to_hex()), Some(color));
       }
       let faint = Color::rgba(1, 2, 3, 4);
@@ -498,9 +500,9 @@ mod tests {
    #[test]
    fn lighter_darker_and_between() {
       let slate = Color::rgba(0x40, 0x50, 0x60, 0x70);
-      assert!(slate.shift_lightness(0.1).to_hsla().l > slate.to_hsla().l);
-      assert_eq!(slate.shift_lightness(5.0), Color::WHITE.with_alpha(0x70));
-      assert_eq!(slate.shift_lightness(-5.0), Color::rgba(0, 0, 0, 0x70));
+      assert!(slate.move_lightness(0.1).into_hsla().l > slate.into_hsla().l);
+      assert_eq!(slate.move_lightness(5.0), Color::WHITE.with_alpha(0x70));
+      assert_eq!(slate.move_lightness(-5.0), Color::rgba(0, 0, 0, 0x70));
       assert_eq!(slate.mix(Color::WHITE, 0.0), slate);
       assert_eq!(slate.mix(Color::WHITE, 7.0), Color::WHITE);
       assert_eq!(
@@ -511,8 +513,8 @@ mod tests {
 
    #[test]
    fn text_on_a_color_stays_readable() {
-      assert!((Color::WHITE.relative_luminance() - 1.0).abs() < 1.0e-5);
-      assert_eq!(Color::rgb(20, 20, 30).readable_foreground(), Color::WHITE);
-      assert_eq!(Color::rgb(245, 240, 120).readable_foreground(), Color::INK);
+      assert!((Color::WHITE.how_bright() - 1.0).abs() < 1.0e-5);
+      assert_eq!(Color::rgb(20, 20, 30).text_that_reads_on(), Color::WHITE);
+      assert_eq!(Color::rgb(245, 240, 120).text_that_reads_on(), Color::INK);
    }
 }

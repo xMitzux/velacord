@@ -1,9 +1,6 @@
 use velacord_sdk::{
    Tree,
-   past::{
-      self,
-      Cell,
-   },
+   past,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,15 +53,6 @@ const ANYWHERE: &str = "WITH wanted AS (SELECT value AS k FROM json_each(?)), \
    JOIN users AS u ON u.k = wanted.k \
    LEFT JOIN nicks ON nicks.k = wanted.k";
 
-fn text_in(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Nothing | Cell::Whole(_) | Cell::Number(_) => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
 pub async fn load(spot: Spot, users: &[u64]) -> Result<Vec<(u64, Names)>, String> {
    let keys = users
       .iter()
@@ -87,21 +75,17 @@ pub async fn load(spot: Spot, users: &[u64]) -> Result<Vec<(u64, Names)>, String
       .rows
       .iter()
       .filter_map(|row| {
-         let user = text_in(row.first())?.parse().ok()?;
-         let username = text_in(row.get(1))?;
-         let names = Names::new(username, text_in(row.get(3)), text_in(row.get(2)));
+         let user = row.number(0)?;
+         let username = row.text(1)?;
+         let names = Names::new(username, row.text(3), row.text(2));
          Some((user, names))
       })
       .collect())
 }
 
-fn word(json: &Tree, key: &str) -> Option<String> {
-   json.field(key)?.as_text().filter(|text| !text.is_empty())
-}
-
 pub fn told(user: &Tree, member: Option<&Tree>) -> Option<(u64, Names)> {
    let id = user.id("id")?;
-   let nickname = member.and_then(|member| word(member, "nick"));
-   let names = Names::new(word(user, "username")?, nickname, word(user, "global_name"));
+   let nickname = member.and_then(|member| member.word("nick"));
+   let names = Names::new(user.word("username")?, nickname, user.word("global_name"));
    Some((id, names))
 }

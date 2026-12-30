@@ -1,16 +1,28 @@
 use std::sync::{
    Mutex,
    OnceLock,
-   PoisonError,
 };
 
-use phoenix_sigs::locate::resend;
+use phoenix_sigs::locate::resend::{
+   self,
+   Resend,
+};
 
-type ResendFn = unsafe extern "C" fn(*const usize, *const usize);
-type SyncFn = unsafe extern "C" fn(*mut u8, *const usize, bool, bool) -> *mut u8;
-type DropFn = unsafe extern "C" fn(*mut u8);
+use crate::{
+   detour::function_at,
+   located::{
+      self,
+      LazyMap,
+      OrWarn,
+   },
+   switches::locked,
+};
 
-const CHANNEL_TAG: usize = 0x10;
+type ResendCall = unsafe extern "C" fn(*const usize, *const usize);
+type SyncCall = unsafe extern "C" fn(*mut u8, *const usize, bool, bool) -> *mut u8;
+type DropCall = unsafe extern "C" fn(*mut u8);
+
+const TAG_FOR_CHANNEL: usize = 0x10;
 const CHANNEL_ID: usize = 0x18;
 const STATE_SPAN: usize = 0x20;
 const SOME: u64 = 1;
@@ -22,50 +34,31 @@ const HANDLE_ARGS: usize = 2;
 #[repr(C, align(16))]
 struct Answer([u8; 0x100]);
 
-struct Calls {
-   voice:         ResendFn,
-   voice_state:   usize,
-   presence:      SyncFn,
-   presence_drop: DropFn,
-}
-
-static CALLS: OnceLock<Calls> = OnceLock::new();
+static FOUND: OnceLock<Resend> = OnceLock::new();
 static TURN: Mutex<()> = Mutex::new(());
 
-pub fn install(ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::get("resend::resend", || resend::resend(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("resend: {err}, plugins wait for Discord's next voice and status update");
-         return;
-      },
+pub fn install(ix: &LazyMap<'_>) {
+   let found = located::get("resend::resend", || resend::resend(ix));
+   let without = "plugins wait for Discord's next voice and status update";
+   let Some(found) = found.or_warn("resend", without) else {
+      return;
    };
    if found.voice_handle >= HANDLE_ARGS {
-      log::warn!(
+      return log::warn!(
          "resend: the voice state resend takes its client as argument {}",
          found.voice_handle
       );
-      return;
    }
-   let calls = unsafe {
-      Calls {
-         voice:         std::mem::transmute::<usize, ResendFn>(found.voice),
-         voice_state:   found.voice_state,
-         presence:      std::mem::transmute::<usize, SyncFn>(found.presence),
-         presence_drop: std::mem::transmute::<usize, DropFn>(found.presence_drop),
-      }
-   };
-   if CALLS.set(calls).is_ok() {
-      log::info!(
-         "resend: voice state @ {:#x} (state +{:#x}, client in argument {}), presence @ {:#x} \
-          (drop @ {:#x})",
-         found.voice,
-         found.voice_state,
-         found.voice_handle,
-         found.presence,
-         found.presence_drop
-      );
-   }
+   FOUND.get_or_init(|| found);
+   log::info!(
+      "resend: voice state @ {:#x} (state +{:#x}, client in argument {}), presence @ {:#x} (drop \
+       @ {:#x})",
+      found.voice,
+      found.state_in_voice,
+      found.voice_handle,
+      found.presence,
+      found.presence_drop
+   );
 }
 
 fn word(bytes: &[u8], at: usize) -> u64 {
@@ -76,10 +69,10 @@ fn word(bytes: &[u8], at: usize) -> u64 {
 }
 
 fn voice_channel(arc: usize, state: usize) -> Option<u64> {
-   let bytes = phoenix_hook::x86::read_memory(arc.checked_add(state)?, STATE_SPAN)
+   let bytes = phoenix_hook::x86::copy_from_process(arc.checked_add(state)?, STATE_SPAN)
       .filter(|bytes| bytes.len() == STATE_SPAN)?;
    let channel = word(&bytes, CHANNEL_ID);
-   (word(&bytes, CHANNEL_TAG) == SOME && channel != 0).then_some(channel)
+   (word(&bytes, TAG_FOR_CHANNEL) == SOME && channel != 0).then_some(channel)
 }
 
 fn account(arc: usize, index: usize) -> String {
@@ -87,22 +80,23 @@ fn account(arc: usize, index: usize) -> String {
       .map_or_else(|| format!("account {}", index + 1), |user| user.to_string())
 }
 
-pub fn voice_state() -> bool {
-   let Some(calls) = CALLS.get() else {
+pub fn state_in_voice() -> bool {
+   let Some(found) = FOUND.get() else {
       log::warn!("resend: the voice state resend is not located");
       return false;
    };
+   let resend = function_at::<ResendCall>(found.voice);
    let mut sent = false;
    for (index, arc) in crate::client_commands::live_clients()
       .into_iter()
       .enumerate()
    {
-      let Some(channel) = voice_channel(arc, calls.voice_state) else {
+      let Some(channel) = voice_channel(arc, found.state_in_voice) else {
          continue;
       };
       let handle = arc;
-      let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-      unsafe { (calls.voice)(&raw const handle, &raw const handle) };
+      let turn = locked(&TURN);
+      unsafe { resend(&raw const handle, &raw const handle) };
       drop(turn);
       log::info!(
          "resend: asked Discord to send {}'s voice state in channel {channel} again",
@@ -117,7 +111,7 @@ pub fn voice_state() -> bool {
 }
 
 pub fn presence() -> bool {
-   let Some(calls) = CALLS.get() else {
+   let Some(found) = FOUND.get() else {
       log::warn!("resend: the presence resend is not located");
       return false;
    };
@@ -126,15 +120,17 @@ pub fn presence() -> bool {
       log::warn!("resend: no account client yet, no presence sent");
       return false;
    }
+   let sync = function_at::<SyncCall>(found.presence);
+   let forget = function_at::<DropCall>(found.presence_drop);
    let mut sent = false;
    for (index, arc) in clients.into_iter().enumerate() {
       let handle = arc;
       let mut answer = Answer([0; 0x100]);
-      let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-      unsafe { (calls.presence)(answer.0.as_mut_ptr(), &raw const handle, FORCED, DEFERRED) };
+      let turn = locked(&TURN);
+      unsafe { sync(answer.0.as_mut_ptr(), &raw const handle, FORCED, DEFERRED) };
       let tag = answer.0[..4].try_into().map_or(0, u32::from_le_bytes);
       if tag != SENT {
-         unsafe { (calls.presence_drop)(answer.0.as_mut_ptr()) };
+         unsafe { forget(answer.0.as_mut_ptr()) };
       }
       drop(turn);
       if tag == SENT {
@@ -145,7 +141,7 @@ pub fn presence() -> bool {
          sent = true;
       } else {
          log::warn!(
-            "resend: Discord did not send {}'s presence ({tag})",
+            "resend: {}'s presence wasn't sent ({tag})",
             account(arc, index)
          );
       }

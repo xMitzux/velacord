@@ -29,7 +29,7 @@ use super::{
       Make3,
       Toolkit,
       Widget,
-      host_alloc,
+      host_copy,
       toolkit,
    },
 };
@@ -43,7 +43,7 @@ use crate::{
 };
 
 pub(super) type Raw = Scratch<{ layout::SCRATCH_BYTES }>;
-type SetFn = Make2<Raw, *mut Raw, *mut Parts>;
+type SetCall = Make2<Raw, *mut Raw, *mut Parts>;
 
 const NO_TEXT: Parts = Parts {
    cap: usize::MAX,
@@ -53,10 +53,10 @@ const NO_TEXT: Parts = Parts {
 
 static SELECT: OnceLock<Select> = OnceLock::new();
 
-pub fn locate_select(ix: &LazyMap<'_>) {
+pub fn find_select_parts(ix: &LazyMap<'_>) {
    let widget = Widget {
       name:     "Select",
-      without:  "selects stay Velacord's",
+      without:  "selects look like Velacord's",
       size:     |found: &Select| found.element.bytes.max(found.option.bytes),
       builders: |found| {
          vec![
@@ -76,13 +76,7 @@ pub(super) fn owned_text(text: &str) -> Option<Parts> {
    if text.is_empty() {
       return Some(Parts::empty(1));
    }
-   let block = host_alloc(text.len(), 1)?;
-   unsafe { ptr::copy_nonoverlapping(text.as_ptr(), block, text.len()) };
-   Some(Parts {
-      cap: text.len(),
-      ptr: block.expose_provenance(),
-      len: text.len(),
-   })
+   host_copy(text.as_bytes())
 }
 
 pub(super) fn finished(kit: &Toolkit, finish: usize, mut raw: Raw) -> RawElement {
@@ -110,7 +104,7 @@ unsafe fn add_option(found: &Select, list: &mut Parts, option: &mut Raw) {
    }
 }
 
-pub fn native_select(
+pub fn discords_select(
    id: &str,
    labels: &[&str],
    chosen: Option<usize>,
@@ -120,7 +114,7 @@ pub fn native_select(
    let (kit, found) = (toolkit()?, SELECT.get()?);
    let new_option: Make3<Raw, *const u8, usize, *mut TextRef> = function_at(found.option.make);
    let new: Make2<Raw, *const u8, usize> = function_at(found.element.make);
-   let [set_options, set_value] = [found.fill, found.choose].map(function_at::<SetFn>);
+   let [set_options, set_value] = [found.fill, found.choose].map(function_at::<SetCall>);
 
    let mut options = Parts::empty(align_of::<u64>());
    for (at, label) in labels.iter().enumerate() {

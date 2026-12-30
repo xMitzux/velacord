@@ -1,32 +1,21 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      VecDeque,
-   },
-};
-
 use velacord_sdk::{
+   Hold,
    Message,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    marks::{
-      self,
-      Art,
       Drawing,
-      Marker,
+      Notes,
       Piece,
       Place,
       Symbol,
    },
 };
 
-const MOST_KEPT: usize = 4096;
 const SNOWFLAKE_TIME_BITS: u32 = 22;
 const LONGEST_MS: u64 = 24 * 60 * 60 * 1000;
 const YELLOW_FROM_MS: u64 = 5_000;
@@ -43,25 +32,17 @@ enum Hook {
    Delay,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "threshold",
-      title = "Threshold",
-      about = "How many seconds a message has to take before it gets a clock",
-      usual = 2.0
-   )]
-   threshold: f64,
-   #[option(
-      key = "showBots",
-      title = "Mark bots",
-      about = "Bots get a clock too, if their message says when it was sent",
-      usual = false
-   )]
-   show_bots: bool,
+velacord_sdk::options! {
+   threshold = number(2.0),
+      "Threshold",
+      "How many seconds a message has to take before it gets a clock";
+
+   show_bots = switch(off),
+      "Mark bots",
+      "Bots get a clock too, if their message says when it was sent";
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Trip {
    ms:  u64,
    bot: bool,
@@ -69,52 +50,28 @@ struct Trip {
 
 #[derive(Default)]
 struct State {
-   trips:        HashMap<u64, Trip>,
-   order:        VecDeque<u64>,
+   trips:        Notes<Trip>,
    threshold_ms: u64,
    show_bots:    bool,
-   decorators:   Vec<Marker>,
-   subscription: Option<Listener>,
 }
 
-impl State {
-   fn redraw(&self, message: Option<u64>) {
-      for decorator in &self.decorators {
-         decorator.refresh(message);
-      }
-   }
-
-   fn remember(&mut self, message: u64, trip: Trip) {
-      if self.trips.insert(message, trip).is_none() {
-         self.order.push_back(message);
-      }
-      if self.order.len() > MOST_KEPT
-         && let Some(oldest) = self.order.pop_front()
-      {
-         self.trips.remove(&oldest);
-      }
-      self.redraw(Some(message));
-   }
-
-   fn slow_trip(&self, message: u64) -> Option<u64> {
-      self
-         .trips
-         .get(&message)
-         .filter(|trip| trip.ms >= self.threshold_ms)
-         .filter(|trip| self.show_bots || !trip.bot)
-         .map(|trip| trip.ms)
-   }
+fn slow_trip(message: u64) -> Option<u64> {
+   STATE.with_borrow(|state| {
+      let trip = state.trips.known(message)?;
+      let shown = trip.ms >= state.threshold_ms && (state.show_bots || !trip.bot);
+      shown.then_some(trip.ms)
+   })
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn apply(options: &Options) {
    STATE.with_borrow_mut(|state| {
       state.threshold_ms = (options.threshold.max(0.0) * 1000.0) as u64;
       state.show_bots = options.show_bots;
-      state.redraw(None);
+      state.trips.redraw(None);
    });
 }
 
@@ -145,15 +102,7 @@ fn seconds(ms: u64) -> String {
 }
 
 fn clock(color: u32) -> Piece {
-   Piece {
-      text:    String::new(),
-      color:   Some(color),
-      symbols: vec![Symbol {
-         art:   Art::Still(CLOCK_SVG.to_owned()),
-         color: Some(color),
-         link:  None,
-      }],
-   }
+   Piece::icons([Symbol::svg(CLOCK_SVG, color)]).tinted(color)
 }
 
 struct MessageLatency;
@@ -169,43 +118,32 @@ struct MessageLatency;
 impl Plugin for MessageLatency {
    async fn start() -> Result<(), String> {
       let everywhere = Only::ALL;
-      let decorators = vec![
-         marks::add(Hook::Clock, Place::MessageHeader, 20)?,
-         marks::add(Hook::Delay, Place::MessageHeader, 21)?,
-      ];
-      let subscription = events::listen(Hook::Arrived, Event::MessageCreate, everywhere)?;
       STATE.with_borrow_mut(|state| {
-         state.decorators = decorators;
-         state.subscription = Some(subscription);
-      });
+         state
+            .trips
+            .draws_at(Hook::Clock, Place::MessageHeader, 20)?;
+         state.trips.draws_at(Hook::Delay, Place::MessageHeader, 21)
+      })?;
+      events::listen(Hook::Arrived, Event::MessageCreate, everywhere).hold()?;
       apply(&Options::load());
       Ok(())
    }
 
    async fn heard(_tag: Hook, payload: &Heard) {
       if let Some((message, trip)) = payload.message().and_then(trip_of) {
-         STATE.with_borrow_mut(|state| state.remember(message, trip));
+         STATE.with_borrow_mut(|state| state.trips.set(message, Some(trip)));
       }
    }
 
    fn draw(tag: Hook, id: u64) -> Option<Drawing> {
-      let ms = STATE.with_borrow(|state| state.slow_trip(id))?;
+      let ms = slow_trip(id)?;
       let color = color_of(ms);
       let piece = match tag {
          Hook::Clock => clock(color),
-         Hook::Delay => {
-            Piece {
-               text:    seconds(ms),
-               color:   Some(color),
-               symbols: Vec::new(),
-            }
-         },
+         Hook::Delay => Piece::words(seconds(ms)).tinted(color),
          Hook::Arrived => return None,
       };
-      Some(Drawing {
-         pieces: vec![piece],
-         wash:   None,
-      })
+      Some(Drawing::row([piece]))
    }
 
    async fn changed(_key: OptionsKey, options: Options) {

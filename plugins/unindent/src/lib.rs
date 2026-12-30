@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    screen,
@@ -12,20 +11,14 @@ use velacord_sdk::{
 
 const FENCE: &str = "```";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "tellMe",
-      title = "Tell me when it trims",
-      about = "Show a short note each time a code block was trimmed",
-      usual = true
-   )]
-   tell_me: bool,
+velacord_sdk::options! {
+   tell_me = switch(on),
+      "Tell me when it trims",
+      "Show a short note each time a code block was trimmed";
 }
 
-thread_local! {
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static TELL_ME: RefCell<Option<bool>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   TELL_ME: Option<bool>;
 }
 
 fn indent_of(line: &str) -> usize {
@@ -98,7 +91,7 @@ struct Unindent;
 )]
 impl Plugin for Unindent {
    async fn start() -> Result<(), String> {
-      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
+      typing::follow(0u32, Moment::Send).hold()?;
       Ok(())
    }
 

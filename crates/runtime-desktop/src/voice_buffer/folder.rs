@@ -147,7 +147,7 @@ pub fn pick(owner: isize) -> Result<(), String> {
       return Ok(());
    };
    let text = folder.to_str().ok_or("this folder name can't be stored")?;
-   fs::write(note().ok_or("Velacord isn't ready")?, text).map_err(|err| err.to_string())
+   fs::write(note().ok_or("Velacord isn't up yet")?, text).map_err(|err| err.to_string())
 }
 
 fn wide(text: &str) -> Vec<u16> {

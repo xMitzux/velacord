@@ -1,16 +1,16 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    app,
+   clock,
+   clock::Moment,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
+   names,
    screen,
 };
 
@@ -20,25 +20,14 @@ const CLEAR: u32 = 2;
 const MOST_QUOTES: usize = 20;
 const LONGEST_QUOTE: usize = 1500;
 const MESSAGE_LIMIT: usize = 2000;
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-const DAY_MS: i64 = 86_400_000;
+velacord_sdk::options! {
+   links = switch(off),
+      "Add a link to each quote",
+      "Puts a link to the original message under every quote";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "links",
-      title = "Add a link to each quote",
-      about = "Puts a link to the original message under every quote",
-      usual = false
-   )]
-   links: bool,
-   #[option(
-      key = "times",
-      title = "Show when it was written",
-      about = "Adds the time next to the author's name",
-      usual = true
-   )]
-   times: bool,
+   times = switch(on),
+      "Show when it was written",
+      "Adds the time next to the author's name";
 }
 
 struct Quote {
@@ -51,14 +40,13 @@ struct Quote {
 
 #[derive(Default)]
 struct State {
-   quotes:  Vec<Quote>,
-   links:   Option<bool>,
-   times:   Option<bool>,
-   _action: Option<Entry>,
+   quotes: Vec<Quote>,
+   links:  Option<bool>,
+   times:  Option<bool>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn wanted() -> (bool, bool) {
@@ -72,39 +60,13 @@ fn wanted() -> (bool, bool) {
    })
 }
 
-fn author_name(message: &Message) -> String {
-   let json = message;
-   let author = json.at("author");
-   let shown = author
-      .as_ref()
-      .and_then(|author| author.at("global_name"))
-      .and_then(|name| name.as_text())
-      .filter(|name| !name.trim().is_empty());
-   shown
-      .or_else(|| message.text("author/username"))
-      .unwrap_or_else(|| "Someone".to_owned())
-}
-
-fn sent_at(id: u64) -> u64 {
-   (id >> 22) + DISCORD_EPOCH_MS
-}
-
 fn time_text(id: u64) -> String {
-   let at = sent_at(id);
-   let shift = |moment: u64| {
-      i64::try_from(moment).unwrap_or(0) + i64::from(app::utc_offset(moment).unwrap_or(0)) * 1000
-   };
-   let local = shift(at);
-   let today = shift(app::clock()).div_euclid(DAY_MS);
-   let clock = format!(
-      "{:02}:{:02}",
-      local.rem_euclid(DAY_MS) / 3_600_000,
-      local.rem_euclid(DAY_MS) / 60_000 % 60
-   );
-   match today - local.div_euclid(DAY_MS) {
-      0 => clock,
-      1 => format!("yesterday {clock}"),
-      days => format!("{days} days ago, {clock}"),
+   let sent = Moment::here(clock::made(id));
+   let time = sent.time();
+   match clock::today() - sent.day() {
+      0 => time,
+      1 => format!("yesterday {time}"),
+      days => format!("{days} days ago, {time}"),
    }
 }
 
@@ -168,7 +130,7 @@ fn add(message: &Message) {
       screen::toast("This message has no text to quote");
       return;
    }
-   let author = author_name(message);
+   let author = names::author(message);
    let result = STATE.with_borrow_mut(|state| {
       if state.quotes.iter().any(|quote| quote.id == id) {
          return Err("Already in the quote list");
@@ -221,11 +183,7 @@ fn insert() {
 }
 
 fn child(label: &str, danger: bool) -> Choice {
-   Choice {
-      label: label.to_owned(),
-      icon: None,
-      danger,
-   }
+   Choice::new(label).risky_if(danger)
 }
 
 struct MultiQuote;
@@ -239,22 +197,16 @@ struct MultiQuote;
 )]
 impl Plugin for MultiQuote {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Quote".to_owned(),
-            icon:   Some(Icon::Named("Quote".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   vec![
+      menus::add(
+         0u32,
+         Menu::Message,
+         &Row::new("Quote", "Quote").with(vec![
             child("Add to quote list", false),
             child("Insert quote list", false),
             child("Clear quote list", true),
-         ],
-      })
-      .map_err(|err| err.name().to_owned())?;
-      STATE.with_borrow_mut(|state| state._action = Some(action));
+         ]),
+      )
+      .hold()?;
       Ok(())
    }
 

@@ -1,23 +1,17 @@
 use std::{
+   iter,
    panic,
-   sync::atomic::{
-      AtomicUsize,
-      Ordering,
-   },
+   sync::Mutex,
    thread,
 };
 
+use crate::shared::held;
+
 pub fn map<T: Sync, R: Send>(items: &[T], threads: usize, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-   let next = AtomicUsize::new(0);
+   let waiting = Mutex::new(items.iter().enumerate());
    let run = || {
-      let mut done = Vec::new();
-      loop {
-         let at = next.fetch_add(1, Ordering::Relaxed);
-         let Some(item) = items.get(at) else {
-            return done;
-         };
-         done.push((at, work(item)));
-      }
+      let taken = iter::from_fn(|| held(&waiting).next());
+      taken.map(|(at, item)| (at, work(item))).collect::<Vec<_>>()
    };
    let mut done = thread::scope(|scope| {
       let helpers = (1..threads.min(items.len()))

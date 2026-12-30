@@ -1,27 +1,16 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Spot,
    Trouble,
-   app::{
-      self,
-      Os,
-   },
+   app,
+   app::Os,
+   desktop,
    desktop::{
-      self,
       Hotkey,
       TextScreen,
    },
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
-   screen::{
-      self,
-      Keys,
-   },
+   events,
+   events::Heard,
+   screen,
    view::Touch,
 };
 
@@ -34,36 +23,27 @@ enum Hook {
    Gateway,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "text",
-      title = "Text",
-      about = "What viewers see when they open your FakeLive.",
-      usual = "Nice try 😏"
-   )]
-   text:   String,
-   #[option(
-      key = "hotkey",
-      title = "Hotkey",
-      about = "Hotkey to start / stop FakeLive in your voice channel. Works everywhere, also in games. Format like Control+Alt+L or Shift+F9; leave empty to turn it off.",
-      usual = "Control+Alt+L"
-   )]
-   hotkey: String,
+velacord_sdk::options! {
+   text = line("Nice try 😏"),
+      "Text",
+      "What viewers see when they open your FakeLive.";
+
+   hotkey = line("Control+Alt+L"),
+      "Hotkey",
+      "Hotkey to start / stop FakeLive in your voice channel. Works everywhere, also in games. Format like Control+Alt+L or Shift+F9; leave empty to turn it off.";
 }
 
 #[derive(Default)]
 struct State {
-   hooks:     Vec<Listener>,
-   hotkey:    Option<Hotkey>,
    stream:    Option<TextScreen>,
    own_key:   Option<String>,
    streaming: Option<String>,
    voice:     Option<Option<u64>>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   KEYS: Option<Hotkey>;
+   STATE: State;
 }
 
 fn is_own_stream(key: &str) -> bool {
@@ -88,7 +68,7 @@ fn toggle() {
    }
    let (voice, streaming) = STATE.with_borrow(|state| (state.voice, state.streaming.is_some()));
    if voice == Some(None) {
-      screen::toast("Join a voice channel first");
+      screen::toast("You need to be in a voice channel for this");
       return;
    }
    if streaming {
@@ -111,7 +91,7 @@ fn toggle() {
             Trouble::NotAllowed if voice.is_some() => {
                "Discord didn't start FakeLive. Try again in a moment"
             },
-            Trouble::NotAllowed => "Join a voice channel first",
+            Trouble::NotAllowed => "You need to be in a voice channel for this",
             _ => "FakeLive couldn't open the window it streams",
          });
       },
@@ -122,41 +102,19 @@ fn on_windows() -> bool {
    matches!(app::system(), Os::Windows)
 }
 
-fn parse_hotkey(text: &str) -> Option<Keys> {
-   let mut shortcut = Keys {
-      key:   String::new(),
-      ctrl:  false,
-      shift: false,
-      alt:   false,
-   };
-   for part in text.split('+').map(str::trim) {
-      if part.is_empty() {
-         return None;
-      }
-      match part.to_ascii_lowercase().as_str() {
-         "ctrl" | "control" | "commandorcontrol" | "cmdorctrl" => shortcut.ctrl = true,
-         "shift" => shortcut.shift = true,
-         "alt" | "option" => shortcut.alt = true,
-         key if shortcut.key.is_empty() => shortcut.key = key.to_owned(),
-         _ => return None,
-      }
-   }
-   (!shortcut.key.is_empty()).then_some(shortcut)
-}
-
 fn apply_hotkey(options: &Options) {
-   STATE.with_borrow_mut(|state| state.hotkey = None);
-   let accelerator = options.hotkey.trim();
-   if accelerator.is_empty() {
-      return;
-   }
-   match parse_hotkey(accelerator).map(|shortcut| desktop::add_hotkey(Hook::Toggle, &shortcut)) {
-      Some(Ok(held)) => STATE.with_borrow_mut(|state| state.hotkey = Some(held)),
-      Some(Err(err)) => {
-         app::note(&format!("hotkey {accelerator}: {}", err.name()));
-         screen::toast(&format!("FakeLive hotkey not available: {accelerator}"));
-      },
-      None => screen::toast(&format!("FakeLive hotkey not available: {accelerator}")),
+   let hook = Hook::Toggle;
+   let bound = screen::bind(
+      &KEYS,
+      &options.hotkey,
+      |_| true,
+      |keys| desktop::add_hotkey(hook, keys),
+   );
+   if bound.failed() {
+      screen::toast(&format!(
+         "FakeLive can't use the hotkey {}",
+         options.hotkey.trim()
+      ));
    }
 }
 
@@ -211,20 +169,12 @@ impl Plugin for FakeLive {
          screen::toast("FakeLive only works on Windows");
          return Ok(());
       }
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in [
-         STREAM_CREATE,
-         STREAM_DELETE,
-         events::Event::VoiceStateUpdate.name(),
-         events::Event::Ready.name(),
-      ] {
-         match events::listen(Hook::Gateway, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::warn(&format!("{event} is not tracked: {err:?}")),
-         }
-      }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
+      events::watch([
+         (Hook::Gateway, STREAM_CREATE),
+         (Hook::Gateway, STREAM_DELETE),
+         (Hook::Gateway, events::Event::VoiceStateUpdate.name()),
+         (Hook::Gateway, events::Event::Ready.name()),
+      ]);
       apply_hotkey(&Options::load());
       Ok(())
    }

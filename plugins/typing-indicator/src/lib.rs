@@ -1,19 +1,16 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
+   Hold,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   marks,
    marks::{
-      self,
       Art,
       Drawing,
       Film,
@@ -41,7 +38,6 @@ struct State {
    typists: HashMap<(u64, u64), u64>,
    notes:   u64,
    rows:    Option<Marker>,
-   hooks:   Vec<Listener>,
 }
 
 impl State {
@@ -56,8 +52,8 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn someone_types(channel: u64, user: u64) {
@@ -131,13 +127,10 @@ impl Plugin for TypingIndicator {
    async fn start() -> Result<(), String> {
       let rows = marks::add(ROW, Place::ChannelEnd, 0)?;
       let everywhere = Only::ALL;
-      let hooks = vec![
-         events::listen(STARTED, Event::TypingStart, everywhere)?,
-         events::listen(SENT, Event::MessageCreate, everywhere)?,
-      ];
+      events::listen(STARTED, Event::TypingStart, everywhere).hold()?;
+      events::listen(SENT, Event::MessageCreate, everywhere).hold()?;
       STATE.with_borrow_mut(|state| {
          state.rows = Some(rows);
-         state.hooks = hooks;
       });
       Ok(())
    }
@@ -146,14 +139,9 @@ impl Plugin for TypingIndicator {
       if !STATE.with_borrow(|state| state.busy(channel)) {
          return None;
       }
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    "…".to_owned(),
-            color:   Some(DOT_COLOR),
-            symbols: vec![hopping_dots()],
-         }],
-         wash:   None,
-      })
+      Some(Drawing::row([Piece::words("…")
+         .tinted(DOT_COLOR)
+         .with([hopping_dots()])]))
    }
 
    async fn heard(tag: u32, payload: &Heard) {

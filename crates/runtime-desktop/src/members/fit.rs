@@ -1,4 +1,4 @@
-use crate::accessories::RenderedAccessory;
+use crate::accessories::DrawnExtra;
 
 const ROOM: f32 = 120.0;
 const ICON: f32 = 20.0;
@@ -24,8 +24,8 @@ fn needed(text: &str) -> f32 {
    GAP + text.chars().map(width).sum::<f32>()
 }
 
-pub fn fit(items: &mut Vec<RenderedAccessory>) {
-   let parts = items.iter().flat_map(RenderedAccessory::parts);
+pub fn fit(items: &mut Vec<DrawnExtra>) {
+   let parts = items.iter().flat_map(DrawnExtra::parts);
    let fixed = parts.map(|part| {
       let has_tag = !part.text.is_empty() && is_tag(part.text);
       let tag = if has_tag { needed(part.text) } else { 0.0 };
@@ -93,10 +93,10 @@ mod tests {
       }
    }
 
-   fn item(text: &str) -> RenderedAccessory {
-      RenderedAccessory {
+   fn item(text: &str) -> DrawnExtra {
+      DrawnExtra {
          text: text.into(),
-         ..RenderedAccessory::default()
+         ..DrawnExtra::default()
       }
    }
 
@@ -136,7 +136,7 @@ mod tests {
 
    #[test]
    fn icons_take_room_and_stay() {
-      let mut items = vec![item("wumpus_"), RenderedAccessory {
+      let mut items = vec![item("wumpus_"), DrawnExtra {
          icons: vec![icon(), icon(), icon()],
          ..item("")
       }];
@@ -154,7 +154,7 @@ mod tests {
             icons: Vec::new(),
          }
       };
-      let mut items = vec![RenderedAccessory {
+      let mut items = vec![DrawnExtra {
          pieces: vec![piece("wumpus and friends"), piece("another"), piece("TAG")],
          ..item("")
       }];

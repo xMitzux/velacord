@@ -3,12 +3,14 @@ use std::{
       BTreeMap,
       BTreeSet,
    },
-   io::ErrorKind,
    path::Path,
 };
 
 use super::WasmError;
-use crate::Chosen;
+use crate::{
+   Chosen,
+   whole_file,
+};
 
 #[derive(Default)]
 pub struct Choices {
@@ -26,16 +28,12 @@ pub(super) struct Saved {
 
 impl Saved {
    pub(super) fn read(path: &Path) -> Result<Self, String> {
-      let bytes = match std::fs::read(path) {
-         Ok(bytes) => bytes,
-         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-         Err(err) => return Err(format!("{}: {err}", path.display())),
-      };
-      let saved = serde_json::from_slice(&bytes).inspect_err(|err| {
-         let path = path.display();
-         log::warn!("wasm: {path} does not parse, plugins get their defaults: {err}");
-      });
-      Ok(saved.unwrap_or_default())
+      let shown = path.display();
+      let saved = whole_file::load_json(path).map_err(|err| format!("{shown}: {err}"))?;
+      Ok(saved.unwrap_or_else(|err| {
+         log::warn!("plugins: {shown} can't be read, so their settings start fresh: {err}");
+         Self::default()
+      }))
    }
 
    pub(super) fn enabled(&self, name: &str) -> Option<bool> {
@@ -58,7 +56,7 @@ impl Saved {
 }
 
 pub fn choices(path: &Path, name: &str) -> Result<Choices, WasmError> {
-   let mut saved = Saved::read(path).map_err(|why| WasmError::start(name, why))?;
+   let mut saved = Saved::read(path).map_err(|why| WasmError::of(name, why))?;
    Ok(saved.take(name))
 }
 

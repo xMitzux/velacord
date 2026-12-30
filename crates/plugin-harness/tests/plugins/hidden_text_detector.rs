@@ -7,7 +7,7 @@ use plugin_harness::{
 
 fn tag(app: &App, id: u64, text: &str) -> Vec<String> {
    app.happens(&Message::new(id).text(text));
-   app.drawn(Decoration::MessageHeader, id)
+   app.drawn(Decoration::HeaderOfMessage, id)
 }
 
 #[test]

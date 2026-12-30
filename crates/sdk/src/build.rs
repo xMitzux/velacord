@@ -22,6 +22,95 @@ use crate::{
    },
 };
 
+impl Button {
+   pub fn new(label: impl Into<String>, look: ButtonLook) -> Self {
+      Self {
+         look,
+         icon: None,
+         label: label.into(),
+         active: false,
+         disabled: false,
+      }
+   }
+
+   #[must_use]
+   pub fn with(self, icon: Icon) -> Self {
+      Self {
+         icon: Some(icon),
+         ..self
+      }
+   }
+
+   #[must_use]
+   pub fn drawn(self, svg: impl Into<String>) -> Self {
+      self.with(Icon::Drawn(svg.into()))
+   }
+
+   #[must_use]
+   pub fn named(self, icon: &str) -> Self {
+      self.with(Icon::Named(icon.to_owned()))
+   }
+
+   #[must_use]
+   pub fn lit(self, active: bool) -> Self {
+      Self { active, ..self }
+   }
+
+   #[must_use]
+   pub fn locked(self, disabled: bool) -> Self {
+      Self { disabled, ..self }
+   }
+}
+
+impl Words {
+   pub fn new(text: impl Into<String>, lettering: Lettering) -> Self {
+      Self {
+         text: text.into(),
+         color: None,
+         lettering,
+      }
+   }
+
+   #[must_use]
+   pub fn tinted(self, color: impl Into<Option<Color>>) -> Self {
+      Self {
+         color: color.into(),
+         ..self
+      }
+   }
+}
+
+impl Stack {
+   #[must_use]
+   pub const fn new(gap: Gap, align: Align) -> Self {
+      Self {
+         gap,
+         align,
+         wraps: false,
+      }
+   }
+
+   #[must_use]
+   pub fn wrapping(self) -> Self {
+      Self {
+         wraps: true,
+         ..self
+      }
+   }
+}
+
+impl From<Button> for Part {
+   fn from(button: Button) -> Self {
+      Self::Button(button)
+   }
+}
+
+impl From<Words> for Part {
+   fn from(words: Words) -> Self {
+      Self::Words(words)
+   }
+}
+
 fn plain(part: &Part) -> Option<Node> {
    node(0, part)
 }

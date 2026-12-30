@@ -27,7 +27,7 @@ pub enum StreamRefusal {
 }
 
 #[derive(Clone, Debug)]
-pub enum LookError {
+pub enum LookDenied {
    NotOnThisPlatform,
    Failed(String),
 }

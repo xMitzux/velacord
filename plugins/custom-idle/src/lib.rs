@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Tree,
    Verdict,
    screen,
@@ -10,20 +9,14 @@ use velacord_sdk::{
    },
 };
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "tellWhenKept",
-      title = "Tell me when I stayed online",
-      about = "Show a short message each time Discord tried to set you idle",
-      usual = false
-   )]
-   tell_when_kept: bool,
+velacord_sdk::options! {
+   tell_when_kept = switch(off),
+      "Tell me when I stayed online",
+      "Show a short message each time Discord tried to set you idle";
 }
 
-thread_local! {
-   static HOOK: RefCell<Option<wire::Watch>> = const { RefCell::new(None) };
-   static CHOSEN: RefCell<String> = RefCell::new("online".to_owned());
+velacord_sdk::memory! {
+   CHOSEN: String = "online".to_owned();
 }
 
 fn status_of(presence: &Tree) -> Option<String> {
@@ -48,8 +41,7 @@ struct CustomIdle;
 )]
 impl Plugin for CustomIdle {
    async fn start() -> Result<(), String> {
-      let hook = wire::follow(0u32, Op::Presence)?;
-      HOOK.set(Some(hook));
+      wire::follow(0u32, Op::Presence).hold()?;
       Ok(())
    }
 

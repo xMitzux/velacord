@@ -1,37 +1,30 @@
 use velacord_sdk::{
+   Hold,
    ToJson as _,
    build,
+   clock,
+   commands::Slash,
+   names,
+   options::OptionRow,
+   page,
+   wording,
 };
-mod cache;
-mod clock;
 mod notice;
 mod opts;
-mod page;
 
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Spot,
    app,
-   commands::{
-      self,
-      Call,
-      Command,
-      Form,
-   },
+   commands,
+   commands::Call,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
    options,
@@ -48,7 +41,7 @@ use velacord_sdk::{
 };
 
 const HOOK_CREATE: u32 = 1;
-const HOOK_DELETE: u32 = 2;
+const ON_DELETE: u32 = 2;
 const HOOK_SAVE: u32 = 3;
 const COMMAND: u32 = 4;
 const PAGE_ROOT: u32 = 10;
@@ -63,7 +56,6 @@ const KEEP: usize = 300;
 const SHOWN: usize = 50;
 const PREVIEW: usize = 200;
 const SAVE_DELAY_MS: u32 = 8000;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const VIOLET: u32 = 0x7C_5CF6;
 const GREEN: u32 = 0x57_F287;
 const BLUE: u32 = 0x5B_8DEF;
@@ -91,18 +83,16 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:     Vec<Listener>,
-   command:   Option<Command>,
    options:   Options,
    roles:     HashMap<u64, HashSet<u64>>,
    show_done: bool,
    shown:     Vec<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static ITEMS: RefCell<Option<Vec<Item>>> = const { RefCell::new(None) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   ITEMS: Option<Vec<Item>>;
+   SAVING: Cell<bool>;
 }
 
 fn load_options() -> Options {
@@ -121,7 +111,7 @@ fn with_items<R>(work: impl FnOnce(&mut Vec<Item>) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -141,15 +131,15 @@ fn save_now() {
    }
 }
 
-fn sent_at(message: u64) -> u64 {
-   (message >> 22) + DISCORD_EPOCH
+fn when_sent(message: u64) -> u64 {
+   clock::made(message)
 }
 
 async fn my_roles(guild: u64, me: u64) -> HashSet<u64> {
    if let Some(roles) = STATE.with_borrow(|state| state.roles.get(&guild).cloned()) {
       return roles;
    }
-   let roles = cache::my_roles(guild, me).await;
+   let roles = names::roles(guild, me).await;
    STATE.with_borrow_mut(|state| state.roles.insert(guild, roles.clone()));
    roles
 }
@@ -178,14 +168,14 @@ async fn on_create(payload: &Heard) {
             changed
          });
          if changed {
-            save_soon();
+            write_shortly();
             refresh();
          }
       }
       return;
    }
    let json = payload;
-   let guild = notice::guild_of(&json);
+   let guild = json.guild();
    let kind = match notice::classify(&json, me) {
       notice::Ping::Direct if options.dms => "Direct message",
       notice::Ping::Group if options.dms => "Group chat",
@@ -211,7 +201,7 @@ async fn on_create(payload: &Heard) {
       return;
    }
    let place = match guild {
-      Some(guild) => cache::place_label(channel, Some(guild)).await,
+      Some(guild) => names::place(channel, Some(guild)).await,
       None => String::new(),
    };
    with_items(|items| {
@@ -219,14 +209,14 @@ async fn on_create(payload: &Heard) {
          message,
          channel,
          guild,
-         name: notice::author_name(&json),
+         name: names::speaker(&json),
          kind: kind.to_owned(),
          preview: notice::preview(&json, PREVIEW),
          place,
          done: false,
       });
    });
-   save_soon();
+   write_shortly();
    refresh();
 }
 
@@ -240,7 +230,7 @@ fn on_delete(payload: &Heard) {
       before != items.len()
    });
    if removed {
-      save_soon();
+      write_shortly();
       refresh();
    }
 }
@@ -326,7 +316,7 @@ fn build() -> Option<Node> {
          Some(accent),
       )?;
       build::add(&card, build::text(&item.preview, Lettering::Normal));
-      let when = clock::stamp(sent_at(item.message));
+      let when = clock::short_recent(when_sent(item.message));
       let meta = if item.place.is_empty() {
          when
       } else {
@@ -395,7 +385,7 @@ fn toggle_done(message: u64) {
          item.done = !item.done;
       }
    });
-   save_soon();
+   write_shortly();
    refresh();
 }
 
@@ -411,68 +401,64 @@ struct PingInbox;
 impl Plugin for PingInbox {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::switch(
-            "dms",
-            "Direct messages",
-            "Put direct messages and group chats in the inbox",
+         OptionRow::switch(
+            [
+               "dms",
+               "Direct messages",
+               "Put direct messages and group chats in the inbox",
+            ],
             true,
          ),
-         opts::switch(
-            "roles",
-            "Role mentions",
-            "Put mentions of your roles in the inbox",
+         OptionRow::switch(
+            [
+               "roles",
+               "Role mentions",
+               "Put mentions of your roles in the inbox",
+            ],
             true,
          ),
-         opts::switch(
-            "everyone",
-            "@everyone and @here",
-            "Put @everyone and @here pings in the inbox",
+         OptionRow::switch(
+            [
+               "everyone",
+               "@everyone and @here",
+               "Put @everyone and @here pings in the inbox",
+            ],
             false,
          ),
-         opts::switch(
-            "autoDone",
-            "Done when I answer",
-            "Mark everything in a chat as done once you write there",
+         OptionRow::switch(
+            [
+               "autoDone",
+               "Done when I answer",
+               "Mark everything in a chat as done once you write there",
+            ],
             true,
          ),
-         opts::button(
+         OptionRow::button([
             "open",
             "Open the inbox",
             "Shows your mentions, replies and direct messages",
-         ),
+         ]),
       ]);
       let all = Only::ALL;
-      let mut hooks = vec![
-         events::listen(HOOK_CREATE, "MESSAGE_CREATE", all).map_err(|_| {
-            "This Discord version doesn't share new messages with plugins".to_owned()
-         })?,
-      ];
-      match events::listen(HOOK_DELETE, "MESSAGE_DELETE", all) {
-         Ok(hook) => hooks.push(hook),
-         Err(err) => app::note(&format!("deleted messages stay in the inbox: {err:?}")),
-      }
-      let command = commands::add(
-         COMMAND,
+      events::listen(HOOK_CREATE, "MESSAGE_CREATE", all)
+         .needed("This Discord version doesn't share new messages with plugins")?;
+      events::listen(ON_DELETE, "MESSAGE_DELETE", all).offer("deleted messages stay in the inbox");
+      Slash::new(
          "inbox",
          "Open your inbox of mentions, replies and direct messages",
-         None,
-         &Form::Words,
       )
-      .inspect_err(|err| app::note(&format!("no /inbox: {err:?}")))
-      .ok();
+      .offer(COMMAND);
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
          state.options = load_options();
       });
       Ok(())
    }
 
    async fn heard(tag: u32, payload: &Heard) {
-      match tag {
-         HOOK_CREATE => on_create(payload).await,
-         HOOK_DELETE => on_delete(payload),
-         _ => {},
+      if tag == HOOK_CREATE {
+         on_create(payload).await;
+      } else {
+         on_delete(payload);
       }
    }
 
@@ -519,11 +505,11 @@ impl Plugin for PingInbox {
                }
                count
             });
-            save_soon();
+            write_shortly();
             refresh();
             screen::toast(&format!(
                "Marked {} as done",
-               cache::plural(count, "item", "items")
+               wording::count(count, "item", "items")
             ));
          },
          (CLEAR_DONE, Touch::Pressed) => {

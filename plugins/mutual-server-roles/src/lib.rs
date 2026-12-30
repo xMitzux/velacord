@@ -1,34 +1,25 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Tree,
    app,
+   clock,
+   clock::Moment,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
 };
 
-const FRESH_MS: u64 = 60_000;
+const FRESH_FOR: u64 = 60_000;
 const REMEMBERED: usize = 500;
 const SHOWN_SERVERS: usize = 5;
 const ROLES_PER_SERVER: usize = 3;
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
 struct Shared {
    server: String,
    roles:  Vec<String>,
@@ -36,45 +27,20 @@ struct Shared {
    joined: Option<String>,
 }
 
-thread_local! {
-   static SECTION: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static FOUND: RefCell<HashMap<u64, (Option<String>, u64)>> = RefCell::new(HashMap::new());
-   static LOOKING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
-}
-
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
-fn id_of(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
+velacord_sdk::memory! {
+   SECTION: Option<Marker>;
+   FOUND: HashMap<u64, (Option<String>, u64)>;
+   LOOKING: HashSet<u64>;
 }
 
 fn joined_on(iso: &str) -> Option<String> {
-   let date = iso.get(..10)?;
-   let mut parts = date.split('-');
-   let year = parts.next()?;
-   let month = parts.next()?.parse::<usize>().ok()?;
-   let day = parts.next()?.parse::<u32>().ok()?;
-   Some(format!(
-      "joined {day} {} {year}",
-      MONTHS.get(month.checked_sub(1)?)?
-   ))
+   let joined = Moment::utc(clock::read(iso)?).date();
+   Some(format!("joined {}", joined.short()))
 }
 
 async fn guild(id: u64) -> Option<Tree> {
-   let rows = past::ask(
-      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1".to_owned(),
-      vec![format!("{id:020}")],
-   )
-   .await
-   .ok()?;
-   Tree::parse(&text_of(rows.rows.first()?.first())?)
+   let query = "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1";
+   past::first(query, vec![format!("{id:020}")]).await.tree(0)
 }
 
 async fn shared(user: u64) -> Result<Vec<Shared>, String> {
@@ -85,13 +51,13 @@ async fn shared(user: u64) -> Result<Vec<Shared>, String> {
    .await?;
    let mut found = Vec::new();
    for row in &rows.rows {
-      let Some(guild_id) = text_of(row.first()).and_then(|key| {
+      let Some(guild_id) = row.any_text(0).and_then(|key| {
          key.split_once(':')
             .and_then(|(guild, _)| guild.parse::<u64>().ok())
       }) else {
          continue;
       };
-      let Some(member) = text_of(row.get(1)).and_then(|text| Tree::parse(&text)) else {
+      let Some(member) = row.tree(1) else {
          continue;
       };
       let Some(server) = guild(guild_id).await else {
@@ -109,7 +75,7 @@ async fn shared(user: u64) -> Result<Vec<Shared>, String> {
             roles
                .items()
                .iter()
-               .filter_map(id_of)
+               .filter_map(Tree::as_id)
                .collect::<HashSet<_>>()
          })
          .unwrap_or_default();
@@ -117,7 +83,7 @@ async fn shared(user: u64) -> Result<Vec<Shared>, String> {
          .list("roles")
          .iter()
          .filter_map(|role| {
-            let id = role.at("id").as_ref().and_then(id_of)?;
+            let id = role.id("id")?;
             if id == guild_id || !held.contains(&id) {
                return None;
             }
@@ -169,7 +135,7 @@ fn summary(found: &[Shared]) -> Option<String> {
       .join("  ·  ");
    let rest = found.len().saturating_sub(SHOWN_SERVERS);
    if rest > 0 {
-      listed.push_str(&format!("  ·  and {rest} more servers"));
+      listed.push_str(&format!("  ·  plus {rest} other servers"));
    }
    Some(listed)
 }
@@ -196,19 +162,12 @@ impl Plugin for MutualServerRoles {
       let known = FOUND.with_borrow(|found| found.get(&id).cloned());
       let stale = known
          .as_ref()
-         .is_none_or(|(_, at)| app::clock().saturating_sub(*at) > FRESH_MS);
+         .is_none_or(|(_, at)| app::clock().saturating_sub(*at) > FRESH_FOR);
       if stale && LOOKING.with_borrow_mut(|looking| looking.insert(id)) {
          app::later(0u32, id);
       }
       let text = known?.0?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: None,
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(text, None))
    }
 
    async fn later(_tag: u32, id: u64) {

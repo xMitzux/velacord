@@ -34,7 +34,7 @@ pub fn pill(ix: &CodeMap<'_>) -> Found<RailPill> {
    let sites = ix
       .text(NAME)
       .into_iter()
-      .flat_map(|at| ix.loads_of(at..at + 1))
+      .flat_map(|at| ix.reads_of(at..at + 1))
       .filter_map(|(site, _)| ix.function(site).map(|func| (site, func)))
       .collect::<Vec<_>>();
    let mut tiles = sites
@@ -44,7 +44,7 @@ pub fn pill(ix: &CodeMap<'_>) -> Found<RailPill> {
    crate::distinct(&mut tiles);
    let mut found = Vec::new();
    for (site, func) in &sites {
-      let Some(&(_, build)) = func.calls_at().iter().find(|(at, callee)| {
+      let Some(&(_, build)) = func.calls_near().iter().find(|(at, callee)| {
          at > site
             && ix.func(*callee).is_ok_and(|callee| {
                let callers = callee.callers();
@@ -55,7 +55,7 @@ pub fn pill(ix: &CodeMap<'_>) -> Found<RailPill> {
          continue;
       };
       let end = func
-         .calls_at()
+         .calls_near()
          .iter()
          .find_map(|&(at, callee)| (at > *site && callee == build).then_some(at));
       if let Some(state) = end.and_then(|end| state(&decode(ix, *site, end), second)) {
@@ -64,7 +64,7 @@ pub fn pill(ix: &CodeMap<'_>) -> Found<RailPill> {
    }
    crate::distinct(&mut found);
    let (build, state) = one("the server list's unread mark", &found)?;
-   crate::locate::entry_hookable(ix, build)?;
+   crate::locate::check_entry_for_hook(ix, build)?;
    Ok(RailPill { build, state })
 }
 

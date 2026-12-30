@@ -1,18 +1,16 @@
-mod cache;
 mod notice;
 mod opts;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    app,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
    options,
+   options::OptionRow,
 };
 
 const MESSAGES: u32 = 1;
@@ -27,12 +25,11 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
    options: Options,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_options() -> Options {
@@ -96,12 +93,10 @@ fn matches(payload: &Heard) -> bool {
       if matches!(ping, notice::Ping::Mention | notice::Ping::Reply) && !options.personal {
          return false;
       }
-      let mut text = cache::text(&json, "content")
-         .unwrap_or_default()
-         .to_lowercase();
+      let mut text = json.word("content").unwrap_or_default().to_lowercase();
       for embed in json.list("embeds") {
          for key in ["title", "description"] {
-            if let Some(more) = cache::text(&embed, key) {
+            if let Some(more) = embed.word(key) {
                text.push('\n');
                text.push_str(&more.to_lowercase());
             }
@@ -131,29 +126,34 @@ impl Plugin for QuietWords {
             "One word or phrase per line, or separated by commas. Letter case doesn't matter",
             "",
          ),
-         opts::switch(
-            "whole",
-            "Whole words only",
-            "Match giveaway but not giveaways",
+         OptionRow::switch(
+            [
+               "whole",
+               "Only if it's the whole word",
+               "Match giveaway but not giveaways",
+            ],
             true,
          ),
-         opts::switch(
-            "personal",
-            "Also mentions of me",
-            "Messages that mention or reply to me stay quiet too when they contain a quiet word",
+         OptionRow::switch(
+            [
+               "personal",
+               "Also mentions of me",
+               "Messages that mention or reply to me stay quiet too when they contain a quiet word",
+            ],
             false,
          ),
-         opts::switch(
-            "dms",
-            "Also direct messages",
-            "Direct messages and group chats stay quiet too when they contain a quiet word",
+         OptionRow::switch(
+            [
+               "dms",
+               "Also direct messages",
+               "Direct messages and group chats stay quiet too when they contain a quiet word",
+            ],
             false,
          ),
       ]);
       let all = Only::ALL;
-      let hook = events::listen_first(MESSAGES, "MESSAGE_CREATE", all)?;
+      events::listen_first(MESSAGES, "MESSAGE_CREATE", all).hold()?;
       STATE.with_borrow_mut(|state| {
-         state.hooks = vec![hook];
          state.options = load_options();
       });
       Ok(())

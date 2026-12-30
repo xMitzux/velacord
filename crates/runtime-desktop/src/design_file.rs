@@ -32,7 +32,7 @@ const MOST_PICTURES: usize = 16;
 const MOST_PICTURE: usize = 12 << 20;
 const MOST_SIDE: u32 = 8192;
 const MOST_MEMORY: u64 = 256 << 20;
-const MOST_NAME: usize = 64;
+const NAME_ROOM: usize = 64;
 const WIDEST: u32 = 1920;
 const TALLEST: u32 = 1080;
 const QUALITY: u8 = 90;
@@ -40,7 +40,8 @@ const PREFIX: &str = "background-";
 
 const NOT_OURS: &str = "This file is not a Velacord design.";
 const DAMAGED: &str = "This file is damaged. Ask for it to be sent again.";
-const TOO_NEW: &str = "This design was made with a newer Velacord. Update Velacord, then open it again.";
+const TOO_NEW: &str =
+   "This design was made with a newer Velacord. Update Velacord, then open it again.";
 const TOO_BIG: &str = "This design is too big to open.";
 const BAD_PICTURE: &str = "A picture in this file can't be opened, so nothing was imported.";
 
@@ -65,11 +66,15 @@ struct Packed {
 pub fn export(from: &Path, name: &str, design: &str, pictures: &[String]) -> Result<bool, String> {
    let text = pack(from, design, pictures)?;
    let suggested = format!("{}.{ENDING}", file_name(name));
-   let Some(chosen) = phoenix_ui_desktop::save_path(&phoenix_ui_desktop::Pick::SAVE_DESIGN, &suggested)
+   let Some(chosen) =
+      phoenix_ui_desktop::choose_target(&phoenix_ui_desktop::Pick::SAVE_DESIGN, &suggested)
    else {
       return Ok(false);
    };
-   let to = if chosen.extension().is_some_and(|ending| ending.eq_ignore_ascii_case(ENDING)) {
+   let to = if chosen
+      .extension()
+      .is_some_and(|ending| ending.eq_ignore_ascii_case(ENDING))
+   {
       chosen
    } else {
       let mut longer = chosen.into_os_string();
@@ -80,15 +85,15 @@ pub fn export(from: &Path, name: &str, design: &str, pictures: &[String]) -> Res
       }
       longer
    };
-   fs::write(&to, text).map_err(|err| format!("The file could not be saved: {err}"))?;
+   fs::write(&to, text).map_err(|err| format!("Couldn't save the file: {err}"))?;
    Ok(true)
 }
 
 pub fn import(into: &Path) -> Result<Option<ImportedDesign>, String> {
-   let Some(from) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::DESIGN) else {
+   let Some(from) = phoenix_ui_desktop::choose_path(&phoenix_ui_desktop::Pick::DESIGN) else {
       return Ok(None);
    };
-   let unreadable = |err: std::io::Error| format!("The file could not be read: {err}");
+   let unreadable = |err: std::io::Error| format!("Couldn't read the file: {err}");
    let mut bytes = Vec::new();
    fs::File::open(from)
       .map_err(unreadable)?
@@ -167,7 +172,9 @@ fn unpack(bytes: &[u8], into: &Path) -> Result<ImportedDesign, String> {
       if picture.data.len() > MOST_PICTURE.div_ceil(3) * 4 {
          return Err(TOO_BIG.to_owned());
       }
-      let data = STANDARD.decode(picture.data).map_err(|_err| DAMAGED.to_owned())?;
+      let data = STANDARD
+         .decode(picture.data)
+         .map_err(|_err| DAMAGED.to_owned())?;
       let shown = decode(&data).map_err(|_err| BAD_PICTURE.to_owned())?;
       let data = jpeg(&shown)?;
       let stored = format!("{PREFIX}{:08x}.jpg", crc32fast::hash(&data));
@@ -176,7 +183,10 @@ fn unpack(bytes: &[u8], into: &Path) -> Result<ImportedDesign, String> {
    store(into, &ready)?;
    Ok(ImportedDesign {
       design:   file.design,
-      pictures: ready.into_iter().map(|(name, stored, _)| (name, stored)).collect(),
+      pictures: ready
+         .into_iter()
+         .map(|(name, stored, _)| (name, stored))
+         .collect(),
    })
 }
 
@@ -232,7 +242,7 @@ fn jpeg(picture: &DynamicImage) -> Result<Vec<u8>, String> {
 
 fn plain_name(name: &str) -> bool {
    !name.is_empty()
-      && name.len() <= MOST_NAME
+      && name.len() <= NAME_ROOM
       && !name.starts_with('.')
       && !name.ends_with('.')
       && name
@@ -258,7 +268,7 @@ fn file_name(name: &str) -> String {
             ' '
          }
       })
-      .take(MOST_NAME)
+      .take(NAME_ROOM)
       .collect::<String>();
    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
    let low = clean.to_ascii_lowercase();
@@ -278,7 +288,8 @@ mod tests {
 
    impl Folder {
       fn new(name: &str) -> Self {
-         let path = std::env::temp_dir().join(format!("velacord-design-{}-{name}", std::process::id()));
+         let path =
+            std::env::temp_dir().join(format!("velacord-design-{}-{name}", std::process::id()));
          let _ = fs::remove_dir_all(&path);
          fs::create_dir_all(&path).expect("test folder");
          Self(path)
@@ -305,9 +316,11 @@ mod tests {
          design:    design.to_owned(),
          pictures:  pictures
             .iter()
-            .map(|(name, data)| Packed {
-               name: (*name).to_owned(),
-               data: STANDARD.encode(data),
+            .map(|(name, data)| {
+               Packed {
+                  name: (*name).to_owned(),
+                  data: STANDARD.encode(data),
+               }
             })
             .collect(),
       })
@@ -360,7 +373,15 @@ mod tests {
    #[test]
    fn broken_files_are_refused() {
       let into = Folder::new("broken");
-      for bytes in [&b""[..], b"hello", b"\x89PNG\r\n", b"[]", b"{}", b"{\"velatheme\":0}", b"null"] {
+      for bytes in [
+         &b""[..],
+         b"hello",
+         b"\x89PNG\r\n",
+         b"[]",
+         b"{}",
+         b"{\"velatheme\":0}",
+         b"null",
+      ] {
          assert_eq!(refused(bytes, &into), NOT_OURS);
       }
       let whole = file("x", &[("a.jpg", &picture(8, 8))]);
@@ -380,12 +401,23 @@ mod tests {
    #[test]
    fn oversized_files_are_refused() {
       let into = Folder::new("oversized");
-      assert_eq!(refused(&file(&"x".repeat(MOST_DESIGN + 1), &[]), &into), TOO_BIG);
+      assert_eq!(
+         refused(&file(&"x".repeat(MOST_DESIGN + 1), &[]), &into),
+         TOO_BIG
+      );
       let small = picture(8, 8);
-      let names = (0..=MOST_PICTURES).map(|at| format!("{at}.jpg")).collect::<Vec<_>>();
-      let many = names.iter().map(|name| (name.as_str(), small.as_slice())).collect::<Vec<_>>();
+      let names = (0..=MOST_PICTURES)
+         .map(|at| format!("{at}.jpg"))
+         .collect::<Vec<_>>();
+      let many = names
+         .iter()
+         .map(|name| (name.as_str(), small.as_slice()))
+         .collect::<Vec<_>>();
       assert_eq!(refused(&file("x", &many), &into), TOO_BIG);
-      assert_eq!(refused(&file("x", &[("a.jpg", &vec![0; MOST_PICTURE + 3])]), &into), TOO_BIG);
+      assert_eq!(
+         refused(&file("x", &[("a.jpg", &vec![0; MOST_PICTURE + 3])]), &into),
+         TOO_BIG
+      );
       let huge = picture(9000, 2);
       assert_eq!(refused(&file("x", &[("a.jpg", &huge)]), &into), BAD_PICTURE);
    }
@@ -394,11 +426,30 @@ mod tests {
    fn malicious_names_and_pictures_are_refused() {
       let into = Folder::new("malicious");
       let good = picture(8, 8);
-      for name in ["../a.jpg", "..\\a.jpg", "C:\\a.jpg", "/a.jpg", "a/b.jpg", ".hidden", "", "a\0.jpg"] {
-         assert_eq!(refused(&file("x", &[(name, &good)]), &into), DAMAGED, "{name}");
+      for name in [
+         "../a.jpg",
+         "..\\a.jpg",
+         "C:\\a.jpg",
+         "/a.jpg",
+         "a/b.jpg",
+         ".hidden",
+         "",
+         "a\0.jpg",
+      ] {
+         assert_eq!(
+            refused(&file("x", &[(name, &good)]), &into),
+            DAMAGED,
+            "{name}"
+         );
       }
-      assert_eq!(refused(&file("x", &[("a.jpg", &good), ("a.jpg", &good)]), &into), DAMAGED);
-      let program = file("x", &[("ok.jpg", &good), ("a.jpg", b"MZ this is a program")]);
+      assert_eq!(
+         refused(&file("x", &[("a.jpg", &good), ("a.jpg", &good)]), &into),
+         DAMAGED
+      );
+      let program = file("x", &[
+         ("ok.jpg", &good),
+         ("a.jpg", b"MZ this is a program"),
+      ]);
       assert_eq!(refused(&program, &into), BAD_PICTURE);
    }
 

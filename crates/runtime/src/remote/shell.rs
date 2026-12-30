@@ -1,9 +1,7 @@
 use std::{
-   fs,
    io::{
       self,
       BufReader,
-      Write as _,
    },
    net::{
       Ipv4Addr,
@@ -31,7 +29,7 @@ use super::{
    guard::{
       self,
       TOKEN,
-      random_token,
+      fresh_token,
    },
    http::{
       self,
@@ -39,16 +37,19 @@ use super::{
    },
    routes,
 };
-use crate::shared::held;
+use crate::{
+   shared::held,
+   whole_file,
+};
 
 const PORT: u16 = 4242;
 const MORE_PORTS: u16 = 10;
 const PATIENCE: Duration = Duration::from_secs(15);
-const LOOK_AGAIN: Duration = Duration::from_millis(100);
+const TRY_AGAIN_AFTER: Duration = Duration::from_millis(100);
 
 static WANTED: AtomicBool = AtomicBool::new(false);
 static ADDRESS: Mutex<Option<SocketAddr>> = Mutex::new(None);
-static TOKEN_FILE: OnceLock<PathBuf> = OnceLock::new();
+static FILE_WITH_TOKEN: OnceLock<PathBuf> = OnceLock::new();
 
 #[must_use]
 pub fn enabled() -> bool {
@@ -63,7 +64,7 @@ pub fn set_flag(on: bool) {
    crate::traffic::clear();
    let address = *held(&ADDRESS);
    if let Some(address) = address
-      && let Err(error) = TcpStream::connect_timeout(&address, LOOK_AGAIN)
+      && let Err(error) = TcpStream::connect_timeout(&address, TRY_AGAIN_AFTER)
    {
       log::warn!("remote shell: stopping: {error}");
    }
@@ -71,26 +72,24 @@ pub fn set_flag(on: bool) {
 
 pub fn set_enabled(on: bool) {
    set_flag(on);
-   ensure_started();
+   start_if_needed();
 }
 
-pub fn ensure_started() {
+pub fn start_if_needed() {
    let mut address = held(&ADDRESS);
    if !enabled() || address.is_some() {
       return;
    }
-   let (listener, at) = match listen() {
-      Ok(listening) => listening,
-      Err(error) => {
-         log::error!("remote shell: bind 127.0.0.1 failed: {error}");
-         return;
+   match listen() {
+      Ok((listener, at)) => {
+         *address = Some(at);
+         drop(address);
+         save_token();
+         log::info!("debug shell: open at http://{at}");
+         thread::spawn(move || serve(listener));
       },
-   };
-   *address = Some(at);
-   drop(address);
-   save_token();
-   log::info!("debug shell listening on http://{at}");
-   thread::spawn(move || serve(listener));
+      Err(error) => log::error!("debug shell: 127.0.0.1 can't be opened: {error}"),
+   }
 }
 
 fn listen() -> io::Result<(TcpListener, SocketAddr)> {
@@ -120,12 +119,12 @@ fn serve(listener: TcpListener) {
             });
          },
          Err(error) => {
-            log::warn!("remote shell accept: {error}");
-            thread::sleep(LOOK_AGAIN);
+            log::warn!("debug shell: a connection failed: {error}");
+            thread::sleep(TRY_AGAIN_AFTER);
          },
       }
    }
-   log::info!("remote shell stopped");
+   log::info!("debug shell: closed");
 }
 
 fn talk(mut stream: &TcpStream) -> io::Result<()> {
@@ -141,54 +140,37 @@ fn talk(mut stream: &TcpStream) -> io::Result<()> {
 }
 
 #[must_use]
-pub fn dashboard_url() -> String {
+pub fn link_to_dashboard() -> String {
    let address = *held(&ADDRESS);
    let address = address.unwrap_or_else(|| (Ipv4Addr::LOCALHOST, PORT).into());
    let token = TOKEN.get().map(|token| format!("?token={token}"));
    format!("http://{address}/ui{}", token.unwrap_or_default())
 }
 
-pub fn require_token(file: &Path) {
-   TOKEN.get_or_init(random_token);
-   TOKEN_FILE.get_or_init(|| file.to_owned());
+pub fn check_token(file: &Path) {
+   TOKEN.get_or_init(fresh_token);
+   FILE_WITH_TOKEN.get_or_init(|| file.to_owned());
    save_token();
 }
 
 fn save_token() {
    let address = *held(&ADDRESS);
-   let Some(((token, file), address)) = TOKEN.get().zip(TOKEN_FILE.get()).zip(address) else {
+   let Some(((token, file), address)) = TOKEN.get().zip(FILE_WITH_TOKEN.get()).zip(address) else {
       return;
    };
-   let file = token_file(file, address.port());
-   if let Err(error) = write_for_owner(&file, token) {
-      log::warn!("remote shell: writing {}: {error}", file.display());
+   let file = file_with_token(file, address.port());
+   if let Err(error) = whole_file::replace(&file, token.as_bytes()) {
+      log::warn!("debug shell: {} can't be written: {error}", file.display());
    }
 }
 
-fn token_file(usual: &Path, port: u16) -> PathBuf {
+fn file_with_token(usual: &Path, port: u16) -> PathBuf {
    if port == PORT {
       return usual.to_owned();
    }
    let mut name = usual.as_os_str().to_owned();
    name.push(format!("-{port}"));
    name.into()
-}
-
-fn write_for_owner(file: &Path, text: &str) -> io::Result<()> {
-   let mut options = fs::File::options();
-   options.write(true).create(true).truncate(true);
-   #[cfg(unix)]
-   {
-      use std::os::unix::fs::OpenOptionsExt as _;
-
-      let gone = fs::remove_file(file);
-      gone.or_else(|error| {
-         let was_missing = error.kind() == io::ErrorKind::NotFound;
-         was_missing.then_some(()).ok_or(error)
-      })?;
-      options.mode(0o600);
-   }
-   options.open(file)?.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -198,8 +180,8 @@ mod tests {
    #[test]
    fn a_second_discord_keeps_its_token_in_its_own_file() {
       let usual = Path::new("data").join("debug-shell-token");
-      assert_eq!(token_file(&usual, PORT), usual);
+      assert_eq!(file_with_token(&usual, PORT), usual);
       let second = Path::new("data").join("debug-shell-token-4243");
-      assert_eq!(token_file(&usual, 4243), second);
+      assert_eq!(file_with_token(&usual, 4243), second);
    }
 }

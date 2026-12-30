@@ -1,14 +1,12 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Icon,
    Message,
    Tree,
    app,
+   coding,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
@@ -53,18 +51,6 @@ const ENGINES: [Engine; 6] = [
 struct Picture {
    name: String,
    link: String,
-}
-
-thread_local! {
-   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
-}
-
-fn choice(label: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   None,
-      danger: false,
-   }
 }
 
 fn is_picture(file: &Tree) -> bool {
@@ -137,23 +123,14 @@ fn pictures_in(message: &Message) -> Vec<Picture> {
    pictures
 }
 
-fn escaped(link: &str) -> String {
-   let mut out = String::with_capacity(link.len() * 2);
-   for byte in link.bytes() {
-      if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-         out.push(char::from(byte));
-      } else {
-         out.push_str(&format!("%{byte:02X}"));
-      }
-   }
-   out
-}
-
 async fn pick_engine(child: Option<u32>) -> Option<&'static Engine> {
    let index = match child {
       Some(index) => index,
       None => {
-         let names = ENGINES.iter().map(|engine| choice(engine.name)).collect();
+         let names = ENGINES
+            .iter()
+            .map(|engine| Choice::new(engine.name))
+            .collect();
          screen::ask(Some("Search with".to_owned()), None, names).await?
       },
    };
@@ -164,7 +141,7 @@ async fn pick_picture(pictures: Vec<Picture>) -> Option<Picture> {
    let index = if pictures.len() > 1 {
       let names = pictures
          .iter()
-         .map(|picture| choice(&picture.name))
+         .map(|picture| Choice::new(&picture.name))
          .collect();
       screen::ask(Some("Which image?".to_owned()), None, names).await?
    } else {
@@ -184,16 +161,21 @@ struct ReverseImageSearch;
 )]
 impl Plugin for ReverseImageSearch {
    async fn start() -> Result<(), String> {
-      let row = menus::add(SEARCH, Menu::Message, &Row {
-         face:       Choice {
+      menus::keep(
+         SEARCH,
+         Menu::Message,
+         Row::of(Choice {
             icon: Some(Icon::Named("MagnifyingGlass".to_owned())),
-            ..choice("Reverse image search")
-         },
-         order:      0,
-         asks_first: true,
-         children:   ENGINES.iter().map(|engine| choice(engine.name)).collect(),
-      })?;
-      ROW.set(Some(row));
+            ..Choice::new("Search by this picture")
+         })
+         .asking()
+         .with(
+            ENGINES
+               .iter()
+               .map(|engine| Choice::new(engine.name))
+               .collect(),
+         ),
+      )?;
       Ok(())
    }
 
@@ -213,8 +195,11 @@ impl Plugin for ReverseImageSearch {
       let Some(picture) = pick_picture(pictures).await else {
          return;
       };
-      if let Err(err) = screen::open_link(&format!("{}{}", engine.address, escaped(&picture.link)))
-      {
+      if let Err(err) = screen::open_link(&format!(
+         "{}{}",
+         engine.address,
+         coding::percent(&picture.link)
+      )) {
          app::warn(&format!(
             "reverse-image-search: {} did not open: {}",
             engine.name,

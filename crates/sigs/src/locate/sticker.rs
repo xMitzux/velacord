@@ -17,11 +17,11 @@ use crate::{
       Step,
       Value,
    },
-   locate::CodePatch,
+   locate::PatchOfCode,
    pick::Pick,
 };
 
-const NO_SELECT: isize = 0x5A;
+const NOT_SELECTABLE: isize = 0x5A;
 
 #[derive(Clone, Copy)]
 struct Picker {
@@ -48,17 +48,17 @@ const PICKERS: [Picker; 3] = [
    },
 ];
 
-pub fn sticker_send(ix: &CodeMap<'_>) -> Found<usize> {
+pub fn sends_sticker(ix: &CodeMap<'_>) -> Found<usize> {
    const SPAN: &[u8] = b"::chat_send_sticker_now::{{closure}}";
-   let mut func = ix.literal(SPAN).one("sticker send span")?;
-   for caller in ["sticker send update", "sticker send"] {
+   let mut func = ix.literal(SPAN).one("span around sending a sticker")?;
+   for caller in ["update that sends a sticker", "sticker send"] {
       func = func.callers().one(caller)?;
    }
    Ok(func.start)
 }
 
 pub fn sticker_queue(ix: &CodeMap<'_>) -> Found<usize> {
-   let send = sticker_send(ix)?;
+   let send = sends_sticker(ix)?;
    let pick = ix.func(send)?.callers().one("sticker pick")?;
    ix.funcs(pick.calls().into_iter().filter(|&callee| callee != send))
       .filter(|func| func.callers().len() == 1)
@@ -77,11 +77,11 @@ pub struct PickerClose {
 const PICKER_HEAD: usize = 64;
 
 pub fn picker_close(ix: &CodeMap<'_>) -> Found<PickerClose> {
-   let send = sticker_send(ix)?;
+   let send = sends_sticker(ix)?;
    let pick = ix.func(send)?.callers().one("sticker pick")?;
    let steps = ix.func(send)?.steps();
    let isa = ix.isa;
-   let arg0 = isa.arg(0).ok_or("no argument registers")?;
+   let arg0 = isa.arg(0).ok_or("arguments aren't in registers")?;
    let head = &steps[..steps.len().min(PICKER_HEAD)];
    let (field, none) = head
       .iter()
@@ -181,11 +181,11 @@ const LOCK_IDS: [&[u8]; 3] = [
    b"sticker-lock-badge",
    b"sticker-lock-icon",
 ];
-const RAIL_ITEM: &[u8] = b"sticker-rail-item";
+const ITEM_IN_RAIL: &[u8] = b"sticker-rail-item";
 const LOCK_HEAD: usize = 12;
 const LOCK_ICON_MIN: u64 = 0x1_0000;
 
-pub fn lock_badges(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
+pub fn lock_badges(ix: &CodeMap<'_>) -> Found<Vec<PatchOfCode>> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("only x86-64 builds are supported".to_owned());
    }
@@ -204,7 +204,7 @@ pub fn lock_badges(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
    if starts.is_empty() {
       return Err("no sticker lock badge".to_owned());
    }
-   for hit in ix.text(RAIL_ITEM) {
+   for hit in ix.text(ITEM_IN_RAIL) {
       for rail in ix.loaders(hit..hit + 1).iter() {
          for callee in rail.calls() {
             if let Ok(func) = ix.func(callee)
@@ -240,7 +240,7 @@ pub struct ServerIcons {
 }
 
 pub fn server_icons(ix: &CodeMap<'_>) -> Found<ServerIcons> {
-   let address = ix.literal(ICON_PATH).one("server icon address")?;
+   let address = ix.literal(ICON_PATH).one("address of a server's icon")?;
    let builders = address
       .callers()
       .iter()
@@ -257,7 +257,7 @@ pub fn server_icons(ix: &CodeMap<'_>) -> Found<ServerIcons> {
    for (rail, calls, from_str) in &builders {
       let tables = ix
          .image
-         .pointers_to(rail.start)
+         .words_leading_to(rail.start)
          .into_iter()
          .filter_map(|slot| slot.checked_sub(CLOSURE_CALL * width))
          .collect::<Vec<_>>();
@@ -292,11 +292,11 @@ pub fn server_icons(ix: &CodeMap<'_>) -> Found<ServerIcons> {
 
 const STICKER_GRID: &[u8] = b"sticker-guild-upsell";
 
-fn pack_lock(ix: &CodeMap<'_>, icons: &BTreeSet<u64>) -> Found<CodePatch> {
+fn pack_lock(ix: &CodeMap<'_>, icons: &BTreeSet<u64>) -> Found<PatchOfCode> {
    let mut sites = BTreeSet::new();
    for hit in ix.text(STICKER_GRID) {
       for grid in ix.loaders(hit..hit + 1).iter() {
-         for (site, callee) in grid.calls_at() {
+         for (site, callee) in grid.calls_near() {
             if !patchable_call(ix, site) {
                continue;
             }
@@ -335,17 +335,17 @@ fn patchable_call(ix: &CodeMap<'_>, site: usize) -> bool {
    matches!(ix.image.read(site, 2), Some(&[0xE8, _] | &[0xFF, 0x15]))
 }
 
-fn call_to(ix: &CodeMap<'_>, site: usize, target: usize) -> Found<CodePatch> {
+fn call_to(ix: &CodeMap<'_>, site: usize, target: usize) -> Found<PatchOfCode> {
    match ix.image.read(site, 2) {
       Some(&[0xE8, _]) => {
          let rel = i32::try_from(target as i64 - (site as i64 + 5))
-            .map_err(|_| format!("{target:#x} is out of reach of {site:#x}"))?;
-         CodePatch::at(ix, site + 1, &rel.to_le_bytes())
+            .map_err(|_| format!("{site:#x} can't jump as far as {target:#x}"))?;
+         PatchOfCode::at(ix, site + 1, &rel.to_le_bytes())
       },
       Some(&[0xFF, 0x15]) => {
          let rel = ix
             .image
-            .pointers_to(target)
+            .words_leading_to(target)
             .into_iter()
             .filter(|&slot| {
                ix.image
@@ -355,9 +355,9 @@ fn call_to(ix: &CodeMap<'_>, site: usize, target: usize) -> Found<CodePatch> {
             })
             .find_map(|slot| i32::try_from(slot as i64 - (site as i64 + 6)).ok())
             .ok_or_else(|| format!("no pointer to {target:#x} is in reach of {site:#x}"))?;
-         CodePatch::at(ix, site + 2, &rel.to_le_bytes())
+         PatchOfCode::at(ix, site + 2, &rel.to_le_bytes())
       },
-      _ => Err(format!("{site:#x} is no call")),
+      _ => Err(format!("{site:#x} should be a call")),
    }
 }
 
@@ -417,19 +417,19 @@ fn is_near_jump(ix: &CodeMap<'_>, branch: Step) -> Found<bool> {
    match ix.image.read(branch.at, 2) {
       Some(&[0x0F, 0x80..=0x8F]) => Ok(true),
       Some(&[0x70..=0x7F, _]) => Ok(false),
-      _ => Err(format!("{:#x} is no conditional jump", branch.at)),
+      _ => Err(format!("{:#x} should be a conditional jump", branch.at)),
    }
 }
 
-fn x86_jump(ix: &CodeMap<'_>, branch: Step) -> Found<CodePatch> {
+fn x86_jump(ix: &CodeMap<'_>, branch: Step) -> Found<PatchOfCode> {
    if is_near_jump(ix, branch)? {
-      CodePatch::at(ix, branch.at, &[0x90, 0xE9])
+      PatchOfCode::at(ix, branch.at, &[0x90, 0xE9])
    } else {
-      CodePatch::at(ix, branch.at, &[0xEB])
+      PatchOfCode::at(ix, branch.at, &[0xEB])
    }
 }
 
-pub fn locked_gates(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
+pub fn gates_that_lock(ix: &CodeMap<'_>) -> Found<Vec<PatchOfCode>> {
    let mut seen = BTreeSet::new();
    let mut patches = Vec::new();
    for picker in PICKERS {
@@ -446,7 +446,7 @@ pub fn locked_gates(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
       }
       if found.len() > 1 {
          return Err(format!(
-            "sticker gates in {} matched {} times",
+            "sticker gates in {} fit {} times",
             picker.source,
             found.len()
          ));
@@ -461,35 +461,35 @@ pub fn locked_gates(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
       }
    }
    if patches.is_empty() {
-      return Err("no sticker picker gates".into());
+      return Err("nothing holds stickers back in the picker".into());
    }
    Ok(patches)
 }
 
-fn always(ix: &CodeMap<'_>, branch: Step) -> Found<CodePatch> {
+fn always(ix: &CodeMap<'_>, branch: Step) -> Found<PatchOfCode> {
    let Op::Fork(target) = branch.op else {
-      return Err(format!("{:#x} is no branch", branch.at));
+      return Err(format!("{:#x} should be a jump", branch.at));
    };
    match ix.isa {
-      Isa::X86_64 { .. } => x86_cond(ix, branch, 0x1),
+      Isa::X86_64 { .. } => condition_on_x86(ix, branch, 0x1),
       Isa::Aarch64 => {
-         CodePatch::at(
+         PatchOfCode::at(
             ix,
             branch.at,
-            &crate::locate::arm64_b(branch.at, target)?.to_le_bytes(),
+            &crate::locate::arm64_jump(branch.at, target)?.to_le_bytes(),
          )
       },
    }
 }
 
-fn never(ix: &CodeMap<'_>, branch: Step) -> Found<CodePatch> {
+fn never(ix: &CodeMap<'_>, branch: Step) -> Found<PatchOfCode> {
    match ix.isa {
-      Isa::X86_64 { .. } => x86_cond(ix, branch, 0x0),
-      Isa::Aarch64 => CodePatch::at(ix, branch.at, &ARM64_NOP.to_le_bytes()),
+      Isa::X86_64 { .. } => condition_on_x86(ix, branch, 0x0),
+      Isa::Aarch64 => PatchOfCode::at(ix, branch.at, &ARM64_IDLE_OP.to_le_bytes()),
    }
 }
 
-const ARM64_NOP: u32 = 0xD503_201F;
+const ARM64_IDLE_OP: u32 = 0xD503_201F;
 
 struct FlagTest {
    branch: Step,
@@ -554,18 +554,19 @@ fn gates(ix: &CodeMap<'_>, press: &Func<'_>, picker: Picker) -> Option<[Step; 2]
       let nitro = FlagTest::first(&steps[at..], picker.needs_nitro, reach)?;
       let shown = steps.iter().skip_while(|step| step.at != nitro.target);
       let shown = shown.skip_while(spills).copied().collect::<Vec<_>>();
-      let select = FlagTest::first(&shown, NO_SELECT, reach)?;
+      let select = FlagTest::first(&shown, NOT_SELECTABLE, reach)?;
       let fits = nitro.branches_if(false) && select.branches_if(picker.exits_on_set);
       fits.then_some([nitro.branch, select.branch])
    })
 }
 
-fn x86_cond(ix: &CodeMap<'_>, branch: Step, cond: u8) -> Found<CodePatch> {
-   if is_near_jump(ix, branch)? {
-      CodePatch::at(ix, branch.at + 1, &[0x80 | cond])
+fn condition_on_x86(ix: &CodeMap<'_>, branch: Step, cond: u8) -> Found<PatchOfCode> {
+   let (skipped, jump) = if is_near_jump(ix, branch)? {
+      (1, 0x80)
    } else {
-      CodePatch::at(ix, branch.at, &[0x70 | cond])
-   }
+      (0, 0x70)
+   };
+   PatchOfCode::at(ix, branch.at + skipped, &[jump | cond])
 }
 
 const FLOATING_UPSELL: &[u8] = b"upsell.floating.root";
@@ -576,11 +577,11 @@ const SECTION_HEADER: &[u8] = b"section-header";
 const UPSELL_HEAD: usize = 12;
 const GLOW_REACH: usize = 10;
 
-pub fn picker_upsells(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
+pub fn picker_upsells(ix: &CodeMap<'_>) -> Found<Vec<PatchOfCode>> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("only x86-64 builds are supported".to_owned());
    }
-   let banner = loaded_once(
+   let banner = only_load_of(
       ix,
       &[FLOATING_UPSELL, STICKER_FLOATING],
       "the sticker upsell banner",
@@ -591,7 +592,7 @@ pub fn picker_upsells(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
       .windows(2)
       .find_map(|pair| (is_test(pair[0]) && is_je(pair[1])).then_some(pair[1]))
       .ok_or("the sticker upsell banner is drawn without a check")?;
-   let row = loaded_once(ix, &[ROW_BODY, ROW_CELLS], "the sticker row")?;
+   let row = only_load_of(ix, &[ROW_BODY, ROW_CELLS], "the sticker row")?;
    let (glow, paint) =
       row_glow(ix, &row.steps()).ok_or("the sticker row draws no locked background")?;
    let mut patches = vec![x86_jump(ix, skip)?, x86_jump(ix, glow)?];
@@ -620,7 +621,7 @@ fn sticker_grids<'ix>(ix: &'ix CodeMap<'_>) -> Vec<Func<'ix>> {
    grids
 }
 
-fn frame_glows(ix: &CodeMap<'_>, paint: usize) -> Found<Vec<CodePatch>> {
+fn frame_glows(ix: &CodeMap<'_>, paint: usize) -> Found<Vec<PatchOfCode>> {
    let identity = identity(ix)?;
    let mut sites = BTreeSet::new();
    for grid in sticker_grids(ix) {
@@ -637,7 +638,7 @@ fn frame_glows(ix: &CodeMap<'_>, paint: usize) -> Found<Vec<CodePatch>> {
          }
       }
       for owner in owners {
-         for (site, callee) in ix.func(owner)?.calls_at() {
+         for (site, callee) in ix.func(owner)?.calls_near() {
             if callee == paint && patchable_call(ix, site) {
                sites.insert(site);
             }
@@ -654,22 +655,22 @@ fn frame_glows(ix: &CodeMap<'_>, paint: usize) -> Found<Vec<CodePatch>> {
 }
 
 fn identity(ix: &CodeMap<'_>) -> Found<usize> {
-   let arg0 = ix.isa.arg(0).ok_or("no argument registers")?;
+   let arg0 = ix.isa.arg(0).ok_or("arguments aren't in registers")?;
    if arg0 >= 8 {
       return Err("the first argument has no short move".to_owned());
    }
    let needle = [0x48, 0x89, 0xC0 | arg0 << 3, 0xC3];
    ix.image
-      .find_bytes_iter(&needle)
+      .each_match(&needle)
       .find(|&start| {
-         ix.image.is_code(start)
+         ix.image.is_made_of_code(start)
             && (ix.image.read(start.wrapping_sub(1), 1) == Some(&[0xCC][..])
                || ix.function(start).is_some_and(|func| func.start == start))
       })
       .ok_or_else(|| "no function hands back its first argument".to_owned())
 }
 
-fn loaded_once<'ix>(ix: &'ix CodeMap<'_>, texts: &[&[u8]], what: &str) -> Found<Func<'ix>> {
+fn only_load_of<'ix>(ix: &'ix CodeMap<'_>, texts: &[&[u8]], what: &str) -> Found<Func<'ix>> {
    let loads = |func: &Func<'_>, text: &[u8]| {
       ix.text(text).into_iter().any(|hit| {
          ix.loaders(hit..hit + 1)
@@ -678,7 +679,7 @@ fn loaded_once<'ix>(ix: &'ix CodeMap<'_>, texts: &[&[u8]], what: &str) -> Found<
       })
    };
    let [first, rest @ ..] = texts else {
-      return Err(format!("{what} has no text to look for"));
+      return Err(format!("{what} without a text, so it can't be searched"));
    };
    let mut found: Vec<Func<'ix>> = Vec::new();
    for hit in ix.text(first) {
@@ -723,7 +724,7 @@ fn row_glow(ix: &CodeMap<'_>, steps: &[Step]) -> Option<(Step, usize)> {
    }
 }
 
-fn header_color(ix: &CodeMap<'_>) -> Found<CodePatch> {
+fn header_color(ix: &CodeMap<'_>) -> Found<PatchOfCode> {
    let headers = ix.text(SECTION_HEADER);
    let mut found = Vec::new();
    for grid in sticker_grids(ix) {

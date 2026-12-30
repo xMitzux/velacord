@@ -1,25 +1,21 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    app,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
 };
 
 const VOICE_SERVER_UPDATE: &str = "VOICE_SERVER_UPDATE";
-const DAY_MS: i64 = 86_400_000;
-
 const AIRPORTS: &[(&str, &str)] = &[
    ("ams", "Amsterdam"),
    ("arn", "Stockholm"),
@@ -114,12 +110,10 @@ struct Seen {
 struct State {
    seen:      Option<Seen>,
    supported: bool,
-   hooks:     Vec<Listener>,
-   command:   Option<Command>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn host_of(endpoint: &str) -> String {
@@ -156,13 +150,6 @@ fn region_of(host: &str) -> String {
    "Unknown".to_owned()
 }
 
-fn clock(at: u64) -> String {
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   let local = i64::try_from(at).unwrap_or(i64::MAX).saturating_add(offset);
-   let ms = local.rem_euclid(DAY_MS);
-   format!("{:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60)
-}
-
 struct VoiceServerInfo;
 
 #[velacord_sdk::plugin(
@@ -174,32 +161,17 @@ struct VoiceServerInfo;
 impl Plugin for VoiceServerInfo {
    async fn start() -> Result<(), String> {
       let all = || Only::ALL;
-      let mut hooks = Vec::new();
-      let supported = match events::listen(Hook::Server, VOICE_SERVER_UPDATE, all()) {
-         Ok(subscription) => {
-            hooks.push(subscription);
-            true
-         },
-         Err(err) => {
-            app::note(&format!("voice servers are not reported: {err:?}"));
-            false
-         },
-      };
-      if let Ok(subscription) = events::listen(Hook::Voice, Event::VoiceStateUpdate, all()) {
-         hooks.push(subscription);
-      }
-      let command = commands::add(
-         Hook::Command,
+      let supported = events::listen(Hook::Server, VOICE_SERVER_UPDATE, all())
+         .offer("voice servers are not reported");
+      events::listen(Hook::Voice, Event::VoiceStateUpdate, all())
+         .offer("voice states are not followed");
+      Slash::new(
          "voiceserver",
          "Shows the voice server and region of your current call",
-         None,
-         &Form::Words,
       )
-      .map_err(|_| "Couldn't add the /voiceserver command".to_owned())?;
+      .needed(Hook::Command)?;
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.supported = supported;
-         state.command = Some(command);
       });
       Ok(())
    }
@@ -256,7 +228,7 @@ impl Plugin for VoiceServerInfo {
          "Voice server: {}\nRegion: {}\nSince: {}",
          seen.host,
          region_of(&seen.host),
-         clock(seen.since)
+         clock::time(seen.since)
       ))
    }
 }

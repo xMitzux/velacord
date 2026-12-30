@@ -5,7 +5,7 @@ use crate::{
       flow::Val,
    },
    locate::{
-      gpui_layout::handler_store,
+      gpui_layout::where_handler_goes,
       hosted::{
          Call,
          Page,
@@ -52,12 +52,12 @@ fn made_on(ix: &CodeMap<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
       .split_first()
       .ok_or("a page without calls makes no Checkbox")?;
    let Val::Stack(built) = new.slot else {
-      return Err("Checkbox::new doesn't return into the frame".to_owned());
+      return Err("Checkbox::new hands back nothing in the frame".to_owned());
    };
    let mut handlers = setters.iter();
    let (set, (changed, bytes)) = handlers
-      .find_map(|call| Some((call, handler_store(ix, call.callee)?)))
-      .ok_or("Checkbox::on_change not found")?;
+      .find_map(|call| Some((call, where_handler_goes(ix, call.callee)?)))
+      .ok_or("nothing looks like Checkbox::on_change")?;
    fits("Checkbox", bytes, &[changed + 16])?;
 
    let between = page.body.lines().take(set.at).skip(new.at);
@@ -66,17 +66,17 @@ fn made_on(ix: &CodeMap<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
       let field = usize::try_from(line.on_stack(place)? - built).ok()?;
       (line.number(value) == Some(1) && field < bytes).then_some(field)
    });
-   let shown = flags.single("flag set between Checkbox::new and on_change")?;
+   let shown = flags.single("a flag of the Checkbox ahead of on_change")?;
 
    let mut wrappers = handlers.filter(|call| set.slot != Val::Unknown && call.args[1] == set.slot);
    let into_any = wrappers.find_map(|call| {
       let inner = Call::all_in(&ix.func(call.callee).ok()?.flat_body(), 0);
       let into_any = inner[Call::first_located(ix, &inner).ok()?].callee;
-      names_checkbox(ix, into_any).then_some(into_any)
+      mentions_checkbox(ix, into_any).then_some(into_any)
    });
    let element = Element {
       make: new.callee,
-      finish: into_any.ok_or("no div.child wrapper hands the Checkbox to its into_any_element")?,
+      finish: into_any.ok_or("no div.child ends in the into_any_element of the Checkbox")?,
       bytes,
    };
    Ok(Some(Checkbox {
@@ -86,7 +86,7 @@ fn made_on(ix: &CodeMap<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
    }))
 }
 
-fn names_checkbox(ix: &CodeMap<'_>, func: usize) -> bool {
+fn mentions_checkbox(ix: &CodeMap<'_>, func: usize) -> bool {
    const NAMES: [&[u8]; 2] = [b"leyline::hosted::Checkbox", b"mana_html::hosted::Checkbox"];
    let Ok(func) = ix.func(func) else {
       return false;

@@ -1,17 +1,8 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   app,
-   tweaks::{
-      self,
-      Kept,
-      Tweak,
-   },
+   Hold,
+   tweaks,
+   tweaks::Tweak,
 };
-
-thread_local! {
-   static HELD: RefCell<Option<Kept>> = const { RefCell::new(None) };
-}
 
 struct GetPastVoiceBlocks;
 
@@ -25,15 +16,7 @@ struct GetPastVoiceBlocks;
 )]
 impl Plugin for GetPastVoiceBlocks {
    async fn start() -> Result<(), String> {
-      match tweaks::take(Tweak::VoiceUnblock) {
-         Ok(held) => HELD.set(Some(held)),
-         Err(err) => {
-            app::warn(&format!(
-               "voice blocks stay as they are here: {}",
-               err.name()
-            ))
-         },
-      }
+      tweaks::take(Tweak::VoiceUnblock).offer("voice blocks stay as they are here");
       Ok(())
    }
 }

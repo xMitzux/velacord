@@ -21,8 +21,8 @@ const PICK_NOTE: &[u8] = b"stream quality";
 const MOST_PICK_BYTES: usize = 0x100;
 const MOST_STACK_ARGS: usize = 4;
 const MOST_HEAD_BYTES: usize = 0x80;
-const HEAD_STEPS: usize = 24;
-const VEC_LEN: u64 = 0x10;
+const STEPS_IN_HEAD: usize = 24;
+const LENGTH_OF_VEC: u64 = 0x10;
 const BOXED_VEC: u64 = 0x28;
 const MOST_BOX_BYTES: usize = 0x100;
 
@@ -50,14 +50,17 @@ pub struct StreamMenus {
 fn loader(ix: &CodeMap<'_>, what: &str, needles: &[&[u8]]) -> Found<usize> {
    let at = one(what, &ix.loading_every(needles))?;
    super::hookable(ix, at)?;
-   if super::stack_arity(ix, &ix.func(at)?).is_some_and(|args| args > MOST_STACK_ARGS) {
+   if super::arguments_on_stack(ix, &ix.func(at)?).is_some_and(|args| args > MOST_STACK_ARGS) {
       return Err(format!("{what} takes too many arguments"));
    }
    Ok(at)
 }
 
 fn checked_at(ix: &CodeMap<'_>, props_new: usize) -> Found<usize> {
-   let checked = ix.isa.arg(3).ok_or("no fourth argument register")?;
+   let checked = ix
+      .isa
+      .arg(3)
+      .ok_or("the fourth argument isn't in a register")?;
    let found = ix
       .func(props_new)?
       .steps()
@@ -146,12 +149,12 @@ fn takes_vec(ix: &CodeMap<'_>, at: usize, item_size: usize) -> bool {
    };
    Decoder::with_ip(64, bytes, at as u64, DecoderOptions::NONE)
       .into_iter()
-      .take(HEAD_STEPS)
+      .take(STEPS_IN_HEAD)
       .any(|insn| {
          insn.mnemonic() == Mnemonic::Imul
             && insn.op_count() == 3
             && usize::try_from(insn.immediate(2)).is_ok_and(|size| size == item_size)
-            && insn.memory_displacement64() == VEC_LEN
+            && insn.memory_displacement64() == LENGTH_OF_VEC
             && insn.memory_index() == Register::None
             && insn.memory_base() == Register::RAX + u32::from(vec)
       })
@@ -169,7 +172,7 @@ fn camera(ix: &CodeMap<'_>, item_size: usize) -> Found<TargetMenu> {
    crate::distinct(&mut steps);
    Ok(TargetMenu {
       build,
-      rows: one("the camera menu rows step", &steps)?,
+      rows: one("the step that makes the camera menu's rows", &steps)?,
       id_from: 0,
       plain: None,
    })
@@ -188,10 +191,15 @@ pub fn stream_menus(ix: &CodeMap<'_>, item_size: usize, props_new: usize) -> Fou
       ]),
       camera:  camera(ix, item_size),
    };
-   match (&menus.quality, &menus.start, &menus.watched, &menus.camera) {
-      (Err(quality), Err(start), Err(watched), Err(camera)) => {
-         Err(format!("{quality}; {start}; {watched}; {camera}"))
-      },
-      _ => Ok(menus),
+   let refusals = [
+      menus.quality.as_ref().err(),
+      menus.start.as_ref().err(),
+      menus.watched.as_ref().err(),
+      menus.camera.as_ref().err(),
+   ];
+   let refusals = refusals.into_iter().flatten().cloned().collect::<Vec<_>>();
+   if refusals.len() < 4 {
+      return Ok(menus);
    }
+   Err(refusals.join("; "))
 }

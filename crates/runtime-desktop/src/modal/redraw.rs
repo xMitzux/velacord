@@ -19,6 +19,10 @@ use crate::{
       LazyMap,
    },
    os,
+   redraw::{
+      Target,
+      redraw_somehow,
+   },
    switches::Flag,
 };
 
@@ -31,11 +35,8 @@ pub fn force_redraw() {
    os::force_redraw(VALIDATION.load(Ordering::Acquire));
 }
 
-pub fn refresh_overlays() {
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Overlays]);
-   #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   force_redraw();
+pub fn redraw_overlays() {
+   redraw_somehow(&[Target::Overlays]);
 }
 
 pub unsafe fn request_animation_frame(window: *mut c_void, app: *mut c_void) -> bool {
@@ -69,15 +70,15 @@ pub(super) fn find_next_frame(ix: &LazyMap<'_>) -> bool {
    match located::ANIMATION_FRAME.get(ix) {
       Ok(address) => {
          NEXT_FRAME.get_or_init(|| function_at(address));
-         log::info!("desktop modal: resolved animation_frame @ {address:#x}");
+         log::info!("windows: following frames at {address:#x}");
       },
-      Err(err) => log::info!("desktop modal: animation_frame unavailable ({err}), using timer"),
+      Err(err) => log::info!("windows: no animation frames ({err}), a timer does it"),
    }
    NEXT_FRAME.get().is_some()
 }
 
 #[cfg(windows)]
-pub fn install_redraw(ix: &LazyMap<'_>) {
+pub fn hook_redraw(ix: &LazyMap<'_>) {
    let found = located::get("gpui::window_validation", || {
       phoenix_sigs::locate::gpui::window_validation(ix)
    });
@@ -85,8 +86,8 @@ pub fn install_redraw(ix: &LazyMap<'_>) {
       Ok(found) => {
          VALIDATION.store(found.disp, Ordering::Release);
          crate::os::FORCE_UPDATE_MESSAGE.store(found.message, Ordering::Release);
-         log::info!("desktop redraw: window validation {found:x?}");
+         log::info!("redraw: window check {found:x?}");
       },
-      Err(err) => log::warn!("desktop redraw: {err}, forced redraws do nothing"),
+      Err(err) => log::warn!("redraw: {err}, nothing can be redrawn on demand"),
    }
 }

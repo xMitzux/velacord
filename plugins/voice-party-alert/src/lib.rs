@@ -1,35 +1,28 @@
-mod cache;
 mod opts;
-mod voice;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    app,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   names,
+   options,
    options::{
-      self,
       IdKind,
+      OptionRow,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
+   voice,
+   wording,
 };
 
 const HOOK_VOICE: u32 = 1;
-const COOLDOWN_MS: u64 = 2 * 3_600_000;
+const REST_BETWEEN: u64 = 2 * 3_600_000;
 const NAMES_SHOWN: usize = 5;
 
 #[derive(Clone, Default)]
@@ -41,20 +34,19 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
    options: Option<Options>,
    friends: HashSet<u64>,
    alerted: HashMap<u64, u64>,
    learned: HashSet<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_options() -> Options {
    Options {
-      servers:      cache::id_list(&opts::words("servers", "")),
+      servers:      wording::ids(&opts::words("servers", "")),
       threshold:    opts::count("threshold", 5).max(2) as usize,
       friends_only: opts::flag("friendsOnly", false),
    }
@@ -89,7 +81,7 @@ async fn check(channel: u64, guild: u64, seeding: bool) {
       if state
          .alerted
          .get(&channel)
-         .is_some_and(|last| at.saturating_sub(*last) < COOLDOWN_MS)
+         .is_some_and(|last| at.saturating_sub(*last) < REST_BETWEEN)
       {
          return false;
       }
@@ -110,14 +102,14 @@ async fn check(channel: u64, guild: u64, seeding: bool) {
    ordered.sort_by_key(|(user, voice)| (!friends.contains(user), voice.since));
    let mut names = Vec::new();
    for (user, _) in ordered.iter().take(NAMES_SHOWN) {
-      names.push(cache::user_name(*user).await);
+      names.push(names::person(*user).await);
    }
    let more = count.saturating_sub(NAMES_SHOWN);
    let mut who = names.join(", ");
    if more > 0 {
       who.push_str(&format!(" and {more} more"));
    }
-   let place = cache::place_label(channel, Some(guild)).await;
+   let place = names::place(channel, Some(guild)).await;
    screen::notify(&Note::new(
       &format!("{count} people are hanging out in voice"),
       &format!("{place}: {who}"),
@@ -135,42 +127,37 @@ struct VoicePartyAlert;
 impl Plugin for VoicePartyAlert {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::text("servers", "Servers", "The servers to watch", ""),
-         opts::picker(
-            "threshold",
-            "Tell me at",
-            "How many people need to be in one voice channel",
-            &[
-               ("3", "3 people"),
-               ("4", "4 people"),
-               ("5", "5 people"),
-               ("8", "8 people"),
-               ("12", "12 people"),
+         OptionRow::line(["servers", "Servers", "The servers to watch"], ""),
+         OptionRow::one_of(
+            [
+               "threshold",
+               "Tell me at",
+               "How many people need to be in one voice channel",
             ],
             "5",
+            &[
+               ["3", "3 people"],
+               ["4", "4 people"],
+               ["5", "5 people"],
+               ["8", "8 people"],
+               ["12", "12 people"],
+            ],
          ),
-         opts::switch(
-            "friendsOnly",
-            "Only with a friend inside",
-            "Only tell me when at least one of my friends is in that channel",
+         OptionRow::switch(
+            [
+               "friendsOnly",
+               "Only with a friend inside",
+               "Only tell me when at least one of my friends is in that channel",
+            ],
             false,
          ),
       ]);
       opts::id_lists(&[("servers", IdKind::Servers)]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in voice::EVENTS {
-         match events::listen(HOOK_VOICE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(voice::EVENTS.map(|event| (HOOK_VOICE, event))) {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
-      let friends = cache::friends().await.unwrap_or_default();
+      let friends = names::friends().await.unwrap_or_default();
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.options = Some(load_options());
          state.friends = friends;
       });
@@ -178,7 +165,7 @@ impl Plugin for VoicePartyAlert {
    }
 
    async fn heard(_tag: u32, payload: &Heard) {
-      let changes = voice::handle(&payload.name.clone(), payload);
+      let changes = voice::handle(&payload.name, payload);
       let mut touched = Vec::new();
       for change in &changes {
          if let Some(after) = change.after

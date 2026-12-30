@@ -1,35 +1,26 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Tree,
    Trouble,
    app,
-   desktop::{
-      self,
-      Hotkey,
-   },
+   desktop,
+   desktop::Hotkey,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
    menus::Choice,
-   options::{
-      self,
-      Value,
-   },
+   options,
+   options::Value,
    replay,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
-      Keys,
+      Fixed,
+      Fixture,
       Shown,
       Slot,
    },
@@ -74,20 +65,6 @@ enum Hook {
    Ask,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Length {
-   #[offer(value = "15", label = "15 seconds")]
-   Quarter,
-   #[offer(value = "30", label = "30 seconds")]
-   Half,
-   #[offer(value = "60", label = "1 minute")]
-   One,
-   #[offer(value = "120", label = "2 minutes")]
-   Two,
-   #[offer(value = "300", label = "5 minutes")]
-   Five,
-}
-
 impl Length {
    const ALL: [Self; 5] = [Self::Quarter, Self::Half, Self::One, Self::Two, Self::Five];
 
@@ -122,29 +99,24 @@ impl Length {
    }
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "length",
-      title = "How much to keep",
-      about = "The button beside Mute changes this too",
-      usual = Length::Half
-   )]
-   length:    Length,
-   #[option(
-      key = "ownVoice",
-      title = "My own voice too",
-      about = "Also keeps your microphone while you aren't muted. With push to talk your own voice is always left out",
-      usual = true
-   )]
-   own_voice: bool,
-   #[option(
-      key = "hotkey",
-      title = "Hotkey",
-      about = "Saves the last seconds. Works everywhere, also in games. Format like Control+Alt+R or Shift+F9; leave empty to turn it off",
-      usual = "Control+Alt+R"
-   )]
-   hotkey:    String,
+velacord_sdk::options! {
+   length = one_of Length {
+      Quarter as "15" "15 seconds",
+      *Half as "30" "30 seconds",
+      One as "60" "1 minute",
+      Two as "120" "2 minutes",
+      Five as "300" "5 minutes",
+   },
+      "How much to keep",
+      "The button beside Mute changes this too";
+
+   own_voice = switch(on),
+      "My own voice too",
+      "Also keeps your microphone while you aren't muted. With push to talk your own voice is always left out";
+
+   hotkey = line("Control+Alt+R"),
+      "Hotkey",
+      "Saves the last seconds. Works everywhere, also in games. Format like Control+Alt+R or Shift+F9; leave empty to turn it off";
 }
 
 struct Window {
@@ -157,18 +129,17 @@ struct Window {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   hotkey:  Option<Hotkey>,
-   button:  Option<(Shown, Node)>,
    window:  Option<Window>,
    in_call: bool,
    muted:   bool,
    keeping: bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static BUSY: Cell<bool> = const { Cell::new(false) };
+velacord_sdk::memory! {
+   static BUTTON: Fixture = Fixture::new(Slot::AccountActions, Hook::Open as u32);
+   KEYS: Option<Hotkey>;
+   STATE: State;
+   BUSY: Cell<bool>;
 }
 
 fn agreed() -> bool {
@@ -180,23 +151,15 @@ fn warn(text: &str) {
 }
 
 fn button_look(keeping: bool) -> Part {
-   Part::Button(Button {
-      label:    "Voice Replay".to_owned(),
-      icon:     Some(Icon::Drawn(REPLAY.to_owned())),
-      look:     ButtonLook::Symbol,
-      active:   keeping,
-      disabled: false,
-   })
+   Part::from(
+      Button::new("Voice Replay", ButtonLook::Symbol)
+         .drawn(REPLAY)
+         .lit(keeping),
+   )
 }
 
 fn save_look(keeping: bool) -> Part {
-   Part::Button(Button {
-      label:    "Save now".to_owned(),
-      icon:     None,
-      look:     ButtonLook::Main,
-      active:   false,
-      disabled: !keeping,
-   })
+   Part::from(Button::new("Save now", ButtonLook::Main).locked(!keeping))
 }
 
 fn status_text(keeping: bool) -> String {
@@ -208,11 +171,7 @@ fn status_text(keeping: bool) -> String {
 }
 
 fn text(value: String, style: Lettering) -> Part {
-   Part::Words(Words {
-      text:      value,
-      lettering: style,
-      color:     None,
-   })
+   Part::from(Words::new(value, style))
 }
 
 fn files_text() -> Part {
@@ -231,10 +190,8 @@ fn files_text() -> Part {
 
 fn redraw() {
    STATE.with_borrow(|state| {
+      BUTTON.draw(|| button_look(state.keeping));
       let mut drawn = Vec::new();
-      if let Some((_, button)) = &state.button {
-         drawn.push(button.change(&button_look(state.keeping)));
-      }
       if let Some(window) = &state.window {
          drawn.push(
             window
@@ -250,21 +207,8 @@ fn redraw() {
    });
 }
 
-fn show_button() {
-   let made = Node::new(Hook::Open.into(), &button_look(false))
-      .and_then(|node| Ok((screen::place(Slot::AccountActions, &node)?, node)));
-   match made {
-      Ok(button) => STATE.with_borrow_mut(|state| state.button = Some(button)),
-      Err(err) => warn(&format!("no button beside Mute: {}", err.name())),
-   }
-}
-
 fn stack(gap: Gap, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wraps: false,
-   }
+   Stack::new(gap, align)
 }
 
 fn open_window() -> Result<(), Trouble> {
@@ -302,13 +246,7 @@ fn open_window() -> Result<(), Trouble> {
    let files = part(&files_text())?;
    let pick = Node::new(
       Hook::Folder.into(),
-      &Part::Button(Button {
-         label:    "Choose folder".to_owned(),
-         icon:     None,
-         look:     ButtonLook::Second,
-         active:   false,
-         disabled: false,
-      }),
+      &Part::from(Button::new("Choose folder", ButtonLook::Second)),
    )?;
    let folder = part(&Part::Row(stack(Gap::Small, Align::Start)))?;
    folder.put(&pick, None);
@@ -322,13 +260,7 @@ fn open_window() -> Result<(), Trouble> {
    let footer = part(&Part::Row(stack(Gap::Small, Align::End)))?;
    let off = Node::new(
       Hook::Off.into(),
-      &Part::Button(Button {
-         label:    "Turn off".to_owned(),
-         icon:     None,
-         look:     ButtonLook::Second,
-         active:   false,
-         disabled: false,
-      }),
+      &Part::from(Button::new("Turn off", ButtonLook::Second)),
    )?;
    let save = Node::new(Hook::Save.into(), &save_look(keeping))?;
    footer.put(&off, None);
@@ -357,13 +289,7 @@ fn open_window() -> Result<(), Trouble> {
 }
 
 async fn ask() -> bool {
-   let row = |label: &str| {
-      Choice {
-         label:  label.to_owned(),
-         icon:   None,
-         danger: false,
-      }
-   };
+   let row = |label: &str| Choice::new(label);
    let picked = screen::ask(
       Some("Turn on Voice Replay?".to_owned()),
       Some(
@@ -440,7 +366,7 @@ async fn start_over() {
    follow_call().await;
 }
 
-async fn turn_off() {
+async fn make_inactive() {
    if let Err(err) = store::write(AGREED, NO) {
       warn(&format!("turning off: {}", err.name()));
       screen::toast("Voice Replay couldn't turn off. Turn the plugin off instead.");
@@ -457,7 +383,7 @@ async fn save() {
       return;
    }
    if !STATE.with_borrow(|state| state.keeping) {
-      screen::toast("Voice Replay: join a voice channel first");
+      screen::toast("Voice Replay needs you in a voice channel");
       return;
    }
    match replay::keep().await {
@@ -478,50 +404,28 @@ async fn choose_folder() {
    redraw();
 }
 
-fn parse_hotkey(text: &str) -> Option<Keys> {
-   let mut shortcut = Keys {
-      key:   String::new(),
-      ctrl:  false,
-      shift: false,
-      alt:   false,
-   };
-   for part in text.split('+').map(str::trim) {
-      match part.to_ascii_lowercase().as_str() {
-         "" => return None,
-         "ctrl" | "control" => shortcut.ctrl = true,
-         "shift" => shortcut.shift = true,
-         "alt" => shortcut.alt = true,
-         key if shortcut.key.is_empty() => shortcut.key = key.to_owned(),
-         _ => return None,
-      }
-   }
-   (!shortcut.key.is_empty()).then_some(shortcut)
-}
-
-fn apply_hotkey() {
-   STATE.with_borrow_mut(|state| state.hotkey = None);
-   let options = Options::load();
-   let keys = options.hotkey.trim();
-   if keys.is_empty() {
-      return;
-   }
-   let taken = parse_hotkey(keys).map(|shortcut| desktop::add_hotkey(Hook::Hotkey, &shortcut));
-   match taken {
-      Some(Ok(held)) => STATE.with_borrow_mut(|state| state.hotkey = Some(held)),
-      Some(Err(err)) => {
-         warn(&format!("hotkey: {}", err.name()));
-         screen::toast(&format!("Voice Replay can't use the hotkey {keys}"));
-      },
-      None => screen::toast(&format!("Voice Replay can't use the hotkey {keys}")),
+fn apply_hotkey(options: &Options) {
+   let hook = Hook::Hotkey;
+   let bound = screen::bind(
+      &KEYS,
+      &options.hotkey,
+      |_| true,
+      |keys| desktop::add_hotkey(hook, keys),
+   );
+   if bound.failed() {
+      screen::toast(&format!(
+         "Voice Replay can't use the hotkey {}",
+         options.hotkey.trim()
+      ));
    }
 }
 
 fn read_voice(state: &Tree) -> Option<(bool, bool)> {
-   let user = state.at("user_id")?.as_id();
+   let user = state.id("user_id");
    if user.is_none() || user != app::me() {
       return None;
    }
-   let in_call = state.id("channel_id").is_some();
+   let in_call = state.channel().is_some();
    let muted = ["self_mute", "mute", "self_deaf", "deaf", "suppress"]
       .into_iter()
       .any(|key| state.field(key).and_then(|flag| flag.as_truth()) == Some(true));
@@ -530,7 +434,7 @@ fn read_voice(state: &Tree) -> Option<(bool, bool)> {
 
 fn put(key: &str, value: &Value) {
    if !options::change(key, value) {
-      warn(&format!("saving {key} failed"));
+      warn(&format!("couldn't save {key}"));
       screen::toast("Voice Replay couldn't save this setting");
    }
 }
@@ -549,20 +453,14 @@ struct VoiceReplay;
 )]
 impl Plugin for VoiceReplay {
    async fn start() -> Result<(), String> {
-      let mut hooks = Vec::new();
       for (tag, event) in [
          (Hook::Voice, events::Event::VoiceStateUpdate),
          (Hook::Ready, events::Event::Ready),
       ] {
-         let anywhere = Only::ALL;
-         hooks.push(
-            events::listen(tag, event, anywhere)
-               .map_err(|err| format!("{}: {err:?}", event.name()))?,
-         );
+         events::listen(tag, event, Only::ALL).needed(event.name())?;
       }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
-      show_button();
-      apply_hotkey();
+      BUTTON.show(true, || button_look(false));
+      apply_hotkey(&Options::load());
       if !agreed() {
          app::later(Hook::Ask, 0);
       }
@@ -612,7 +510,7 @@ impl Plugin for VoiceReplay {
                screen::toast("Voice Replay couldn't open its window");
             }
          },
-         (Hook::Off, Touch::Pressed) => turn_off().await,
+         (Hook::Off, Touch::Pressed) => make_inactive().await,
          (Hook::Folder, Touch::Pressed) => choose_folder().await,
          (Hook::Length, Touch::Typed(picked)) => put(LENGTH, &Value::Text(picked)),
          (Hook::OwnVoice, Touch::Switched(on)) => put(OWN_VOICE, &Value::Switch(on)),
@@ -625,7 +523,7 @@ impl Plugin for VoiceReplay {
       match key {
          OptionsKey::Length => start_over().await,
          OptionsKey::OwnVoice => follow_microphone(),
-         OptionsKey::Hotkey => apply_hotkey(),
+         OptionsKey::Hotkey => apply_hotkey(&Options::load()),
       }
    }
 }

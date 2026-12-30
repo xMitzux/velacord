@@ -38,7 +38,7 @@ pub struct Chooser {
 #[must_use]
 pub fn shown(found: Option<&impl Debug>) -> String {
    let text = found.map(|found| format!("{found:x?}"));
-   text.unwrap_or_else(|| "none on this build, which inlines its builders".to_owned())
+   text.unwrap_or_else(|| "this build has them inside other functions".to_owned())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,13 +63,13 @@ impl Call {
    }
 
    fn is_located(&self, ix: &CodeMap<'_>) -> bool {
-      let located = |arg: &Val| matches!(*arg, Val::Addr(at) if ix.location_at(at).is_some());
+      let located = |arg: &Val| matches!(*arg, Val::Addr(at) if ix.source_place(at).is_some());
       self.args.iter().any(located)
    }
 
    pub(crate) fn first_located(ix: &CodeMap<'_>, calls: &[Self]) -> Found<usize> {
       let located = calls.iter().position(|call| call.is_located(ix));
-      located.ok_or_else(|| "no into_any_element call".to_owned())
+      located.ok_or_else(|| "nothing calls into_any_element".to_owned())
    }
 }
 
@@ -93,7 +93,7 @@ impl<'ix> Page<'ix> {
          return Ok(None);
       }
       let from = body.loading(text);
-      let from = from.ok_or_else(|| format!("{func:?} doesn't load {text:#x}"))?;
+      let from = from.ok_or_else(|| format!("{func:?} never reads {text:#x}"))?;
       Ok(Some(Self {
          calls: Call::all_in(&body, from),
          func,
@@ -106,7 +106,7 @@ impl<'ix> Page<'ix> {
    pub(crate) fn builder(&self, what: &str) -> Found<usize> {
       let text = [Val::Addr(self.text), Val::Imm(self.len as u64)];
       let built = self.calls.iter().position(|call| call.args[..2] == text);
-      built.ok_or_else(|| format!("{:?} doesn't make {what}", self.func))
+      built.ok_or_else(|| format!("{:?} never builds {what}", self.func))
    }
 }
 
@@ -132,7 +132,7 @@ pub(crate) struct Built {
 impl Built {
    pub(crate) fn by(ix: &CodeMap<'_>, builder: usize) -> Found<Self> {
       let slot = ix.isa.returns_through()?;
-      let body = Body::given(ix, ix.func(builder)?.flat_steps(), &[(slot, 0)]);
+      let body = Body::given(ix, ix.func(builder)?.plain_steps(), &[(slot, 0)]);
       let stores = body.lines().flat_map(|line| {
          let cleared = ix.cleared(line.step).map(|place| (Some(0), place));
          let words = line.op().stores();
@@ -180,7 +180,7 @@ impl Built {
       starts.filter(move |&start| zeroed(start))
    }
 
-   pub(crate) fn empty_vec(&self, align: u64) -> Found<usize> {
+   pub(crate) fn vec_without_items(&self, align: u64) -> Found<usize> {
       let zeroed = |at| self.with(8, 0).any(|zero| zero == at);
       let vecs = self.dangling_vec(align);
       vecs
@@ -190,8 +190,7 @@ impl Built {
 
    pub(crate) fn extent(&self, align: usize) -> Found<usize> {
       let end = self.stores.iter().map(|store| store.at + store.size).max();
-      let end =
-         end.ok_or_else(|| format!("{:#x} stores nothing into its return slot", self.builder))?;
+      let end = end.ok_or_else(|| format!("the return slot of {:#x} stays empty", self.builder))?;
       Ok(end.next_multiple_of(align))
    }
 }

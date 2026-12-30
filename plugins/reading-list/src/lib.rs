@@ -1,30 +1,26 @@
-mod clock;
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
+   FromJson,
+   Hold,
    Message,
    Spot,
-   Tree,
+   ToJson,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   links,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   names,
+   screen,
+   screen::Shown,
    store,
    travel,
    view::{
@@ -48,127 +44,46 @@ const DONE_BASE: u32 = 20_000;
 const JUMP_BASE: u32 = 30_000;
 const MOST_KEPT: usize = 300;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "doneOnOpen",
-      title = "Take a link off the list when you open it",
-      about = "When off, links stay until you press Done",
-      usual = false
-   )]
-   done_on_open: bool,
+velacord_sdk::options! {
+   done_on_open = switch(off),
+      "Take a link off the list when you open it",
+      "When off, links stay until you press Done";
 }
 
-#[derive(Clone)]
+#[derive(Clone, FromJson, ToJson)]
 struct Link {
    url:     String,
+   #[json(usual)]
    title:   String,
+   #[json(usual)]
    author:  String,
+   #[json(usual)]
    message: u64,
+   #[json(usual)]
    channel: u64,
+   #[json(usual)]
    guild:   Option<u64>,
+   #[json(usual)]
    added:   u64,
 }
 
 #[derive(Default)]
 struct State {
-   links:   Vec<Link>,
-   action:  Option<Entry>,
-   command: Option<Command>,
-   page:    Option<(Shown, Node)>,
-   shown:   Vec<String>,
+   links: Vec<Link>,
+   page:  Option<(Shown, Node)>,
+   shown: Vec<String>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         _ => " ".to_owned(),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load() -> Vec<Link> {
-   let Some(list) = store::load::<Tree>(KEY) else {
-      return Vec::new();
-   };
-   list
-      .items()
-      .iter()
-      .filter_map(|item| {
-         let text = |key: &str| {
-            item
-               .field(key)
-               .and_then(|value| value.as_text())
-               .unwrap_or_default()
-         };
-         Some(Link {
-            url:     item.text("url")?,
-            title:   text("title"),
-            author:  text("author"),
-            message: id_of(item.at("message")).unwrap_or(0),
-            channel: id_of(item.at("channel")).unwrap_or(0),
-            guild:   id_of(item.at("guild")).filter(|guild| *guild != 0),
-            added:   id_of(item.at("added")).unwrap_or(0),
-         })
-      })
-      .collect()
-}
-
-fn save(links: &[Link]) -> bool {
-   let items = links
-      .iter()
-      .map(|link| {
-         format!(
-            "{{\"url\":{},\"title\":{},\"author\":{},\"message\":\"{}\",\"channel\":\"{}\",\"guild\":\"{}\",\"added\":{}}}",
-            quoted(&link.url),
-            quoted(&link.title),
-            quoted(&link.author),
-            link.message,
-            link.channel,
-            link.guild.unwrap_or(0),
-            link.added
-         )
-      })
-      .collect::<Vec<_>>();
-   match store::write(KEY, &format!("[{}]", items.join(","))) {
-      Ok(()) => true,
-      Err(err) => {
-         app::warn(&format!("{PLUGIN}: saving: {err:?}"));
-         false
-      },
+   let mut links: Vec<Link> = store::load(KEY).unwrap_or_default();
+   for link in &mut links {
+      link.guild = link.guild.filter(|guild| *guild != 0);
    }
-}
-
-fn links_in(text: &str) -> Vec<String> {
-   let mut found: Vec<String> = Vec::new();
-   for word in text.split_whitespace() {
-      let Some(start) = word.find("https://").or_else(|| word.find("http://")) else {
-         continue;
-      };
-      let link = word[start..]
-         .trim_end_matches(['.', ',', ')', '>', '!', '?', '*', '_', '|', ']', '"', '\''])
-         .to_owned();
-      if link.len() > 10 && !found.contains(&link) {
-         found.push(link);
-      }
-   }
-   found
+   links
 }
 
 fn site_of(link: &str) -> String {
@@ -196,19 +111,8 @@ fn title_for(message: &Message, link: &str) -> String {
       .unwrap_or_default()
 }
 
-fn author_of(message: &Message) -> String {
-   message
-      .at("author")
-      .and_then(|author| {
-         ["global_name", "username"]
-            .iter()
-            .find_map(|key| author.field(key)?.as_text().filter(|name| !name.is_empty()))
-      })
-      .unwrap_or_else(|| "Someone".to_owned())
-}
-
 fn add(message: &Message) {
-   let found = links_in(&message.content().unwrap_or_default());
+   let found = links::addresses(&message.content().unwrap_or_default());
    if found.is_empty() {
       screen::toast("This message has no links");
       return;
@@ -217,7 +121,7 @@ fn add(message: &Message) {
       screen::toast("This message can't be saved yet");
       return;
    };
-   let author = author_of(message);
+   let author = names::author(message);
    let at = app::clock();
    let outcome = STATE.with_borrow_mut(|state| {
       let mut added = 0;
@@ -237,7 +141,7 @@ fn add(message: &Message) {
          added += 1;
       }
       state.links.truncate(MOST_KEPT);
-      (added, added == 0 || save(&state.links))
+      (added, added == 0 || store::keep(KEY, &state.links))
    });
    match outcome {
       (0, _) => screen::toast("Already on your reading list"),
@@ -291,7 +195,7 @@ fn open() {
                   "{} · from {} · saved {}",
                   site_of(&link.url),
                   link.author,
-                  clock::short(link.added)
+                  clock::long_recent(link.added)
                ),
                Lettering::Quiet,
             ),
@@ -346,7 +250,7 @@ fn picked(tag: u32, base: u32) -> Option<Link> {
 fn finish(url: &str) -> usize {
    STATE.with_borrow_mut(|state| {
       state.links.retain(|link| link.url != url);
-      if !save(&state.links) {
+      if !store::keep(KEY, &state.links) {
          screen::toast("Couldn't save your reading list");
       }
       state.links.len()
@@ -367,30 +271,15 @@ struct ReadingList;
 impl Plugin for ReadingList {
    async fn start() -> Result<(), String> {
       let links = load();
-      let action = menus::add(ACTION, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Read later".to_owned(),
-            icon:   Some(Icon::Named("Bookmark".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      let command = commands::add(
-         COMMAND,
-         "readinglist",
-         "Show the links you saved for later",
-         None,
-         &Form::Words,
+      menus::add(
+         ACTION,
+         Menu::Message,
+         &Row::new("Read later", "Bookmark").asking(),
       )
-      .inspect_err(|err| app::note(&format!("{PLUGIN}: no command: {}", err.name())))
-      .ok();
+      .hold()?;
+      Slash::new("readinglist", "Show the links you saved for later").offer(COMMAND);
       STATE.with_borrow_mut(|state| {
          state.links = links;
-         state.action = Some(action);
-         state.command = command;
       });
       Ok(())
    }

@@ -9,7 +9,7 @@ pub enum Decoration {
    MessageContent,
    MessageContentAbove,
    MessageContentMarkup,
-   MessageHeader,
+   HeaderOfMessage,
    MessageText,
    ProfileSection,
    ReactionFaces,

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use phoenix_runtime::MenuTarget;
+use phoenix_runtime::WhereInMenu;
 use plugin_harness::{
    App,
    Message,
@@ -13,7 +13,7 @@ const SUPER_FIRE: &str = "PUT /channels/500/messages/900/reactions/%F0%9F%94%A5/
 
 fn react(app: &App, series: &str) {
    app.set("series", series);
-   app.row(MenuTarget::Message)
+   app.row(WhereInMenu::Message)
       .press_child(0, &Message::new(900).channel(500));
    app.wait(Duration::from_millis(600));
 }
@@ -44,6 +44,6 @@ fn stops_at_the_reaction_discord_refuses() {
       app.returns(FIRE, 403);
       react(app, "Doom: 🔥💀");
       assert_eq!(app.requests(), [FIRE]);
-      assert_eq!(app.toasts(), ["Stopped at 1 of 2: HTTP 403"]);
+      assert_eq!(app.toasts(), ["1 of 2 went through, then: HTTP 403"]);
    });
 }

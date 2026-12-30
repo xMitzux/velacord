@@ -15,7 +15,7 @@ use crate::{
       Value,
       flow,
    },
-   locate::stack_arg,
+   locate::argument_on_stack,
    pick::Pick,
 };
 
@@ -30,13 +30,13 @@ mod table;
 pub use self::{
    choices::{
       Bound,
-      CHOICE_INTEGER,
       ChoiceRecord,
       CommandChoices,
       ListLayout,
-      OptionLayout,
       OptionRecord,
+      OptionShape,
       Span,
+      WHOLE_CHOICE,
       command_choices,
       command_option_layout,
    },
@@ -58,8 +58,8 @@ pub use self::{
    run::{
       Clear,
       CommandRunner,
-      OK_TAG,
       ResultShape,
+      TAG_FOR_OK,
       command_runner,
    },
    sections::{
@@ -93,7 +93,7 @@ pub fn commands(ix: &CodeMap<'_>) -> Found<Commands> {
    let polls = ix.source("client/src/command.rs").starts();
    let slots = polls
       .into_iter()
-      .flat_map(|poll| ix.image.pointers_to(poll));
+      .flat_map(|poll| ix.image.words_leading_to(poll));
    let futures = slots
       .filter_map(|slot| slot.checked_sub(POLL))
       .filter(|&at| ix.vtable(at).is_some_and(|future| future.align <= WIDEST));
@@ -113,23 +113,23 @@ pub fn commands(ix: &CodeMap<'_>) -> Found<Commands> {
 
 fn name_at<'a>(ix: &CodeMap<'a>, row: usize) -> Option<&'a str> {
    const LONGEST: usize = 128;
-   let len = ix.image.read_usize(row + 8)?;
+   let len = ix.image.one_word_from(row + 8)?;
    if !(1..=LONGEST).contains(&len) {
       return None;
    }
-   let name = str::from_utf8(ix.image.read(ix.image.read_usize(row)?, len)?).ok()?;
+   let name = str::from_utf8(ix.image.read(ix.image.one_word_from(row)?, len)?).ok()?;
    let is_plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
    name.bytes().all(is_plain).then_some(name)
 }
 
 fn entry_of<'ix>(ix: &'ix CodeMap<'_>, row: usize) -> Option<Func<'ix>> {
-   let entry = ix.image.read_usize(row + 16)?;
+   let entry = ix.image.one_word_from(row + 16)?;
    ix.function(entry).filter(|func| func.start == entry)
 }
 
 fn rows_naming(ix: &CodeMap<'_>, name: &str) -> Vec<usize> {
    let texts = ix.text(name.as_bytes()).into_iter();
-   let rows = texts.flat_map(|text| ix.image.pointers_to(text));
+   let rows = texts.flat_map(|text| ix.image.words_leading_to(text));
    rows.filter(|&row| name_at(ix, row) == Some(name)).collect()
 }
 
@@ -160,7 +160,7 @@ pub fn names<'a>(ix: &CodeMap<'a>) -> Found<Vec<&'a str>> {
 
 fn store_call(ix: &CodeMap<'_>, entry: &Func<'_>) -> Option<usize> {
    const RCX: Reg = 1;
-   let steps = entry.flat_steps();
+   let steps = entry.plain_steps();
    let len = match ix.isa {
       Isa::X86_64 { .. } => RCX,
       isa => isa.arg(2)?,
@@ -181,7 +181,7 @@ fn store_call(ix: &CodeMap<'_>, entry: &Func<'_>) -> Option<usize> {
    }
    let mut addresses = steps.iter().rev().filter_map(|step| step.op.address());
    let (_, future) = addresses.next()?;
-   let poll = ix.function(ix.image.read_usize(future + POLL)?)?;
+   let poll = ix.function(ix.image.one_word_from(future + POLL)?)?;
    client_call(ix, &poll, args)
 }
 
@@ -189,7 +189,7 @@ fn client_call(ix: &CodeMap<'_>, poll: &Func<'_>, client: isize) -> Option<usize
    let args = [ix.isa.arg(0)?, ix.isa.slot_arg(0)?];
    let mut holds = RegSet::default();
    let mut arriving = HashMap::<usize, RegSet>::new();
-   for step in &poll.flat_steps() {
+   for step in &poll.plain_steps() {
       if let Some(joined) = arriving.get(&step.at) {
          holds.join(*joined);
       }
@@ -208,18 +208,20 @@ fn client_call(ix: &CodeMap<'_>, poll: &Func<'_>, client: isize) -> Option<usize
    None
 }
 
-pub fn client_new(ix: &CodeMap<'_>) -> Found<usize> {
+pub fn make_client(ix: &CodeMap<'_>) -> Found<usize> {
    const WHAT: &str = "Client::new";
-   let whole = ix.spelled(b"Client::new must run on a tokio runtime");
-   if !whole.is_empty() {
-      return Ok(whole.one(WHAT)?.start);
+   let mut found = ix.spelled(b"Client::new must run on a tokio runtime");
+   if found.is_empty() {
+      let panics = ix.spelled(b" must run on a tokio runtime");
+      let panics = |func: &Func<'_>| {
+         func
+            .calls()
+            .iter()
+            .any(|&callee| panics.starts_with(callee))
+      };
+      found = ix.literal(WHAT.as_bytes()).filter(panics);
    }
-   let panics = ix.spelled(b" must run on a tokio runtime");
-   let named = ix.literal(WHAT.as_bytes()).filter(|func| {
-      let mut callees = func.calls().into_iter();
-      callees.any(|callee| panics.starts_with(callee))
-   });
-   Ok(named.one(WHAT)?.start)
+   found.one(WHAT).map(|func| func.start)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -247,7 +249,7 @@ impl Callee {
 
 fn reads_x8(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const X8: Reg = 8;
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    let mut uses = steps.iter().filter_map(|step| {
       let mut values = step.op.stores().map(|(value, _)| value);
       let reads = step.op.base() == Some(X8)
@@ -258,7 +260,7 @@ fn reads_x8(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    ix.isa == Isa::Aarch64 && uses.next() == Some(true)
 }
 
-fn reached_arity(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
+fn arity_at(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
    let body = func.flat_body();
    let mut targets = HashSet::new();
    let mut reachable = true;
@@ -274,7 +276,7 @@ fn reached_arity(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
       }
       last = last.max(
          op.load()
-            .and_then(|(_, from)| stack_arg(ix, line.on_stack(from)?)),
+            .and_then(|(_, from)| argument_on_stack(ix, line.on_stack(from)?)),
       );
       reachable = !matches!(op, Op::Ret | Op::Jump(_)) && !flow::jumps_away(line.step);
    }
@@ -283,7 +285,7 @@ fn reached_arity(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
 
 fn at_most(ix: &CodeMap<'_>, func: usize, most: usize, what: &str) -> Found<()> {
    let func = ix.func(func)?;
-   if let Some(arity) = reached_arity(ix, &func).filter(|&arity| arity > most) {
+   if let Some(arity) = arity_at(ix, &func).filter(|&arity| arity > most) {
       return Err(format!(
          "{func:?}, the {what} of built-in commands, has {arity} arguments instead of {most}"
       ));

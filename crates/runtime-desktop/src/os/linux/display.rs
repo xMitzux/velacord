@@ -9,7 +9,7 @@ use crate::{
    detour::{
       Original,
       function_at,
-      sret_wrap,
+      with_result_place,
    },
    host::{
       Parts,
@@ -18,6 +18,7 @@ use crate::{
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
 };
 
@@ -35,21 +36,20 @@ static PRIMARY: Original<Primary> = Original::new();
 static ALL: OnceLock<All> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = match located::PRIMARY_DISPLAY.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("desktop overlay: {err}");
-         return;
-      },
+   let Some(found) = located::PRIMARY_DISPLAY
+      .get(ix)
+      .or_warn("desktop overlay", "")
+   else {
+      return;
    };
-   let Ok(all) = sret_wrap(found.displays) else {
-      log::warn!("desktop overlay: no memory for a displays thunk");
+   let Ok(all) = with_result_place(found.displays) else {
+      log::warn!("overlay: the bridge for displays got no memory");
       return;
    };
    ALL.get_or_init(|| function_at(all));
    let place = found.primary_display;
    if unsafe { PRIMARY.at_entry(image, place, on_primary, "desktop overlay") } {
-      log::info!("desktop overlay: hooked primary_display @ {place:#x}");
+      log::info!("overlay: following primary_display at {place:#x}");
    }
 }
 
@@ -74,11 +74,11 @@ unsafe fn first(platform: *const u8) -> Option<Display> {
    let start = ptr::with_exposed_provenance::<Display>(displays.ptr);
    let is_a_list = displays.len <= displays.cap && !start.is_null() && start.is_aligned();
    if displays.len == 0 || !is_a_list {
-      log::warn!("desktop overlay: displays() returned no readable Vec");
+      log::warn!("overlay: the list from displays() can't be read");
       return None;
    }
    log::info!(
-      "desktop overlay: no primary display, using the first of {}",
+      "overlay: nothing is marked as the main display, taking the first of {}",
       displays.len
    );
    Some(unsafe { start.read() })

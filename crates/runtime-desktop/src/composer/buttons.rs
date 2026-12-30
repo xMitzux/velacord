@@ -10,14 +10,13 @@ use std::{
       atomic::Ordering,
       mpsc,
    },
-   thread,
 };
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::wasm::ui;
 use phoenix_sigs::locate::composer::{
-   composer_buttons,
-   composer_emoji,
+   buttons_of_composer,
+   emoji_button,
 };
 
 use super::{
@@ -31,45 +30,45 @@ use crate::{
       Original,
    },
    gpui::{
-      BtnSize,
+      BareBox,
+      ButtonHeight,
       ButtonKind,
       ClosureTable,
-      RawDiv,
+      FULL_WIDTH,
       RawElement,
-      W_FULL,
-      argb_to_hsla,
-      build_raw_button,
-      div_any,
+      append_any,
+      append_bare_button,
+      append_box,
+      argb_as_hsla,
+      bare_box,
+      box_as_any,
+      dress_box,
       flex,
-      gpui_px,
       gpui_rems,
-      h_row,
-      push_any,
-      push_div,
-      push_raw_button,
-      raw_div,
-      str_to_any,
-      style_div,
-      svg_any,
-      write_any,
+      line_up,
+      make_bare_button,
+      store_any,
+      svg_as_any,
+      words_as_any,
    },
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
    mana_theme,
    modal,
    switches::locked,
+   threads,
    user_panel,
 };
 
-type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawElement;
-type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
+type RenderCall = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawElement;
+type DivIdCall = unsafe extern "C" fn(*mut BareBox, *mut BareBox, *const u8, usize) -> *mut BareBox;
 
-const DISPLAY_NONE: u8 = 3;
-const ALIGN_CENTER: u8 = 4;
-const CURSOR_POINTING_HAND: u8 = 5;
-pub const ICON_REMS: f32 = 1.25;
+const HIDDEN_DISPLAY: u8 = 3;
+const CENTERED_ITEMS: u8 = 4;
+pub const ICON_IN_REMS: f32 = 1.25;
 const BESIDE_EMOJI_REMS: f32 = 0.875;
 
 #[derive(PartialEq, Eq)]
@@ -133,14 +132,14 @@ impl Place {
       }
    }
 
-   fn row(self) -> Option<RawDiv> {
+   fn row(self) -> Option<BareBox> {
       let buttons = self.buttons();
       if buttons.is_empty() {
          return None;
       }
       let look = self.look();
-      let mut row = h_row(0.0, false)?;
-      style_div(&mut row, |s| {
+      let mut row = line_up(0.0, false)?;
+      dress_box(&mut row, |s| {
          s.lengths(&s.at.flex.gap, gpui_rems(look.between));
          s.length(s.at.padding[look.edge], gpui_rems(look.edge_gap));
       });
@@ -150,9 +149,9 @@ impl Place {
          };
          match tooltip::wrap(cell, &button.named(look.name), &button.label) {
             Ok(mut wrapped) => {
-               push_any(&mut row, &mut wrapped);
+               append_any(&mut row, &mut wrapped);
             },
-            Err(cell) => row = push_div(row, cell),
+            Err(cell) => row = append_box(row, cell),
          }
       }
       drop(buttons);
@@ -161,92 +160,97 @@ impl Place {
 }
 
 pub(super) fn redraw_composers() {
-   #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::redraw::invalidate_composers_or_fallback();
-   #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   crate::accessories::invalidate_discord_windows();
 }
 
 pub fn set(place: Place, button: Button) {
    let mut buttons = place.buttons();
-   match buttons.iter_mut().find(|known| known.id == button.id) {
-      Some(known) if *known == button => return,
-      Some(known) => *known = button,
-      None => buttons.push(button),
+   let known = buttons.iter().position(|known| known.id == button.id);
+   let at = known.unwrap_or(buttons.len());
+   if buttons.get(at) == Some(&button) {
+      return;
    }
+   let after = buttons.len().min(at + 1);
+   drop(buttons.splice(at..after, [button]));
    drop(buttons);
    place.redraw();
 }
 
 pub fn remove(ids: &[u64]) {
    for place in Place::BOTH {
-      let mut buttons = place.buttons();
-      let before = buttons.len();
-      buttons.retain(|button| !ids.contains(&button.id));
-      let removed = buttons.len() < before;
-      drop(buttons);
-      if removed {
+      let gone = place
+         .buttons()
+         .extract_if(.., |button| ids.contains(&button.id))
+         .count();
+      if gone > 0 {
          place.redraw();
       }
    }
 }
 
-static BAR: Original<RenderFn> = Original::new();
-static EMOJI: Original<RenderFn> = Original::new();
-static DIV_ID: Original<DivIdFn> = Original::new();
+static BAR: Original<RenderCall> = Original::new();
+static EMOJI: Original<RenderCall> = Original::new();
+static BOX_NAME_CALL: Original<DivIdCall> = Original::new();
 
 thread_local! {
-   static IN_BAR: Cell<bool> = const { Cell::new(false) };
+   static INSIDE_BAR: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn hooked() -> bool {
    BAR.is_hooked()
 }
 
-pub fn ids_hooked() -> bool {
-   DIV_ID.is_hooked()
+pub fn watches_ids() -> bool {
+   BOX_NAME_CALL.is_hooked()
 }
 
-pub fn account_hooked() -> bool {
-   ids_hooked() && user_panel::hooked()
+pub fn watches_account() -> bool {
+   watches_ids() && user_panel::hooked()
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let bar = match located::get("composer::composer_buttons", || composer_buttons(ix)) {
-      Ok(bar) => bar,
-      Err(err) => return log::warn!("composer buttons: {err}, plugin buttons stay off"),
+   const WHAT: [&str; 2] = ["composer buttons", "no buttons from plugins"];
+   let bar = located::get("composer::buttons_of_composer", || buttons_of_composer(ix));
+   let Some(bar) = bar.or_warn(WHAT[0], WHAT[1]) else {
+      return;
    };
-   if !unsafe { BAR.at_entry(image, bar, draw_bar, "composer buttons: hook failed") } {
+   if !unsafe {
+      BAR.at_entry(
+         image,
+         bar,
+         draw_bar,
+         "message box: can't follow its buttons",
+      )
+   } {
       return;
    }
-   log::info!("composer buttons: hooked the button row @ {bar:#x}");
-   match located::get("composer::composer_emoji", || composer_emoji(ix, bar)) {
-      Ok(None) => {},
-      Ok(Some(emoji)) => {
-         let what = "composer buttons: emoji button hook failed";
-         if unsafe { EMOJI.at_entry(image, emoji, draw_emoji, what) } {
-            log::info!("composer buttons: hooked the emoji button @ {emoji:#x}");
-         }
-      },
-      Err(err) => log::warn!("composer buttons: {err}, plugin buttons stay off"),
+   log::info!("message box: following its buttons at {bar:#x}");
+   let emoji = located::get("composer::emoji_button", || emoji_button(ix, bar));
+   if let Some(emoji) = emoji.or_warn(WHAT[0], WHAT[1]).flatten() {
+      let what = "message box: can't follow the emoji button";
+      if unsafe { EMOJI.at_entry(image, emoji, draw_emoji, what) } {
+         log::info!("message box: following the emoji button at {emoji:#x}");
+      }
    }
-   let div_id = modal::DIV_ID.load(Ordering::Acquire);
-   let what = "composer buttons: Div::id hook failed";
-   if div_id != 0 && unsafe { DIV_ID.at_builder(image, div_id, name_div, what) } {
+   let box_name_call = modal::BOX_NAME_CALL.load(Ordering::Acquire);
+   let what = "message box: can't follow Div::id";
+   if box_name_call != 0
+      && unsafe { BOX_NAME_CALL.at_builder(image, box_name_call, name_div, what) }
+   {
       input::install(image, ix);
    }
    tooltip::install(ix);
 }
 
-fn in_bar<T>(draw: impl FnOnce() -> T) -> T {
-   let outer = IN_BAR.replace(true);
+fn inside_bar<T>(draw: impl FnOnce() -> T) -> T {
+   let outer = INSIDE_BAR.replace(true);
    let drawn = draw();
-   IN_BAR.set(outer);
+   INSIDE_BAR.set(outer);
    drawn
 }
 
 unsafe extern "C" fn draw_emoji(a: usize, b: usize, c: usize, d: usize, e: usize) -> RawElement {
-   in_bar(|| unsafe { (EMOJI.function())(a, b, c, d, e) })
+   inside_bar(|| unsafe { (EMOJI.function())(a, b, c, d, e) })
 }
 
 unsafe extern "C" fn draw_bar(
@@ -256,14 +260,14 @@ unsafe extern "C" fn draw_bar(
    window: usize,
    cx: usize,
 ) -> RawElement {
-   let draw = || in_bar(|| unsafe { (BAR.function())(pane, channel, c, window, cx) });
+   let draw = || inside_bar(|| unsafe { (BAR.function())(pane, channel, c, window, cx) });
    #[cfg(any(x86_desktop, target_os = "macos"))]
    let draw = || unsafe { super::view::drawing([pane, channel, c, window, cx], draw) };
    let (mut bar, seen) = input::watch(draw);
-   if seen.field && input::bar_draws_field() {
+   if seen.field && input::field_comes_from_bar() {
       unsafe { input::apply(pane, channel, window, cx, seen.list) };
    }
-   if !ids_hooked() {
+   if !watches_ids() {
       guarded(|| put_beside(&mut bar));
    }
    bar
@@ -276,12 +280,12 @@ fn guarded(draw: impl FnOnce()) {
 }
 
 unsafe extern "C" fn name_div(
-   made: *mut RawDiv,
-   from: *mut RawDiv,
+   made: *mut BareBox,
+   from: *mut BareBox,
    letters: *const u8,
    len: usize,
-) -> *mut RawDiv {
-   let named = unsafe { (DIV_ID.function())(made, from, letters, len) };
+) -> *mut BareBox {
+   let named = unsafe { (BOX_NAME_CALL.function())(made, from, letters, len) };
    if let Some(div) = unsafe { named.as_mut() }
       && !letters.is_null()
    {
@@ -290,13 +294,13 @@ unsafe extern "C" fn name_div(
    named
 }
 
-fn div_named(div: &mut RawDiv, id: &[u8]) {
-   if super::row_hidden(id) {
-      style_div(div, |s| s.set(s.at.display, DISPLAY_NONE));
+fn div_named(div: &mut BareBox, id: &[u8]) {
+   if super::is_row_gone(id) {
+      dress_box(div, |s| s.set(s.at.display, HIDDEN_DISPLAY));
    }
    arrange::dress(div, id);
-   let (in_bar, in_panel) = (IN_BAR.get(), user_panel::inside());
-   if in_bar || input::in_field() {
+   let (inside_bar, in_panel) = (INSIDE_BAR.get(), user_panel::inside());
+   if inside_bar || input::inside_field() {
       match id {
          b"composer-field" => input::saw(|seen| seen.field = true),
          b"autocomplete-listbox" => input::saw(|seen| seen.list = true),
@@ -304,34 +308,34 @@ fn div_named(div: &mut RawDiv, id: &[u8]) {
       }
    }
    match id {
-      b"emoji-tooltip" if in_bar => guarded(|| join_emoji(div)),
-      _ if in_panel && user_panel::is_anchor(id) => user_panel::join(),
-      b"account-input-pair" if in_panel => guarded(|| join_account(div)),
+      b"emoji-tooltip" if inside_bar => guarded(|| join_emoji(div)),
+      _ if in_panel && user_panel::marks_the_spot(id) => user_panel::join(),
+      b"account-input-pair" if in_panel => guarded(|| attach_account(div)),
       _ => {},
    }
 }
 
-fn join_emoji(emoji: &mut RawDiv) {
+fn join_emoji(emoji: &mut BareBox) {
    let Some(ours) = Place::Composer.row() else {
       return;
    };
    let Some(mut both) = flex(unsafe { ptr::read(emoji) }) else {
       return;
    };
-   style_div(&mut both, |s| {
+   dress_box(&mut both, |s| {
       s.lengths(&s.at.flex.gap, gpui_rems(BESIDE_EMOJI_REMS));
-      s.set(s.at.flex.align, ALIGN_CENTER);
+      s.set(s.at.flex.align, CENTERED_ITEMS);
    });
-   unsafe { ptr::write(emoji, push_div(both, ours)) };
+   unsafe { ptr::write(emoji, append_box(both, ours)) };
 }
 
-fn join_account(pair: &mut RawDiv) {
+fn attach_account(pair: &mut BareBox) {
    if let Some(ours) = account_row() {
-      unsafe { ptr::write(pair, push_div(ptr::read(pair), ours)) };
+      unsafe { ptr::write(pair, append_box(ptr::read(pair), ours)) };
    }
 }
 
-pub fn account_row() -> Option<RawDiv> {
+pub fn account_row() -> Option<BareBox> {
    Place::Account.row()
 }
 
@@ -340,33 +344,27 @@ fn put_beside(bar: &mut RawElement) {
    if buttons.is_empty() {
       return;
    }
-   let Some(mut row) = h_row(4.0, false) else {
-      return;
-   };
-   let built = buttons.iter().filter_map(Button::plain);
-   row = built.fold(row, push_raw_button);
+   let plain: Vec<_> = buttons.iter().filter_map(Button::plain).collect();
    drop(buttons);
-   let Some(mut rest) = raw_div() else {
-      return;
-   };
-   style_div(&mut row, |s| s.length(s.at.size[0], W_FULL));
-   style_div(&mut rest, |s| {
-      s.length(s.at.size[0], W_FULL);
-      s.length(s.at.min_size[0], gpui_px(0.0));
-      s.float(s.at.flex.shrink, 1.0);
-   });
-   if push_any(&mut rest, bar) {
-      write_any(push_div(row, rest), bar);
+   if let (Some(row), Some(rest)) = (line_up(4.0, false), bare_box()) {
+      let mut rest = rest.styled(|s| {
+         s.wide(FULL_WIDTH);
+         s.shrinks_to_nothing();
+      });
+      if append_any(&mut rest, bar) {
+         let row = plain.into_iter().fold(row, append_bare_button);
+         store_any(row.styled(|s| s.wide(FULL_WIDTH)).with(rest), bar);
+      }
    }
 }
 
-pub fn with_tooltip(cell: RawDiv, id: &str, tip: &str) -> Option<RawElement> {
+pub fn add_tooltip(cell: BareBox, id: &str, tip: &str) -> Option<RawElement> {
    tooltip::wrap(cell, id, tip).ok()
 }
 
 pub fn element(button: &Button) -> Option<RawElement> {
    let id = button.named("velacord-gif");
-   tooltip::wrap(button.cell(0.0)?, &id, &button.label).map_or_else(div_any, Some)
+   tooltip::wrap(button.cell(0.0)?, &id, &button.label).map_or_else(box_as_any, Some)
 }
 
 impl Button {
@@ -376,33 +374,32 @@ impl Button {
 
    fn color(&self) -> [f32; 4] {
       self.tint.map_or_else(
-         || mana_theme::color_to_hsla(mana_theme::velacord_palette().icon, None),
-         argb_to_hsla,
+         || mana_theme::color_as_hsla(mana_theme::velacord_palette().icon),
+         argb_as_hsla,
       )
    }
 
-   fn cell(&self, padding: f32) -> Option<RawDiv> {
-      let mut cell = h_row(0.0, false)?;
-      style_div(&mut cell, |s| {
-         s.set(s.at.cursor, CURSOR_POINTING_HAND);
+   fn cell(&self, padding: f32) -> Option<BareBox> {
+      let mut cell = line_up(0.0, false)?.styled(|s| {
+         s.pointer();
          if padding > 0.0 {
             s.lengths(&s.at.padding, gpui_rems(padding));
          }
          if let Some(color) = self.background {
-            s.solid_background(argb_to_hsla(color));
+            s.plain_ground(argb_as_hsla(color));
             s.lengths(&s.at.border.corners, gpui_rems(0.5));
          }
       });
       let icon = self
          .icon
-         .and_then(|path| svg_any(path, gpui_rems(ICON_REMS), self.color()));
+         .and_then(|path| svg_as_any(path, gpui_rems(ICON_IN_REMS), self.color()));
       match icon {
          Some(mut icon) => {
-            push_any(&mut cell, &mut icon);
+            append_any(&mut cell, &mut icon);
          },
-         None => cell = push_div(cell, self.words()?),
+         None => cell = append_box(cell, self.words()?),
       }
-      modal::listen_mouse_down(
+      modal::on_mouse_press(
          &mut cell,
          ptr::without_provenance_mut(self.id as usize),
          &MOUSE_DOWN,
@@ -410,27 +407,22 @@ impl Button {
       Some(cell)
    }
 
-   fn words(&self) -> Option<RawDiv> {
-      let mut words = raw_div()?;
-      style_div(&mut words, |s| {
-         s.length(s.at.text.size, gpui_px(13.0));
-         s.length(s.at.text.line_height, gpui_px(18.0));
-         s.hsla(s.at.text.color, self.color());
-      });
-      push_any(&mut words, &mut str_to_any(&self.label)?);
-      Some(words)
+   fn words(&self) -> Option<BareBox> {
+      let words = bare_box()?.styled(|s| s.letters([13.0, 18.0], self.color()));
+      words.holding(words_as_any(&self.label)?)
    }
 
-   fn plain(&self) -> Option<crate::gpui::RawButton> {
-      let variant = match self.tint {
-         Some(_) => ButtonKind::Primary,
-         None => ButtonKind::Secondary,
+   fn plain(&self) -> Option<crate::gpui::BareButton> {
+      let kind = if self.tint.is_some() {
+         ButtonKind::Primary
+      } else {
+         ButtonKind::Secondary
       };
-      build_raw_button(
+      make_bare_button(
          &self.named("velacord-composer"),
          &self.label,
-         variant,
-         BtnSize::Small,
+         kind,
+         ButtonHeight::Small,
          &raw const PRESSED,
          self.id,
       )
@@ -449,13 +441,13 @@ unsafe fn mouse_down(
    _app: *mut u8,
 ) {
    guarded(|| {
-      if phase != modal::PHASE_BUBBLE || !modal::hovered(hit_area, window) {
+      if phase != modal::BUBBLING || !modal::hovered(hit_area, window) {
          return;
       }
       let id = button.addr() as u64;
       #[cfg(any(x86_desktop, target_os = "macos"))]
       if crate::gif_picker::holds(id) {
-         crate::gpui_shortcuts::press_after_input(b"g");
+         crate::window_keys::replay_press(b"g");
       }
       report(id);
    });
@@ -474,17 +466,9 @@ unsafe extern "C" fn pressed(
 
 fn report(id: u64) {
    static PRESSES: LazyLock<Option<mpsc::Sender<u64>>> = LazyLock::new(|| {
-      let (presses, queue) = mpsc::channel();
-      let started = thread::Builder::new()
-         .name("velacord-composer".to_owned())
-         .spawn(move || queue.into_iter().for_each(ui::pressed));
-      match started {
-         Ok(_) => Some(presses),
-         Err(err) => {
-            log::error!("composer buttons: {err}, presses go nowhere");
-            None
-         },
-      }
+      threads::queue("velacord-composer", ui::pressed)
+         .inspect_err(|err| log::error!("composer buttons: {err}, presses go nowhere"))
+         .ok()
    });
    if let Some(presses) = &*PRESSES
       && presses.send(id).is_err()
@@ -528,11 +512,11 @@ mod tests {
 
    #[test]
    fn drawing_the_bar_ends_with_the_bar() {
-      assert!(!IN_BAR.get());
-      in_bar(|| {
-         in_bar(|| assert!(IN_BAR.get()));
-         assert!(IN_BAR.get());
+      assert!(!INSIDE_BAR.get());
+      inside_bar(|| {
+         inside_bar(|| assert!(INSIDE_BAR.get()));
+         assert!(INSIDE_BAR.get());
       });
-      assert!(!IN_BAR.get());
+      assert!(!INSIDE_BAR.get());
    }
 }

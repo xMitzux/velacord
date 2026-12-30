@@ -18,7 +18,7 @@ use crate::{
    pick::Pick,
 };
 
-pub const GIF_TAB: u32 = 3;
+pub const TAB_FOR_GIFS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PickerFrame {
@@ -48,7 +48,7 @@ pub fn picker_frame(ix: &CodeMap<'_>) -> Found<PickerFrame> {
 }
 
 fn trap(ix: &CodeMap<'_>, frame: &Func<'_>) -> Found<usize> {
-   let calls = frame.calls_at();
+   let calls = frame.calls_near();
    let named = ix.text_uses(TRAP).filter_map(|site| {
       let (_, callee) = calls.iter().find(|&&(at, _)| at > site)?;
       frame.holds(site).then_some(*callee)
@@ -65,7 +65,7 @@ fn groups_tabs(step: &Step) -> bool {
 }
 
 fn tab(ix: &CodeMap<'_>, steps: &[Step]) -> Found<usize> {
-   const COMPARED: [u64; 3] = [1, GIF_TAB as u64, 5];
+   const COMPARED: [u64; 3] = [1, TAB_FOR_GIFS as u64, 5];
    let mut read = HashMap::<Reg, usize>::new();
    let mut compared = BTreeMap::<usize, BTreeSet<u64>>::new();
    flow::follow(ix.isa, steps, ix.isa.takes_after_slot(0)?, |step, holds| {

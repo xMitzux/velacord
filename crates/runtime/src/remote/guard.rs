@@ -19,15 +19,15 @@ const COOKIE: &str = "velacord_token";
 const HEADER: &str = "x-velacord-token";
 
 #[must_use]
-pub fn random_token() -> String {
+pub fn fresh_token() -> String {
    let random = RandomState::new();
-   let [first, second] = [0_u8, 1].map(|half| random.hash_one(half));
-   format!("{first:016x}{second:016x}")
+   let half = |half: u8| format!("{:016x}", random.hash_one(half));
+   half(0) + &half(1)
 }
 
 pub(super) fn check(request: &Request, port: u16) -> Result<Option<String>, Reply> {
    if !is_from_here(request, port) {
-      return Err(err(FORBIDDEN, "loopback origin only"));
+      return Err(err(FORBIDDEN, "only this computer may ask"));
    }
    let Some(token) = TOKEN.get() else {
       return Ok(None);
@@ -38,7 +38,7 @@ pub(super) fn check(request: &Request, port: u16) -> Result<Option<String>, Repl
          Ok(Some(cookie))
       },
       Some(Given::Elsewhere) => Ok(None),
-      None => Err(err(FORBIDDEN, "missing debug shell token")),
+      None => Err(err(FORBIDDEN, "the token of the debug shell is missing")),
    }
 }
 
@@ -145,7 +145,7 @@ mod tests {
 
    #[test]
    fn tokens_are_random() {
-      let tokens = [random_token(), random_token()];
+      let tokens = [fresh_token(), fresh_token()];
       assert_ne!(tokens[0], tokens[1]);
       for token in tokens {
          assert_eq!(token.len(), 32);

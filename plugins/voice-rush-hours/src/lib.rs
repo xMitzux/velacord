@@ -1,39 +1,24 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod cache;
-mod clock;
-mod opts;
-mod page;
-mod voice;
-
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
+   ToJson as _,
    app,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   build,
+   clock,
+   clock::Moment,
+   events,
+   events::Heard,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
+   names,
    options,
+   options::OptionRow,
+   page,
    screen,
    store,
    view::{
@@ -45,6 +30,7 @@ use velacord_sdk::{
       Progress,
       Touch,
    },
+   voice,
 };
 
 const HOOK_VOICE: u32 = 1;
@@ -80,16 +66,14 @@ struct Server {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   menus:   Vec<Entry>,
    known:   HashSet<u64>,
    showing: Option<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static SERVERS: RefCell<Option<Vec<Server>>> = const { RefCell::new(None) };
-   static STARTED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   SERVERS: Option<Vec<Server>>;
+   STARTED: Cell<bool>;
 }
 
 fn with_servers<R>(work: impl FnOnce(&mut Vec<Server>) -> R) -> R {
@@ -111,12 +95,8 @@ fn save() {
 }
 
 fn slot(at: u64) -> usize {
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   let local = i64::try_from(at).unwrap_or(0) + offset;
-   let day = local.div_euclid(86_400_000);
-   let weekday = (day + 3).rem_euclid(7);
-   let hour = local.rem_euclid(86_400_000) / 3_600_000;
-   usize::try_from(weekday * 24 + hour).unwrap_or(0)
+   let moment = Moment::here(at);
+   moment.weekday() * 24 + moment.hour()
 }
 
 fn sample() {
@@ -303,7 +283,7 @@ fn build(guild: u64, name: &str) -> Option<Node> {
       build::text(
          &format!(
             "Counted every 10 minutes while your Discord is open, since {}. Times are in your time zone.",
-            clock::date(server.since)
+            clock::short_date(server.since)
          ),
          Lettering::Quiet,
       ),
@@ -316,7 +296,7 @@ fn build(guild: u64, name: &str) -> Option<Node> {
 }
 
 async fn open(guild: u64) {
-   let name = cache::server_name(guild)
+   let name = names::server(guild)
       .await
       .unwrap_or_else(|| "this server".to_owned());
    STATE.with_borrow_mut(|state| state.showing = Some(guild));
@@ -336,13 +316,13 @@ async fn forget() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    with_servers(|servers| servers.retain(|server| server.guild != guild));
    save();
    screen::toast("Voice hours for this server deleted");
-   let name = cache::server_name(guild)
+   let name = names::server(guild)
       .await
       .unwrap_or_else(|| "this server".to_owned());
    page::fill(build(guild, &name));
@@ -359,38 +339,20 @@ struct VoiceRushHours;
 )]
 impl Plugin for VoiceRushHours {
    async fn start() -> Result<(), String> {
-      options::show(&[opts::button(
+      options::show(&[OptionRow::button([
          "wipe",
          "Delete all voice hours",
          "Deletes what was counted for every server",
-      )]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in voice::EVENTS {
-         match events::listen(HOOK_VOICE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      ])]);
+      if !events::watch(voice::EVENTS.map(|event| (HOOK_VOICE, event))) {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
-      let menu = menus::add(MENU_SERVER, On::Guild, &Row {
-         face:       Choice {
-            label:  "Voice rush hours".to_owned(),
-            icon:   Some(Icon::Named("Headphones".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      })
-      .inspect_err(|err| app::note(&format!("no server menu row: {}", err.name())))
-      .ok();
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.menus = menu.into_iter().collect();
-      });
+      menus::add(
+         MENU_SERVER,
+         On::Guild,
+         &Row::new("Voice rush hours", "Headphones"),
+      )
+      .offer("the menu of servers stays without its row");
       if !STARTED.replace(true) {
          app::later(HOOK_SAMPLE, 0);
       }
@@ -398,7 +360,7 @@ impl Plugin for VoiceRushHours {
    }
 
    async fn heard(_tag: u32, payload: &Heard) {
-      let changes = voice::handle(&payload.name.clone(), payload);
+      let changes = voice::handle(&payload.name, payload);
       let guilds = changes
          .iter()
          .flat_map(|change| [change.before, change.after])
@@ -409,7 +371,7 @@ impl Plugin for VoiceRushHours {
          STATE.with_borrow_mut(|state| state.known.extend(guilds));
       }
       if payload.name.clone() == "GUILD_DELETE"
-         && let Some(guild) = cache::id(payload, "id")
+         && let Some(guild) = payload.id("id")
       {
          STATE.with_borrow_mut(|state| state.known.remove(&guild));
       }

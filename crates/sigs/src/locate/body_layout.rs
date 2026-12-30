@@ -11,14 +11,12 @@ use crate::{
    },
    locate::{
       channel::ChannelColumn,
-      gpui_layout::StyleOffsets,
+      gpui_layout::StylePlaces,
    },
 };
 
 const ROW: &[u8] = b"app-body-row";
 const SHARED: usize = 0x10;
-const SPILLED: u64 = 2;
-const SPILL_REACH: usize = 4;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BodyLayout {
@@ -33,7 +31,7 @@ pub struct BodyLayout {
 pub fn body_layout(
    ix: &CodeMap<'_>,
    sidebar: &ChannelColumn,
-   style: &StyleOffsets,
+   style: &StylePlaces,
 ) -> Found<BodyLayout> {
    let mut rows = ix
       .literal(ROW)
@@ -44,7 +42,7 @@ pub fn body_layout(
       .map(|func| func.start)
       .collect::<Vec<_>>();
    crate::distinct(&mut rows);
-   let func = crate::one("app body row", &rows)?;
+   let func = crate::one("row of the app's body", &rows)?;
    let mut callees = ix.func(func)?.calls();
    crate::distinct(&mut callees);
    let callees = callees
@@ -92,6 +90,8 @@ fn styled(steps: &[Step], display: isize) -> Option<usize> {
 }
 
 fn pushed(ix: &CodeMap<'_>, steps: &[Step]) -> Option<(usize, usize)> {
+   const SPILL_REACH: usize = 4;
+   const SPILLED: u64 = 2;
    let node = ix.isa.arg(0)?;
    let (at, held, room) = steps.iter().take(16).enumerate().find_map(|(at, step)| {
       match step.op {

@@ -3,16 +3,10 @@ mod phone;
 
 use velacord_sdk::{
    app,
-   looks::{
-      self,
-      LookTrouble,
-   },
+   looks,
+   looks::LookTrouble,
    menus::Choice,
-   options::{
-      Control,
-      OptionRow,
-      Value,
-   },
+   options::Value,
    screen,
    web,
 };
@@ -24,31 +18,16 @@ fn reason(err: LookTrouble) -> String {
    }
 }
 
-fn row(key: &str, title: &str, description: &str, kind: Control) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: kind,
-   }
-}
-
 async fn ask(title: &str, message: Option<&str>, answers: &[&str]) -> Option<usize> {
    let choices = answers
       .iter()
-      .map(|answer| {
-         Choice {
-            label:  (*answer).to_owned(),
-            icon:   None,
-            danger: false,
-         }
-      })
+      .map(|answer| Choice::new((*answer).to_owned()))
       .collect();
    let picked = screen::ask(Some(title.to_owned()), message.map(str::to_owned), choices).await?;
    usize::try_from(picked).ok()
 }
 
-async fn offer_restart(message: &str) {
+async fn ask_whether_to_restart(message: &str) {
    if ask("Restart Discord?", Some(message), &["Restart", "Later"]).await != Some(0) {
       return;
    }

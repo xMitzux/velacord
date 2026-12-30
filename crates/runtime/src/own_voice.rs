@@ -14,7 +14,7 @@ struct State<'a> {
 }
 
 pub fn seen(data: &str) {
-   let Some(me) = crate::account::current_user() else {
+   let Some(me) = crate::account::person_signed_in() else {
       return;
    };
    learn(me, data);

@@ -28,7 +28,7 @@ pub(super) fn colors(ix: &CodeMap<'_>) -> Found<Colors> {
    ];
    let users = ix.funcs(TOKENS.iter().flat_map(|token| ix.text_uses(token)));
    let lookups = users.into_iter().filter_map(|func| {
-      let last = last_token(ix, &func.flat_steps())?;
+      let last = last_token(ix, &func.plain_steps())?;
       Some((func, (last + TOKEN).next_multiple_of(8)))
    });
    let lookups = lookups.collect::<Vec<_>>();
@@ -96,7 +96,7 @@ impl Colors {
       const DEPTH: usize = 3;
       const MOST_EXTRA: usize = 0x40;
       let sizes = self.size..=self.size + MOST_EXTRA;
-      let dropped = ix.reached(drop, usize::MAX, DEPTH).into_iter();
+      let dropped = ix.reached([drop], usize::MAX, DEPTH);
       let mut numbers = dropped.flat_map(|func| {
          let steps = func.steps().into_iter();
          steps.filter_map(|step| step.op.constant())

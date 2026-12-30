@@ -1,13 +1,9 @@
 use velacord_sdk::{
    Tree,
-   data::{
-      self,
-      mark,
-   },
+   data::mark,
    events::Heard,
+   names,
 };
-
-use crate::cache;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ping {
@@ -26,46 +22,26 @@ impl Ping {
    }
 }
 
-pub fn guild_of(json: &Tree) -> Option<u64> {
-   json
-      .at("guild_id")
-      .filter(|guild| guild.sort() != data::Kind::Nothing)
-      .and_then(|guild| guild.as_id())
-}
-
-fn ids(json: &Tree, key: &str) -> Vec<u64> {
-   json
-      .field(key)
-      .map(|list| {
-         list
-            .items()
-            .iter()
-            .filter_map(|item| item.as_id().or_else(|| cache::id(item, "id")))
-            .collect()
-      })
-      .unwrap_or_default()
-}
-
 pub fn mentions_me(json: &Tree, me: u64) -> bool {
-   ids(json, "mentions").contains(&me)
+   json.people("mentions").contains(&me)
 }
 
 pub fn replies_to_me(json: &Tree, me: u64) -> bool {
    json
       .at("referenced_message")
       .and_then(|message| message.at("author"))
-      .and_then(|author| cache::id(&author, "id"))
+      .and_then(|author| author.id("id"))
       == Some(me)
 }
 
 pub fn role_mentions(json: &Tree) -> Vec<u64> {
-   ids(json, "mention_roles")
+   json.ids("mention_roles")
 }
 
 pub fn classify(json: &Tree, me: u64) -> Ping {
-   if guild_of(json).is_none() {
+   if json.guild().is_none() {
       return match json.whole("channel_type") {
-         Some(cache::GROUP_DM) => Ping::Group,
+         Some(names::GROUP_CHAT) => Ping::Group,
          _ => Ping::Direct,
       };
    }
@@ -76,7 +52,7 @@ pub fn classify(json: &Tree, me: u64) -> Ping {
          Ping::Mention
       };
    }
-   if cache::truthy(json, "mention_everyone") {
+   if json.yes("mention_everyone") {
       return Ping::Everyone;
    }
    if !role_mentions(json).is_empty() {

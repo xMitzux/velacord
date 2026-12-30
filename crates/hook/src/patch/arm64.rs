@@ -43,24 +43,24 @@ pub fn observing(observer: Observer, ctx: usize) -> Option<(usize, &'static Atom
 }
 
 #[must_use]
-pub fn sret_caller(target: usize) -> Option<usize> {
+pub fn calls_by_place(target: usize) -> Option<usize> {
    exec::store(&code::result_pointer_first(target))
 }
 
 #[must_use]
-pub fn sret_callee(detour: usize) -> Option<usize> {
+pub fn answers_by_place(detour: usize) -> Option<usize> {
    exec::store(&code::result_register_first(detour, None))
 }
 
 impl Image<'static> {
-   pub unsafe fn hook_call(&self, site: usize, _: &[u8], _: usize) -> Result<usize, Error> {
+   pub unsafe fn redirect_call(&self, site: usize, _: &[u8], _: usize) -> Result<usize, Error> {
       Err(refused(site, "call sites are only hooked on x86-64"))
    }
 
-   pub unsafe fn hook_entry_with_fallback(&self, addr: usize, detour: usize) -> Result<usize, Error> {
+   pub unsafe fn redirect_entry_else_calls(&self, addr: usize, detour: usize) -> Result<usize, Error> {
       let original = original_slot();
       let stub = exec::store(&code::with_fourth_argument(detour, ptr::from_ref(original).addr()));
-      let stub = stub.ok_or_else(|| refused(addr, "there is no memory for the stub"))?;
+      let stub = stub.ok_or_else(|| refused(addr, "no room is left for the stub"))?;
       let [target, stub] = self.ends(addr, stub)?;
       let hook = unsafe { Inline::attach_in(Some(self), target, stub, Some(original)) }?;
       Ok(hook.original().addr().get())
@@ -75,7 +75,7 @@ impl Image<'static> {
       unsafe { self.hook_with(addr, &code::result_register_first(detour, result_arg)) }
    }
 
-   pub unsafe fn hook_sret_entry_full(&self, addr: usize, detour: usize) -> Result<usize, Error> {
+   pub unsafe fn redirect_sret_entry(&self, addr: usize, detour: usize) -> Result<usize, Error> {
       unsafe { self.hook_with(addr, &code::result_register_first_of_nine(detour)) }
    }
 
@@ -83,7 +83,7 @@ impl Image<'static> {
       let no_memory = || refused(addr, "there is no memory for the code around the call");
       let [target, entry] = self.ends(addr, exec::store(entry).ok_or_else(no_memory)?)?;
       let hook = unsafe { Inline::attach_in(Some(self), target, entry, None) }?;
-      let Some(original) = sret_caller(hook.original().addr().get()) else {
+      let Some(original) = calls_by_place(hook.original().addr().get()) else {
          unsafe { hook.detach() }?;
          return Err(no_memory());
       };
@@ -125,7 +125,7 @@ mod tests {
 
    #[test]
    fn results_cross_in_both_directions() {
-      let caller = sret_caller(returns as Returns as usize).unwrap();
+      let caller = calls_by_place(returns as Returns as usize).unwrap();
       let caller: Fills = unsafe { transmute(caller) };
       let mut result = Wide([0; 8]);
       let same = caller(&raw mut result, 1, 2, 3, 4, 5, 6, 7, 8);

@@ -22,25 +22,11 @@ use crate::library::NamedGif;
 pub const PLAIN: u32 = 0;
 
 pub fn column(tag: u32, gap: Gap, align: Align) -> Result<Node, Trouble> {
-   Node::new(
-      tag,
-      &Part::Column(Stack {
-         gap,
-         align,
-         wraps: false,
-      }),
-   )
+   Node::new(tag, &Part::Column(Stack::new(gap, align)))
 }
 
 pub fn row(gap: Gap) -> Result<Node, Trouble> {
-   Node::new(
-      PLAIN,
-      &Part::Row(Stack {
-         gap,
-         align: Align::Middle,
-         wraps: false,
-      }),
-   )
+   Node::new(PLAIN, &Part::Row(Stack::new(gap, Align::Middle)))
 }
 
 pub fn scroll(height: u32) -> Result<Node, Trouble> {
@@ -54,24 +40,11 @@ pub fn scroll(height: u32) -> Result<Node, Trouble> {
 }
 
 pub fn text(value: &str, style: Lettering) -> Result<Node, Trouble> {
-   Node::new(
-      PLAIN,
-      &Part::Words(Words {
-         text:      value.to_owned(),
-         lettering: style,
-         color:     None,
-      }),
-   )
+   Node::new(PLAIN, &Part::from(Words::new(value, style)))
 }
 
 pub fn button(label: &str, style: ButtonLook, disabled: bool) -> Part {
-   Part::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      look: style,
-      active: false,
-      disabled,
-   })
+   Part::from(Button::new(label, style).locked(disabled))
 }
 
 pub fn field(

@@ -1,40 +1,32 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
       Place,
    },
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
    store,
 };
@@ -51,20 +43,6 @@ enum Hook {
    Menu,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Shade {
-   #[offer(value = "gold", label = "Gold")]
-   Gold,
-   #[offer(value = "blue", label = "Blue")]
-   Blue,
-   #[offer(value = "green", label = "Green")]
-   Green,
-   #[offer(value = "pink", label = "Pink")]
-   Pink,
-   #[offer(value = "purple", label = "Purple")]
-   Purple,
-}
-
 impl Shade {
    const fn argb(self) -> u32 {
       match self {
@@ -77,23 +55,20 @@ impl Shade {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "people",
-      title = "People to highlight",
-      about = "Their messages show in your highlight color. You can also right-click someone and pick Highlight messages",
-      usual = "",
-      ids = "people"
-   )]
-   people: String,
-   #[option(
-      key = "shade",
-      title = "Highlight color",
-      about = "The text color their messages get",
-      usual = Shade::Gold
-   )]
-   shade:  Shade,
+velacord_sdk::options! {
+   people = people,
+      "People to highlight",
+      "Their messages show in your highlight color. You can also right-click someone and pick Highlight messages";
+
+   shade = one_of Shade {
+      *Gold "Gold",
+      Blue "Blue",
+      Green "Green",
+      Pink "Pink",
+      Purple "Purple",
+   },
+      "Highlight color",
+      "The text color their messages get";
 }
 
 #[derive(Default)]
@@ -105,12 +80,10 @@ struct State {
    asked:     HashSet<u64>,
    waiting:   Vec<u64>,
    decorator: Option<Marker>,
-   menu:      Option<Entry>,
-   hooks:     Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn ids_in(text: &str) -> BTreeSet<u64> {
@@ -168,16 +141,7 @@ fn remember(message: u64, author: u64) {
    });
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
-async fn look_up(messages: Vec<u64>) {
+async fn search_for(messages: Vec<u64>) {
    for message in messages {
       let rows = past::ask(
          "SELECT CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1"
@@ -187,7 +151,7 @@ async fn look_up(messages: Vec<u64>) {
       .await;
       let author = rows
          .ok()
-         .and_then(|rows| cell_text(rows.rows.first()?.first()))
+         .and_then(|rows| rows.rows.first()?.any_text(0))
          .and_then(|text| text.parse::<u64>().ok());
       let Some(author) = author else {
          continue;
@@ -203,21 +167,10 @@ async fn look_up(messages: Vec<u64>) {
    }
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Highlight messages".to_owned(),
-         icon:   Some(Icon::Named("Sparkles".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   vec![Choice {
-         label:  "Highlight their messages".to_owned(),
-         icon:   None,
-         danger: false,
-      }],
-   }
+fn row_for_menu() -> Row {
+   Row::new("Highlight messages", "Sparkles")
+      .asking()
+      .with(vec![Choice::new("Highlight their messages")])
 }
 
 struct HighlightPeople;
@@ -235,19 +188,11 @@ impl Plugin for HighlightPeople {
    async fn start() -> Result<(), String> {
       let decorator = marks::add(Hook::Body, Place::MessageContent, 0)?;
       let all = Only::ALL;
-      let mut hooks = Vec::new();
-      match events::listen(Hook::Messages, Event::MessageCreate, all) {
-         Ok(hook) => hooks.push(hook),
-         Err(err) => app::note(&format!("highlight-people: no new messages: {err:?}")),
-      }
-      let menu = menus::add(Hook::Menu, On::Person, &menu_row())
-         .inspect_err(|err| app::note(&format!("highlight-people: no menu row: {}", err.name())))
-         .ok();
+      events::listen(Hook::Messages, Event::MessageCreate, all).offer("no new messages");
+      menus::add(Hook::Menu, On::Person, &row_for_menu()).offer("the menu stays without its row");
       let picked = load_picked();
       STATE.with_borrow_mut(|state| {
          state.decorator = Some(decorator);
-         state.menu = menu;
-         state.hooks = hooks;
          state.picked = picked;
       });
       apply_options(&Options::load());
@@ -263,12 +208,7 @@ impl Plugin for HighlightPeople {
             return None;
          }
          match state.authors.get(&id) {
-            Some(author) if highlighted(state, *author) => {
-               Some(Drawing {
-                  pieces: Vec::new(),
-                  wash:   Some(state.color),
-               })
-            },
+            Some(author) if highlighted(state, *author) => Some(Drawing::wash(state.color)),
             Some(_) => None,
             None => {
                if state.asked.insert(id) {
@@ -295,7 +235,7 @@ impl Plugin for HighlightPeople {
          if batch.is_empty() {
             break;
          }
-         look_up(batch).await;
+         search_for(batch).await;
       }
    }
 
@@ -314,16 +254,14 @@ impl Plugin for HighlightPeople {
 
    fn row_children(_tag: Hook, _target: On, id: u64) -> Vec<Choice> {
       let on = STATE.with_borrow(|state| highlighted(state, id));
-      vec![Choice {
-         label:  if on {
+      vec![Choice::new(
+         if on {
             "Stop highlighting them"
          } else {
             "Highlight their messages"
          }
          .to_owned(),
-         icon:   None,
-         danger: false,
-      }]
+      )]
    }
 
    async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {

@@ -1,8 +1,8 @@
 use std::{
    fs,
-   io::ErrorKind,
+   io,
    path::Path,
-   sync::OnceLock,
+   sync::LazyLock,
 };
 
 use phoenix_runtime::update::{
@@ -42,22 +42,22 @@ impl Kept {
          Self::Exchanged { by, auto_update } => (by, *auto_update),
          Self::NotLoaded { running } => {
             return format!(
-               "it is installed, but Discord started with {running}. Quit Discord from the tray \
-                and open Velacord again"
+               "it's there, but Discord runs {running}. Quit Discord in the tray and start \
+                Velacord once more"
             );
          },
       };
       let replaced = format!("Velacord's launcher replaced it with {by} when Discord restarted");
       if auto_update {
-         let channel = Channel::of_version(by).label();
+         let channel = Channel::belonging_to_version(by).label();
          format!(
-            "{replaced}, the loader the site lists for the {channel} channel and this Discord \
-             build (auto update is on in launcher.conf)"
+            "{replaced}. The site lists that one for the {channel} channel and this Discord, and \
+             launcher.conf lets Velacord update by itself"
          )
       } else {
          format!(
-            "{replaced}. Auto update is off in launcher.conf, so the launcher only does that when \
-             the channel there differs from the installed loader's"
+            "{replaced}. launcher.conf doesn't let Velacord update by itself, and the channel \
+             there isn't the one of the installed loader"
          )
       }
    }
@@ -68,7 +68,8 @@ fn outcome(marker: &str, stamp: &str, running: &str, auto_update: bool) -> Appli
    if wanted.is_empty() {
       return Applied::Nothing;
    }
-   let same_channel = Channel::of_version(running) == Channel::of_version(wanted);
+   let same_channel =
+      Channel::belonging_to_version(running) == Channel::belonging_to_version(wanted);
    if running == wanted || (running > wanted && same_channel) {
       return Applied::Took;
    }
@@ -88,57 +89,60 @@ fn outcome(marker: &str, stamp: &str, running: &str, auto_update: bool) -> Appli
    }
 }
 
-pub fn applied() -> &'static Applied {
-   static APPLIED: OnceLock<Applied> = OnceLock::new();
-
-   APPLIED.get_or_init(|| {
-      let Some(loader) = managed() else {
-         return Applied::Nothing;
-      };
-      let marker = loader.with_file_name(MARKER);
-      let applied = outcome(
-         &text_of(&marker),
-         &text_of(&loader.with_file_name(STAMP)),
-         VERSION,
-         config::load().auto_update,
-      );
-      match &applied {
-         Applied::Nothing => {},
-         Applied::Took => {
-            if let Err(err) = fs::remove_file(&marker) {
-               log::warn!("remove {}: {err}", marker.display());
-            }
-         },
-         Applied::Kept { version, why } => {
-            log::warn!("loader update {version} did not apply: {}", why.describe());
-         },
-      }
-      applied
+static APPLIED: LazyLock<Applied> = LazyLock::new(|| {
+   managed().map_or(Applied::Nothing, |loader| {
+      settle(loader, config::load().auto_update)
    })
+});
+
+pub fn applied() -> &'static Applied {
+   &APPLIED
 }
 
-fn text_of(file: &Path) -> String {
-   fs::read_to_string(file).unwrap_or_else(|err| {
-      if err.kind() != ErrorKind::NotFound {
-         log::warn!("read {}: {err}", file.display());
-      }
-      String::new()
-   })
+fn settle(loader: &Path, auto_update: bool) -> Applied {
+   let marker = loader.with_file_name(MARKER);
+   let [wanted, installed] = [&marker, &loader.with_file_name(STAMP)].map(|file| text_behind(file));
+   let applied = outcome(&wanted, &installed, VERSION, auto_update);
+   if applied == Applied::Took {
+      warned("remove", &marker, fs::remove_file(&marker));
+   }
+   if let Applied::Kept { version, why } = &applied {
+      log::warn!("Velacord {version} isn't in place: {}", why.describe());
+   }
+   applied
+}
+
+fn warned(step: &str, file: &Path, done: io::Result<()>) {
+   if let Err(err) = done {
+      log::warn!("{step} {}: {err}", file.display());
+   }
+}
+
+fn text_behind(file: &Path) -> String {
+   let text = fs::read_to_string(file);
+   if let Err(err) = &text
+      && err.kind() != io::ErrorKind::NotFound
+   {
+      log::warn!("read {}: {err}", file.display());
+   }
+   text.unwrap_or_default()
 }
 
 pub fn kept(version: &str) -> Option<&'static Kept> {
-   match applied() {
-      Applied::Kept { version: kept, why } if kept == version => Some(why),
-      _ => None,
-   }
+   let Applied::Kept {
+      version: wanted,
+      why,
+   } = applied()
+   else {
+      return None;
+   };
+   (wanted == version).then_some(why)
 }
 
-pub fn record_installed(loader: &Path, version: &str) {
+pub fn note_installed(loader: &Path, version: &str) {
    applied();
    let marker = loader.with_file_name(MARKER);
-   if let Err(err) = fs::write(&marker, format!("{version}\n")) {
-      log::warn!("write {}: {err}", marker.display());
-   }
+   warned("write", &marker, fs::write(&marker, format!("{version}\n")));
 }
 
 #[cfg(test)]
@@ -179,8 +183,12 @@ mod tests {
                said.contains(&format!("replaced it with {by} when")),
                "{said}"
             );
-            assert_eq!(said.contains("auto update is on"), auto_update, "{said}");
-            assert_eq!(said.contains("Auto update is off"), !auto_update, "{said}");
+            assert_eq!(said.contains("lets Velacord update"), auto_update, "{said}");
+            assert_eq!(
+               said.contains("doesn't let Velacord"),
+               !auto_update,
+               "{said}"
+            );
          }
       }
       let early = Kept::Exchanged {
@@ -195,8 +203,28 @@ mod tests {
       let why = Kept::NotLoaded {
          running: OLD.to_owned(),
       };
-      assert!(why.describe().contains(&format!("started with {OLD}.")));
+      assert!(why.describe().contains(&format!("Discord runs {OLD}.")));
       assert_eq!(outcome(NEW, NEW, OLD, true), kept(why.clone()));
       assert_eq!(outcome(NEW, "", OLD, true), kept(why));
+   }
+
+   #[test]
+   fn a_note_goes_once_its_update_runs_and_stays_until_then() {
+      let folder = std::env::temp_dir().join(format!("velacord-applied-{}", std::process::id()));
+      fs::create_dir_all(&folder).unwrap();
+      let (loader, marker) = (folder.join("loader.bin"), folder.join(MARKER));
+      let later = format!("{VERSION}1");
+      let not_loaded = Applied::Kept {
+         version: later.clone(),
+         why:     Kept::NotLoaded {
+            running: VERSION.to_owned(),
+         },
+      };
+      assert_eq!(settle(&loader, true), Applied::Nothing);
+      for (noted, ends, is_left) in [(VERSION, Applied::Took, false), (&later, not_loaded, true)] {
+         fs::write(&marker, format!("{noted}\n")).unwrap();
+         assert_eq!((settle(&loader, true), marker.is_file()), (ends, is_left));
+      }
+      fs::remove_dir_all(folder).unwrap();
    }
 }

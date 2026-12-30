@@ -28,14 +28,14 @@ use crate::{
       Piece,
    },
    host::{
+      nth_word,
       put_word,
-      word_at,
    },
    located::{
       self,
       LazyMap,
    },
-   members::MIN_SNOWFLAKE,
+   members::OLDEST_ID,
 };
 
 struct Ending {
@@ -73,12 +73,9 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
          return;
       },
    };
-   let what = "desktop channels: channel buttons hook failed";
+   let what = "channel list: can't follow the buttons";
    if unsafe { BUILD.at_entry(image, buttons.func, build, what) } {
-      log::info!(
-         "desktop channels: hooked the channel buttons @ {:#x}",
-         buttons.func
-      );
+      log::info!("channel list: following the buttons at {:#x}", buttons.func);
    }
 }
 
@@ -116,12 +113,12 @@ unsafe extern "C" fn build(
 unsafe fn replace(captured: *mut u8, buttons: &ChannelButtons, ending: Option<Ending>) {
    static HIDDEN: u8 = 0;
 
-   let id = ptr::with_exposed_provenance::<u64>(unsafe { word_at(captured, buttons.channel) });
+   let id = ptr::with_exposed_provenance::<u64>(unsafe { nth_word(captured, buttons.channel) });
    if id.is_null() {
       return;
    }
    let id = unsafe { id.read_unaligned() };
-   if id < MIN_SNOWFLAKE || !has_none(id) {
+   if id < OLDEST_ID || !has_none(id) {
       return;
    }
    let hidden = (&raw const HIDDEN).expose_provenance();
@@ -137,8 +134,8 @@ unsafe fn fill(captured: *mut u8, buttons: &ChannelButtons, pieces: &[Piece]) {
    const FILLED: usize = 1;
 
    let badge = unsafe { captured.add(buttons.badge) };
-   if unsafe { word_at(captured, buttons.filled) } == FILLED {
-      gpui::append_pieces(badge.cast(), pieces, LEAD);
+   if unsafe { nth_word(captured, buttons.filled) } == FILLED {
+      gpui::attach_parts(badge.cast(), pieces, LEAD);
    } else if let Some(row) = gpui::pieces_row(pieces) {
       unsafe {
          badge.copy_from_nonoverlapping((&raw const row).cast(), buttons.size);

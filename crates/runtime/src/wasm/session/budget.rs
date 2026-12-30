@@ -6,7 +6,10 @@ use wasmtime::{
    UpdateDeadline,
 };
 
-use super::clock::TICK;
+use super::clock::{
+   Clock,
+   TICK,
+};
 use crate::wasm::Guest;
 
 #[derive(Default)]
@@ -26,14 +29,6 @@ impl Budget {
          .allowed
          .checked_sub(self.used(now))
          .filter(|left| !left.is_zero())
-   }
-
-   pub(super) const fn burst(&self) -> Duration {
-      self.burst
-   }
-
-   pub(super) fn count_burst(&mut self) {
-      self.burst += self.used(thread_time().unwrap_or_default());
    }
 
    pub(super) const fn end_burst(&mut self) {
@@ -59,11 +54,31 @@ pub(crate) fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
    store
 }
 
-pub(crate) fn arm(store: &mut Store<Guest>, allowed: Duration) {
+pub(crate) fn within<T>(
+   store: &mut Store<Guest>,
+   clock: &Clock,
+   allowed: Duration,
+   work: impl FnOnce(&mut Store<Guest>) -> T,
+) -> T {
    let budget = &mut store.data_mut().budget;
    budget.allowed = allowed;
    budget.since = thread_time().unwrap_or_default();
    store.set_epoch_deadline(ticks(allowed));
+   let _ticking = clock.run();
+   work(store)
+}
+
+pub(super) fn burst<T>(
+   store: &mut Store<Guest>,
+   clock: &Clock,
+   most: Duration,
+   work: impl FnOnce(&mut Store<Guest>) -> T,
+) -> T {
+   let left = most.saturating_sub(store.data().budget.burst);
+   let done = within(store, clock, left, work);
+   let budget = &mut store.data_mut().budget;
+   budget.burst += budget.used(thread_time().unwrap_or_default());
+   done
 }
 
 #[cfg(windows)]

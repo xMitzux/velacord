@@ -7,7 +7,7 @@ use std::{
    },
 };
 
-use phoenix_runtime::PluginInfo;
+use phoenix_runtime::PluginFacts;
 
 struct Seen {
    before:  BTreeSet<String>,
@@ -33,7 +33,7 @@ fn read(path: &PathBuf) -> Option<BTreeSet<String>> {
 }
 
 #[must_use]
-pub(crate) fn new_plugins(all: &[PluginInfo]) -> BTreeSet<String> {
+pub(crate) fn new_plugins(all: &[PluginFacts]) -> BTreeSet<String> {
    let Some(path) = file() else {
       return BTreeSet::new();
    };

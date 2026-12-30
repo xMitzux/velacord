@@ -1,7 +1,7 @@
 lib.crate-type = ["cdylib"]
 dependencies.miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 dependencies.regress = { version = "0.12", default-features = false, features = ["std"] }
-target.'cfg(target_arch = "wasm32")'.dependencies.velacord-sdk.workspace = true
+dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "shield"

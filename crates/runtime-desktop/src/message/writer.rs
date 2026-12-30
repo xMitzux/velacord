@@ -4,8 +4,8 @@ use std::{
 };
 
 use phoenix_sigs::locate::message::{
-   MessageWriter,
-   message_writer,
+   WriterToMessage,
+   writer_to_message,
 };
 
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
    host::{
       Parts,
       peek,
-      text_at,
+      words_at,
    },
    located::{
       self,
@@ -21,15 +21,15 @@ use crate::{
    },
 };
 
-static FOUND: OnceLock<MessageWriter> = OnceLock::new();
+static FOUND: OnceLock<WriterToMessage> = OnceLock::new();
 
 pub fn install(ix: &LazyMap<'_>) {
-   match located::get("message::message_writer", || message_writer(ix)) {
+   match located::get("message::writer_to_message", || writer_to_message(ix)) {
       Ok(found) => {
-         log::info!("message json: {found:x?}");
+         log::info!("the JSON of a message: {found:x?}");
          FOUND.get_or_init(|| found);
       },
-      Err(err) => log::warn!("message json: {err}, message actions read the cache"),
+      Err(err) => log::warn!("message json: {err}, actions on messages use the cache"),
    }
 }
 
@@ -37,7 +37,7 @@ pub unsafe fn json(message: *const u8, id: u64) -> Option<String> {
    unsafe { written(FOUND.get()?, message, id) }
 }
 
-unsafe fn written(found: &MessageWriter, message: *const u8, id: u64) -> Option<String> {
+unsafe fn written(found: &WriterToMessage, message: *const u8, id: u64) -> Option<String> {
    type Write = unsafe extern "C" fn(*const u8, *mut *mut Parts) -> *mut c_void;
    type Free = unsafe extern "C" fn(*mut u8, usize, usize);
 
@@ -51,7 +51,7 @@ unsafe fn written(found: &MessageWriter, message: *const u8, id: u64) -> Option<
    let mut writer = &raw mut out;
    let failed = unsafe { write(message, &raw mut writer) };
    let is_whole = failed.is_null() && out.len <= out.cap;
-   let json = is_whole.then(|| unsafe { text_at(out.start(), out.len) });
+   let json = is_whole.then(|| unsafe { words_at(out.start(), out.len) });
    let json = json.flatten().map(str::to_owned);
    if out.cap > 0 {
       unsafe { free(out.start(), out.cap, 1) };
@@ -114,7 +114,7 @@ mod tests {
    fn only_the_asked_message_is_taken() {
       let message = [1_u64, 7];
       let json = |write: Write, id| {
-         let found = MessageWriter {
+         let found = WriterToMessage {
             write: address_of(write),
             free:  address_of(free as Free),
             id:    8,

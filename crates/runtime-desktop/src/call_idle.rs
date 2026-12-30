@@ -11,13 +11,11 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::call_idle;
 
-use crate::{
-   detour,
-   located::{
-      self,
-      GUILD_AFK,
-      LazyMap,
-   },
+use crate::located::{
+   self,
+   GUILD_AFK,
+   LazyMap,
+   OrWarn,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,9 +54,10 @@ impl Countdown {
    }
 
    unsafe fn install(&self, image: &Image<'static>, poll: usize, own: extern "C" fn()) {
-      if let Some(original) = unsafe { detour::hook(image, poll, own as usize, "call idle") } {
+      let hooked = unsafe { image.redirect_entry(poll, own as usize) };
+      if let Some(original) = hooked.or_warn("call idle", "") {
          self.original.store(original, Ordering::Release);
-         log::info!("call idle: hooked @ {poll:#x}");
+         log::info!("call timer: following it at {poll:#x}");
       }
    }
 }
@@ -67,24 +66,26 @@ static ALONE_IN_DM: Countdown = Countdown::new();
 static MOVE_TO_AFK: Countdown = Countdown::new();
 static LEAVE_WHEN_AFK: Countdown = Countdown::new();
 
-pub fn install_dm(image: &Image<'static>, ix: &LazyMap<'_>) {
-   match located::get("call_idle::dm_idle", || call_idle::dm_idle(ix)) {
+pub fn hook_direct(image: &Image<'static>, ix: &LazyMap<'_>) {
+   match located::get("call_idle::direct_call_idle", || {
+      call_idle::direct_call_idle(ix)
+   }) {
       Ok(poll) => unsafe { ALONE_IN_DM.install(image, poll, alone_in_dm) },
-      Err(err) => log::warn!("DM call idle: {err}, the timer stays"),
+      Err(err) => log::warn!("call timer: {err}, Discord still hangs up on its own"),
    }
 }
 
-pub fn install_guild_afk(image: &Image<'static>, ix: &LazyMap<'_>) {
+pub fn hook_server_idle(image: &Image<'static>, ix: &LazyMap<'_>) {
    match GUILD_AFK.get(ix) {
       Ok(found) => unsafe {
          MOVE_TO_AFK.install(image, found.move_check, move_to_afk);
          LEAVE_WHEN_AFK.install(image, found.leave_check, leave_when_afk);
       },
-      Err(err) => log::warn!("guild AFK: {err}, the timers stay"),
+      Err(err) => log::warn!("away channel: {err}, Discord still moves you"),
    }
 }
 
-pub fn turn_off(off: impl IntoIterator<Item = Timer>) {
+pub fn switch_away(off: impl IntoIterator<Item = Timer>) {
    let off = off.into_iter().collect::<Vec<_>>();
    ALONE_IN_DM.stop(off.contains(&Timer::DmCall));
    for countdown in [&MOVE_TO_AFK, &LEAVE_WHEN_AFK] {
@@ -164,7 +165,7 @@ mod tests {
       PROBE
          .original
          .store(seven as *const () as usize, Ordering::Release);
-      let poll = detour::function_at::<extern "C" fn() -> u8>(probe as *const () as usize);
+      let poll = crate::detour::function_at::<extern "C" fn() -> u8>(probe as *const () as usize);
       assert_eq!(poll(), 7);
       PROBE.stop(true);
       assert_eq!(poll(), 0);

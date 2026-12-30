@@ -8,26 +8,25 @@ use crate::{
    located::{
       AVATAR_VIEWER,
       LazyMap,
+      OrWarn as _,
    },
    switches::Flag,
 };
 
-type ViewerFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
+type ViewerCall = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
 
 static LAYOUT: OnceLock<PictureViewer> = OnceLock::new();
-static VIEWER: Original<ViewerFn> = Original::new();
+static VIEWER: Original<ViewerCall> = Original::new();
 static CAN_SAVE: Flag = Flag::off();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   match AVATAR_VIEWER.get(ix) {
-      Ok(layout) => {
-         let build = layout.build;
-         LAYOUT.get_or_init(|| layout);
-         if unsafe { VIEWER.at_builder(image, build, viewer, "avatar viewer") } {
-            log::info!("avatar viewer: hooked at {build:#x}");
-         }
-      },
-      Err(err) => log::warn!("avatar viewer: {err}, pictures of people cannot be saved"),
+   let found = AVATAR_VIEWER.get(ix);
+   let found = found.or_warn("avatar viewer", "pictures of people cannot be saved");
+   let Some(layout) = found.map(|found| LAYOUT.get_or_init(|| found)) else {
+      return;
+   };
+   if unsafe { VIEWER.at_builder(image, layout.build, viewer, "avatar viewer") } {
+      log::info!("avatar viewer: hooked at {:#x}", layout.build);
    }
 }
 

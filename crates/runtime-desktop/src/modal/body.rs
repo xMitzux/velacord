@@ -8,7 +8,6 @@ use super::{
    },
    code::Code,
    fields::Shape,
-   page_fields::FieldSpec,
    parts::{
       Canvas,
       full,
@@ -16,21 +15,22 @@ use super::{
    },
    spec::{
       DialogSection,
-      OnPress,
       OnTurn,
+      WhenPressed,
    },
    tree::Tree,
+   typed_values::FieldSpec,
 };
 use crate::{
    gpui::{
-      BtnSize,
+      BareBox,
+      ButtonHeight,
       ButtonKind,
-      RawDiv,
       RawElement,
       Style,
+      append_any,
       chrome::faded,
-      native_select,
-      push_any,
+      discords_select,
    },
    switches::Flag,
 };
@@ -40,12 +40,12 @@ pub struct Select<'a> {
    pub shown:   &'a str,
    pub open:    bool,
    pub checks:  bool,
-   pub toggle:  &'a OnPress,
-   pub options: &'a [(String, bool, OnPress)],
+   pub toggle:  &'a WhenPressed,
+   pub options: &'a [(String, bool, WhenPressed)],
 }
 
 impl Canvas {
-   pub fn body<'a>(&self, sections: impl IntoIterator<Item = &'a DialogSection>) -> RawDiv {
+   pub fn body<'a>(&self, sections: impl IntoIterator<Item = &'a DialogSection>) -> BareBox {
       let sections = sections.into_iter().enumerate();
       self
          .ui
@@ -54,7 +54,7 @@ impl Canvas {
          .with_all(sections.filter_map(|(at, section)| self.section(at, section)))
    }
 
-   fn section(&self, at: usize, section: &DialogSection) -> Option<RawDiv> {
+   fn section(&self, at: usize, section: &DialogSection) -> Option<BareBox> {
       Some(match section {
          DialogSection::Footer(_) | DialogSection::Dialog { .. } => return None,
          DialogSection::Badges(badges) => return self.badges(badges),
@@ -115,7 +115,7 @@ impl Canvas {
       })
    }
 
-   fn control(&self, section: &DialogSection) -> Option<RawDiv> {
+   fn control(&self, section: &DialogSection) -> Option<BareBox> {
       Some(match section {
          DialogSection::Switch {
             id,
@@ -184,10 +184,10 @@ impl Canvas {
                shape: Shape::line(placeholder),
                on_change,
             });
-            let look = (ButtonKind::Primary, BtnSize::Small);
-            let on_click = self.handler(&CLICKED, Action::Press(add.on_press.clone()));
+            let look = (ButtonKind::Primary, ButtonHeight::Small);
+            let called_on_click = self.handler(&CLICKED, Action::Press(add.on_press.clone()));
             let id = format!("{id}-add");
-            let add = self.ui.kit.button(&id, &add.label, look, on_click);
+            let add = self.ui.kit.button(&id, &add.label, look, called_on_click);
             self
                .ui
                .row(8.0)
@@ -198,7 +198,7 @@ impl Canvas {
       })
    }
 
-   fn notice(&self, danger: bool, title: &str, text: &str) -> RawDiv {
+   fn notice(&self, danger: bool, title: &str, text: &str) -> BareBox {
       let colors = &self.ui.colors;
       let (line, fill) = if danger {
          (faded(colors.bad, 0.42), faded(colors.bad, 0.10))
@@ -222,16 +222,16 @@ impl Canvas {
       about: Option<&str>,
       on: bool,
       run: OnTurn,
-   ) -> RawDiv {
+   ) -> BareBox {
       let on_change = self.handler(&TURNED, Action::Turn(run));
       self.ui.kit.switch(id, label, about, on, on_change)
    }
 
-   pub fn field(&self, field: &FieldSpec<'_>) -> Option<RawDiv> {
+   pub fn field(&self, field: &FieldSpec<'_>) -> Option<BareBox> {
       self.wide(unsafe { field.draw(self.window, self.app) }?)
    }
 
-   fn native_select(&self, select: &Select<'_>) -> Option<RawElement> {
+   fn discords_select(&self, select: &Select<'_>) -> Option<RawElement> {
       if select.checks || !self.ui.kit.holds_elements() {
          return None;
       }
@@ -239,13 +239,13 @@ impl Canvas {
       let chosen = select.options.iter().position(|(_, chosen, _)| *chosen);
       let runs = select.options.iter().map(|(.., run)| run.clone()).collect();
       let number = Action::Choose(runs).keep();
-      native_select(select.id, &names, chosen, &raw const CHOSEN, number)
+      discords_select(select.id, &names, chosen, &raw const CHOSEN, number)
    }
 
-   pub fn select(&self, mut block: RawDiv, select: &Select<'_>) -> RawDiv {
+   pub fn select(&self, mut block: BareBox, select: &Select<'_>) -> BareBox {
       static IS_DEAF: Flag = Flag::off();
-      if let Some(mut native) = self.native_select(select)
-         && push_any(&mut block, &mut native)
+      if let Some(mut native) = self.discords_select(select)
+         && append_any(&mut block, &mut native)
       {
          return block;
       }
@@ -254,10 +254,10 @@ impl Canvas {
          .iter()
          .map(|(name, chosen, _)| (&**name, *chosen))
          .collect();
-      let clickable = |mut div: RawDiv, at: Option<usize>| {
+      let clickable = |mut div: BareBox, at: Option<usize>| {
          let run = at.map_or(select.toggle, |at| &select.options[at].2);
          if !pressable(&mut div, run.clone()) && IS_DEAF.turn(true) {
-            log::warn!("desktop modal: no mouse-down listener, selects can't be pressed");
+            log::warn!("windows: mouse presses don't arrive, selects can't be opened");
          }
          div
       };

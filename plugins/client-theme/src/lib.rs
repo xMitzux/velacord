@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
    looks::{
@@ -10,36 +8,22 @@ use velacord_sdk::{
    screen,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Strength {
-   #[offer(value = "subtle", label = "Subtle")]
-   Subtle,
-   #[offer(value = "medium", label = "Medium")]
-   Medium,
-   #[offer(value = "strong", label = "Strong")]
-   Strong,
+velacord_sdk::options! {
+   color = line("#5865f2"),
+      "Theme color",
+      "A color code like #5865f2. Discord's backgrounds and buttons take on this color";
+
+   strength = one_of Strength {
+      Subtle "Subtle",
+      *Medium "Medium",
+      Strong "Strong",
+   },
+      "Tint strength",
+      "How strongly the backgrounds are tinted";
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "color",
-      title = "Theme color",
-      about = "A color code like #5865f2. Discord's backgrounds and buttons take on this color",
-      usual = "#5865f2"
-   )]
-   color:    String,
-   #[option(
-      key = "strength",
-      title = "Tint strength",
-      about = "How strongly the backgrounds are tinted",
-      usual = Strength::Medium
-   )]
-   strength: Strength,
-}
-
-thread_local! {
-   static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   LOOK: Option<Look>;
 }
 
 #[derive(Clone, Copy)]
@@ -49,7 +33,7 @@ struct Hsl {
    lightness:  f32,
 }
 
-fn parse_hex(text: &str) -> Option<(u8, u8, u8)> {
+fn read_hex(text: &str) -> Option<(u8, u8, u8)> {
    let digits = text.trim().trim_start_matches('#');
    let expanded: String = match digits.len() {
       3 => digits.chars().flat_map(|digit| [digit, digit]).collect(),
@@ -170,7 +154,7 @@ enum Applied {
 }
 
 fn apply(options: &Options) -> Applied {
-   let Some(rgb) = parse_hex(&options.color) else {
+   let Some(rgb) = read_hex(&options.color) else {
       return Applied::BadColor;
    };
    LOOK.set(None);
@@ -214,7 +198,7 @@ impl Plugin for ClientTheme {
 
    async fn changed(_key: OptionsKey, options: Options) {
       match apply(&options) {
-         Applied::Done => screen::toast("Theme color updated"),
+         Applied::Done => screen::toast("Your theme has its new color"),
          Applied::BadColor => screen::toast("That is not a color. Use a code like #5865f2"),
          Applied::Unsupported => {
             screen::toast("Client theme does not work in this Discord version")

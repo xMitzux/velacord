@@ -1,26 +1,20 @@
-mod clock;
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
    Spot,
    Tree,
    Trouble,
    app,
    build,
+   clock,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
    rest,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -60,70 +54,31 @@ struct Shown {
    links:    Vec<String>,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-}
-
-fn iso_millis(text: &str) -> Option<u64> {
-   let (moment, rest) = text.split_at_checked(19)?;
-   let numbers = moment
-      .split(|sign: char| !sign.is_ascii_digit())
-      .map(|digits| digits.parse::<i64>().ok())
-      .collect::<Option<Vec<_>>>()?;
-   let [year, month, day, hour, minute, second] = numbers[..] else {
-      return None;
-   };
-   if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-      return None;
-   }
-   let offset: i64 = match rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit()) {
-      zone if zone.len() >= 6 && (zone.starts_with('+') || zone.starts_with('-')) => {
-         let sign = if zone.starts_with('-') { -1 } else { 1 };
-         let hours: i64 = zone.get(1..3)?.parse().ok()?;
-         let minutes: i64 = zone.get(4..6)?.parse().ok()?;
-         sign * (hours * 3600 + minutes * 60)
-      },
-      _ => 0,
-   };
-   let days = clock::day_number(year, usize::try_from(month).ok()?, day);
-   u64::try_from((((days * 24 + hour) * 60 + minute) * 60 + second - offset) * 1000).ok()
-}
-
-fn number(value: &Tree, key: &str) -> u64 {
-   value
-      .field(key)
-      .and_then(|found| found.as_id())
-      .unwrap_or(0)
-}
-
-fn word(value: &Tree, key: &str) -> Option<String> {
-   value
-      .field(key)
-      .and_then(|found| found.as_text())
-      .filter(|text| !text.trim().is_empty())
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
 fn person(user: &Tree) -> Option<(u64, String)> {
    let id = user.id("id")?;
-   let name = word(user, "global_name")
-      .or_else(|| word(user, "username"))
+   let name = user
+      .word("global_name")
+      .or_else(|| user.word("username"))
       .unwrap_or_else(|| format!("User {id}"));
    Some((id, name))
 }
 
 fn read_invite(invite: &Tree) -> Option<Invite> {
-   let code = word(invite, "code")?;
+   let code = invite.word("code")?;
    let channel = invite
-      .at("channel")
-      .and_then(|channel| word(&channel, "name"))
+      .word("channel/name")
       .map_or_else(|| "Unknown channel".to_owned(), |name| format!("#{name}"));
-   let max_age = number(invite, "max_age");
-   let expires = word(invite, "expires_at")
-      .and_then(|at| iso_millis(&at))
+   let max_age = invite.id("max_age").unwrap_or(0);
+   let expires = invite
+      .word("expires_at")
+      .and_then(|at| clock::read(&at))
       .or_else(|| {
          (max_age > 0)
-            .then(|| word(invite, "created_at").and_then(|at| iso_millis(&at)))
+            .then(|| invite.word("created_at").and_then(|at| clock::read(&at)))
             .flatten()
             .map(|created| created + max_age * 1000)
       });
@@ -131,18 +86,18 @@ fn read_invite(invite: &Tree) -> Option<Invite> {
       code,
       channel,
       creator: invite.at("inviter").and_then(|user| person(&user)),
-      uses: number(invite, "uses"),
-      max_uses: number(invite, "max_uses"),
+      uses: invite.id("uses").unwrap_or(0),
+      max_uses: invite.id("max_uses").unwrap_or(0),
       expires,
       temporary: invite.truth("temporary").unwrap_or(false),
    })
 }
 
 fn uses_text(invite: &Invite) -> String {
-   match (invite.uses, invite.max_uses) {
-      (1, 0) => "Used once, no limit".to_owned(),
-      (uses, 0) => format!("Used {uses} times, no limit"),
-      (uses, most) => format!("Used {uses} of {most} times"),
+   match invite.max_uses {
+      0 if invite.uses == 1 => "Used once, no limit".to_owned(),
+      0 => format!("Used {} times, no limit", invite.uses),
+      most => format!("Used {} of {most} times", invite.uses),
    }
 }
 
@@ -168,7 +123,7 @@ fn invite_card(invite: &Invite, index: u32) -> Option<Node> {
    );
    build::add(&card, build::text(&uses_text(invite), Lettering::Normal));
    let expiry = match invite.expires {
-      Some(at) => format!("Expires {}", clock::stamp(at)),
+      Some(at) => format!("Expires {}", clock::short_recent(at)),
       None => "Never expires".to_owned(),
    };
    build::add(&card, build::text(&expiry, Lettering::Quiet));
@@ -178,7 +133,7 @@ fn invite_card(invite: &Invite, index: u32) -> Option<Node> {
    }
    build::add(
       &line,
-      build::button(ROWS + index, "Copy invite link", ButtonLook::Second),
+      build::button(ROWS + index, "Copy the Invite", ButtonLook::Second),
    );
    card.put(&line, None);
    Some(card)
@@ -324,7 +279,7 @@ async fn open(guild: u64) {
    let items = list.items();
    let server = items
       .iter()
-      .find_map(|invite| invite.at("guild").and_then(|guild| word(&guild, "name")))
+      .find_map(|invite| invite.word("guild/name"))
       .unwrap_or_else(|| "This server".to_owned());
    let mut invites = items.iter().filter_map(read_invite).collect::<Vec<_>>();
    invites.sort_by(|left, right| {
@@ -379,18 +334,7 @@ struct InviteOverview;
 )]
 impl Plugin for InviteOverview {
    async fn start() -> Result<(), String> {
-      let action = menus::add(MENU, On::Guild, &Row {
-         face:       Choice {
-            label:  "Invite overview".to_owned(),
-            icon:   Some(Icon::Named("GroupPlus".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      menus::keep(MENU, On::Guild, Row::new("Invite overview", "GroupPlus"))?;
       Ok(())
    }
 

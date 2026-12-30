@@ -5,15 +5,15 @@ use std::{
 };
 
 use phoenix_sigs::locate::http::{
-   BODY_SIZE,
-   RequestLayout,
-   STRING_SIZE,
+   BODY_BYTES,
+   STRING_BYTES,
+   ShapeOfRequest,
 };
 
 use super::{
    bytes::Bytes,
    headers::{
-      HeaderMap,
+      HeaderTable,
       Headers,
    },
    memory::{
@@ -34,9 +34,9 @@ pub struct Body {
 }
 
 #[repr(C)]
-pub struct Method([u8; STRING_SIZE]);
+pub struct Method([u8; STRING_BYTES]);
 
-const _: () = assert!(size_of::<Body>() == BODY_SIZE && size_of::<VecParts>() == STRING_SIZE);
+const _: () = assert!(size_of::<Body>() == BODY_BYTES && size_of::<VecParts>() == STRING_BYTES);
 
 impl Body {
    pub const fn new(tag: u64, bytes: Bytes) -> Self {
@@ -50,7 +50,7 @@ impl Body {
 
 impl Method {
    pub const fn known(number: u8) -> Self {
-      let mut bytes = [0; STRING_SIZE];
+      let mut bytes = [0; STRING_BYTES];
       bytes[0] = number;
       Self(bytes)
    }
@@ -82,22 +82,24 @@ pub struct Sent<'a> {
 }
 
 pub struct Request<'a> {
-   layout:      RequestLayout,
-   pub headers: &'a HeaderMap,
+   layout:      ShapeOfRequest,
+   pub headers: &'a HeaderTable,
    body:        &'a mut Body,
    url:         &'a mut VecParts,
    method:      &'a Method,
 }
 
 impl Request<'_> {
-   pub unsafe fn at(place: *mut c_void, layout: RequestLayout) -> Self {
+   pub unsafe fn at(place: *mut c_void, layout: ShapeOfRequest) -> Self {
+      let part = |at: usize| unsafe { place.byte_add(at) };
+      let (body, url, method) = (part(layout.body.at), part(layout.url), part(layout.method));
       unsafe {
          Self {
             layout,
             headers: &*place.cast(),
-            body: &mut *place.byte_add(layout.body.at).cast(),
-            url: &mut *place.byte_add(layout.url).cast(),
-            method: &*place.byte_add(layout.method).cast(),
+            body: &mut *body.cast(),
+            url: &mut *url.cast(),
+            method: &*method.cast(),
          }
       }
    }
@@ -158,7 +160,7 @@ pub mod tests {
 
    use super::*;
 
-   pub const LAYOUT: RequestLayout = RequestLayout {
+   pub const LAYOUT: ShapeOfRequest = ShapeOfRequest {
       bytes:  0x168,
       body:   BodyLayout {
          at:    0x78,

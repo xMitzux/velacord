@@ -39,6 +39,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Soundboard Cloner | Downloads the sound you copy from Discord and uploads it to the server you pick. No other service is contacted |
 | Spotify Controls | Uses the Spotify account connected to Discord and asks Spotify every few seconds what you are playing. Button presses are sent to Spotify |
 | Spotify Share Commands | Asks Spotify what you are playing when you use a command, through the Spotify account connected to Discord |
+| Stream Panel | Starts streams right away, without Discord's preview: everyone in the voice channel can watch. The codec of the picked profile also counts for your camera and for streams you start the normal way. People whose Discord can't play that codec may not see your stream. If you pick a picture, Discord gets it instead of its own preview of your stream, but whoever joins still sees the stream. A picture from a link is loaded once, straight from that website |
 | Translate | Sends the text of a message to Google or Kagi when you translate it. In channels you list, every new message is sent by itself, yours too. If Kagi has no token or its limit is reached, the text goes to Google. Google is asked with a key that is built into the plugin, not with your Google account |
 | USRBG | When you open Banner, loads the banner list and that person's banner from USRBG, which can see whose banner you look at |
 | Voice Messages | Uploads the audio file you pick to Discord and sends it as a voice message. No other service is contacted |
@@ -110,7 +111,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Mention Stats | Saves who mentioned you, how often and where on this PC. The text is not saved |
 | Message Cleaner | Permanently deletes your own messages in the chat where you run /cleanup. Deleted messages can't be brought back |
 | Message Collections | Saves the text, author name and place of each message you save on this PC |
-| Message Logger | Keeps deleted and edited messages of other people while Discord runs. They are only saved on this PC if you turn on Keep history across restarts |
+| Message Logger | Keeps deleted and edited messages of other people while Discord runs. They are only saved on this PC if you turn on Remember it after a restart |
 | Message Notifier | Saves the IDs of the people you pick on this PC |
 | Message Stats | Saves how many messages you send per day, hour, server and channel on this PC. The text is not saved |
 | Mod Impostor Check | Saves on this PC which accounts it marked as fake moderators |
@@ -127,6 +128,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Permissions Viewer | Asks Discord who has a role when you open its members. It changes nothing, and nothing is saved or sent anywhere else |
 | Ping Inbox | Saves your last 300 mentions, replies and direct messages on this PC, with the sender and up to 200 characters of each |
 | Purchase Alert | Reads your purchases and payment methods from Discord every 15 minutes by default. Only their IDs are saved on this PC |
+| Quest Completer | Tells Discord from your account that you watched the video, played the activity or played the game, even though you didn't. For game quests everyone sees the game on your profile. It starts on its own as soon as you turn the plugin on, and only works on that account until you press Start on another one. It never accepts a quest and never claims a reward. Saves the ID of the account on this PC. Nothing goes to other services. Discord doesn't allow this and can suspend the account |
 | Questify | Saves your quest list and progress on this PC. It reads what Discord loads, and asks Discord for your quest list when you press Update list. It only asks by itself if you turn that on in the /quests window or in the settings. It never accepts, plays, watches, finishes or claims a quest for you. Reading what Discord loads needs the permission to write to Discord, but it writes nothing |
 | Raid Alert | Saves the last 20 waves of joins on this PC, with up to 12 names each |
 | RAM Saver | Restarts Discord by itself while it is in the background and still uses more than the Restart limit (1000 MB by default) after a cleanup, at most once an hour and never during a call. Set the limit to 0 to turn this off |
@@ -153,7 +155,6 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Stranger Info | Asks Discord for the profile of people who are not your friends, to count servers and friends you share. Nothing is saved |
 | Stranger Link Lock | Saves the IDs of the people whose links you unlocked, up to 3000, on this PC. Nothing is sent anywhere |
 | Stream History | Saves who streamed, where and when on this PC |
-| Stream Panel | Starts streams right away, without Discord's preview: everyone in the voice channel can watch. The codec of the picked profile also counts for your camera and for streams you start the normal way. People whose Discord can't play that codec may not see your stream |
 | Stream Stats | Saves who watched your streams and for how long on this PC |
 | Theme Studio | Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins |
 | Timezones | Saves the time zones you set for people, with their user IDs, on this PC |

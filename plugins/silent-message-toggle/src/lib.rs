@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Message,
    Tree,
@@ -15,30 +13,19 @@ use velacord_sdk::{
       Route,
    },
    screen,
+   stay,
 };
 
 const NEW_MESSAGE: u32 = 1;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "always",
-      title = "Send every message silently",
-      about = "Everything you send arrives without a sound or a popup",
-      usual = false
-   )]
-   always: bool,
-   #[option(
-      key = "prefix",
-      title = "Silent prefix",
-      about = "Start a message with this to send only that one silently. It is taken out before sending. A space at the end counts. Leave it empty if you don't want a prefix",
-      usual = "!s "
-   )]
-   prefix: String,
-}
+velacord_sdk::options! {
+   always = switch(off),
+      "Send all of them silently",
+      "Everything you send arrives without a sound or a popup";
 
-thread_local! {
-   static INTERCEPTOR: RefCell<Option<rest::Watch>> = const { RefCell::new(None) };
+   prefix = line("!s "),
+      "Silent prefix",
+      "Start a message with this to send only that one silently. It is taken out before sending. A space at the end counts. Leave it empty if you don't want a prefix";
 }
 
 fn without_prefix<'text>(content: &'text str, prefix: &str) -> Option<&'text str> {
@@ -74,11 +61,10 @@ struct SilentMessageToggle;
 )]
 impl Plugin for SilentMessageToggle {
    async fn start() -> Result<(), String> {
-      let interceptor = rest::hold_requests(
+      stay(rest::hold_requests(
          NEW_MESSAGE,
          &Route::to(Endpoint::Messages).only(Method::Post),
-      );
-      INTERCEPTOR.set(Some(interceptor));
+      ));
       Ok(())
    }
 

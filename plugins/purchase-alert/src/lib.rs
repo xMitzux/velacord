@@ -4,6 +4,7 @@ use velacord_sdk::{
    FromJson,
    Trouble,
    app,
+   clock,
    rest,
    screen::{
       self,
@@ -14,38 +15,25 @@ use velacord_sdk::{
 
 const SEEN: &str = "billing:";
 const FIRST_CHECK_MS: u32 = 55_000;
-const NOT_READY_RETRY_MS: u32 = 15_000;
-const SLEEP_SLICE_MS: u64 = 60_000;
-const MIN_INTERVAL_MIN: f64 = 5.0;
-const MAX_INTERVAL_MIN: f64 = 240.0;
-const DEFAULT_INTERVAL_MIN: f64 = 15.0;
+const UNTIL_ACCOUNT_IS_THERE: u32 = 15_000;
+const ONE_NAP: u32 = 60_000;
+const FEWEST_MINUTES: f64 = 5.0;
+const MINUTES_AT_MOST: f64 = 240.0;
+const USUAL_MINUTES: f64 = 15.0;
 const MAX_COOLDOWN_SECS: f64 = 21_600.0;
-const MAX_REMEMBERED: usize = 200;
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-const DAY_MS: i64 = 86_400_000;
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
+const KEPT_AT_MOST: usize = 200;
 const PAYMENTS_PATH: &str = "/users/@me/billing/payments?limit=20";
 const SOURCES_PATH: &str = "/users/@me/billing/payment-sources";
 const ADVICE: &str = "If this wasn't you, change your password, turn on two-factor authentication and contact Discord support.";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "interval",
-      title = "Check every (minutes)",
-      about = "How often to look at your purchases and payment methods, from 5 to 240",
-      usual = 15.0
-   )]
-   interval: f64,
-   #[option(
-      key = "methods",
-      title = "New payment methods",
-      about = "Also tell you when a card or PayPal account is added to your Discord",
-      usual = true
-   )]
-   methods:  bool,
+velacord_sdk::options! {
+   interval = number(15.0),
+      "Minutes between two checks",
+      "How often to look at your purchases and payment methods, from 5 to 240";
+
+   methods = switch(on),
+      "New payment methods",
+      "Also tell you when a card or PayPal account is added to your Discord";
 }
 
 #[derive(velacord_sdk::FromJson)]
@@ -66,7 +54,7 @@ struct Source {
 }
 
 #[derive(velacord_sdk::FromJson)]
-struct RateLimit {
+struct AskedTooOften {
    retry_after: f64,
 }
 
@@ -78,7 +66,7 @@ struct Seen {
 }
 
 fn made_after(id: u64, since: u64) -> bool {
-   (id >> 22) + DISCORD_EPOCH_MS > since
+   clock::made(id) > since
 }
 
 enum Fetched<T> {
@@ -101,14 +89,14 @@ fn whole_ms(seconds: f64) -> u64 {
    u64::try_from(nanos.div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
 
-fn interval_ms(minutes: f64) -> u64 {
+fn time_between_looks(minutes: f64) -> u64 {
    let chosen = Some(minutes)
       .filter(|minutes| minutes.is_finite())
-      .unwrap_or(DEFAULT_INTERVAL_MIN);
-   whole_ms(chosen.clamp(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN) * 60.0)
+      .unwrap_or(USUAL_MINUTES);
+   whole_ms(chosen.clamp(FEWEST_MINUTES, MINUTES_AT_MOST) * 60.0)
 }
 
-fn cooldown_ms(retry_after: f64) -> u64 {
+fn rest_between(retry_after: f64) -> u64 {
    if retry_after.is_finite() {
       whole_ms(retry_after.min(MAX_COOLDOWN_SECS))
    } else {
@@ -116,52 +104,16 @@ fn cooldown_ms(retry_after: f64) -> u64 {
    }
 }
 
-async fn sleep_for(mut remaining: u64) {
-   while remaining > 0 {
-      let step = remaining.min(SLEEP_SLICE_MS);
-      #[expect(clippy::cast_possible_truncation, reason = "a slice fits in u32")]
-      app::sleep(step as u32).await;
-      remaining -= step;
+async fn sleep_for(total: u64) {
+   let slice = u64::from(ONE_NAP);
+   for _ in 0..total / slice {
+      app::sleep(ONE_NAP).await;
    }
-}
-
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn civil_from_days(days: i64) -> (i64, usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
+   app::sleep(u32::try_from(total % slice).unwrap_or(ONE_NAP)).await;
 }
 
 fn when(id: u64) -> String {
-   let at = (id >> 22) + DISCORD_EPOCH_MS;
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   let local = i64::try_from(at).unwrap_or(0) + offset;
-   let (year, month, day) = civil_from_days(local.div_euclid(DAY_MS));
-   let month_name = MONTHS[month];
-   let ms = local.rem_euclid(DAY_MS);
-   format!(
-      "{day} {month_name} {year}, {:02}:{:02}",
-      ms / 3_600_000,
-      ms / 60_000 % 60
-   )
+   clock::short_stamp(clock::made(id))
 }
 
 fn money(amount: Option<i64>, currency: Option<&str>) -> Option<String> {
@@ -194,7 +146,7 @@ fn payment_text(payment: &Payment) -> String {
    }
 }
 
-fn source_text(source: &Source) -> String {
+fn words_of_source(source: &Source) -> String {
    let kind = match source.kind {
       Some(2) => "A PayPal account".to_owned(),
       _ => {
@@ -226,8 +178,8 @@ async fn fetch<T: FromJson>(path: &str) -> Fetched<Vec<T>> {
    };
    if response.status == 429 {
       let cooldown = response
-         .read::<RateLimit>()
-         .map_or(0, |limit| cooldown_ms(limit.retry_after));
+         .read::<AskedTooOften>()
+         .map_or(0, |limit| rest_between(limit.retry_after));
       return Fetched::RateLimited(cooldown);
    }
    if response.status != 200 {
@@ -250,8 +202,8 @@ fn remember(old: Option<Vec<u64>>, fresh: impl Iterator<Item = u64>) -> Vec<u64>
          ids.push(id);
       }
    }
-   if ids.len() > MAX_REMEMBERED {
-      ids.drain(..ids.len() - MAX_REMEMBERED);
+   if ids.len() > KEPT_AT_MOST {
+      ids.drain(..ids.len() - KEPT_AT_MOST);
    }
    ids
 }
@@ -307,7 +259,7 @@ async fn check() -> Checked {
                screen::notify(
                   &Note::new(
                      "A payment method was added to your account",
-                     &source_text(source),
+                     &words_of_source(source),
                   )
                   .stay(),
                );
@@ -347,10 +299,10 @@ impl Plugin for PurchaseAlert {
       app::sleep(FIRST_CHECK_MS).await;
       loop {
          match check().await {
-            Checked::Done => sleep_for(interval_ms(Options::load().interval)).await,
-            Checked::NotReady => app::sleep(NOT_READY_RETRY_MS).await,
+            Checked::Done => sleep_for(time_between_looks(Options::load().interval)).await,
+            Checked::NotReady => app::sleep(UNTIL_ACCOUNT_IS_THERE).await,
             Checked::RateLimited(cooldown) => {
-               sleep_for(cooldown.max(interval_ms(Options::load().interval))).await;
+               sleep_for(cooldown.max(time_between_looks(Options::load().interval))).await;
             },
          }
       }

@@ -1,32 +1,10 @@
-use velacord_sdk::options::{
-   self,
-   Control,
-   IdKind,
-   IdRow,
-   OptionRow,
-   Switch,
+use velacord_sdk::{
+   options,
+   options::{
+      IdKind,
+      IdRow,
+   },
 };
-
-pub fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Switch(Switch {
-         on:    default,
-         holds: None,
-      }),
-   }
-}
-
-pub fn text(key: &str, title: &str, description: &str, default: &str) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Line(default.to_owned()),
-   }
-}
 
 pub fn people(keys: &[&str]) {
    options::show_ids(

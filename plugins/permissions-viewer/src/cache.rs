@@ -1,24 +1,21 @@
 use velacord_sdk::{
    FromJson as _,
    Tree,
+   clock,
    data::Kind,
    past::{
       self,
-      Cell,
-      Table,
    },
+   wording,
 };
 
-use super::{
-   clock::read_time,
-   rights::{
-      Asked,
-      Overwrite,
-      Permissions,
-      Role,
-      Target,
-      work_out,
-   },
+use super::rights::{
+   Asked,
+   Overwrite,
+   Permissions,
+   Role,
+   Target,
+   work_out,
 };
 
 const THREADS: [u64; 3] = [10, 11, 12];
@@ -97,19 +94,10 @@ fn big_in(value: &Tree, key: &str) -> u64 {
    value.field(key).as_ref().map_or(0, big)
 }
 
-fn text_in(rows: &Table, column: &str) -> Option<String> {
-   let at = rows.columns.iter().position(|name| name == column)?;
-   match rows.rows.first()?.get(at)? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
-pub async fn row_value(table: &str, key: &str) -> Result<Option<Tree>, String> {
+pub async fn value_of_row(table: &str, key: &str) -> Result<Option<Tree>, String> {
    let query = format!("SELECT CAST(v AS TEXT) AS v FROM {table} WHERE k = ? LIMIT 1");
    let rows = past::ask(query, vec![key.to_owned()]).await?;
-   Ok(text_in(&rows, "v").and_then(|text| Tree::parse(&text)))
+   Ok(rows.named(0, "v").and_then(|text| Tree::parse(&text)))
 }
 
 pub fn roles_of(guild: &Tree) -> Vec<Role> {
@@ -136,7 +124,7 @@ pub fn roles_of(guild: &Tree) -> Vec<Role> {
       .collect()
 }
 
-fn owner_of(guild: &Tree) -> Option<u64> {
+fn whose_is(guild: &Tree) -> Option<u64> {
    let nested = guild
       .at("properties")
       .filter(|properties| properties.at("owner_id").is_some());
@@ -173,20 +161,22 @@ pub async fn rules(channel_id: u64) -> Result<Rules, String> {
       vec![format!("%:{}", pad(channel_id))],
    )
    .await?;
-   let key = text_in(&rows, "k")
+   let key = rows
+      .named(0, "k")
       .ok_or("Discord hasn't loaded this channel yet. Open it once and try again.")?;
    let server = key.split_once(':').map_or(0, |(server, _)| unpad(server));
    if server == 0 {
-      return Err("Permissions only exist in servers.".to_owned());
+      return Err("There are only permissions on servers.".to_owned());
    }
-   let stored = text_in(&rows, "v")
+   let stored = rows
+      .named(0, "v")
       .and_then(|text| Tree::parse(&text))
       .ok_or("the channel in Discord's cache can't be read")?;
    let mut overwrites = overwrites_of(&stored);
    let channel =
       Channel::from_tree(&stored).ok_or("the channel in Discord's cache has no fields")?;
 
-   let guild = row_value("guilds", &pad(server))
+   let guild = value_of_row("guilds", &pad(server))
       .await?
       .ok_or("Discord hasn't loaded this server yet. Open it once and try again.")?;
 
@@ -195,14 +185,14 @@ pub async fn rules(channel_id: u64) -> Result<Rules, String> {
       .filter(|parent| *parent != 0 && channel.kind.is_some_and(|kind| THREADS.contains(&kind)));
    if let Some(parent) = parent
       && let Some(parent) =
-         row_value("channels", &format!("{}:{}", pad(server), pad(parent))).await?
+         value_of_row("channels", &format!("{}:{}", pad(server), pad(parent))).await?
    {
       overwrites = overwrites_of(&parent);
    }
 
    Ok(Rules {
       server,
-      owner: owner_of(&guild),
+      owner: whose_is(&guild),
       channel,
       roles: roles_of(&guild),
       overwrites,
@@ -211,10 +201,10 @@ pub async fn rules(channel_id: u64) -> Result<Rules, String> {
 
 pub async fn load(channel_id: u64, user: u64, now: u64) -> Result<Loaded, String> {
    let rules = rules(channel_id).await?;
-   let member = row_value("members", &format!("{}:{}", pad(rules.server), pad(user)))
+   let member = value_of_row("members", &format!("{}:{}", pad(rules.server), pad(user)))
       .await?
       .ok_or(
-         "Discord hasn't loaded this member yet. Open the member list or their profile first.",
+         "This person isn't loaded so far. Look at their profile or the member list, then try again.",
       )?;
    let member_roles = member
       .at("roles")
@@ -222,7 +212,7 @@ pub async fn load(channel_id: u64, user: u64, now: u64) -> Result<Loaded, String
       .unwrap_or_default();
    let timeout = member
       .at("communication_disabled_until")
-      .and_then(|until| read_time(&until.as_text()?));
+      .and_then(|until| clock::read_signed(&until.as_text()?));
 
    let permissions = work_out(&Asked {
       server: rules.server,
@@ -242,26 +232,18 @@ pub async fn load(channel_id: u64, user: u64, now: u64) -> Result<Loaded, String
    })
 }
 
-pub async fn username(user_id: u64) -> Option<String> {
-   let rows = past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.username') AS u FROM users WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![pad(user_id)],
-   )
-   .await
-   .ok()?;
-   text_in(&rows, "u").filter(|name| !name.is_empty())
+pub async fn username(user: u64) -> Option<String> {
+   let query = "SELECT json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1";
+   past::first(query, vec![pad(user)])
+      .await
+      .text(0)
+      .and_then(wording::filled)
 }
 
-pub async fn author_of(message: u64) -> Result<Option<Author>, String> {
-   let rows = past::ask(
-      "SELECT CAST(v AS TEXT) AS v FROM messages WHERE k LIKE ? LIMIT 1".to_owned(),
-      vec![format!("%:{}", pad(message))],
-   )
-   .await?;
-   let author = text_in(&rows, "v")
-      .and_then(|text| Tree::parse(&text)?.at("author"))
-      .and_then(|author| Author::from_tree(&author))
-      .filter(|author| author.id != 0);
-   Ok(author)
+pub async fn who_wrote(message: u64) -> Result<Option<Author>, String> {
+   let query = "SELECT CAST(v AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1";
+   let found = past::ask(query, vec![format!("%:{}", pad(message))]).await?;
+   let message = found.rows.first().and_then(|row| row.tree(0));
+   let author = message.and_then(|message| Author::from_tree(&message.at("author")?));
+   Ok(author.filter(|author| author.id != 0))
 }

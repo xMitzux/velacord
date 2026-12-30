@@ -484,7 +484,7 @@ impl Setup {
       let now = Instant::now();
       Some(Self {
          view: View {
-            page: job.first_page(),
+            page: job.opening_page(),
             choices: job.choices(),
             picked,
             step: LOADING,

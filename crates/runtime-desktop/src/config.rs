@@ -17,8 +17,8 @@ use std::{
 };
 
 use phoenix_runtime::{
-   atomic_file,
    update::Channel,
+   whole_file,
 };
 use phoenix_ui_desktop::Autostart;
 
@@ -179,7 +179,7 @@ impl Kept {
          (None, None) => StarterConfig::default(),
          (None, Some(home)) => {
             let config = read(home).unwrap_or_else(|err| {
-               log::warn!("{FILE} could not be read: {err}");
+               log::warn!("reading {FILE} failed: {err}");
                self.unreadable = true;
                StarterConfig::default()
             });
@@ -208,32 +208,34 @@ pub fn update(change: impl FnOnce(&mut StarterConfig)) {
 }
 
 fn save() -> Result<(), String> {
-   static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+   static TAKE_TURNS: Mutex<()> = Mutex::new(());
 
-   let _saving = locked(&ONE_AT_A_TIME);
+   let _saving = locked(&TAKE_TURNS);
    let config = load();
    if locked(&KEPT).unreadable {
-      return Err(format!("{FILE} could not be read, leaving it untouched"));
+      return Err(format!("reading {FILE} failed, so it stays as it is"));
    }
-   let file = home().ok_or("the runtime has not started")?.join(FILE);
-   atomic_file::replace(&file, config.render().as_bytes())
+   let file = home()
+      .ok_or("Velacord's core isn't running yet")?
+      .join(FILE);
+   whole_file::replace(&file, config.render().as_bytes())
       .map_err(|err| format!("{}: {err}", file.display()))?;
    let autostart = config.autostart();
-   phoenix_ui_desktop::set_autostart(autostart).map_err(|err| err.to_string())
+   phoenix_ui_desktop::open_with_system(autostart).map_err(|err| err.to_string())
 }
 
-pub fn save_channel(channel: Channel) -> Result<(), String> {
+pub fn store_channel(channel: Channel) -> Result<(), String> {
    let before = load().channel;
    update(|config| config.channel = channel);
    if let Err(err) = save() {
       update(|config| config.channel = before);
       return Err(err);
    }
-   log::info!("update channel: {} from the next start", channel.name());
+   log::info!("the next start uses the {} channel", channel.name());
    Ok(())
 }
 
-pub fn save_or_report() {
+pub fn store_or_warn() {
    if let Err(err) = save() {
       log::warn!("{FILE}: {err}");
       phoenix_ui_desktop::toast("Couldn't save Velacord's startup settings. Try again.");

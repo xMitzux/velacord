@@ -1,24 +1,24 @@
-mod clock;
-mod history;
 mod media;
-use std::cell::RefCell;
 
 use media::{
    Item,
    Sort,
 };
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Tree,
    app,
    build,
+   clock,
+   history,
+   links,
+   menus,
    menus::{
-      self,
-      Choice,
       On,
       Row,
    },
+   names,
    screen,
    travel,
    view::{
@@ -60,47 +60,9 @@ struct Shown {
    guild:    Option<u64>,
 }
 
-thread_local! {
-   static MENU_ROW: RefCell<Option<menus::Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
-}
-
-fn trim_link(raw: &str) -> &str {
-   let mut link = raw;
-   loop {
-      let before = link.len();
-      link = link.trim_end_matches([
-         '.', ',', ';', ':', '!', '?', '*', '_', '~', '|', '`', '\'', '"', '>',
-      ]);
-      if link.ends_with(')') && link.matches('(').count() < link.matches(')').count() {
-         link = &link[..link.len() - 1];
-      }
-      if link.len() == before {
-         return link;
-      }
-   }
-}
-
-fn links_in(text: &str) -> Vec<String> {
-   let mut found = Vec::new();
-   let mut rest = text;
-   while let Some(start) = ["https://", "http://"]
-      .iter()
-      .filter_map(|scheme| rest.find(scheme))
-      .min()
-   {
-      let tail = &rest[start..];
-      let end = tail
-         .find(|letter: char| letter.is_whitespace() || matches!(letter, '<' | '"' | ']'))
-         .unwrap_or(tail.len());
-      let link = trim_link(&tail[..end]);
-      if link.len() > 10 && !found.iter().any(|known| known == link) {
-         found.push(link.to_owned());
-      }
-      rest = &tail[end.max(1)..];
-   }
-   found
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   BUSY: bool;
 }
 
 fn site_of(link: &str) -> String {
@@ -114,8 +76,8 @@ fn site_of(link: &str) -> String {
       .to_ascii_lowercase()
 }
 
-fn channel_of(message: &Tree) -> u64 {
-   history::id_of(message.at("channel_id")).unwrap_or(0)
+fn channel_behind(message: &Tree) -> u64 {
+   message.channel().unwrap_or(0)
 }
 
 fn collect(
@@ -125,11 +87,11 @@ fn collect(
    links: &mut Vec<Entry>,
 ) {
    for message in messages {
-      let channel = channel_of(message);
-      let Some(id) = history::message_id(message) else {
+      let channel = channel_behind(message);
+      let Some(id) = message.id("id") else {
          continue;
       };
-      let when = clock::short(clock::snowflake_ms(id));
+      let when = clock::long_recent(clock::made(id));
       let items = media::items_in(message);
       for item in &items {
          if item.embedded && item.sort != Sort::Picture && item.sort != Sort::Gif {
@@ -179,7 +141,7 @@ fn collect(
          }
       }
       let content = message.text("content").unwrap_or_default();
-      for link in links_in(&content) {
+      for link in links::addresses(&content) {
          if links.len() >= MOST_LINKS || links.iter().any(|known| known.url == link) {
             continue;
          }
@@ -201,7 +163,7 @@ fn collect(
    }
 }
 
-fn list_row(index: usize, entry: &Entry) -> Option<Node> {
+fn line_of_list(index: usize, entry: &Entry) -> Option<Node> {
    let line = build::row(0, Gap::Small)?;
    let words = build::column(0, Gap::Tiny)?;
    build::add(&words, build::text(&entry.label, Lettering::Normal));
@@ -284,7 +246,7 @@ fn build(
          build::button(COPY_LINKS, "Copy all links", ButtonLook::Second),
       );
       for entry in links {
-         build::add(&card, list_row(index, entry));
+         build::add(&card, line_of_list(index, entry));
          index += 1;
       }
       column.put(&card, None);
@@ -292,7 +254,7 @@ fn build(
    if !files.is_empty() {
       let card = build::card(Some("Files"), None)?;
       for entry in files {
-         build::add(&card, list_row(index, entry));
+         build::add(&card, line_of_list(index, entry));
          index += 1;
       }
       column.put(&card, None);
@@ -315,11 +277,11 @@ fn build(
    Some((root, mounted))
 }
 
-fn display_name(user: u64, found: &[Tree]) -> String {
+fn name_shown(user: u64, found: &[Tree]) -> String {
    found
       .iter()
-      .find(|message| history::author_id(message) == Some(user))
-      .map(history::author_name)
+      .find(|message| message.author() == Some(user))
+      .map(names::author)
       .unwrap_or_else(|| "This person".to_owned())
 }
 
@@ -334,7 +296,6 @@ async fn show(user: u64, place: Spot) {
    }
    screen::toast("Searching what they shared…");
    let with_links = history::search(
-      PLUGIN,
       place.guild,
       channel,
       &format!("author_id={user}&has=link"),
@@ -342,7 +303,6 @@ async fn show(user: u64, place: Spot) {
    )
    .await;
    let with_files = history::search(
-      PLUGIN,
       place.guild,
       channel,
       &format!("author_id={user}&has=file"),
@@ -359,12 +319,12 @@ async fn show(user: u64, place: Spot) {
    };
    let mut all = with_links;
    for message in with_files {
-      let id = history::message_id(&message);
-      if !all.iter().any(|known| history::message_id(known) == id) {
+      let id = message.id("id");
+      if !all.iter().any(|known| known.id("id") == id) {
          all.push(message);
       }
    }
-   all.sort_by_key(|message| std::cmp::Reverse(history::message_id(message).unwrap_or(0)));
+   all.sort_by_key(|message| std::cmp::Reverse(message.id("id").unwrap_or(0)));
    let (mut pictures, mut files, mut links) = (Vec::new(), Vec::new(), Vec::new());
    collect(&all, &mut pictures, &mut files, &mut links);
    let scope = if place.guild.is_some() {
@@ -376,7 +336,7 @@ async fn show(user: u64, place: Spot) {
       screen::toast(&format!("Nothing shared by them found in {scope}"));
       return;
    }
-   let name = display_name(user, &all);
+   let name = name_shown(user, &all);
    let title = format!("Shared by {name} in {scope}");
    SHOWN.set(None);
    let mut entries = links.clone();
@@ -418,18 +378,8 @@ struct SharedBy;
 )]
 impl Plugin for SharedBy {
    async fn start() -> Result<(), String> {
-      let row = menus::add(MENU, On::Person, &Row {
-         face:       Choice {
-            label:  "Shared by them".to_owned(),
-            icon:   Some(Icon::Named("Attachment".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      })
-      .map_err(|err| format!("no menu row: {}", err.name()))?;
-      MENU_ROW.set(Some(row));
+      menus::add(MENU, On::Person, &Row::new("Shared by them", "Attachment"))
+         .needed("the menu stays without its row")?;
       Ok(())
    }
 

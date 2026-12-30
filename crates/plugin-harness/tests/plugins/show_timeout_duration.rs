@@ -8,12 +8,12 @@ use plugin_harness::{
 fn marks(app: &App, timed_out_until: Option<&str>) -> usize {
    let (server, person) = {
       let mut world = app.world();
-      let (server, person) = (world.add_server(), world.add_person());
+      let (server, person) = (world.with_new_server(), world.add_person());
       world.add_member(server, person).timed_out_until = timed_out_until.map(str::to_owned);
       (server, person)
    };
    app.happens(&Message::new(900).author(person).server(server));
-   app.drawn(Decoration::MessageHeader, 900).len()
+   app.drawn(Decoration::HeaderOfMessage, 900).len()
 }
 
 #[test]

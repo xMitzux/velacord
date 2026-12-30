@@ -12,6 +12,7 @@ use crate::{
    },
    one,
    only,
+   pick::Pick,
 };
 
 const DELETE_LABEL: &[u8] = b"DeleteDELETEdelete";
@@ -42,16 +43,18 @@ pub fn hover_delete(ix: &CodeMap<'_>) -> Found<HoverDelete> {
       return Err("the hover bar trash is only mapped for Windows".to_owned());
    }
    let labels = ix.literal(DELETE_LABEL);
-   let render = bar_render(ix, labels.iter().map(|label| label.start).collect())?;
+   let render = bar_render(ix, &labels)?;
    let steps = render.steps();
    let (delete_base, delete) = delete_flag(&steps, &labels)?;
    let message = first_arg_load(ix, &steps, 0, 8).ok_or("the hover bar reads no message id")?;
-   let wrapper = render.callers().one("hover bar wrapper")?;
+   let wrapper = render
+      .callers()
+      .one("what surrounds the bar on a hovered message")?;
    let bar_call = hookable_site(ix, wrapper.start, "hover bar")?;
    let ctor = ix
       .literal(HOVER_BAR)
       .filter(|func| twice_called(func).is_some())
-      .one("hover bar props")?;
+      .one("what the bar on a hovered message is given")?;
    let action_set = twice_called(&ctor).ok_or("hover bar props build no actions")?;
    let update = ix
       .func(action_set)?
@@ -77,7 +80,7 @@ pub fn delete_ask(ix: &CodeMap<'_>) -> Found<DeleteAsk> {
    if ix.isa != (Isa::X86_64 { win64: true }) {
       return Err("the delete question is only mapped for Windows".to_owned());
    }
-   let pane = ix.isa.arg(0).ok_or("no first argument")?;
+   let pane = ix.isa.arg(0).ok_or("there's no argument at all")?;
    let asks = ix
       .source(DELETE_DIALOGS)
       .filter(|func| ix.call_sites(func.start).len() == 1)
@@ -87,24 +90,20 @@ pub fn delete_ask(ix: &CodeMap<'_>) -> Found<DeleteAsk> {
          })
       });
    let ask = asks.one("the delete question")?;
-   crate::locate::entry_moved(ix.image, ask.start)?;
+   crate::locate::entry_bytes_to_move(ix.image, ask.start)?;
    Ok(DeleteAsk { ask: ask.start })
 }
 
-fn bar_render<'ix>(ix: &'ix CodeMap<'_>, labels: Vec<usize>) -> Found<Func<'ix>> {
-   let mut callers = labels
+fn bar_render<'ix>(ix: &'ix CodeMap<'_>, labels: &FuncList<'_>) -> Found<Func<'ix>> {
+   let callers = labels
       .iter()
-      .filter_map(|&label| ix.func(label).ok()?.callers().one("").ok())
-      .map(|caller| caller.start)
-      .collect::<Vec<_>>();
-   callers.sort_unstable();
-   let mut shared = callers
-      .windows(2)
-      .filter(|pair| pair[0] == pair[1])
-      .map(|pair| pair[0])
-      .collect::<Vec<_>>();
-   shared.dedup();
-   ix.func(one("hover bar render", &shared)?)
+      .filter_map(|label| label.callers().into_iter().lone());
+   let mut counts = callers.map(|caller| caller.start).tally();
+   counts.retain(|&(count, _)| count > 1);
+   let shared = counts
+      .into_iter()
+      .single("drawing the bar on a hovered message")?;
+   ix.func(shared.1)
 }
 
 fn delete_flag(steps: &[Step], labels: &FuncList<'_>) -> Found<(Reg, isize)> {
@@ -167,13 +166,13 @@ fn hookable_site(ix: &CodeMap<'_>, callee: usize, what: &str) -> Found<usize> {
    let site = only(ix.call_sites(callee), &format!("{what} call"))?;
    let caller = ix
       .function(site)
-      .ok_or_else(|| format!("{what} call {site:#x} is in no function"))?;
+      .ok_or_else(|| format!("{what}: {site:#x} belongs to no function"))?;
    let hookable = caller
       .steps()
       .iter()
       .any(|step| step.at == site && super::rows::hookable(ix, step));
    if !hookable {
-      return Err(format!("{what} call {site:#x} cannot be hooked"));
+      return Err(format!("{what}: nothing fits over the call at {site:#x}"));
    }
    Ok(site)
 }
@@ -193,7 +192,7 @@ fn twice_called(func: &Func<'_>) -> Option<usize> {
 }
 
 fn perms_base(ix: &CodeMap<'_>, update: &Func<'_>) -> Found<isize> {
-   let props = ix.isa.arg(0).ok_or("no first argument")?;
+   let props = ix.isa.arg(0).ok_or("there's no argument at all")?;
    update
       .steps()
       .iter()

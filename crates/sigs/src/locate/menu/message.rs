@@ -41,7 +41,7 @@ const FIELDS: Range<isize> = 0x20..0x400;
 const LARGEST_TAG: u64 = 0x10;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct MenuLayout {
+pub struct MenuShape {
    pub bytes:  usize,
    pub entry:  Boxed,
    pub action: u64,
@@ -55,12 +55,12 @@ pub struct ClickSlot {
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct MessageMenu {
+pub struct MenuOnMessage {
    pub build:   usize,
    pub about:   MenuSubject,
    pub calls:   ItemCalls,
    pub divider: Option<u64>,
-   pub item:    MenuLayout,
+   pub item:    MenuShape,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -80,18 +80,18 @@ pub struct ItemCalls {
    pub add:   usize,
 }
 
-pub fn message_context_menu(ix: &CodeMap<'_>) -> Found<MessageMenu> {
+pub fn menu_for_message(ix: &CodeMap<'_>) -> Found<MenuOnMessage> {
    let builders = ix.text_users(b"MessageContextMenu");
    let menus = builders
       .iter()
-      .filter_map(|build| menu_from(ix, build).ok());
+      .filter_map(|build| menu_built_from(ix, build).ok());
    let mut menus = menus.collect::<Vec<_>>();
    match (menus.pop(), menus.len()) {
       (Some(menu), 0) => Ok(menu),
       (Some(_), more) => Err(format!("{} functions build a message menu", more + 1)),
       (None, _) => {
          let biggest = builders.iter().max_by_key(|func| func.size());
-         menu_from(ix, biggest.ok_or("no function names the message menu")?)
+         menu_built_from(ix, biggest.ok_or("the menu on messages is named nowhere")?)
       },
    }
 }
@@ -101,7 +101,7 @@ fn offset(what: &str, at: Option<isize>) -> Found<usize> {
       .ok_or_else(|| format!("the message menu shows no {what}"))
 }
 
-fn menu_from(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<MessageMenu> {
+fn menu_built_from(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<MenuOnMessage> {
    let body = build.flat_body();
    let input = Input::new(ix, &body)?;
    let cloned = input.cloned().or_else(|| input.boxed());
@@ -113,7 +113,7 @@ fn menu_from(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<MessageMenu> {
    let setters = Setters::find(ix, build, &body)?;
    let core = Core::voted(ix, &body)?;
    let push = ix.func(setters.vec_push)?;
-   let layout = MenuLayout {
+   let layout = MenuShape {
       bytes:  copied_item(ix, &push).ok_or("the menu's push copies no item")?,
       entry:  Boxed {
          at:    core.props,
@@ -121,15 +121,15 @@ fn menu_from(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<MessageMenu> {
       },
       action: core.action_tag,
       click:  ClickSlot {
-         at:   core.on_click,
-         kind: core.on_click - 8,
+         at:   core.called_on_click,
+         kind: core.called_on_click - 8,
       },
    };
    let end = layout.entry.at.checked_add(layout.entry.bytes);
    if end.is_none_or(|end| end > layout.bytes) || layout.bytes > SCRATCH_BYTES {
       return Err(format!("a menu item cannot be {layout:x?}"));
    }
-   Ok(MessageMenu {
+   Ok(MenuOnMessage {
       build:   build.start,
       about:   MenuSubject {
          message: offset("message", Some(cloned.message))?,
@@ -140,11 +140,11 @@ fn menu_from(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<MessageMenu> {
       calls:   ItemCalls {
          make:  core.props_new,
          id:    setters.with_id,
-         icon:  setters.with_icon,
-         color: setters.with_color(ix, build, &body),
+         icon:  setters.put_icon_on,
+         color: setters.maker_with_color(ix, build, &body),
          add:   setters.vec_push,
       },
-      divider: separator_tag(ix, &push, &layout),
+      divider: separator_kind(ix, &push, &layout),
       item:    layout,
    })
 }
@@ -262,17 +262,17 @@ fn passed_on(ix: &CodeMap<'_>, steps: &[Step], entry: Reg, lookups: usize) -> Op
       args.find_map(|arg| {
          holds
             .has(arg)
-            .then(|| channel_lookup(ix, callee, arg, lookups))?
+            .then(|| looks_up_channel(ix, callee, arg, lookups))?
       })
    })
 }
 
-fn channel_lookup(ix: &CodeMap<'_>, func: usize, entry: Reg, lookups: usize) -> Option<isize> {
+fn looks_up_channel(ix: &CodeMap<'_>, func: usize, entry: Reg, lookups: usize) -> Option<isize> {
    const HEAD: usize = 32;
    const REACH: usize = 3;
    const CHANNEL: std::ops::RangeInclusive<isize> = 0x100..=0x300;
    let key = ix.isa.arg(1)?;
-   let mut head = ix.func(func).ok()?.flat_steps();
+   let mut head = ix.func(func).ok()?.plain_steps();
    head.truncate(HEAD);
    let passed = |at: usize, reg: Reg, wanted: &dyn Fn(&Step) -> bool| {
       let after = head.iter().enumerate().skip(at + 1).take(REACH);
@@ -321,10 +321,10 @@ fn channel_lookup(ix: &CodeMap<'_>, func: usize, entry: Reg, lookups: usize) -> 
 }
 
 struct Setters {
-   value:     Reg,
-   with_id:   usize,
-   with_icon: usize,
-   vec_push:  usize,
+   value:       Reg,
+   with_id:     usize,
+   put_icon_on: usize,
+   vec_push:    usize,
 }
 
 impl Setters {
@@ -348,9 +348,9 @@ impl Setters {
          .filter(|&callee| ix.func(callee).is_ok_and(|func| stores_half(&func, value)));
       let what = || format!("on a menu item in {build:?}");
       let with_id = with_id.ok_or_else(|| format!("no setter of the id {}", what()))?;
-      let with_icon = icons.commonest(ICONS);
-      let with_icon = with_icon.ok_or_else(|| format!("no setter of the icon {}", what()))?;
-      let behind_icon = calls.windows(2).filter(|pair| pair[0].1 == with_icon);
+      let put_icon_on = icons.commonest(ICONS);
+      let put_icon_on = put_icon_on.ok_or_else(|| format!("no setter of the icon {}", what()))?;
+      let behind_icon = calls.windows(2).filter(|pair| pair[0].1 == put_icon_on);
       let copies_item = |callee: &usize| {
          let push = ix.func(*callee).ok();
          push.and_then(|push| copied_item(ix, &push)).is_some()
@@ -359,19 +359,19 @@ impl Setters {
          .map(|pair| pair[1].1)
          .commonest(PUSHES)
          .filter(copies_item)
-         .or_else(|| Some(inlined_push(ix, body, Some(with_icon), PUSHES)?.start))
+         .or_else(|| Some(inlined_push(ix, body, Some(put_icon_on), PUSHES)?.start))
          .ok_or("no push of menu items")?;
       Ok(Self {
          value,
          with_id,
-         with_icon,
+         put_icon_on,
          vec_push,
       })
    }
 
    fn sets_color(&self, ix: &CodeMap<'_>, callee: usize) -> bool {
       const LONGEST: usize = 0x80;
-      ![self.with_icon, self.with_id, self.vec_push].contains(&callee)
+      ![self.put_icon_on, self.with_id, self.vec_push].contains(&callee)
          && ix.func(callee).is_ok_and(|func| func.size() <= LONGEST)
    }
 
@@ -380,14 +380,14 @@ impl Setters {
       line.reg(self.value) == DANGER
    }
 
-   fn with_color(&self, ix: &CodeMap<'_>, build: &Func<'_>, body: &Body) -> Option<usize> {
+   fn maker_with_color(&self, ix: &CodeMap<'_>, build: &Func<'_>, body: &Body) -> Option<usize> {
       const FEWEST: usize = 2;
       let callees = body.calls().map(|(_, callee)| callee).settled();
       let helpers = callees
          .into_iter()
          .filter(|&callee| callee != build.start)
          .filter_map(|callee| ix.func(callee).ok())
-         .filter(|func| func.calls().contains(&self.with_icon));
+         .filter(|func| func.calls().contains(&self.put_icon_on));
       let mut only_danger = BTreeMap::new();
       self.colors(ix, body, &mut only_danger);
       for helper in helpers {
@@ -398,12 +398,12 @@ impl Setters {
          return only_danger.into_keys().lone();
       }
       let mut dangerous = Vec::new();
-      for caller in ix.func(self.with_icon).ok()?.callers().iter() {
+      for caller in ix.func(self.put_icon_on).ok()?.callers().iter() {
          let body = caller.flat_body();
          let calls = body.calls().collect::<Vec<_>>();
          for pair in calls.windows(2) {
             let ((_, icon), (line, setter)) = (pair[0], pair[1]);
-            if icon == self.with_icon && self.is_danger(&line) && self.sets_color(ix, setter) {
+            if icon == self.put_icon_on && self.is_danger(&line) && self.sets_color(ix, setter) {
                dangerous.push(setter);
             }
          }
@@ -416,8 +416,8 @@ impl Setters {
       const AFTER: usize = 2;
       let calls = body.calls().collect::<Vec<_>>();
       let icons = calls.iter().enumerate();
-      for (icon, _) in icons.filter(|(_, (_, callee))| *callee == self.with_icon) {
-         let known = [self.with_icon, self.with_id, self.vec_push];
+      for (icon, _) in icons.filter(|(_, (_, callee))| *callee == self.put_icon_on) {
+         let known = [self.put_icon_on, self.with_id, self.vec_push];
          let after = calls.iter().skip(icon + 1).take(AFTER);
          let after = after.take_while(|(_, callee)| !known.contains(callee));
          for (line, setter) in after.filter(|(_, callee)| self.sets_color(ix, *callee)) {
@@ -430,7 +430,7 @@ impl Setters {
 fn stores_half(setter: &Func<'_>, value: Reg) -> bool {
    const HEAD: usize = 8;
    const REACH: usize = 24;
-   let steps = setter.flat_steps();
+   let steps = setter.plain_steps();
    let mut untouched = true;
    steps.iter().take(REACH).enumerate().any(|(at, step)| {
       untouched &= !flow::calls(step);
@@ -443,11 +443,11 @@ fn stores_half(setter: &Func<'_>, value: Reg) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Core {
-   props_new:  usize,
-   props:      usize,
-   props_size: usize,
-   action_tag: u64,
-   on_click:   usize,
+   props_new:       usize,
+   props:           usize,
+   props_size:      usize,
+   action_tag:      u64,
+   called_on_click: usize,
 }
 
 impl Core {
@@ -480,7 +480,7 @@ impl Core {
    }
 
    fn of(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Self> {
-      let body = Body::given(ix, func.flat_steps(), &[(ix.isa.slot()?, 0)]);
+      let body = Body::given(ix, func.plain_steps(), &[(ix.isa.slot()?, 0)]);
       let (_, props_new) = body
          .calls()
          .find(|(line, _)| line.slot().stack().is_some())?;
@@ -505,28 +505,28 @@ impl Core {
       let Some(Val::Imm(action_tag @ 0..LARGEST_TAG)) = word(0) else {
          return None;
       };
-      let on_click = words.iter().find_map(|&(field, _, from_reg)| {
+      let called_on_click = words.iter().find_map(|&(field, _, from_reg)| {
          let boxed = from_reg && field >= 0x10;
          let is_handler = matches!(word(field + 8), Some(Val::Addr(_)));
          let set = word(field - 8) == Some(Val::Imm(0));
          (boxed && is_handler && set).then_some(field)
       })?;
-      let on_click = usize::try_from(on_click).ok()?;
-      (on_click + 16 <= props).then_some(Self {
+      let called_on_click = usize::try_from(called_on_click).ok()?;
+      (called_on_click + 16 <= props).then_some(Self {
          props_new,
          props,
          props_size,
          action_tag,
-         on_click,
+         called_on_click,
       })
    }
 }
 
-fn separator_tag(ix: &CodeMap<'_>, push: &Func<'_>, layout: &MenuLayout) -> Option<u64> {
+fn separator_kind(ix: &CodeMap<'_>, push: &Func<'_>, layout: &MenuShape) -> Option<u64> {
    const BEFORE: usize = 12;
    let mut tags = Vec::new();
-   for caller in push.flat_callers().iter() {
-      let steps = caller.flat_steps();
+   for caller in push.plain_callers().iter() {
+      let steps = caller.plain_steps();
       let pushes = steps.iter().enumerate();
       for (at, _) in pushes.filter(|(_, step)| step.op == Op::Call(push.start)) {
          let window = Body::new(ix, steps[at.saturating_sub(BEFORE)..=at].to_vec());
@@ -546,7 +546,7 @@ fn separator_tag(ix: &CodeMap<'_>, push: &Func<'_>, layout: &MenuLayout) -> Opti
 fn lone_tag<'b>(
    lines: impl Iterator<Item = Line<'b>>,
    item: isize,
-   layout: &MenuLayout,
+   layout: &MenuShape,
 ) -> Option<u64> {
    let end = item.saturating_add_unsigned(layout.bytes);
    let stores = lines.flat_map(|line| line.op().stores().map(move |store| (line, store)));
@@ -565,7 +565,7 @@ fn lone_tag<'b>(
 fn inlined_separators(
    ix: &CodeMap<'_>,
    push: &Func<'_>,
-   layout: &MenuLayout,
+   layout: &MenuShape,
    reach: usize,
 ) -> Vec<u64> {
    let Some(grow) = grower(ix, push, layout.bytes) else {
@@ -573,7 +573,7 @@ fn inlined_separators(
    };
    let submenu = submenu(ix).ok().map(|submenu| submenu.tag);
    let mut tags = Vec::new();
-   for caller in grow.flat_callers().iter() {
+   for caller in grow.plain_callers().iter() {
       let body = caller.flat_body();
       let mut start = 0;
       for pair in any_calls(&body).windows(2) {

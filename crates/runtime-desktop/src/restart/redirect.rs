@@ -13,10 +13,7 @@ use std::{
    },
    process,
    ptr::NonNull,
-   sync::atomic::{
-      AtomicPtr,
-      Ordering,
-   },
+   sync::atomic::AtomicPtr,
 };
 
 use phoenix_hook::{
@@ -50,7 +47,7 @@ use windows_sys::{
 use crate::{
    detour::{
       address_of,
-      function_at,
+      function_in,
    },
    located,
 };
@@ -91,16 +88,16 @@ static CREATE_PROCESS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 pub fn install(image: &Image<'static>) {
    if let Err(err) = replace_script(image) {
-      log::warn!("could not redirect Discord restart: {err}");
+      log::warn!("Discord's restart can't be taken over: {err}");
    }
    if let Err(err) = watch_relaunch() {
-      log::warn!("could not redirect Discord relaunch: {err}");
+      log::warn!("Discord's relaunch can't be taken over: {err}");
    }
 }
 
 fn replace_script(image: &Image<'static>) -> Result<(), String> {
-   let found = located::get("locate::windows_restart_script", || {
-      locate::windows_restart_script(image)
+   let found = located::get("locate::script_on_windows", || {
+      locate::script_on_windows(image)
    })?;
    let script = filled(&found.vars.named(SCRIPT), found.len)
       .ok_or_else(|| format!("its script is only {} bytes", found.len))?;
@@ -120,7 +117,7 @@ fn watch_relaunch() -> Result<(), String> {
    let place = |address: usize| NonNull::new(std::ptr::with_exposed_provenance_mut(address));
    let places = place(address_of(create)).zip(place(address_of(on_create as CreateProcess)));
    let (create, detour) = places.ok_or("no CreateProcessW in kernelbase")?;
-   let hook = unsafe { Inline::attach_into(create, detour, &CREATE_PROCESS) };
+   let hook = unsafe { Inline::attach_within(create, detour, &CREATE_PROCESS) };
    hook.map(drop).map_err(|err| err.to_string())
 }
 
@@ -136,17 +133,12 @@ unsafe extern "system" fn on_create(
    startup: *const STARTUPINFOW,
    started: *mut PROCESS_INFORMATION,
 ) -> BOOL {
-   let create: CreateProcess =
-      function_at(CREATE_PROCESS.load(Ordering::Acquire).expose_provenance());
-   let mut ours = if unsafe { is_relaunch(command) } {
-      through_velacord()
-   } else {
-      None
-   };
-   let (app, command) = match &mut ours {
-      Some((launcher, line)) => (launcher.as_ptr(), line.as_mut_ptr()),
-      None => (app, command),
-   };
+   let create: CreateProcess = function_in(&CREATE_PROCESS);
+   let is_ours = unsafe { starts_itself_again(command) };
+   let mut ours = is_ours.then(through_velacord).flatten();
+   let (app, command) = ours.as_mut().map_or((app, command), |(launcher, line)| {
+      (launcher.as_ptr(), line.as_mut_ptr())
+   });
    unsafe {
       create(
          app,
@@ -163,7 +155,7 @@ unsafe extern "system" fn on_create(
    }
 }
 
-unsafe fn is_relaunch(command: PCWSTR) -> bool {
+unsafe fn starts_itself_again(command: PCWSTR) -> bool {
    if command.is_null() {
       return false;
    }
@@ -185,10 +177,13 @@ pub fn own_arguments() -> Option<OsString> {
 
 fn through_velacord() -> Option<(Vec<u16>, Vec<u16>)> {
    let Some(launcher) = own_launcher() else {
-      log::warn!("Discord relaunch: no Velacord launcher, Discord restarts without it");
+      log::warn!("relaunch: there's no Velacord launcher, so Discord comes back without it");
       return None;
    };
-   log::info!("Discord relaunch goes through {}", launcher.display());
+   log::info!(
+      "relaunch: Discord comes back through {}",
+      launcher.display()
+   );
    let line = line(
       &launcher,
       process::id(),
@@ -231,12 +226,12 @@ mod tests {
    fn only_discords_own_relaunch_is_taken_over() {
       let is_ours = |command: &str| {
          let command = wide(OsStr::new(command));
-         unsafe { is_relaunch(command.as_ptr()) }
+         unsafe { starts_itself_again(command.as_ptr()) }
       };
       assert!(is_ours(r#""C:\Discord.exe" --phoenix-relaunch"#));
       assert!(!is_ours(r#""C:\Discord.exe" --phoenix"#));
       assert!(!is_ours(""));
-      assert!(!unsafe { is_relaunch(std::ptr::null()) });
+      assert!(!unsafe { starts_itself_again(std::ptr::null()) });
    }
 
    #[test]

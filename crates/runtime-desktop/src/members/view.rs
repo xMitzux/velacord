@@ -34,7 +34,7 @@ pub fn install(image: &Image<'static>, views: &[MemberView]) {
             watched.get_or_init(|| hook);
             redraw::watch(Target::Members);
          },
-         Err(err) => log::warn!("desktop members: member view capture failed: {err}"),
+         Err(err) => log::warn!("member list: the view wasn't caught: {err}"),
       }
    }
 }

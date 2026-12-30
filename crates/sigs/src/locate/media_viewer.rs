@@ -25,8 +25,8 @@ use crate::{
       },
    },
    locate::{
-      entry_hookable,
-      serde_layout,
+      check_entry_for_hook,
+      serde_shape,
       terms::{
          Term,
          evaluate,
@@ -69,7 +69,7 @@ pub fn picture_viewer(ix: &CodeMap<'_>) -> Found<PictureViewer> {
       (without_menu, copy, save)
    };
    let items = stored_list(ix, &build, without_menu)?;
-   entry_hookable(ix, build.start)?;
+   check_entry_for_hook(ix, build.start)?;
    Ok(PictureViewer {
       build: build.start,
       items,
@@ -80,8 +80,8 @@ pub fn picture_viewer(ix: &CodeMap<'_>) -> Found<PictureViewer> {
 }
 
 fn named_fields(ix: &CodeMap<'_>) -> Found<(isize, isize, isize)> {
-   let item = serde_layout::written_with(ix, COPY)?;
-   let start = serde_layout::written_with(ix, b"has_gallery")?;
+   let item = serde_shape::written_with(ix, COPY)?;
+   let start = serde_shape::written_with(ix, b"has_gallery")?;
    let signed = |at: usize| isize::try_from(at).map_err(|err| err.to_string());
    let (copy, save) = (
       signed(item.offset(COPY)?)?,
@@ -102,18 +102,16 @@ fn builder<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
       .flat_map(Func::calls)
       .filter_map(|callee| ix.function(callee));
    let builders = ix.funcs(callees.map(|func| func.start));
-   let builders = builders.filter(|func| names_avatar(ix, &func.steps()));
-   let build = builders.one(&format!(
-      "function {OPS} calls that names an item \"avatar\""
-   ))?;
-   let caller = build.callers().one(&format!("caller of {build:?}"))?;
+   let builders = builders.filter(|func| mentions_avatar(ix, &func.steps()));
+   let build = builders.one(&format!("{OPS} calls something that says \"avatar\""))?;
+   let caller = build.callers().one(&format!("what calls {build:?}"))?;
    if !ops.starts_with(caller.start) {
       return Err(format!("{build:?} is not called by the avatar_viewer op"));
    }
    Ok(build)
 }
 
-fn names_avatar(ix: &CodeMap<'_>, steps: &[Step]) -> bool {
+fn mentions_avatar(ix: &CodeMap<'_>, steps: &[Step]) -> bool {
    const AVATAR: [u8; 6] = *b"avatar";
    const AVAT: u64 = u32::from_le_bytes(*b"avat") as u64;
    const AR: u64 = u16::from_le_bytes(*b"ar") as u64;
@@ -143,7 +141,7 @@ fn item_size(ix: &CodeMap<'_>, body: &Body) -> Found<isize> {
 
 fn only_flag(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<isize> {
    let out = ix.isa.returns_through()?;
-   let body = Body::given(ix, build.flat_steps(), &[(out, 0)]);
+   let body = Body::given(ix, build.plain_steps(), &[(out, 0)]);
    let flags = body.lines().flat_map(|line| {
       let stored = line.op().store().filter(|(_, place)| place.size <= 2);
       let bytes = stored.and_then(|(value, place)| {
@@ -177,7 +175,7 @@ fn stored_list(ix: &CodeMap<'_>, build: &Func<'_>, flag: isize) -> Found<isize> 
       }
    });
    if flags != 1 {
-      return Err(format!("the ViewerStart's flags are written {flags} times"));
+      return Err(format!("{flags} places write the flags of the ViewerStart"));
    }
    lists
       .into_iter()
@@ -210,7 +208,7 @@ fn copy_flag(ix: &CodeMap<'_>, item: isize) -> Found<(isize, usize)> {
       .steps
       .iter()
       .position(|step| loads.contains(&step.at));
-   let labelled = labelled.ok_or("the copy button does not decode")?;
+   let labelled = labelled.ok_or("what the copy button does can't be read")?;
    let past = button.steps[labelled].at;
    let gate = button.lines().take(labelled).rev().find_map(|line| {
       let flag = tested_byte(&line)?;
@@ -234,28 +232,21 @@ fn reads_after_clone(ix: &CodeMap<'_>, clone: usize, field: isize) -> bool {
       return false;
    };
    let button = button.flat_body();
-   let clones = button.calls().filter(|&(_, callee)| callee == clone);
-   let fields = clones.filter_map(|(line, _)| {
-      if let Val::Stack(from) = line.arg(1) {
-         Some(from + field)
-      } else {
-         None
+   let clones = button.calls_to(clone);
+   let fields = clones.filter_map(|line| {
+      match line.arg(1) {
+         Val::Stack(from) => Some(from + field),
+         _ => None,
       }
    });
    let fields = fields.collect::<Vec<_>>();
-   button
-      .lines()
-      .filter_map(|line| tested_byte(&line))
-      .any(|at| fields.contains(&at))
+   let mut tested = button.lines().filter_map(|line| tested_byte(&line));
+   tested.any(|at| fields.contains(&at))
 }
 
 pub fn image_view(ix: &CodeMap<'_>) -> Found<usize> {
-   let view = ix
-      .literal(b"media-viewer-image-menu")
-      .one("image viewer")?
-      .start;
-   entry_hookable(ix, view)?;
-   Ok(view)
+   let view = ix.literal(b"media-viewer-image-menu").one("image viewer")?;
+   check_entry_for_hook(ix, view.start).map(|()| view.start)
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -280,11 +271,11 @@ pub fn image_viewer(ix: &CodeMap<'_>) -> Found<ImageViewer> {
    let func = ix.func(view)?;
    let is_x86 = matches!(ix.isa, Isa::X86_64 { .. });
    let viewer = ix.isa.takes(usize::from(is_x86))?;
-   let body = Body::given(ix, func.flat_steps(), &[(viewer, 0)]);
+   let body = Body::given(ix, func.plain_steps(), &[(viewer, 0)]);
    let floats = body
       .lines()
       .filter_map(|line| line.in_given(read_float(ix, line.step)?));
-   let zoom = floats.agreed("image viewer zoom")?;
+   let zoom = floats.agreed("zooming in the image viewer")?;
    let lookup = if is_x86 {
       let lookups = lookups(ix, &func, viewer, 0, true).into_iter();
       lookups.agreed("item lookup in the image viewer")?

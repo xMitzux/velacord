@@ -1,22 +1,17 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
+      Slash,
       Takes,
    },
    data,
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   past::Cell,
    rights::{
       Named,
       named,
@@ -40,10 +35,6 @@ struct Role {
    color:       u64,
    hoist:       bool,
    mentionable: bool,
-}
-
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
 }
 
 fn parsed(cell: &Cell) -> Option<Tree> {
@@ -195,7 +186,7 @@ fn compare(first: &Role, second: &Role, guild: u64) -> String {
       ));
    } else {
       lines.push(format!(
-         "Shown separately in the member list: {a} {}, {b} {}.",
+         "Has its own place in the member list: {a} {}, {b} {}.",
          yes_no(first.hoist),
          yes_no(second.hoist)
       ));
@@ -246,27 +237,14 @@ struct RoleCompare;
 )]
 impl Plugin for RoleCompare {
    async fn start() -> Result<(), String> {
-      let parameter = |name: &str, description: &str| {
-         Field {
-            name: name.to_owned(),
-            about: description.to_owned(),
-            takes: Takes::Role,
-            needed: true,
-            ..Field::default()
-         }
-      };
-      let command = commands::add(
-         0u32,
-         "rolecompare",
-         "Shows how two roles differ",
-         None,
-         &Form::Fields(vec![
+      let parameter =
+         |name: &str, description: &str| Field::new(Takes::Role, name, description).needed();
+      Slash::new("rolecompare", "Shows how two roles differ")
+         .asks([
             parameter("first", "The first role"),
             parameter("second", "The role to compare it with"),
-         ]),
-      )
-      .map_err(|err| format!("no /rolecompare: {err:?}"))?;
-      COMMAND.set(Some(command));
+         ])
+         .needed(0u32)?;
       Ok(())
    }
 

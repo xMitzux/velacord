@@ -30,17 +30,17 @@ use crate::{
          self,
          Val,
       },
-      last_write,
+      newest_write,
    },
    layout,
-   locate::hosted_type,
+   locate::type_of_control,
    pick::Pick,
 };
 
-const RICH_TEXT_STATE: &[u8] = b"mana_gpui::components::rich_text::state::RichTextState";
+const RICH_TEXT: &[u8] = b"mana_gpui::components::rich_text::state::RichTextState";
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct TextFields {
+pub struct FieldsWithText {
    pub line:      Field,
    pub area:      Field,
    pub rows:      Option<usize>,
@@ -68,20 +68,20 @@ pub struct FieldState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WeakEntity {
-   pub make:   usize,
-   pub at:     usize,
-   pub let_go: usize,
+   pub make:         usize,
+   pub at:           usize,
+   pub release_hold: usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct WriteText {
    pub update: usize,
    pub set:    usize,
-   pub takes:  ValueArg,
+   pub takes:  ArgumentForValue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ValueArg {
+pub enum ArgumentForValue {
    Borrowed,
    Windowless,
    Promoted,
@@ -93,23 +93,23 @@ pub enum Hint {
    Element { line: usize, area: usize },
 }
 
-pub fn text_fields(ix: &CodeMap<'_>) -> Found<TextFields> {
+pub fn fields_with_text(ix: &CodeMap<'_>) -> Found<FieldsWithText> {
    let states = States::find(ix)?;
    let single = NewEntity::around(ix, states.single, states.inner)
-      .ok_or("cx.new(FieldState::new) not found")?;
+      .ok_or("nothing makes a FieldState::new")?;
    let multi = NewEntity::around(ix, states.multi, states.inner)
-      .ok_or("cx.new(FieldState::new_multiline) not found")?;
+      .ok_or("nothing makes a FieldState::new_multiline")?;
    if (single.copy, single.weak) != (multi.copy, multi.weak) {
       return Err("a single line and many lines are made with different helpers".to_owned());
    }
    let rich = rich_text_users(ix);
    let (entities, find) = entity_map(ix)?;
-   let (read, set) = pick_text_get(ix, &rich, find)?;
-   let takes = value_arg(ix, &ix.func(set.func)?)
+   let (read, set) = choose_getter(ix, &rich, find)?;
+   let takes = argument_for_value(ix, &ix.func(set.func)?)
       .ok_or_else(|| format!("FieldState::set_value {:#x} takes no known text", set.func))?;
    let (line_finish, line_bytes) = into_any(ix, "text_input::TextInput")?;
    let (area_finish, area_bytes) = into_any(ix, "text_area::TextArea")?;
-   let hosted = hosted_news(ix, single.copy);
+   let hosted = makers_of_controls(ix, single.copy);
    let new_of_size = |bytes: usize, what: &str| {
       let fitting = hosted.iter().filter(|new| {
          let fills = new.extent <= bytes && bytes - new.extent < 8;
@@ -128,7 +128,7 @@ pub fn text_fields(ix: &CodeMap<'_>) -> Found<TextFields> {
       make:   new_of_size(area_bytes, "hosted TextArea::new")?,
       finish: area_finish,
    };
-   Ok(TextFields {
+   Ok(FieldsWithText {
       line,
       area,
       rows: optional_rows(&ix.func(area.make)?, area_bytes),
@@ -195,7 +195,7 @@ impl States {
             cleared: cleared_slots(ix, inner)?,
          })
       });
-      states.agreed("FieldState::new behind two thunks")
+      states.agreed("FieldState::new, reached over two thunks")
    }
 }
 
@@ -220,7 +220,7 @@ fn state_thunk(isa: Isa, head: &[Step]) -> Option<(bool, usize)> {
 
 fn cleared_slots(ix: &CodeMap<'_>, inner: usize) -> Option<[usize; 3]> {
    let last_three = |steps: &[Step]| {
-      let stores = none_stores(ix, steps);
+      let stores = stores_of_none(ix, steps);
       let &[.., (a, first), (b, second), (c, third)] = &stores[..] else {
          return None;
       };
@@ -233,7 +233,7 @@ fn cleared_slots(ix: &CodeMap<'_>, inner: usize) -> Option<[usize; 3]> {
    })
 }
 
-fn none_stores(ix: &CodeMap<'_>, steps: &[Step]) -> Vec<(Reg, usize)> {
+fn stores_of_none(ix: &CodeMap<'_>, steps: &[Step]) -> Vec<(Reg, usize)> {
    const NONE: u64 = 0xFF;
    let sp = ix.isa.sp();
    let body = Body::new(ix, steps.to_vec());
@@ -277,7 +277,7 @@ impl NewEntity {
          _ if is_arm => 0x160,
          _ => UNSHARED,
       };
-      let callers = ix.func(ctor).ok()?.flat_callers();
+      let callers = ix.func(ctor).ok()?.plain_callers();
       let smallest = |most: usize, whole: bool| {
          let fitting = callers.iter().filter(|func| {
             let steps = func.steps();
@@ -296,11 +296,10 @@ impl NewEntity {
       const HEAD: usize = 24;
       let [app, window, third] = [0, 1, 2].map(|index| ix.isa.slot_arg(index));
       let (app, window, third) = (app?, window?, third?);
-      let steps = up_to_return(func.flat_steps());
+      let steps = up_to_return(func.plain_steps());
       let head = &steps[..steps.len().min(HEAD)];
-      let keeps_window = head
-         .iter()
-         .any(|step| matches!(step.op, Op::Move { src, .. } if src == window));
+      let mut moves = head.iter().filter_map(|step| step.op.moves());
+      let keeps_window = moves.any(|(_, src)| src == window);
       if !keeps_window || !bumps(ix, head, app) || takes(ix.isa, &steps, third) {
          return None;
       }
@@ -317,9 +316,9 @@ impl NewEntity {
          func: func.start,
          copy: calls[made.checked_sub(3)?],
          weak: WeakEntity {
-            make:   downgrade,
-            let_go: *calls.get(made + 1)?,
-            at:     weak_offset(ix, downgrade)?,
+            make:         downgrade,
+            release_hold: *calls.get(made + 1)?,
+            at:           place_of_weak(ix, downgrade)?,
          },
       };
       Some((calls.len(), new))
@@ -371,40 +370,37 @@ fn counts_up(ix: &CodeMap<'_>, steps: &[Step], app: Reg) -> bool {
       let Some([before @ .., add, store]) = next.and_then(|add| rest.get(..add + 2)) else {
          return false;
       };
-      let plus_one = Op::Offset {
-         reg,
-         base: reg,
-         disp: 1,
-      };
-      add.op == plus_one
+      add.op.offset() == Some((reg, Place::word(reg, 1)))
          && store.op.store() == Some((Value::Reg(reg), counter))
-         && last_write(before, app).is_none()
+         && newest_write(before, app).is_none()
    })
 }
 
-fn weak_offset(ix: &CodeMap<'_>, downgrade: usize) -> Option<usize> {
+fn place_of_weak(ix: &CodeMap<'_>, downgrade: usize) -> Option<usize> {
    const LOADS: usize = 8;
    const REACH: usize = 5;
    let entity = ix.isa.slot_arg(0)?;
    let head = ix.func(downgrade).ok()?.head(LOADS + REACH);
-   let mut loads = head.iter().take(LOADS).enumerate();
-   loads.find_map(|(at, step)| {
-      let (reg, weak) = step.op.load()?;
-      let dangling = Op::Cmp {
-         reg,
-         value: u64::MAX,
-      };
-      let next = head[at + 1..].iter().take(REACH);
-      let mut next = next.take_while(|step| !step.sets(reg));
-      let is_weak = weak == Place::word(entity, weak.disp);
-      let disp = weak.field().filter(|disp| disp + 8 <= layout::ENTITY)?;
-      (is_weak && next.any(|step| step.op == dangling)).then_some(disp)
+   let mut loads = head.iter().take(LOADS).zip(1..);
+   loads.find_map(|(step, next)| {
+      let word = step.op.loads_word();
+      let (reg, weak) = word.filter(|(_, weak)| weak.base == entity)?;
+      let near = head[next..].iter().take(REACH);
+      let mut kept = near.take_while(|step| !step.sets(reg));
+      kept.find(|step| {
+         step.op
+            == Op::Cmp {
+               reg,
+               value: u64::MAX,
+            }
+      })?;
+      weak.field().filter(|disp| disp + 8 <= layout::ENTITY)
    })
 }
 
 fn rich_text_users<'ix>(ix: &'ix CodeMap<'ix>) -> Vec<Func<'ix>> {
-   let texts = ix.text(RICH_TEXT_STATE).into_iter();
-   let loaders = texts.flat_map(|text| ix.flat_loaders(text..text + 1));
+   let texts = ix.text(RICH_TEXT).into_iter();
+   let loaders = texts.flat_map(|text| ix.plain_loaders(text..text + 1));
    let users = ix.funcs(loaders.map(|func| func.start));
    users.into_iter().collect()
 }
@@ -412,11 +408,11 @@ fn rich_text_users<'ix>(ix: &'ix CodeMap<'ix>) -> Vec<Func<'ix>> {
 pub(crate) fn entity_map(ix: &CodeMap<'_>) -> Found<(usize, usize)> {
    let getters = text_getters(ix, &rich_text_users(ix)).into_iter();
    getters
-      .filter_map(|(_, getter)| entity_map_call(ix, getter))
-      .agreed("App entity map")
+      .filter_map(|(_, getter)| call_to_entity_map(ix, getter))
+      .agreed("where App keeps its entities")
 }
 
-fn pick_text_get(ix: &CodeMap<'_>, rich: &[Func<'_>], find: usize) -> Found<(usize, SetValue)> {
+fn choose_getter(ix: &CodeMap<'_>, rich: &[Func<'_>], find: usize) -> Found<(usize, SetValue)> {
    let getters = text_getters(ix, rich);
    let with_setter = |read: usize| SetValue::pick(ix, rich, read, find).map(|set| (read, set));
    match getters.iter().copied().ahead("FieldState text_get", 2) {
@@ -441,37 +437,33 @@ fn text_getters(ix: &CodeMap<'_>, rich: &[Func<'_>]) -> Vec<(usize, usize)> {
    let called = called.tally().into_iter();
    let shared = called.take_while(|&(users, _)| users >= USERS);
    shared
-      .filter(|&(_, getter)| entity_map_call(ix, getter).is_some())
+      .filter(|&(_, getter)| call_to_entity_map(ix, getter).is_some())
       .collect()
 }
 
-fn entity_map_call(ix: &CodeMap<'_>, getter: usize) -> Option<(usize, usize)> {
+fn call_to_entity_map(ix: &CodeMap<'_>, getter: usize) -> Option<(usize, usize)> {
    const HEAD: usize = 16;
    const REACH: usize = 4;
    const LAST: usize = 0x100;
    let isa = ix.isa;
-   let (map, id, app, slot) = (isa.arg(0)?, isa.arg(1)?, isa.slot_arg(1)?, isa.slot()?);
-   let mut head = ix.func(getter).ok()?.flat_steps();
+   let [map, id] = isa.first_args();
+   let (app, slot) = (isa.slot_arg(1)?, isa.sret());
+   let mut head = ix.func(getter).ok()?.plain_steps();
    head.truncate(HEAD);
-   let kept = |reg: Reg| isa.caller_saved() & 1 << reg == 0;
-   let keeps_slot = head
-      .iter()
-      .any(|step| matches!(step.op, Op::Move { dst, src } if src == slot && kept(dst)));
-   if !keeps_slot {
+   let mut moves = head.iter().filter_map(|step| step.op.moves());
+   if !moves.any(|(dst, src)| src == slot && isa.caller_saved() & 1 << dst == 0) {
       return None;
    }
    head.iter().enumerate().find_map(|(at, step)| {
-      let Op::Offset { reg, base, disp } = step.op else {
-         return None;
-      };
-      let entities = usize::try_from(disp).ok().filter(|&at| at < LAST)?;
+      let (reg, place) = step.op.offset()?;
+      let entities = place.field().filter(|&at| at < LAST)?;
       let next = &head[at + 1..];
       let decides = |step: &Step| step.op.callee().is_some() || step.sets(map);
       let call = next.iter().take(REACH).position(decides)?;
       let mut between = next[..call].iter();
       let sets_id = between.any(|step| matches!(step.op, Op::Move { dst, .. } if dst == id));
       let get = next[call].op.callee()?;
-      (sets_id && (reg, base) == (map, app)).then_some((entities, get))
+      (sets_id && (reg, place.base) == (map, app)).then_some((entities, get))
    })
 }
 
@@ -498,7 +490,7 @@ impl SetValue {
       let mut setters = inline.into_iter().chain(outlined).map(|(_, set)| set);
       let first = setters
          .next()
-         .ok_or("FieldState::set_value matched 0 functions")?;
+         .ok_or("nothing looks like FieldState::set_value")?;
       let same = |other: Self| other.update == first.update;
       if !setters.all(same) {
          return Err("functions like FieldState::set_value update differently".to_owned());
@@ -508,11 +500,11 @@ impl SetValue {
 
    fn read(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<(bool, Self)> {
       const REACH: usize = 5;
-      let steps = func.flat_steps();
-      let cleared = none_stores(ix, &steps).into_iter().settled();
+      let steps = func.plain_steps();
+      let cleared = stores_of_none(ix, &steps).into_iter().settled();
       let (_, waiting) = cleared.into_iter().lone()?;
       let names_state =
-         |(line, _): &(Line<'_>, usize)| line.arg(3) == Val::Imm(RICH_TEXT_STATE.len() as u64);
+         |(line, _): &(Line<'_>, usize)| line.arg(3) == Val::Imm(RICH_TEXT.len() as u64);
       let body = Body::new(ix, steps);
       let (_, update) = body.calls().find(names_state)?;
       let fences = body.lines().filter(|line| releases(line.step));
@@ -553,7 +545,7 @@ fn outlined_drop(ix: &CodeMap<'_>, drop: usize) -> Option<usize> {
    };
    let releasing = |drop: usize| {
       let func = ix.func(drop).ok().filter(|func| func.size() <= DROP)?;
-      let steps = func.flat_steps();
+      let steps = func.plain_steps();
       tail(&func, &steps).filter(|_| steps.iter().any(releases))
    };
    releasing(drop).or_else(|| {
@@ -562,10 +554,10 @@ fn outlined_drop(ix: &CodeMap<'_>, drop: usize) -> Option<usize> {
    })
 }
 
-fn value_arg(ix: &CodeMap<'_>, set_value: &Func<'_>) -> Option<ValueArg> {
+fn argument_for_value(ix: &CodeMap<'_>, set_value: &Func<'_>) -> Option<ArgumentForValue> {
    const HEAD: usize = 32;
    let isa = ix.isa;
-   let mut steps = set_value.flat_steps();
+   let mut steps = set_value.plain_steps();
    steps.truncate(HEAD);
    let along = |index: usize| Some(RegSet::along(isa, &steps, isa.arg(index)?));
    let reads = |held: &[RegSet], disp: isize| {
@@ -577,7 +569,10 @@ fn value_arg(ix: &CodeMap<'_>, set_value: &Func<'_>) -> Option<ValueArg> {
    };
    let text = along(1)?;
    let reads_string = reads(&text, 8) && reads(&text, 16);
-   for (context, taken) in [(3, ValueArg::Borrowed), (2, ValueArg::Windowless)] {
+   for (context, taken) in [
+      (3, ArgumentForValue::Borrowed),
+      (2, ArgumentForValue::Windowless),
+   ] {
       if reads_string && reads(&along(context)?, 0) {
          return Some(taken);
       }
@@ -585,11 +580,11 @@ fn value_arg(ix: &CodeMap<'_>, set_value: &Func<'_>) -> Option<ValueArg> {
    let call = steps.iter().position(|step| step.op.callee().is_some())?;
    let (len, context) = (along(2)?, along(4)?);
    let passes = text[call].has(isa.arg(0)?) && len[call].has(isa.arg(1)?);
-   (passes && reads(&context, 0)).then_some(ValueArg::Promoted)
+   (passes && reads(&context, 0)).then_some(ArgumentForValue::Promoted)
 }
 
 pub(crate) fn into_any(ix: &CodeMap<'_>, hosted: &str) -> Found<(usize, usize)> {
-   boxed(ix, &hosted_type(ix, hosted), hosted)
+   boxed(ix, &type_of_control(ix, hosted), hosted)
 }
 
 pub(crate) fn boxed(ix: &CodeMap<'_>, names: &[usize], what: &str) -> Found<(usize, usize)> {
@@ -598,7 +593,7 @@ pub(crate) fn boxed(ix: &CodeMap<'_>, names: &[usize], what: &str) -> Found<(usi
    const SIZES: std::ops::Range<usize> = 0x40..0x2000;
    let len = ix.isa.takes(2)?;
    let copied = |func: &Func<'_>| {
-      let steps = func.flat_steps();
+      let steps = func.plain_steps();
       let lens = steps.iter().enumerate().filter_map(|(at, step)| {
          let (_, size) = step.op.constant().filter(|&(reg, _)| reg == len)?;
          let mut next = steps[at + 1..].iter().take(REACH);
@@ -626,18 +621,17 @@ fn hint(ix: &CodeMap<'_>, cleared: [usize; 3], waiting: usize, sizes: [usize; 2]
    if let [first, second] = others.collect::<Vec<_>>()[..] {
       return Ok(Hint::State([first, second]));
    }
-   match sizes.map(|size| placeholder_slot(ix, size)) {
-      [Some(line), Some(area)] => Ok(Hint::Element { line, area }),
-      elements => {
-         Err(format!(
-            "neither a new state ({cleared:x?}, pending {waiting:#x}) nor its elements \
-             ({elements:x?}) keep a placeholder"
-         ))
-      },
+   let elements = sizes.map(|size| slot_for_placeholder(ix, size));
+   if let [Some(line), Some(area)] = elements {
+      return Ok(Hint::Element { line, area });
    }
+   Err(format!(
+      "neither a new state ({cleared:x?}, pending {waiting:#x}) nor its elements ({elements:x?}) \
+       keep a placeholder"
+   ))
 }
 
-fn placeholder_slot(ix: &CodeMap<'_>, size: usize) -> Option<usize> {
+fn slot_for_placeholder(ix: &CodeMap<'_>, size: usize) -> Option<usize> {
    const KEYS: [(&[u8], isize); 2] = [(b"_PLACEHOLDER", 1), (b"_LABEL", -1)];
    const CALLS: usize = 3;
    let mut slots = HashMap::<usize, Option<usize>>::new();
@@ -648,7 +642,7 @@ fn placeholder_slot(ix: &CodeMap<'_>, size: usize) -> Option<usize> {
          let Some(func) = ix.function(site) else {
             continue;
          };
-         let steps = func.flat_steps();
+         let steps = func.plain_steps();
          let after = steps.iter().skip_while(|step| step.at != site);
          let mut calls = after
             .filter_map(|step| Some((step.at, step.op.callee()?)))
@@ -674,7 +668,7 @@ fn key_sites(ix: &CodeMap<'_>, key: &[u8]) -> Vec<usize> {
    const LONGEST: usize = 0x100;
    let ends = ix.text(key).into_iter();
    let sites = ends.flat_map(|end| {
-      let loads = ix.loads_of(end.saturating_sub(LONGEST)..end + 1);
+      let loads = ix.reads_of(end.saturating_sub(LONGEST)..end + 1);
       let nearest = loads.iter().map(|&(_, target)| target).max();
       let loads = loads.into_iter();
       loads.filter_map(move |(site, target)| (Some(target) == nearest).then_some(site))
@@ -684,7 +678,7 @@ fn key_sites(ix: &CodeMap<'_>, key: &[u8]) -> Vec<usize> {
 
 fn builder_slot(ix: &CodeMap<'_>, builder: usize, size: usize) -> Option<usize> {
    const LONGEST: usize = 0x100;
-   const SHARED_STRING: usize = 0x18;
+   const TEXT_THAT_IS_SHARED: usize = 0x18;
    let func = ix.func(builder).ok()?;
    let leaves = |step: &Step| {
       match step.op {
@@ -698,7 +692,7 @@ fn builder_slot(ix: &CodeMap<'_>, builder: usize, size: usize) -> Option<usize> 
    if end.map_or(func.end, |step| step.at) - func.start > LONGEST {
       return None;
    }
-   let mut steps = func.flat_steps();
+   let mut steps = func.plain_steps();
    let end = steps.iter().position(leaves).unwrap_or(steps.len());
    steps.truncate(end);
    let mut constants = steps.iter().filter_map(|step| step.op.constant());
@@ -709,25 +703,27 @@ fn builder_slot(ix: &CodeMap<'_>, builder: usize, size: usize) -> Option<usize> 
          _ => None,
       }
    });
-   let slots = slots.filter(|&slot| slot > 0 && slot + SHARED_STRING <= size);
+   let slots = slots.filter(|&slot| slot > 0 && slot + TEXT_THAT_IS_SHARED <= size);
    slots
       .agreed("placeholder a builder fills")
       .ok()
       .filter(|_| copies)
 }
 
-struct HostedNew {
+struct MakerOfControl {
    func:   usize,
    entity: usize,
    extent: usize,
 }
 
-fn hosted_news(ix: &CodeMap<'_>, entity_clone: usize) -> Vec<HostedNew> {
+fn makers_of_controls(ix: &CodeMap<'_>, entity_clone: usize) -> Vec<MakerOfControl> {
    let sites = ix.call_sites(entity_clone).into_iter();
-   sites.filter_map(|site| HostedNew::read(ix, site)).collect()
+   sites
+      .filter_map(|site| MakerOfControl::read(ix, site))
+      .collect()
 }
 
-impl HostedNew {
+impl MakerOfControl {
    fn read(ix: &CodeMap<'_>, clones: usize) -> Option<Self> {
       const LEAD: usize = 0x20;
       const LONGEST: usize = 320;
@@ -740,13 +736,8 @@ impl HostedNew {
       let body = Body::given(ix, up_to_return(func.steps()), &[(out, 0)]);
       let call = body.find(clones)?;
       let setup = &body.steps[call.saturating_sub(SETUP)..call];
-      let (base, disp) = setup.iter().rev().find_map(|step| {
-         match step.op {
-            Op::Offset { reg, base, disp } if reg == out => Some((base, disp)),
-            Op::Move { dst, src } if dst == out => Some((src, 0)),
-            _ => None,
-         }
-      })?;
+      let mut pointers = setup.iter().rev().filter_map(|step| step.op.pointer());
+      let (_, Place { base, disp, .. }) = pointers.find(|&(reg, _)| reg == out)?;
       let written = |line: Line<'_>| {
          let touched = ix.touches(line.step).into_iter();
          let written = touched.filter(|touch| touch.writes);

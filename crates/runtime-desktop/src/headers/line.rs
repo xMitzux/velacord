@@ -1,31 +1,34 @@
 use super::nodes::Row;
-use crate::accessories::RenderedAccessory;
+use crate::accessories::DrawnExtra;
 
 pub const DOT: &str = " \u{b7} ";
 const THIN_SPACE: &str = "\u{2009}";
 
 impl Row<'_> {
-   pub fn items(&mut self, items: &[RenderedAccessory], lead: &str) {
-      let parts = items.iter().flat_map(RenderedAccessory::parts);
+   pub fn items(&mut self, items: &[DrawnExtra], lead: &str) {
+      let parts = items.iter().flat_map(DrawnExtra::parts);
       let shown = parts.filter(|part| !part.icons.is_empty() || !part.text.is_empty());
-      let mut is_first = true;
+      let mut follows_text = None;
       for part in shown {
          let is_text = part.icons.is_empty();
-         let gap = match (is_first, is_text) {
-            (true, true) => lead,
-            (true, false) => THIN_SPACE,
-            (false, true) => DOT,
-            (false, false) => " ",
+         let gap = match (follows_text, is_text) {
+            (None, true) => Some(lead),
+            (None, false) => Some(THIN_SPACE),
+            (Some(_), true) => Some(DOT),
+            (Some(true), false) => Some(" "),
+            (Some(false), false) => None,
          };
-         self.text(gap, None);
+         if let Some(gap) = gap {
+            self.text(gap, None);
+         }
          if is_text {
             self.text(part.text, part.color);
          } else {
             self.icons(part.icons);
          }
-         is_first = false;
+         follows_text = Some(is_text);
       }
-      if !is_first {
+      if follows_text.is_some() {
          self.text(" ", None);
       }
    }
@@ -44,14 +47,14 @@ mod tests {
    };
    use crate::gpui::Piece;
 
-   fn text(text: &str) -> RenderedAccessory {
-      RenderedAccessory {
+   fn text(text: &str) -> DrawnExtra {
+      DrawnExtra {
          text: text.into(),
-         ..RenderedAccessory::default()
+         ..DrawnExtra::default()
       }
    }
 
-   fn drawn(items: &[RenderedAccessory]) -> Vec<String> {
+   fn drawn(items: &[DrawnExtra]) -> Vec<String> {
       let nodes = nodes();
       let mut row = Row::new(&nodes, node(1), 16.0, 0);
       row.items(items, "-");
@@ -62,7 +65,7 @@ mod tests {
 
    #[test]
    fn texts_and_icons_stand_apart() {
-      let icons = RenderedAccessory {
+      let icons = DrawnExtra {
          icons: vec![icon(None, None)],
          ..text("never shown beside icons")
       };
@@ -76,12 +79,28 @@ mod tests {
          "text \" \"",
       ]);
       assert_eq!(drawn(&[icons.clone()])[0], "text \"\\u{2009}\"");
-      let without_text = RenderedAccessory {
+      let without_text = DrawnExtra {
          text: String::new(),
          ..icons
       };
       assert_eq!(drawn(&[without_text])[1], "svg a.svg 16");
       assert!(drawn(&[text("")]).is_empty());
+   }
+
+   #[test]
+   fn icons_of_two_plugins_sit_next_to_each_other() {
+      let icons = DrawnExtra {
+         icons: vec![icon(None, None)],
+         ..DrawnExtra::default()
+      };
+      assert_eq!(drawn(&[icons.clone(), icons, text("a")]), [
+         "text \"\\u{2009}\"",
+         "svg a.svg 16",
+         "svg a.svg 16",
+         "text \" · \"",
+         "text \"a\"",
+         "text \" \"",
+      ]);
    }
 
    #[test]
@@ -93,7 +112,7 @@ mod tests {
             icons: Vec::new(),
          }
       };
-      let item = RenderedAccessory {
+      let item = DrawnExtra {
          pieces: vec![piece("one"), piece("two")],
          ..text("one two")
       };

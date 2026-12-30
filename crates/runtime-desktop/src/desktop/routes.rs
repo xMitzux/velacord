@@ -78,26 +78,28 @@ pub fn answer(request: &Request) -> Option<Reply> {
       ("GET", "/") if !request.accept.contains("text/html") => return None,
       ("GET", "/" | "/ui") => Ok(dashboard()),
       ("POST", "/ui/devtools") => {
-         phoenix_ui_desktop::open_devtools();
-         Ok(remote::ok_json(&Done::Started))
+         phoenix_ui_desktop::bring_up_devtools();
+         Ok(remote::answer_json(&Done::Started))
       },
       ("POST", "/ui/choose") => read_dialog(&request.body).and_then(choose),
       ("POST", "/ui/sheet") => read_dialog(&request.body).and_then(sheet),
       ("GET", "/health") => {
-         Ok(remote::ok_json(&json!({
+         Ok(remote::answer_json(&json!({
             "patches": health::snapshot().patches,
-            "window_seen": modal::window_seen(),
+            "window_seen": modal::saw_window(),
             "modal_rendered": modal::rendered(),
          })))
       },
-      ("POST", "/commands") => run_command(&request.body),
+      ("POST", "/commands") => start_command(&request.body),
       ("GET", "/themes/tokens") => {
          let names = token_names(&request.query);
-         Ok(remote::ok_json(&mana_theme::debug_tokens(names.as_deref())))
+         Ok(remote::answer_json(&mana_theme::list_tokens(
+            names.as_deref(),
+         )))
       },
       ("POST", "/themes/reload") => reload_theme(),
       ("GET", "/themes/quick-css") => {
-         Ok(remote::ok_json(
+         Ok(remote::answer_json(
             &json!({ "quick_css": mana_theme::quick_css() }),
          ))
       },
@@ -112,18 +114,22 @@ fn refuse<T>(status: &'static str, why: &str) -> Result<T, (&'static str, String
 }
 
 fn dashboard() -> Reply {
-   let page = phoenix_ui_desktop::DASHBOARD_HTML.as_bytes().to_vec();
+   let page = phoenix_ui_desktop::DASHBOARD_PAGE.as_bytes().to_vec();
    ("200 OK", "text/html; charset=utf-8", page)
 }
 
 fn read_dialog(body: &[u8]) -> Result<Asked, (&'static str, String)> {
-   serde_json::from_slice(body).or_else(|_| refuse(BAD_REQUEST, "expected a JSON dialog request"))
+   serde_json::from_slice(body).or_else(|_| refuse(BAD_REQUEST, "the dialog request isn't JSON"))
 }
 
 fn choose(mut asked: Asked) -> Answer {
    let text = asked.message.take();
    let section = text.map(|text| DialogSection::Text { title: None, text });
-   ask(asked, section, "a choose dialog needs a message or options")
+   ask(
+      asked,
+      section,
+      "a choice needs a message or options to pick",
+   )
 }
 
 fn sheet(mut asked: Asked) -> Answer {
@@ -137,7 +143,7 @@ fn sheet(mut asked: Asked) -> Answer {
          highlight,
       }
    });
-   ask(asked, section, "a sheet needs text")
+   ask(asked, section, "the sheet came without text")
 }
 
 fn ask(asked: Asked, section: Option<DialogSection>, empty: &str) -> Answer {
@@ -148,20 +154,20 @@ fn ask(asked: Asked, section: Option<DialogSection>, empty: &str) -> Answer {
    let options = options.into_iter().map(ChoiceRow::from).collect();
    let title = asked.title.unwrap_or_else(|| "Velacord".to_owned());
    let index = modal::ask(title, section, options, WAIT_FOR_AN_ANSWER);
-   Ok(remote::ok_json(&json!({ "index": index })))
+   Ok(remote::answer_json(&json!({ "index": index })))
 }
 
-fn run_command(body: &[u8]) -> Answer {
+fn start_command(body: &[u8]) -> Answer {
    let reply = client_commands::run(&String::from_utf8_lossy(body))
       .map_err(|err| (CONFLICT, format!("{err:?}")))?;
    serde_json::from_str::<Json>(&reply).map_or_else(
       |_| refuse(BAD_GATEWAY, "the command answered with invalid JSON"),
-      |reply| Ok(remote::ok_json(&reply)),
+      |reply| Ok(remote::answer_json(&reply)),
    )
 }
 
 fn token_names(query: &str) -> Option<Vec<String>> {
-   let asked = remote::query_param(query, "names")?;
+   let asked = remote::value_in_query(query, "names")?;
    let names = asked
       .split(',')
       .map(str::trim)
@@ -174,13 +180,13 @@ fn needs_themes() -> Result<(), (&'static str, String)> {
    if mana_theme::is_supported() {
       return Ok(());
    }
-   refuse(UNAVAILABLE, "themes are not supported on this build")
+   refuse(UNAVAILABLE, "this Discord can't take themes")
 }
 
 fn reload_theme() -> Answer {
    needs_themes()?;
-   let active = mana_theme::reload_active().map_err(|err| (BAD_REQUEST, err))?;
-   Ok(remote::ok_json(&json!({
+   let active = mana_theme::read_again().map_err(|err| (BAD_REQUEST, err))?;
+   Ok(remote::answer_json(&json!({
       "reloaded": active.is_some(),
       "active": active == Some(true),
    })))
@@ -189,10 +195,10 @@ fn reload_theme() -> Answer {
 fn save_quick_css(body: &[u8]) -> Answer {
    needs_themes()?;
    let Ok(QuickCss { css }) = serde_json::from_slice(body) else {
-      return refuse(BAD_REQUEST, "expected JSON body {\"css\": \"...\"}");
+      return refuse(BAD_REQUEST, "send the CSS as JSON, like {\"css\": \"...\"}");
    };
-   mana_theme::set_quick_css(&css).map_err(|err| (CONFLICT, err))?;
-   Ok(remote::ok_json(&json!({ "saved": true })))
+   mana_theme::keep_own_css(&css).map_err(|err| (CONFLICT, err))?;
+   Ok(remote::answer_json(&json!({ "saved": true })))
 }
 
 #[cfg(test)]
@@ -224,23 +230,31 @@ mod tests {
       assert_eq!(why(read_dialog(b"[]x").and_then(choose)).0, BAD_REQUEST);
       assert_eq!(
          why(choose(Asked::default())).1,
-         "a choose dialog needs a message or options"
+         "a choice needs a message or options to pick"
       );
-      assert_eq!(why(sheet(Asked::default())).1, "a sheet needs text");
+      assert_eq!(
+         why(sheet(Asked::default())).1,
+         "the sheet came without text"
+      );
       let only_message = Asked {
          message: Some("Hi".to_owned()),
          ..Asked::default()
       };
-      assert_eq!(why(sheet(only_message)).1, "a sheet needs text");
+      assert_eq!(why(sheet(only_message)).1, "the sheet came without text");
    }
 
    #[test]
-   fn token_names_are_split_and_trimmed() {
-      assert_eq!(
-         token_names("names=a,%20b,,c"),
-         Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()])
-      );
-      assert_eq!(token_names("names=,"), None);
-      assert_eq!(token_names("other=a"), None);
+   fn asked_token_names_come_without_gaps() {
+      for (query, names) in [
+         (
+            "names=bg,%20text-muted%20,,link",
+            Some("bg|text-muted|link"),
+         ),
+         ("names=%20,,", None),
+         ("name=bg", None),
+      ] {
+         let found = token_names(query).map(|names| names.join("|"));
+         assert_eq!(found.as_deref(), names, "{query}");
+      }
    }
 }

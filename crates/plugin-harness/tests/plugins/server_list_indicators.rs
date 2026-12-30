@@ -23,7 +23,7 @@ fn counts_online_friends() {
 #[test]
 fn counts_servers_when_set_to() {
    with_plugin(|app| {
-      app.world().add_server();
+      app.world().with_new_server();
       befriend(app);
       app.set("mode", "both");
       assert_eq!(app.button(ButtonSpot::ServerList).label(), "1 srv");

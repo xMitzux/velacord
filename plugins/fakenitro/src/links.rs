@@ -1,6 +1,9 @@
 use std::ops::Range;
 
-use velacord_sdk::menus;
+use velacord_sdk::{
+   menus,
+   wording,
+};
 
 use super::library::{
    Emoji,
@@ -12,7 +15,7 @@ const HOSTS: [&str; 2] = ["cdn.discordapp.com/", "media.discordapp.net/"];
 const EMOJI_ENDINGS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 const STICKER_ENDINGS: [&str; 5] = ["png", "webp", "gif", "apng", "json"];
 const ID_DIGITS: Range<usize> = 15..23;
-const LONGEST_NAME: usize = 32;
+const LETTERS_PER_NAME: usize = 32;
 const SHORTEST_EMOJI_NAME: usize = 2;
 
 #[derive(Clone, Copy)]
@@ -54,7 +57,7 @@ fn percent_encoded(text: &str) -> String {
    out
 }
 
-fn percent_decoded(text: &str) -> Option<String> {
+fn without_percent(text: &str) -> Option<String> {
    let mut bytes = Vec::with_capacity(text.len());
    let mut rest = text.bytes();
    while let Some(byte) = rest.next() {
@@ -169,7 +172,7 @@ fn labelled(text: &str) -> Option<(&str, &str)> {
    (!label.contains('\n')).then_some((label, rest.strip_prefix('(')?))
 }
 
-fn value_of(query: &str, wanted: &str) -> Option<String> {
+fn its_value(query: &str, wanted: &str) -> Option<String> {
    let pairs = query.strip_prefix('?')?;
    let pairs = pairs.split('#').next().unwrap_or(pairs);
    let (_, value) = pairs
@@ -177,44 +180,38 @@ fn value_of(query: &str, wanted: &str) -> Option<String> {
       .filter_map(|pair| pair.split_once('='))
       .filter(|(key, _)| key.eq_ignore_ascii_case(wanted))
       .last()?;
-   Some(percent_decoded(value).unwrap_or_else(|| value.to_owned()))
+   Some(without_percent(value).unwrap_or_else(|| value.to_owned()))
 }
 
-fn emoji_name(text: &str) -> Option<String> {
-   let name = text
-      .chars()
-      .filter(|letter| letter.is_ascii_alphanumeric() || *letter == '_')
-      .take(LONGEST_NAME)
-      .collect::<String>();
-   (name.len() >= SHORTEST_EMOJI_NAME).then_some(name)
+fn name_of_emoji(text: &str) -> Option<String> {
+   let mut name = text.to_owned();
+   name.retain(|letter| letter == '_' || letter.is_ascii_alphanumeric());
+   name.truncate(LETTERS_PER_NAME);
+   Some(name).filter(|name| name.len() >= SHORTEST_EMOJI_NAME)
 }
 
-fn sticker_name(text: &str) -> Option<String> {
-   let seen = text
-      .chars()
-      .filter(|letter| !is_invisible(*letter))
-      .collect::<String>();
-   let name = seen.trim().chars().take(LONGEST_NAME).collect::<String>();
-   (!name.is_empty()).then_some(name)
+fn name_of_sticker(text: &str) -> Option<String> {
+   let seen = text.replace(is_invisible, "");
+   wording::filled(seen.trim().chars().take(LETTERS_PER_NAME).collect())
 }
 
 fn emoji_code(picture: &Picture<'_>, label: Option<&str>, known: Option<&Emoji>) -> String {
-   let asked = value_of(picture.query, "animated").map(|value| value.to_ascii_lowercase());
+   let asked = its_value(picture.query, "animated").map(|value| value.to_ascii_lowercase());
    let moves = picture.ending == "gif"
       || match asked.as_deref() {
          Some("true" | "1") => true,
          Some("false") => false,
          _ => known.is_some_and(|emoji| emoji.animated),
       };
-   let name = value_of(picture.query, "name")
-      .and_then(|name| emoji_name(&name))
-      .or_else(|| known.and_then(|emoji| emoji_name(&emoji.name)))
-      .or_else(|| label.and_then(emoji_name))
+   let name = its_value(picture.query, "name")
+      .and_then(|name| name_of_emoji(&name))
+      .or_else(|| known.and_then(|emoji| name_of_emoji(&emoji.name)))
+      .or_else(|| label.and_then(name_of_emoji))
       .unwrap_or_else(|| "emoji".to_owned());
    format!("<{}:{name}:{}>", if moves { "a" } else { "" }, picture.id)
 }
 
-fn sticker_item(
+fn item_as_sticker(
    picture: &Picture<'_>,
    label: Option<&str>,
    known: Option<&Sticker>,
@@ -230,7 +227,7 @@ fn sticker_item(
       "gif" => menus::Sticker::GIF,
       "json" => menus::Sticker::LOTTIE,
       "apng" => menus::Sticker::APNG,
-      _ if value_of(picture.query, "animated")
+      _ if its_value(picture.query, "animated")
          .is_some_and(|value| value.eq_ignore_ascii_case("true")) =>
       {
          menus::Sticker::APNG
@@ -239,9 +236,9 @@ fn sticker_item(
    };
    menus::Sticker {
       id: picture.id,
-      name: value_of(picture.query, "name")
-         .and_then(|name| sticker_name(&name))
-         .or_else(|| label.and_then(sticker_name))
+      name: its_value(picture.query, "name")
+         .and_then(|name| name_of_sticker(&name))
+         .or_else(|| label.and_then(name_of_sticker))
          .unwrap_or_else(|| "Sticker".to_owned()),
       format,
    }
@@ -267,7 +264,7 @@ fn next_code(text: &str) -> Option<Range<usize>> {
    None
 }
 
-fn outside_code(text: &str, mut change: impl FnMut(&str) -> String) -> String {
+fn not_in_code(text: &str, mut change: impl FnMut(&str) -> String) -> String {
    let mut out = String::with_capacity(text.len());
    let mut rest = text;
    while let Some(code) = next_code(rest) {
@@ -328,7 +325,7 @@ impl Shown {
          Kind::Sticker if wanted.stickers => {
             if self.stickers.iter().all(|sticker| sticker.id != picture.id) {
                let known = library.sticker(picture.id);
-               self.stickers.push(sticker_item(&picture, label, known));
+               self.stickers.push(item_as_sticker(&picture, label, known));
             }
             String::new()
          },
@@ -383,13 +380,14 @@ fn gif_link(text: &str) -> Option<(&str, &str, usize)> {
 }
 
 fn is_blank(label: &str) -> bool {
-   label.chars().all(|letter| {
-      letter.is_whitespace() || is_invisible(letter) || matches!(letter, '.' | '_' | '-')
-   })
+   let nothing = |letter: char| ".-_".contains(letter) || letter.is_whitespace();
+   label
+      .trim_matches(|letter| nothing(letter) || is_invisible(letter))
+      .is_empty()
 }
 
 fn without_blank_gifs(text: &str) -> String {
-   outside_code(text, |part| {
+   not_in_code(text, |part| {
       replaced(part, |rest, _| {
          let (label, _, length) = gif_link(rest)?;
          is_blank(label).then(|| (length, String::new()))
@@ -398,7 +396,7 @@ fn without_blank_gifs(text: &str) -> String {
 }
 
 fn tidy(text: &str) -> String {
-   let narrow = outside_code(text, |part| {
+   let narrow = not_in_code(text, |part| {
       let mut out = String::with_capacity(part.len());
       let mut gap = None::<(char, usize)>;
       for letter in part.chars().map(Some).chain([None]) {
@@ -421,7 +419,7 @@ pub fn read(text: &str, wanted: Wanted, library: &Library) -> Option<Shown> {
       return None;
    }
    let mut shown = Shown::default();
-   let turned = outside_code(text, |part| {
+   let turned = not_in_code(text, |part| {
       replaced(part, |rest, before| {
          if !rest.starts_with(['[', 'h', 'H']) {
             return None;
@@ -656,40 +654,26 @@ mod tests {
 
    #[test]
    fn gif_sites_are_known() {
-      for address in [
-         "https://www.tenor.com/view/x",
-         "http://GIPHY.com/gifs/x",
-         "https://klipy.com/gifs/x",
-         "https://media.tenor.com/x",
-         "https://media12.giphy.com/media/x",
-         "https://c.tenor.com/x",
-         "https://static.klipy.com/x",
-         "https://example.com/a/b.gif#x",
-      ] {
-         assert!(is_gif(address), "{address}");
-      }
-      for address in [
-         "https://tenor.com/search/x",
-         "https://mediax.tenor.com/x",
-         "https://eviltenor.com/view/x",
-         "https://example.com/b.gifv",
-         "https://example.com/?a=b.gif",
-         "tenor.com/view/x",
-      ] {
-         assert!(!is_gif(address), "{address}");
-      }
+      let known = "https://www.tenor.com/view/x http://GIPHY.com/gifs/x https://klipy.com/gifs/x \
+                   https://media.tenor.com/x https://media12.giphy.com/media/x \
+                   https://c.tenor.com/x https://static.klipy.com/x https://example.com/a/b.gif#x";
+      let other = "https://tenor.com/search/x https://mediax.tenor.com/x \
+                   https://eviltenor.com/view/x https://example.com/b.gifv \
+                   https://example.com/?a=b.gif tenor.com/view/x";
+      assert_eq!(known.split(' ').find(|link| !is_gif(link)), None);
+      assert_eq!(other.split(' ').find(|link| is_gif(link)), None);
    }
 
    #[test]
    fn names_survive_the_way_through_a_link() {
       for name in ["Big wave", "50% off (now)", "größe+1", "\u{1F44B}"] {
          assert_eq!(
-            percent_decoded(&percent_encoded(name)).as_deref(),
+            without_percent(&percent_encoded(name)).as_deref(),
             Some(name)
          );
       }
       assert_eq!(percent_encoded("a-_.!~*'b c"), "a-_.!~*'b%20c");
-      assert_eq!(percent_decoded("%F0%9F"), None);
-      assert_eq!(percent_decoded("%4"), None);
+      assert_eq!(without_percent("%F0%9F"), None);
+      assert_eq!(without_percent("%4"), None);
    }
 }

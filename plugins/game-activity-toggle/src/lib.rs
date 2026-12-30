@@ -1,25 +1,19 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
-   Icon,
    Spot,
    Tree,
    Trouble,
    Verdict,
    app,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
       Slot,
    },
    store,
+   view,
    view::{
-      self,
       Align,
       Button,
       ButtonLook,
@@ -29,8 +23,8 @@ use velacord_sdk::{
       Part,
       Stack,
    },
+   wire,
    wire::{
-      self,
       Op,
       State,
    },
@@ -132,11 +126,11 @@ struct Menu {
    _mounted: Shown,
 }
 
-thread_local! {
-   static HIDDEN: Cell<bool> = const { Cell::new(false) };
-   static SHOWN_KINDS: RefCell<Vec<Kind>> = const { RefCell::new(Vec::new()) };
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   HIDDEN: Cell<bool>;
+   SHOWN_KINDS: Vec<Kind>;
+   HELD: Option<Held>;
+   MENU: Option<Menu>;
 }
 
 fn stays_visible(kind: Kind) -> bool {
@@ -166,27 +160,19 @@ fn panel_button(hidden: bool) -> Part {
    } else {
       "Activities: shown"
    };
-   Part::Button(Button {
-      label:    label.to_owned(),
-      icon:     Some(Icon::Drawn(console_icon(hidden))),
-      look:     ButtonLook::Symbol,
-      active:   hidden,
-      disabled: false,
-   })
+   Part::from(
+      Button::new(label, ButtonLook::Symbol)
+         .drawn(console_icon(hidden))
+         .lit(hidden),
+   )
 }
 
-fn menu_button(label: &str, style: ButtonLook) -> Part {
-   Part::Button(Button {
-      label:    label.to_owned(),
-      icon:     None,
-      look:     style,
-      active:   false,
-      disabled: false,
-   })
+fn button_for_menu(label: &str, style: ButtonLook) -> Part {
+   Part::from(Button::new(label, style))
 }
 
 fn switch_button(hidden: bool) -> Part {
-   menu_button(
+   button_for_menu(
       if hidden { "Show again" } else { "Hide now" },
       ButtonLook::Main,
    )
@@ -297,11 +283,7 @@ fn switch() {
 fn build_menu() -> Result<Menu, Trouble> {
    let root = Node::new(
       Hook::Menu.into(),
-      &Part::Column(Stack {
-         gap:   Gap::Medium,
-         align: Align::Stretch,
-         wraps: false,
-      }),
+      &Part::Column(Stack::new(Gap::Medium, Align::Stretch)),
    )?;
    for kind in Kind::ALL {
       let check = Node::new(
@@ -313,17 +295,10 @@ fn build_menu() -> Result<Menu, Trouble> {
       )?;
       root.put(&check, None);
    }
-   let footer = Node::new(
-      0,
-      &Part::Row(Stack {
-         gap:   Gap::Small,
-         align: Align::Middle,
-         wraps: false,
-      }),
-   )?;
+   let footer = Node::new(0, &Part::Row(Stack::new(Gap::Small, Align::Middle)))?;
    let close = Node::new(
       Hook::Close.into(),
-      &menu_button("Close", ButtonLook::Second),
+      &button_for_menu("Close", ButtonLook::Second),
    )?;
    footer.put(&close, None);
    let switch = Node::new(Hook::Switch.into(), &switch_button(HIDDEN.get()))?;
@@ -343,7 +318,7 @@ fn build_menu() -> Result<Menu, Trouble> {
    })
 }
 
-fn open_menu() {
+fn bring_menu() {
    MENU.set(None);
    match build_menu() {
       Ok(menu) => MENU.set(Some(menu)),
@@ -396,7 +371,7 @@ impl Plugin for GameActivityToggle {
 
    async fn touched(tag: Hook, event: view::Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Press, view::Touch::Pressed) => open_menu(),
+         (Hook::Press, view::Touch::Pressed) => bring_menu(),
          (Hook::Switch, view::Touch::Pressed) => {
             switch();
             MENU.set(None);

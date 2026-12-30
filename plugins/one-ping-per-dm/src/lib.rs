@@ -1,7 +1,4 @@
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
    Tree,
@@ -25,42 +22,25 @@ use velacord_sdk::{
 };
 
 const DM: u64 = 1;
-const GROUP_DM: u64 = 3;
+const GROUP_CHAT: u64 = 3;
 const UNREAD_LIMIT: usize = 5_000;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Affect {
-   #[offer(value = "both", label = "Direct messages and group chats")]
-   Both,
-   #[offer(value = "user", label = "Only direct messages")]
-   User,
-   #[offer(value = "group", label = "Only group chats")]
-   Group,
-}
+velacord_sdk::options! {
+   affect = one_of Affect {
+      *Both "Direct messages and group chats",
+      User "Only direct messages",
+      Group "Only group chats",
+   },
+      "Where to apply",
+      "Which kind of private chat gets only one ping";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "affect",
-      title = "Where to apply",
-      about = "Which kind of private chat gets only one ping",
-      usual = Affect::Both
-   )]
-   affect:         Affect,
-   #[option(
-      key = "allowMentions",
-      title = "Always ping for @mentions",
-      about = "Messages that mention you still ping every time",
-      usual = false
-   )]
-   allow_mentions: bool,
-   #[option(
-      key = "allowEveryone",
-      title = "Always ping for @everyone",
-      about = "Messages with @everyone or @here in group chats still ping every time",
-      usual = false
-   )]
-   allow_everyone: bool,
+   allow_mentions = switch(off),
+      "Always ping for @mentions",
+      "Messages that mention you still ping every time";
+
+   allow_everyone = switch(off),
+      "Always ping for @everyone",
+      "Messages with @everyone or @here in group chats still ping every time";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -76,21 +56,17 @@ struct Held {
    _sent:    rest::Watch,
 }
 
-thread_local! {
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static PINGED: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
-}
-
-fn id_in(value: &Tree, key: &str) -> Option<u64> {
-   value.field(key).and_then(|id| id.as_id())
+velacord_sdk::memory! {
+   HELD: Option<Held>;
+   PINGED: HashSet<u64>;
 }
 
 fn applies(affect: Affect, kind: Option<u64>) -> bool {
    match (affect, kind) {
-      (_, Some(kind)) if kind != DM && kind != GROUP_DM => false,
+      (_, Some(kind)) if kind != DM && kind != GROUP_CHAT => false,
       (Affect::Both, _) => true,
       (Affect::User, kind) => kind == Some(DM),
-      (Affect::Group, kind) => kind == Some(GROUP_DM),
+      (Affect::Group, kind) => kind == Some(GROUP_CHAT),
    }
 }
 
@@ -98,10 +74,10 @@ fn mentions_me(message: &Tree, me: u64) -> bool {
    message
       .list("mentions")
       .iter()
-      .any(|user| id_in(user, "id") == Some(me))
+      .any(|user| user.id("id") == Some(me))
 }
 
-fn mark_read(channel: u64) {
+fn set_as_read(channel: u64) {
    PINGED.with_borrow_mut(|pinged| pinged.remove(&channel));
 }
 
@@ -151,12 +127,12 @@ impl Plugin for OnePingPerDm {
       };
       let me = app::me();
       if me.is_some() && payload.author() == me {
-         mark_read(channel);
+         set_as_read(channel);
          return true;
       }
       let json = payload;
       let options = Options::load();
-      if !applies(options.affect, id_in(&json, "channel_type")) {
+      if !applies(options.affect, json.id("channel_type")) {
          return true;
       }
       let mentioned = me.is_some_and(|me| mentions_me(&json, me));
@@ -175,9 +151,9 @@ impl Plugin for OnePingPerDm {
       if tag != Hook::Acked {
          return;
       }
-      let channel = payload.channel().or_else(|| id_in(payload, "channel_id"));
+      let channel = payload.channel().or_else(|| payload.channel());
       if let Some(channel) = channel {
-         mark_read(channel);
+         set_as_read(channel);
       }
    }
 
@@ -195,7 +171,7 @@ impl Plugin for OnePingPerDm {
             .ok()
       });
       if let Some(channel) = channel {
-         mark_read(channel);
+         set_as_read(channel);
       }
    }
 

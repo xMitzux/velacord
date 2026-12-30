@@ -13,7 +13,7 @@ use phoenix_sigs::locate::settings::{
 use crate::{
    detour::{
       Original,
-      X86_CODE,
+      X86_STUB,
       guarded,
    },
    located::{
@@ -32,32 +32,28 @@ static DELETES: [Original<Delete>; MOST_DELETES] = [const { Original::new() }; M
 static IDS: OnceLock<DeleteShape> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let Some(handler) = gateway::original_handler("MESSAGE_DELETE") else {
-      log::warn!(
-         "desktop accessories: MESSAGE_DELETE handler not found, skipping optimistic delete hook"
-      );
+   let Some(handler) = gateway::handler_before("MESSAGE_DELETE") else {
+      log::warn!("rows: MESSAGE_DELETE isn't handled anywhere, own deletions are noticed late");
       return;
    };
-   let found = located::get("settings::optimistic_delete", || {
+   let found = located::get("settings::early_delete", || {
       let handler = ix.func(handler)?;
-      settings::optimistic_delete(ix, handler)
+      settings::early_delete(ix, handler)
    });
-   let (deletes, ids) = match found.map(|found| found.hooked(X86_CODE)) {
+   let (deletes, ids) = match found.map(|found| found.hooked(X86_STUB)) {
       Ok(Some(hooked)) => hooked,
       Ok(None) => {
-         log::info!(
-            "desktop accessories: no same-client optimistic delete outside ephemeral dismissals"
-         );
+         log::info!("rows: messages only vanish early when a private reply is dismissed");
          return;
       },
       Err(err) => {
-         log::warn!("desktop accessories: {err}, skipping optimistic delete hook");
+         log::warn!("rows: {err}, own deletions are noticed late");
          return;
       },
    };
    if !fits(ids) {
       log::warn!(
-         "desktop accessories: delete ids past argument {ARGUMENTS}, skipping optimistic delete"
+         "rows: deleted ids come after argument {ARGUMENTS}, own deletions are noticed late"
       );
       return;
    }
@@ -65,7 +61,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let detours: [Delete; MOST_DELETES] = [delete::<0>, delete::<1>];
    for ((original, detour), at) in DELETES.iter().zip(detours).zip(deletes) {
       if unsafe { hook(image, original, at, detour, ids) } {
-         log::info!("desktop accessories: hooked same-client optimistic delete @ {at:#x}");
+         log::info!("rows: following own deletions at {at:#x}");
       }
    }
 }
@@ -84,7 +80,7 @@ unsafe fn hook(
    detour: Delete,
    ids: DeleteShape,
 ) -> bool {
-   const WHAT: &str = "desktop accessories: optimistic delete hook failed";
+   const WHAT: &str = "rows: can't follow own deletions";
 
    #[cfg(arm64_desktop)]
    if matches!(ids, DeleteShape::Args { sret: true, .. }) {
@@ -122,7 +118,7 @@ unsafe fn ids_in(ids: DeleteShape, arguments: &Arguments) -> Option<[u64; 2]> {
 }
 
 fn without_message(ids: DeleteShape, mut arguments: Arguments) -> Option<Arguments> {
-   static NO_MESSAGE: u64 = u64::MAX;
+   static NO_ID_YET: u64 = u64::MAX;
 
    let DeleteShape::Args {
       message,
@@ -132,7 +128,7 @@ fn without_message(ids: DeleteShape, mut arguments: Arguments) -> Option<Argumen
    else {
       return None;
    };
-   arguments[usize::from(message)] = ptr::from_ref(&NO_MESSAGE).expose_provenance() as u64;
+   arguments[usize::from(message)] = ptr::from_ref(&NO_ID_YET).expose_provenance() as u64;
    Some(arguments)
 }
 
@@ -150,7 +146,7 @@ unsafe extern "C" fn delete<const N: usize>(
    let ids = *IDS.wait();
    let mut arguments = [a0, a1, a2, a3, a4, a5, a6, a7, a8];
    let stays = |[channel, message]: [u64; 2]| {
-      guarded(|| gateway::check_optimistic_delete(channel, message)).unwrap_or(false)
+      guarded(|| gateway::look_for_early_delete(channel, message)).unwrap_or(false)
    };
    if unsafe { ids_in(ids, &arguments) }.is_some_and(stays) {
       match without_message(ids, arguments) {

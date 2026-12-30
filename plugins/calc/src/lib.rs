@@ -1,25 +1,22 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
+      Slash,
       Takes,
    },
    screen,
+   wording,
 };
 
 const LONGEST_INPUT: u32 = 300;
 const DEEPEST: usize = 64;
 const LARGEST_FACTORIAL: f64 = 170.0;
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static LAST: RefCell<Option<f64>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   LAST: Option<f64>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,7 +71,7 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
             .collect();
          let number = written
             .parse::<f64>()
-            .map_err(|_| format!("{written} is not a number"))?;
+            .map_err(|_| format!("{written} can't be read as a number"))?;
          tokens.push(Token::Number(number));
          continue;
       }
@@ -359,20 +356,9 @@ fn evaluate(text: &str, last: Option<f64>) -> Result<f64, String> {
       return Err("That has no answer in real numbers".to_owned());
    }
    if value.is_infinite() {
-      return Err("The result is too big".to_owned());
+      return Err("That number gets too big".to_owned());
    }
    Ok(value)
-}
-
-fn group(digits: &str) -> String {
-   let mut out = String::new();
-   for (index, digit) in digits.chars().enumerate() {
-      if index > 0 && (digits.len() - index) % 3 == 0 {
-         out.push(' ');
-      }
-      out.push(digit);
-   }
-   out
 }
 
 fn shown(value: f64) -> String {
@@ -390,8 +376,8 @@ fn shown(value: f64) -> String {
       .split_once('.')
       .map_or((body, None), |(whole, fraction)| (whole, Some(fraction)));
    match fraction {
-      Some(fraction) => format!("{sign}{}.{fraction}", group(whole)),
-      None => format!("{sign}{}", group(whole)),
+      Some(fraction) => format!("{sign}{}.{fraction}", wording::grouped(whole, " ")),
+      None => format!("{sign}{}", wording::grouped(whole, " ")),
    }
 }
 
@@ -411,24 +397,20 @@ fn option_flag(invocation: &Call, name: &str) -> bool {
       .any(|argument| argument.0 == name && matches!(argument.1, Given::Truth(true)))
 }
 
-fn shape() -> Form {
-   Form::Fields(vec![
-      Field {
-         name: "calculation".to_owned(),
-         about: "Like 12 * (3 + 4), 2^10, sqrt(2), 15% or 80 + 19%".to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         longest: Some(LONGEST_INPUT),
-         ..Default::default()
-      },
-      Field {
-         name: "send".to_owned(),
-         about: "Send the result into the chat instead of only showing it to you".to_owned(),
-         takes: Takes::Truth,
-         needed: false,
-         ..Default::default()
-      },
-   ])
+fn shape() -> Vec<Field> {
+   vec![
+      Field::text(
+         "calculation",
+         "Like 12 * (3 + 4), 2^10, sqrt(2), 15% or 80 + 19%",
+      )
+      .needed()
+      .up_to(LONGEST_INPUT),
+      Field::new(
+         Takes::Truth,
+         "send",
+         "Send the result into the chat instead of only showing it to you",
+      ),
+   ]
 }
 
 struct Calc;
@@ -440,9 +422,9 @@ struct Calc;
 )]
 impl Plugin for Calc {
    async fn start() -> Result<(), String> {
-      let command = commands::add(0u32, "calc", "Work out a calculation", None, &shape())
-         .map_err(|err| format!("no /calc: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("calc", "Work out a calculation")
+         .asks(shape())
+         .needed(0u32)?;
       Ok(())
    }
 

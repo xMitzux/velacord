@@ -15,20 +15,20 @@ use super::{
    Request,
    TEXT,
    UNPROCESSABLE,
-   clear_events,
+   answer_json,
+   empty_events,
    enabled,
    err,
    events,
-   ok_json,
-   percent_decode,
    shown::Shown,
+   undo_percent,
 };
 use crate::{
    ButtonSpot,
    Chosen,
    Error,
-   PluginInfo,
-   ToggleError,
+   PluginFacts,
+   SwitchTrouble,
    Uninstalled,
    installer,
    traffic,
@@ -78,9 +78,9 @@ pub(super) fn reply(request: &Request) -> Reply {
 fn look(request: &Request) -> Option<Reply> {
    Some(match &*request.path {
       "/" | "/status" => status(),
-      "/plugins" => ok_json(&Shown(&*crate::plugins())),
+      "/plugins" => answer_json(&Shown(&*crate::plugins())),
       "/catalog" => catalog(),
-      "/update" => update_state(),
+      "/update" => state_of_update(),
       "/logs" => (OK, TEXT, logs().into_bytes()),
       "/events" => events::recent(&request.query),
       "/http" => traffic::list(),
@@ -93,8 +93,8 @@ fn act(request: &Request) -> Option<Reply> {
    let body = &*request.body;
    let done = match &*request.path {
       "/plugins/reload-all" => {
-         crate::reload_all();
-         crate::refresh_settings();
+         crate::load_all_again();
+         crate::redraw_settings();
          Done::Started
       },
       "/catalog/refresh" => {
@@ -102,7 +102,7 @@ fn act(request: &Request) -> Option<Reply> {
          Done::Started
       },
       "/update/check" => {
-         update::check_now();
+         update::look_right_now();
          Done::Started
       },
       "/update/apply" => {
@@ -110,23 +110,23 @@ fn act(request: &Request) -> Option<Reply> {
          Done::Started
       },
       "/clear" => {
-         clear_events();
+         empty_events();
          traffic::clear();
          Done::Cleared
       },
       "/debug/staff" => {
-         crate::set_staff_enabled(
+         crate::allow_staff(
             ["1", "true", "on"]
                .map(str::as_bytes)
                .contains(&body.trim_ascii()),
          );
-         crate::refresh_settings();
-         Done::Staff(crate::staff_enabled())
+         crate::redraw_settings();
+         Done::Staff(crate::is_staff_allowed())
       },
-      "/catalog/install" => return Some(either(install_listed(body))),
+      "/catalog/install" => return Some(either(install_by_name(body))),
       _ => return None,
    };
-   Some(ok_json(&done))
+   Some(answer_json(&done))
 }
 
 fn either(answer: Result<Reply, Reply>) -> Reply {
@@ -134,7 +134,8 @@ fn either(answer: Result<Reply, Reply>) -> Reply {
 }
 
 fn sent<T: DeserializeOwned>(body: &[u8], expected: &str) -> Result<T, Reply> {
-   serde_json::from_slice(body).map_err(|_| err(BAD_REQUEST, &format!("expected JSON {expected}")))
+   serde_json::from_slice(body)
+      .map_err(|_| err(BAD_REQUEST, &format!("the body has to be JSON, {expected}")))
 }
 
 fn status() -> Reply {
@@ -143,12 +144,12 @@ fn status() -> Reply {
       version:      &'a str,
       staff:        bool,
       remote_shell: bool,
-      plugins:      Shown<'a, [PluginInfo]>,
+      plugins:      Shown<'a, [PluginFacts]>,
    }
 
-   ok_json(&Status {
+   answer_json(&Status {
       version:      update::VERSION,
-      staff:        crate::staff_enabled(),
+      staff:        crate::is_staff_allowed(),
       remote_shell: enabled(),
       plugins:      Shown(&crate::plugins()),
    })
@@ -160,7 +161,7 @@ fn logs() -> String {
    lines.collect::<Vec<_>>().join("\n")
 }
 
-fn update_state() -> Reply {
+fn state_of_update() -> Reply {
    #[derive(Serialize)]
    struct State {
       found:   Option<Found>,
@@ -181,7 +182,7 @@ fn update_state() -> Reply {
          plugins: found.plugins,
       }
    });
-   ok_json(&State {
+   answer_json(&State {
       version: update::VERSION,
       busy: update::busy(),
       status: update::status(),
@@ -199,9 +200,9 @@ fn catalog() -> Reply {
       Failed { error: String },
    }
 
-   ok_json(&match update::catalog() {
+   answer_json(&match update::catalog() {
       Catalog::Unasked => {
-         update::fetch_catalog();
+         update::bring_catalog();
          Known::Unasked
       },
       Catalog::Loading => Known::Loading,
@@ -210,23 +211,23 @@ fn catalog() -> Reply {
    })
 }
 
-fn install_listed(body: &[u8]) -> Result<Reply, Reply> {
+fn install_by_name(body: &[u8]) -> Result<Reply, Reply> {
    #[derive(Deserialize)]
    struct Wanted {
       name: Option<String>,
       url:  Option<String>,
    }
 
-   let installed = match sent(body, "with a name or a url")? {
+   let installed = match sent(body, "that has a name or a url")? {
       Wanted {
          name: Some(name), ..
-      } => update::install_listed(&name),
+      } => update::install_by_name(&name),
       Wanted { url: Some(url), .. } => crate::install(&url),
-      Wanted { .. } => return Err(err(BAD_REQUEST, "provide either name or url")),
+      Wanted { .. } => return Err(err(BAD_REQUEST, "send a name or a url, only one of them")),
    };
    let installed = installed.map_err(|error| err(BAD_REQUEST, &error.to_string()))?;
-   crate::refresh_settings();
-   Ok(ok_json(&Done::Installed(&installed.name)))
+   crate::redraw_settings();
+   Ok(answer_json(&Done::Installed(&installed.name)))
 }
 
 fn about_plugin(request: &Request) -> Option<Reply> {
@@ -235,43 +236,43 @@ fn about_plugin(request: &Request) -> Option<Reply> {
       Some((name, action)) => (name, Some(action)),
       None => (rest, None),
    };
-   let name = &*percent_decode(name);
+   let name = &*undo_percent(name);
    let fits = |letter: u8| letter.is_ascii_alphanumeric() || b"-_".contains(&letter);
    if name.is_empty() || !name.bytes().all(fits) {
-      return Some(err(BAD_REQUEST, "invalid plugin name"));
+      return Some(err(BAD_REQUEST, "no plugin can have this name"));
    }
    let body = &*request.body;
    Some(either(match (&*request.method, action) {
       ("PUT" | "POST", None) => save(name, body),
       ("DELETE", None) => remove(name),
-      ("GET", Some("buttons")) => Ok(ok_json(&crate::wasm_slots(name))),
+      ("GET", Some("buttons")) => Ok(answer_json(&crate::wasm_slots(name))),
       ("POST", Some(action)) => act_on_plugin(name, action, body),
       _ => Err(unknown()),
    }))
 }
 
 fn unknown() -> Reply {
-   err(NOT_FOUND, "unknown plugin route")
+   err(NOT_FOUND, "plugins have no such address")
 }
 
 fn save(name: &str, body: &[u8]) -> Result<Reply, Reply> {
    let checked = installer::check(name, body);
-   let saved = checked.and_then(|()| crate::save_wasm(name, body.to_vec()));
+   let saved = checked.and_then(|()| crate::store_code(name, body.to_vec()));
    saved.map_err(|error| {
       let status = match error {
-         Error::NotAPlugin { .. } | Error::Wasm(_) => UNPROCESSABLE,
+         Error::Refused { .. } | Error::Wasm(_) => UNPROCESSABLE,
          _ => FAILED,
       };
       err(status, &error.to_string())
    })?;
-   crate::refresh_settings();
-   Ok(ok_json(&Done::Installed(name)))
+   crate::redraw_settings();
+   Ok(answer_json(&Done::Installed(name)))
 }
 
 fn remove(name: &str) -> Result<Reply, Reply> {
    let removed = crate::uninstall(name).map_err(|error| err(FAILED, &error.to_string()))?;
-   crate::refresh_settings();
-   Ok(ok_json(&match removed {
+   crate::redraw_settings();
+   Ok(answer_json(&match removed {
       Uninstalled::Removed => Done::Uninstalled(name),
       Uninstalled::BackToBundled => Done::Restored(name),
    }))
@@ -299,25 +300,25 @@ fn act_on_plugin(name: &str, action: &str, body: &[u8]) -> Result<Reply, Reply> 
       "setting" => {
          let Change { key, value } = sent(body, "{key, value}")?;
          crate::set_setting(name, &key, value);
-         crate::refresh_settings();
-         return Ok(ok_json(&Done::Saved(&key)));
+         crate::redraw_settings();
+         return Ok(answer_json(&Done::Saved(&key)));
       },
       "press" => {
          let Key { key } = sent(body, "{key}")?;
          crate::press(name, &key);
-         return Ok(ok_json(&Done::Pressed(&key)));
+         return Ok(answer_json(&Done::Pressed(&key)));
       },
       "buttons" => {
          let Slot { slot } = sent(body, "{slot}")?;
          if crate::wasm_slot_press(name, slot) {
-            return Ok(ok_json(&Done::Button(slot)));
+            return Ok(answer_json(&Done::Button(slot)));
          }
-         return Err(err(NOT_FOUND, "the plugin has no button in that slot"));
+         return Err(err(NOT_FOUND, "this plugin put no button there"));
       },
       _ => return Err(unknown()),
    }
-   crate::refresh_settings();
-   Ok(ok_json(&match action {
+   crate::redraw_settings();
+   Ok(answer_json(&match action {
       "enable" => Done::Enabled(name),
       "disable" => Done::Disabled(name),
       _ => Done::Reloaded(name),
@@ -325,10 +326,10 @@ fn act_on_plugin(name: &str, action: &str, body: &[u8]) -> Result<Reply, Reply> 
 }
 
 fn switch(name: &str, on: bool) -> Result<(), Reply> {
-   crate::try_set_enabled(name, on).map_err(|error| {
+   crate::try_to_switch(name, on).map_err(|error| {
       let status = match error {
-         ToggleError::Missing => NOT_FOUND,
-         ToggleError::Unsupported => CONFLICT,
+         SwitchTrouble::Missing => NOT_FOUND,
+         SwitchTrouble::Unsupported => CONFLICT,
       };
       err(status, &error.to_string())
    })

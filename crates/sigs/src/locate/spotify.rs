@@ -9,14 +9,14 @@ use crate::{
       Reg,
       Step,
    },
-   locate::CodePatch,
+   locate::PatchOfCode,
    pick::Pick,
 };
 
-pub fn auto_pause(ix: &CodeMap<'_>) -> Found<CodePatch> {
+pub fn pauses_by_itself(ix: &CodeMap<'_>) -> Found<PatchOfCode> {
    let func = ix
       .literal(b"spotify: playback auto paused")
-      .one("spotify auto pause")?;
+      .one("spotify pausing on its own")?;
    let sites = ix.call_sites(func.start);
    if sites.is_empty() {
       return Err(format!("nothing calls the spotify auto pause at {func:?}"));
@@ -30,7 +30,7 @@ pub fn auto_pause(ix: &CodeMap<'_>) -> Found<CodePatch> {
       Isa::X86_64 { .. } => &[0xC3],
       Isa::Aarch64 => &[0xC0, 0x03, 0x5F, 0xD6],
    };
-   CodePatch::at(ix, func.start, returns)
+   PatchOfCode::at(ix, func.start, returns)
 }
 
 fn keeps_argument(ix: &CodeMap<'_>, site: usize) -> bool {
@@ -90,19 +90,19 @@ fn shared_steps(ix: &CodeMap<'_>, stub: usize) -> Vec<Step> {
    shared
 }
 
-pub fn idle_activity(ix: &CodeMap<'_>) -> Found<CodePatch> {
+pub fn activity_when_idle(ix: &CodeMap<'_>) -> Found<PatchOfCode> {
    let state = ix.isa.takes_after_slot(0)?;
    let shown = ix.isa.slot_arg(4);
    let flags = match ix.isa {
       Isa::X86_64 { .. } => x86::idle_flags(ix, shown),
-      Isa::Aarch64 => arm64::idle_flags(ix, shown.ok_or("no fifth argument register")?),
+      Isa::Aarch64 => arm64::idle_flags(ix, shown.ok_or("the fifth argument isn't in a register")?),
    };
    let flags = flags.into_iter().filter(|flag| {
       let func = ix.function(flag.test);
-      func.is_some_and(|func| reads_idle_state(&func, flag.test, state))
+      func.is_some_and(|func| looks_at_idle_state(&func, flag.test, state))
    });
-   let flag = flags.single("spotify idle flag")?;
-   CodePatch::at(ix, flag.site, &flag.code)
+   let flag = flags.single("whether spotify is idle")?;
+   PatchOfCode::at(ix, flag.site, &flag.code)
 }
 
 struct IdleFlag {
@@ -111,7 +111,7 @@ struct IdleFlag {
    code: Vec<u8>,
 }
 
-fn reads_idle_state(func: &Func<'_>, test: usize, state: Reg) -> bool {
+fn looks_at_idle_state(func: &Func<'_>, test: usize, state: Reg) -> bool {
    const SINCE: isize = 8;
    let steps = func.steps();
    let before = steps.iter().take_while(|step| step.at < test);
@@ -203,7 +203,7 @@ mod arm64 {
       let wanted = shown_if_ne(shown).to_le_bytes();
       let sites = ix.image.find_bytes(&wanted[1..]).into_iter();
       let sites = sites.filter_map(|high| high.checked_sub(1));
-      let sites = sites.filter(|&site| site.is_multiple_of(4) && ix.image.is_code(site));
+      let sites = sites.filter(|&site| site.is_multiple_of(4) && ix.image.is_made_of_code(site));
       let flags = sites.filter_map(|site| {
          let csel = ix.image.read_u32(site)?;
          let test = test_before(ix, site)?;
@@ -271,7 +271,7 @@ mod x86 {
 
    fn instructions(ix: &CodeMap<'_>, at: usize, count: usize) -> Vec<iced_x86::Instruction> {
       const LONGEST: usize = 15;
-      let steps = op::decode_head(ix.image, ix.isa, at, at + count * LONGEST, count);
+      let steps = op::read_first_op(ix.image, ix.isa, at, at + count * LONGEST, count);
       steps.iter().filter_map(|step| ix.x86(step)).collect()
    }
 

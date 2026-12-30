@@ -1,35 +1,28 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Tree,
    Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
       Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
    rest,
-   screen::{
-      self,
-      Shown,
-   },
+   screen,
+   screen::Shown,
+   view,
    view::{
-      self,
       Align,
       Gap,
       Lettering,
@@ -77,18 +70,17 @@ impl Stream {
 struct State {
    streams: HashMap<u64, Stream>,
    hooks:   Vec<Listener>,
-   row:     Option<Entry>,
    page:    Option<Shown>,
 }
 
 impl State {
    fn read(&mut self, voice: &Tree, server: Option<u64>, channel: Option<u64>) {
-      let Some(user) = number(voice, "user_id") else {
+      let Some(user) = voice.id("user_id") else {
          return;
       };
       let live = voice.truth("self_stream").unwrap_or(false);
-      let server = number(voice, "guild_id").or(server);
-      match number(voice, "channel_id").or(channel) {
+      let server = voice.guild().or(server);
+      match voice.channel().or(channel) {
          Some(channel) if live => {
             self.streams.insert(user, Stream { server, channel });
          },
@@ -98,7 +90,7 @@ impl State {
       }
    }
 
-   fn read_list(&mut self, event: &Tree, key: &str, server: Option<u64>, channel: Option<u64>) {
+   fn list_from(&mut self, event: &Tree, key: &str, server: Option<u64>, channel: Option<u64>) {
       for voice in event
          .field(key)
          .map(|list| list.items())
@@ -109,23 +101,19 @@ impl State {
    }
 
    fn read_server(&mut self, server: &Tree) {
-      let Some(id) = number(server, "id") else {
+      let Some(id) = server.id("id") else {
          return;
       };
       if server.at("voice_states").is_none() {
          return;
       }
       self.streams.retain(|_, stream| stream.server != Some(id));
-      self.read_list(server, "voice_states", Some(id), None);
+      self.list_from(server, "voice_states", Some(id), None);
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn number(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn only_unreachable(gone: &Tree) -> bool {
@@ -138,7 +126,7 @@ async fn picture_of(user: u64, stream: Stream) -> Result<String, &'static str> {
       "The preview didn't load. Check your connection and try again"
    })?;
    if answer.status == MISSING {
-      return Err("This stream has no preview yet");
+      return Err("There's no picture of this stream so far");
    }
    if answer.status != 200 {
       app::warn(&format!(
@@ -152,17 +140,13 @@ async fn picture_of(user: u64, stream: Stream) -> Result<String, &'static str> {
       .tree()
       .and_then(|answer| answer.text("url"))
       .filter(|url| !url.is_empty())
-      .ok_or("This stream has no preview yet")
+      .ok_or("There's no picture of this stream so far")
 }
 
 fn show(picture: String) -> Result<Shown, Trouble> {
    let root = Node::new(
       Hook::Page.into(),
-      &Part::Column(Stack {
-         gap:   Gap::Small,
-         align: Align::Middle,
-         wraps: false,
-      }),
+      &Part::Column(Stack::new(Gap::Small, Align::Middle)),
    )?;
    let image = Node::new(
       Hook::Page.into(),
@@ -174,11 +158,10 @@ fn show(picture: String) -> Result<Shown, Trouble> {
    )?;
    let note = Node::new(
       Hook::Page.into(),
-      &Part::Words(Words {
-         text:      "This is a still picture. Open it again to get a newer one.".to_owned(),
-         lettering: Lettering::Quiet,
-         color:     None,
-      }),
+      &Part::from(Words::new(
+         "This is a still picture. Open it again to get a newer one.",
+         Lettering::Quiet,
+      )),
    )?;
    root.put(&image, None);
    root.put(&note, None);
@@ -196,17 +179,12 @@ struct BiggerStreamPreview;
 )]
 impl Plugin for BiggerStreamPreview {
    async fn start() -> Result<(), String> {
-      let row = menus::add(Hook::Row, On::Person, &Row {
-         face:       Choice {
-            label:  "View Stream Preview".to_owned(),
-            icon:   Some(Icon::Named("ScreenStream".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })?;
-      STATE.with_borrow_mut(|state| state.row = Some(row));
+      menus::add(
+         Hook::Row,
+         On::Person,
+         &Row::new("Look at the Stream's Picture", "ScreenStream").asking(),
+      )
+      .hold()?;
       for (tag, event) in [
          (Hook::Many, Event::ReadySupplemental),
          (Hook::Many, Event::VoiceStateUpdateBatch),
@@ -241,9 +219,9 @@ impl Plugin for BiggerStreamPreview {
                for server in event.list("guilds") {
                   state.read_server(&server);
                }
-               let server = number(&event, "guild_id");
-               state.read_list(&event, "voice_states", server, None);
-               state.read_list(&event, "updated_voice_states", server, None);
+               let server = event.guild();
+               state.list_from(&event, "voice_states", server, None);
+               state.list_from(&event, "updated_voice_states", server, None);
                let gone = event.list("removed_voice_states");
                for user in gone.iter().filter_map(Tree::as_id) {
                   if state
@@ -258,14 +236,12 @@ impl Plugin for BiggerStreamPreview {
             Hook::Server => state.read_server(&event),
             Hook::ServerGone | Hook::CallGone if only_unreachable(&event) => {},
             Hook::ServerGone => {
-               let server = number(&event, "id");
+               let server = event.id("id");
                state.streams.retain(|_, stream| stream.server != server);
             },
-            Hook::Call => {
-               state.read_list(&event, "voice_states", None, number(&event, "channel_id"))
-            },
+            Hook::Call => state.list_from(&event, "voice_states", None, event.channel()),
             Hook::CallGone => {
-               let channel = number(&event, "channel_id");
+               let channel = event.channel();
                state
                   .streams
                   .retain(|_, stream| Some(stream.channel) != channel);

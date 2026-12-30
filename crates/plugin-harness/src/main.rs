@@ -80,7 +80,7 @@ fn main() -> Result<ExitCode> {
          Ok(tell(&live.run()?))
       },
       ["sign-in", data] => {
-         plugin_harness::sign_in(Path::new(data)).with_context(|| data.to_owned())?;
+         plugin_harness::log_on(Path::new(data)).with_context(|| data.to_owned())?;
          Ok(ExitCode::SUCCESS)
       },
       [stand_in, events, plugins, host] => run_all(&setup(stand_in, events, plugins, host)?),
@@ -101,7 +101,7 @@ fn seed() -> Result<u64> {
    };
    Ok(seed
       .parse::<u64>()
-      .context("VELACORD_LIVE_SEED is not a number")?)
+      .context("VELACORD_LIVE_SEED has to be a number")?)
 }
 
 fn setup(stand_in: &str, events: &str, plugins: &str, host: &str) -> Result<Setup> {
@@ -133,13 +133,13 @@ fn contract(command: &str) -> Result<ExitCode> {
             println!("{command} also sends {field}");
          }
       },
-      Err(wrong) => println!("{command} no longer fits: {wrong}"),
+      Err(wrong) => println!("{command} changed: {wrong}"),
    }
    Ok(code(checked.is_ok()))
 }
 
 fn probe(address: &str, check: impl FnOnce(Shell<'_>) -> Result<Report>) -> Result<ExitCode> {
-   let token = env::var("VELACORD_DEBUG_TOKEN").context("VELACORD_DEBUG_TOKEN is not set")?;
+   let token = env::var("VELACORD_DEBUG_TOKEN").context("nobody set VELACORD_DEBUG_TOKEN")?;
    let shell = Shell {
       address,
       token: token.trim(),
@@ -214,7 +214,7 @@ fn run_all(setup: &Setup) -> Result<ExitCode> {
       }
    }
    println!(
-      "{}: {on} on, {unsupported} unsupported, {failed} failed",
+      "{}: {on} run, {unsupported} can't run here, {failed} broke",
       setup.host
    );
    Ok(code(failed == 0))
@@ -243,32 +243,36 @@ fn calls() -> Vec<&'static str> {
    book().lines.iter().map(|line| line.call).collect()
 }
 
-fn on_off_on(session: &Session) -> Result<std::result::Result<&'static str, String>> {
-   match session.state()? {
-      PluginStatus::On => {},
-      PluginStatus::Unsupported { .. } => return Ok(Ok("unsupported")),
-      PluginStatus::Off => return Ok(Err("it stayed off".to_owned())),
-      PluginStatus::Failed(reason) => return Ok(Err(reason)),
-   }
-   let first = calls();
+type Ending = std::result::Result<&'static str, String>;
 
+fn on_off_on(session: &Session) -> Result<Ending> {
+   Ok(match session.state()? {
+      PluginStatus::On => return off_and_on(session),
+      PluginStatus::Unsupported { .. } => Ok("unsupported"),
+      PluginStatus::Off => Err("it didn't come on".to_owned()),
+      PluginStatus::Failed(reason) => Err(reason),
+   })
+}
+
+fn off_and_on(session: &Session) -> Result<Ending> {
+   let first = calls();
    session.turn(false)?;
    let kept = format!("{:?}", book().names_held());
    if kept != "[]" {
-      return Ok(Err(format!("turned off, it still held {kept}")));
+      return Ok(Err(format!("after turning off it kept {kept}")));
    }
    let before = calls().len();
 
    session.turn(true)?;
-   if let PluginStatus::Failed(reason) = session.state()? {
-      return Ok(Err(format!("turned on again: {reason}")));
-   }
+   let state = session.state()?;
    let again = calls().split_off(before);
-   Ok(if again == first {
-      Ok("on")
-   } else {
-      Err(format!(
-         "turned on again, it called {again:?} where its first start called {first:?}"
-      ))
+   Ok(match state {
+      PluginStatus::Failed(reason) => Err(format!("the second start says {reason}")),
+      _ if again == first => Ok("on"),
+      _ => {
+         Err(format!(
+            "the second start called {again:?}, the first one {first:?}"
+         ))
+      },
    })
 }

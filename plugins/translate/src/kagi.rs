@@ -1,16 +1,14 @@
 use velacord_sdk::{
    FromJson as _,
    ToJson as _,
+   coding,
    web,
 };
 
 use crate::{
    Language,
    Translated,
-   web::{
-      ask,
-      escaped,
-   },
+   web::ask,
 };
 
 const TRANSLATE: &str = "https://translate.kagi.com/api/translate?token=";
@@ -77,7 +75,7 @@ pub async fn translate(
    };
    let answer = ask(web::Request {
       method:  web::Method::Post,
-      url:     format!("{TRANSLATE}{}", escaped(token)),
+      url:     format!("{TRANSLATE}{}", coding::percent(token)),
       headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
       body:    Some(question.to_json().into_bytes()),
    })
@@ -87,7 +85,7 @@ pub async fn translate(
       200 => {},
       401 | 403 => return Err(Problem::TokenRefused),
       429 => return Err(Problem::LimitReached),
-      other => return Err(Problem::Failed(format!("Kagi answered {other}"))),
+      other => return Err(Problem::Failed(format!("Kagi's answer was {other}"))),
    }
    let answer = answer
       .json

@@ -7,7 +7,7 @@ const FONTS: [u32; 14] = [1, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16];
 const EFFECTS: std::ops::RangeInclusive<u32> = 1..=7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NameStyle {
+pub struct LooksOfName {
    pub font:   u32,
    pub effect: u32,
    pub colors: Vec<u32>,
@@ -21,14 +21,14 @@ pub struct Nameplate {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Look {
-   pub colors:     Option<(u32, u32)>,
-   pub effect:     Option<u64>,
-   pub frame:      Option<u64>,
-   pub decoration: Option<u64>,
-   pub nameplate:  Option<Nameplate>,
-   pub name_style: Option<NameStyle>,
-   pub banner:     Option<String>,
-   pub avatar:     Option<String>,
+   pub colors:        Option<(u32, u32)>,
+   pub effect:        Option<u64>,
+   pub frame:         Option<u64>,
+   pub decoration:    Option<u64>,
+   pub nameplate:     Option<Nameplate>,
+   pub looks_of_name: Option<LooksOfName>,
+   pub banner:        Option<String>,
+   pub avatar:        Option<String>,
 }
 
 enum Code {
@@ -37,7 +37,7 @@ enum Code {
    Frame(u64),
    Decoration(u64),
    Nameplate(Nameplate),
-   NameStyle(NameStyle),
+   LooksOfName(LooksOfName),
    Banner(String),
    Avatar(String),
 }
@@ -140,7 +140,7 @@ fn nameplate(text: &str) -> Option<(Code, &str)> {
    })
 }
 
-fn name_style(text: &str) -> Option<(Code, &str)> {
+fn looks_of_name(text: &str) -> Option<(Code, &str)> {
    let (inner, rest) = braces(text)?;
    let numbers = inner
       .split(',')
@@ -154,12 +154,12 @@ fn name_style(text: &str) -> Option<(Code, &str)> {
       && (1..=MOST_COLORS).contains(&colors.len())
       && colors.iter().all(|&color| color <= 0xFF_FFFF);
    fits.then(|| {
-      let style = NameStyle {
+      let style = LooksOfName {
          font:   *font,
          effect: *effect,
          colors: colors.to_vec(),
       };
-      (Code::NameStyle(style), rest)
+      (Code::LooksOfName(style), rest)
    })
 }
 
@@ -180,7 +180,7 @@ fn code_at(text: &str) -> Option<(Code, &str)> {
       return nameplate(rest);
    }
    if let Some(rest) = text.strip_prefix('S') {
-      return name_style(rest);
+      return looks_of_name(rest);
    }
    if let Some(rest) = text.strip_prefix('B') {
       return picture(rest).map(|(id, rest)| (Code::Banner(id), rest));
@@ -226,8 +226,8 @@ impl Look {
          Code::Nameplate(plate) => {
             self.nameplate.get_or_insert(plate);
          },
-         Code::NameStyle(style) => {
-            self.name_style.get_or_insert(style);
+         Code::LooksOfName(style) => {
+            self.looks_of_name.get_or_insert(style);
          },
          Code::Banner(id) => {
             self.banner.get_or_insert(id);
@@ -259,7 +259,7 @@ impl Look {
       if let Some(Nameplate { sku, palette }) = &self.nameplate {
          plain.push_str(&format!("n{{{sku},{palette}}}"));
       }
-      if let Some(style) = &self.name_style {
+      if let Some(style) = &self.looks_of_name {
          let colors = style
             .colors
             .iter()
@@ -281,7 +281,7 @@ impl Look {
 mod tests {
    use super::{
       Look,
-      NameStyle,
+      LooksOfName,
       Nameplate,
       hide,
       visible,
@@ -289,21 +289,21 @@ mod tests {
 
    fn full() -> Look {
       Look {
-         colors:     Some((0x58_65F2, 0xEB_459E)),
-         effect:     Some(1_158_572_178_179_108_968),
-         frame:      Some(1_515_124_557_290_410_204),
-         decoration: Some(1_287_835_633_485_877_369),
-         nameplate:  Some(Nameplate {
+         colors:        Some((0x58_65F2, 0xEB_459E)),
+         effect:        Some(1_158_572_178_179_108_968),
+         frame:         Some(1_515_124_557_290_410_204),
+         decoration:    Some(1_287_835_633_485_877_369),
+         nameplate:     Some(Nameplate {
             sku:     1_519_009_618_574_053_668,
             palette: "bubble_gum".to_owned(),
          }),
-         name_style: Some(NameStyle {
+         looks_of_name: Some(LooksOfName {
             font:   11,
             effect: 2,
             colors: vec![2_797_222, 16_762_000],
          }),
-         banner:     Some("bYGGXnq".to_owned()),
-         avatar:     Some("aB3dE".to_owned()),
+         banner:        Some("bYGGXnq".to_owned()),
+         avatar:        Some("aB3dE".to_owned()),
       }
    }
 

@@ -1,27 +1,17 @@
-mod web;
-
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
-   app,
+   coding,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
+      Slash,
       Takes,
    },
    screen,
-};
-
-use crate::web::{
-   Failure,
-   encode,
-   field,
-   get_json,
+   web,
+   web::Missed,
 };
 
 const DEFINE: u32 = 1;
@@ -30,11 +20,7 @@ const MOST_MEANINGS: usize = 3;
 const MOST_DEFINITIONS: usize = 2;
 const LONGEST_REPLY: usize = 1900;
 
-thread_local! {
-   static COMMANDS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
-}
-
-fn text_of(invocation: &Call, name: &str) -> Option<String> {
+fn its_text(invocation: &Call, name: &str) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
          Given::Text(text) if argument.0 == name => Some(text.trim().to_owned()),
@@ -50,24 +36,15 @@ fn shared(invocation: &Call) -> bool {
       .any(|argument| argument.0 == "share" && matches!(argument.1, Given::Truth(true)))
 }
 
-fn options(word: &str) -> Form {
-   Form::Fields(vec![
-      Field {
-         name: "word".to_owned(),
-         about: word.to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         longest: Some(100),
-         ..Default::default()
-      },
-      Field {
-         name: "share".to_owned(),
-         about: "Send the answer in chat for everyone. Off shows it only to you".to_owned(),
-         takes: Takes::Truth,
-         needed: false,
-         ..Default::default()
-      },
-   ])
+fn options(word: &str) -> Vec<Field> {
+   vec![
+      Field::text("word", word).needed().up_to(100),
+      Field::new(
+         Takes::Truth,
+         "share",
+         "Send the answer in chat for everyone. Off shows it only to you",
+      ),
+   ]
 }
 
 fn clip(text: &str, most: usize) -> String {
@@ -83,23 +60,25 @@ fn clip(text: &str, most: usize) -> String {
 
 fn defined(word: &str, json: &Tree) -> Option<String> {
    let entry = json.items().into_iter().next()?;
-   let title = field(&entry, "word").unwrap_or_else(|| word.to_owned());
+   let title = entry.word("word").unwrap_or_else(|| word.to_owned());
    let mut text = format!("📖 **{title}**");
-   if let Some(sound) = field(&entry, "phonetic") {
+   if let Some(sound) = entry.word("phonetic") {
       text.push_str(&format!("  {sound}"));
    }
    let mut any = false;
    for meaning in entry.list("meanings").iter().take(MOST_MEANINGS) {
-      let part = field(meaning, "partOfSpeech").unwrap_or_else(|| "meaning".to_owned());
+      let part = meaning
+         .word("partOfSpeech")
+         .unwrap_or_else(|| "meaning".to_owned());
       text.push_str(&format!("\n*{part}*"));
       let definitions = meaning.list("definitions");
       for (index, definition) in definitions.iter().take(MOST_DEFINITIONS).enumerate() {
-         let Some(said) = field(definition, "definition") else {
+         let Some(said) = definition.word("definition") else {
             continue;
          };
          any = true;
          text.push_str(&format!("\n{}. {}", index + 1, clip(&said, 300)));
-         if let Some(example) = field(definition, "example") {
+         if let Some(example) = definition.word("example") {
             text.push_str(&format!("\n   *“{}”*", clip(&example, 160)));
          }
       }
@@ -136,13 +115,13 @@ fn urban(word: &str, json: &Tree) -> Option<String> {
       let down = entry.whole("thumbs_down").unwrap_or(0);
       up - down
    })?;
-   let title = field(best, "word").unwrap_or_else(|| word.to_owned());
-   let definition = unbracket(&field(best, "definition")?);
+   let title = best.word("word").unwrap_or_else(|| word.to_owned());
+   let definition = unbracket(&best.word("definition")?);
    let mut text = format!(
       "🏙️ **{title}** on Urban Dictionary\n{}",
       clip(&definition, 900)
    );
-   if let Some(example) = field(best, "example") {
+   if let Some(example) = best.word("example") {
       let example = unbracket(&example);
       let quoted = clip(&example, 400);
       text.push_str(&format!("\n> *{quoted}*"));
@@ -163,8 +142,7 @@ struct Dictionary;
 )]
 impl Plugin for Dictionary {
    async fn start() -> Result<(), String> {
-      let mut held = Vec::new();
-      for (tag, name, description, word) in [
+      let added = [
          (
             DEFINE,
             "define",
@@ -177,36 +155,33 @@ impl Plugin for Dictionary {
             "Look up slang on Urban Dictionary",
             "The slang word or phrase",
          ),
-      ] {
-         match commands::add(tag, name, description, None, &options(word)) {
-            Ok(command) => held.push(command),
-            Err(err) => app::warn(&format!("/{name} was not added: {err:?}")),
-         }
-      }
-      if held.is_empty() {
+      ]
+      .map(|(tag, name, description, word)| {
+         Slash::new(name, description).asks(options(word)).offer(tag)
+      });
+      if !added.contains(&true) {
          return Err("none of the commands could be added".to_owned());
       }
-      COMMANDS.set(held);
       Ok(())
    }
 
    async fn run(tag: u32, invocation: Call) -> commands::Answer {
-      let Some(word) = text_of(&invocation, "word").filter(|word| !word.is_empty()) else {
+      let Some(word) = its_text(&invocation, "word").filter(|word| !word.is_empty()) else {
          screen::toast("Type a word to look up");
          return commands::Answer::Nothing;
       };
       let url = if tag == URBAN {
          format!(
             "https://api.urbandictionary.com/v0/define?term={}",
-            encode(&word)
+            coding::percent(&word)
          )
       } else {
          format!(
             "https://api.dictionaryapi.dev/api/v2/entries/en/{}",
-            encode(&word.to_lowercase())
+            coding::percent(&word.to_lowercase())
          )
       };
-      let answer = match get_json(&url).await {
+      let answer = match web::load::<Tree>(url).await {
          Ok(json) => {
             if tag == URBAN {
                urban(&word, &json)
@@ -214,9 +189,9 @@ impl Plugin for Dictionary {
                defined(&word, &json)
             }
          },
-         Err(Failure::Missing) => None,
+         Err(Missed::Nothing) => None,
          Err(failure) => {
-            screen::toast(failure.text());
+            screen::toast(failure.sentence());
             return commands::Answer::Nothing;
          },
       };

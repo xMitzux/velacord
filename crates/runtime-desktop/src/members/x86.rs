@@ -14,22 +14,22 @@ use phoenix_sigs::locate::{
    Frame,
    rows::{
       self,
-      DmRow,
       NameSpot,
-      PersonRow,
       Recipient,
+      RowOfDirect,
+      RowOfPerson,
    },
 };
 
 use super::{
-   append_to_node,
    append_to_row,
+   attach_to_node,
    is_drawn_on,
    rows_cache,
 };
 use crate::{
    detour::Original,
-   host::word_at,
+   host::nth_word,
    located::{
       self,
       LazyMap,
@@ -67,8 +67,8 @@ fn seen_from(image: &Image<'_>, frame: Frame, argument: usize) -> Vec<u8> {
    frame.island(Abi::of(image).arg(argument))
 }
 
-pub fn install_member(image: &Image<'static>, row: &PersonRow) {
-   const WHAT: &str = "desktop members: member name hook failed";
+pub fn hook_member(image: &Image<'static>, row: &RowOfPerson) {
+   const WHAT: &str = "member list: can't follow names";
 
    let (sites, frame, closure, user) = match &row.name {
       NameSpot::Calls {
@@ -78,7 +78,7 @@ pub fn install_member(image: &Image<'static>, row: &PersonRow) {
          env,
       } => (sites, *frame, *closure_slot, *env),
       NameSpot::Closure { .. } => {
-         log::warn!("desktop members: the member row hooks no name calls, skipping");
+         log::warn!("member list: a row draws no name, nothing changes");
          return;
       },
       NameSpot::Builder { .. } => return,
@@ -87,7 +87,7 @@ pub fn install_member(image: &Image<'static>, row: &PersonRow) {
    let island = seen_from(image, frame, 3);
    for &site in sites {
       if unsafe { ADD_NAME.at_call_in(image, site, &island, add_name as AddChildIn, WHAT) } {
-         log::info!("desktop members: hooked the member name @ {site:#x}");
+         log::info!("member list: following the name at {site:#x}");
       }
    }
 }
@@ -112,7 +112,7 @@ unsafe fn named_in(frame: *const u8) -> Option<u64> {
    let place = NAME.get()?;
    let known = |address: *const u8| (!address.is_null()).then_some(address);
    let follow = |from, offset| {
-      let next = unsafe { word_at(from, offset) };
+      let next = unsafe { nth_word(from, offset) };
       known(ptr::with_exposed_provenance(next))
    };
    let frame = known(frame)?;
@@ -121,17 +121,17 @@ unsafe fn named_in(frame: *const u8) -> Option<u64> {
       None => frame,
    };
    let user = follow(captured, place.user)?;
-   Some(unsafe { word_at(user, 0) } as u64)
+   Some(unsafe { nth_word(user, 0) } as u64)
 }
 
 static ADD_DM: Original<AddChild> = Original::new();
-static DM: OnceLock<DmRow> = OnceLock::new();
+static DM: OnceLock<RowOfDirect> = OnceLock::new();
 
-pub fn install_dm(image: &Image<'static>, row: &DmRow) {
-   const WHAT: &str = "desktop members: DM name hook failed";
+pub fn hook_direct(image: &Image<'static>, row: &RowOfDirect) {
+   const WHAT: &str = "member list: can't follow names in DMs";
 
    let Recipient::Frame(frame) = row.user.held else {
-      log::warn!("desktop members: the DM row hooks no name call, skipping the DM list");
+      log::warn!("member list: a DM row draws no name, the DM list stays plain");
       return;
    };
    DM.get_or_init(|| *row);
@@ -140,7 +140,7 @@ pub fn install_dm(image: &Image<'static>, row: &DmRow) {
    }
    let island = seen_from(image, frame, 3);
    if unsafe { ADD_DM.at_call_in(image, row.call, &island, add_dm as AddChildIn, WHAT) } {
-      log::info!("desktop members: hooked the DM name @ {:#x}", row.call);
+      log::info!("member list: following names in DMs at {:#x}", row.call);
    }
 }
 
@@ -154,7 +154,7 @@ unsafe extern "C" fn add_dm(
    let Some(place) = DM.get().filter(|_| !frame.is_null()) else {
       return row;
    };
-   let word = |offset| unsafe { word_at(frame, offset) };
+   let word = |offset| unsafe { nth_word(frame, offset) };
    if let Some(window) = place.window {
       let window = ptr::with_exposed_provenance_mut(word(window));
       unsafe { redraw::capture(Target::Dms, window) };
@@ -168,26 +168,23 @@ unsafe extern "C" fn add_dm(
 static ADD_PLAIN: Original<AddNode> = Original::new();
 static PLAIN_USER: OnceLock<usize> = OnceLock::new();
 
-pub fn install_plain_rows(image: &Image<'static>, ix: &LazyMap<'_>, member: &PersonRow) {
-   const WHAT: &str = "desktop members: plain member name hook failed";
+pub fn install_plain_rows(image: &Image<'static>, ix: &LazyMap<'_>, member: &RowOfPerson) {
+   const WHAT: &str = "member list: can't follow plain names";
 
    if !matches!(member.name, NameSpot::Calls { .. }) {
       return;
    }
-   let row = match located::get("rows::node_row", || rows::node_row(ix, member.func)) {
+   let row = match located::get("rows::row_as_node", || rows::row_as_node(ix, member.func)) {
       Ok(row) => row,
       Err(err) => {
-         log::warn!("desktop members: {err}, skipping plain rows");
+         log::warn!("member list: {err}, plain rows stay as they are");
          return;
       },
    };
    PLAIN_USER.get_or_init(|| row.id);
    let island = seen_from(image, row.frame, 2);
    if unsafe { ADD_PLAIN.at_call_in(image, row.add, &island, add_plain as AddNodeIn, WHAT) } {
-      log::info!(
-         "desktop members: hooked the plain member name add @ {:#x}",
-         row.add
-      );
+      log::info!("member list: following plain names at {:#x}", row.add);
    }
 }
 
@@ -199,7 +196,7 @@ unsafe extern "C" fn add_plain(
    let row = unsafe { ADD_PLAIN.function()(node, label) };
    match PLAIN_USER.get() {
       Some(&user) if !frame.is_null() => {
-         append_to_node(row, unsafe { word_at(frame, user) } as u64)
+         attach_to_node(row, unsafe { nth_word(frame, user) } as u64)
       },
       _ => row,
    }
@@ -214,13 +211,13 @@ static BUILD_NAME: Original<BuildName> = Original::new();
 static ADD_BUILT: [Original<AddNode>; ADDS] = [const { Original::new() }; ADDS];
 
 thread_local! {
-   static BUILT_FOR: Cell<u64> = const { Cell::new(0) };
+   static MADE_FOR: Cell<u64> = const { Cell::new(0) };
 }
 
-pub fn install_builder(image: &Image<'static>, row: &PersonRow) {
+pub fn hook_builder(image: &Image<'static>, row: &RowOfPerson) {
    const PASSED: usize = 8;
-   const WHAT: &str = "desktop members: member name builder hook failed";
-   const ADD: &str = "desktop members: member name add hook failed";
+   const WHAT: &str = "member list: can't follow how a name is built";
+   const ADD: &str = "member list: can't follow how a name is added";
 
    let NameSpot::Builder {
       sites,
@@ -232,17 +229,20 @@ pub fn install_builder(image: &Image<'static>, row: &PersonRow) {
    };
    if Abi::of(image).arg_regs().len() + stack_args > PASSED {
       log::warn!(
-         "desktop members: the member name builder reads {stack_args} stack arguments, skipping"
+         "member list: building a name takes {stack_args} stack arguments, names stay plain"
       );
       return;
    }
    if adds.len() > ADDS {
-      log::warn!("desktop members: {} member name adds, skipping", adds.len());
+      log::warn!(
+         "member list: {} places add a name, nothing changes",
+         adds.len()
+      );
       return;
    }
    for &site in sites {
       if unsafe { BUILD_NAME.at_call(image, site, build_name, WHAT) } {
-         log::info!("desktop members: hooked the member name builder @ {site:#x}");
+         log::info!("member list: following how a name is built at {site:#x}");
       }
    }
    let detours: [AddNode; ADDS] = [
@@ -253,7 +253,7 @@ pub fn install_builder(image: &Image<'static>, row: &PersonRow) {
    ];
    for ((&site, detour), original) in adds.iter().zip(detours).zip(&ADD_BUILT) {
       if unsafe { original.at_call(image, site, detour, ADD) } {
-         log::info!("desktop members: hooked the member name add @ {site:#x}");
+         log::info!("member list: following how a name is added at {site:#x}");
       }
    }
 }
@@ -268,7 +268,7 @@ unsafe extern "C" fn build_name(
    a6: usize,
    a7: usize,
 ) -> *mut c_void {
-   BUILT_FOR.set(user);
+   MADE_FOR.set(user);
    rows_cache::adopt_current(user, rows_cache::List::Members);
    unsafe { BUILD_NAME.function()(user, a1, a2, a3, a4, a5, a6, a7) }
 }
@@ -278,7 +278,7 @@ unsafe extern "C" fn add_built<const ADD: usize>(
    parts: *mut c_void,
 ) -> *mut c_void {
    let row = unsafe { ADD_BUILT[ADD].function()(row, parts) };
-   append_to_node(row, BUILT_FOR.take())
+   attach_to_node(row, MADE_FOR.take())
 }
 
 #[cfg(test)]

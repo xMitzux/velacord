@@ -9,12 +9,12 @@ use phoenix_sigs::{
    layout,
    locate::{
       image::{
-         ImgBuilders,
-         img_builders,
+         ImgParts,
+         img_parts,
       },
       svg::{
-         SvgBuilders,
-         svg_builders,
+         BuildersOfSvg,
+         builders_of_svg,
       },
    },
 };
@@ -22,9 +22,9 @@ use phoenix_sigs::{
 use super::{
    chrome::Hsla,
    raw::{
+      FULL_WIDTH,
       RawElement,
       Scratch,
-      W_FULL,
       gpui_px,
    },
    style::{
@@ -46,71 +46,72 @@ use crate::{
       LazyMap,
       get,
    },
+   switches::ForNow,
 };
 
-type RawSvg = Scratch<{ layout::DRAWING_BYTES }>;
-type RawImg = Scratch<{ layout::PICTURE_BYTES }>;
+type BareSvg = Scratch<{ layout::DRAWING_BYTES }>;
+type BareImg = Scratch<{ layout::PICTURE_BYTES }>;
 
-static SVG: OnceLock<SvgBuilders> = OnceLock::new();
-static IMG: OnceLock<ImgBuilders> = OnceLock::new();
+static SVG: OnceLock<BuildersOfSvg> = OnceLock::new();
+static IMG: OnceLock<ImgParts> = OnceLock::new();
 
 thread_local! {
    static APP: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
 }
 
-pub fn locate_svg(ix: &LazyMap<'_>) {
+pub fn find_svg_parts(ix: &LazyMap<'_>) {
    let widget = Widget {
       name:     "Svg",
-      without:  "icons fall back to text",
-      size:     |found: &SvgBuilders| found.element.bytes,
+      without:  "icons show as text",
+      size:     |found: &BuildersOfSvg| found.element.bytes,
       builders: |found| {
          let path = &mut found.path;
          found.element.calls().into_iter().chain([path]).collect()
       },
    };
-   let found = get("svg::svg_builders", || svg_builders(ix));
+   let found = get("svg::builders_of_svg", || builders_of_svg(ix));
    widget.keep(&SVG, found.map(Some));
 }
 
-pub fn locate_img(ix: &LazyMap<'_>) {
+pub fn find_img_parts(ix: &LazyMap<'_>) {
    let Some(kit) = toolkit() else {
       return;
    };
    let widget = Widget {
       name:     "Img",
-      without:  "images are not drawn",
-      size:     |found: &ImgBuilders| found.element.bytes,
+      without:  "pictures aren't drawn",
+      size:     |found: &ImgParts| found.element.bytes,
       builders: |found| found.element.calls().into(),
    };
    let interactivity = kit.layout.div.interactivity.bytes;
-   let found = get("image::img_builders", || img_builders(ix, interactivity));
+   let found = get("image::img_parts", || img_parts(ix, interactivity));
    widget.keep(&IMG, found.map(Some));
 }
 
-pub fn svg_ready() -> bool {
+pub fn can_draw_svg() -> bool {
    SVG.get().is_some() && toolkit().is_some()
 }
 
 fn finished<const N: usize>(
    mut raw: Scratch<N>,
-   style_box: usize,
+   box_of_style: usize,
    finish: usize,
    look: impl FnOnce(&Style),
 ) -> RawElement {
-   if let Some(style) = Style::over(raw.pointer(style_box)) {
+   if let Some(style) = Style::over(raw.pointer(box_of_style)) {
       look(&style);
    }
    let finish: Make1<RawElement, *mut Scratch<N>> = function_at(finish);
    RawElement::built(|out| unsafe { finish(out, &raw mut raw) })
 }
 
-pub fn svg_any(path: &'static str, size: u64, color: Hsla) -> Option<RawElement> {
+pub fn svg_as_any(path: &'static str, size: u64, color: Hsla) -> Option<RawElement> {
    let (kit, found) = (toolkit()?, SVG.get()?);
-   let new: Make1<RawSvg, *const c_void> = function_at(found.element.make);
-   let set_path: Make3<RawSvg, *mut RawSvg, *const u8, usize> = function_at(found.path);
-   let mut plain = RawSvg::built(|out| unsafe { new(out, kit.caller()) });
+   let new: Make1<BareSvg, *const c_void> = function_at(found.element.make);
+   let set_path: Make3<BareSvg, *mut BareSvg, *const u8, usize> = function_at(found.path);
+   let mut plain = BareSvg::built(|out| unsafe { new(out, kit.caller()) });
    let icon =
-      RawSvg::built(|out| unsafe { set_path(out, &raw mut plain, path.as_ptr(), path.len()) });
+      BareSvg::built(|out| unsafe { set_path(out, &raw mut plain, path.as_ptr(), path.len()) });
    Some(finished(icon, found.style, found.element.finish, |s| {
       s.size([size; 2]);
       s.shrink(0.0);
@@ -118,17 +119,9 @@ pub fn svg_any(path: &'static str, size: u64, color: Hsla) -> Option<RawElement>
    }))
 }
 
-pub fn with_app<T>(app: *mut c_void, build: impl FnOnce() -> T) -> T {
-   struct Before(*mut c_void);
-   impl Drop for Before {
-      fn drop(&mut self) {
-         APP.set(self.0);
-      }
-   }
-   let _before = Before(APP.get());
-   if !app.is_null() {
-      APP.set(app);
-   }
+pub fn inside_app<T>(app: *mut c_void, build: impl FnOnce() -> T) -> T {
+   let app = if app.is_null() { APP.get() } else { app };
+   let _app = ForNow::set(&APP, app);
    build()
 }
 
@@ -142,21 +135,21 @@ const fn shared_app() -> Option<*mut c_void> {
    None
 }
 
-fn image_builders() -> Option<&'static ImgBuilders> {
+fn image_builders() -> Option<&'static ImgParts> {
    IMG.get().filter(|_| located())
 }
 
-fn new_image(found: &ImgBuilders, source: &str) -> Option<RawImg> {
+fn new_image(found: &ImgParts, source: &str) -> Option<BareImg> {
    let (start, len) = (source.as_ptr(), source.len());
    if !found.takes_app {
-      let new: Make2<RawImg, *const u8, usize> = function_at(found.element.make);
-      return Some(RawImg::built(|out| unsafe { new(out, start, len) }));
+      let new: Make2<BareImg, *const u8, usize> = function_at(found.element.make);
+      return Some(BareImg::built(|out| unsafe { new(out, start, len) }));
    }
    let app = Some(APP.get())
       .filter(|app| !app.is_null())
       .or_else(shared_app)?;
-   let new: Make3<RawImg, *const u8, usize, *mut c_void> = function_at(found.element.make);
-   Some(RawImg::built(|out| unsafe { new(out, start, len, app) }))
+   let new: Make3<BareImg, *const u8, usize, *mut c_void> = function_at(found.element.make);
+   Some(BareImg::built(|out| unsafe { new(out, start, len, app) }))
 }
 
 fn image(source: &str, look: impl FnOnce(&Style)) -> Option<RawElement> {
@@ -174,7 +167,7 @@ fn covering_image(source: &str, look: impl FnOnce(&Style)) -> Option<RawElement>
    Some(finished(image, found.style, found.element.finish, look))
 }
 
-pub(super) fn image_sized(source: &str, size: [u64; 2], round: u64) -> Option<RawElement> {
+pub(super) fn picture_in_size(source: &str, size: [u64; 2], round: u64) -> Option<RawElement> {
    image(source, |s| {
       s.size(size);
       s.lengths(&s.at.border.corners, round);
@@ -182,8 +175,8 @@ pub(super) fn image_sized(source: &str, size: [u64; 2], round: u64) -> Option<Ra
    })
 }
 
-pub fn image_any(source: &str, width: f32, height: f32, round: f32) -> Option<RawElement> {
-   image_sized(source, [width, height].map(gpui_px), gpui_px(round))
+pub fn picture_as_any(source: &str, width: f32, height: f32, round: f32) -> Option<RawElement> {
+   picture_in_size(source, [width, height].map(gpui_px), gpui_px(round))
 }
 
 #[cfg(x86_desktop)]
@@ -202,7 +195,7 @@ pub fn image_placed(
 }
 
 pub fn image_behind(source: &str, opacity: f32) -> Option<RawElement> {
-   image_over(source, opacity, [W_FULL; 2], 0.0)
+   image_over(source, opacity, [FULL_WIDTH; 2], 0.0)
 }
 
 pub fn image_over(source: &str, opacity: f32, size: [u64; 2], round: f32) -> Option<RawElement> {
@@ -241,7 +234,7 @@ pub fn color_behind(color: Hsla, inset: [f32; 4], round: f32) -> Option<RawEleme
          s.length(side, gpui_px(inset));
       }
       s.round(round);
-      s.solid_background(color);
+      s.plain_ground(color);
    });
    sheet.into_element()
 }
@@ -253,9 +246,9 @@ mod tests {
    #[test]
    fn the_app_before_comes_back() {
       let [one, two] = [8, 16].map(ptr::without_provenance_mut);
-      let inside = with_app(one, || {
-         let deeper = with_app(two, || APP.get());
-         let kept = with_app(ptr::null_mut(), || APP.get());
+      let inside = inside_app(one, || {
+         let deeper = inside_app(two, || APP.get());
+         let kept = inside_app(ptr::null_mut(), || APP.get());
          (deeper, kept, APP.get())
       });
       assert_eq!(inside, (two, one, one));

@@ -1,26 +1,19 @@
-mod rest;
 mod shared;
-use std::cell::RefCell;
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Tree,
-   Trouble,
    build,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   names,
+   rest,
+   screen,
+   screen::Shown,
    view::{
       ButtonLook,
       Gap,
@@ -32,23 +25,16 @@ use velacord_sdk::{
    },
 };
 
-use crate::{
-   rest::fetch,
-   shared::{
-      BLUE,
-      GREY,
-      LIST_CAP,
-      RED,
-      VIOLET,
-      YELLOW,
-      created_on,
-      flag,
-      more_line,
-      number,
-      plural,
-      snowflake,
-      word,
-   },
+use crate::shared::{
+   BLUE,
+   GREY,
+   LIST_CAP,
+   RED,
+   VIOLET,
+   YELLOW,
+   created_on,
+   more_line,
+   plural,
 };
 
 const MENU: u32 = 1;
@@ -95,21 +81,8 @@ struct Page {
    shown:    Vec<(String, String)>,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-}
-
-fn adder(emoji: &Tree) -> Option<String> {
-   let user = emoji.at("user")?;
-   let shown = word(&user, "global_name");
-   let username = word(&user, "username");
-   match (shown, username) {
-      (Some(shown), Some(username)) if shown != username => Some(format!("{shown} (@{username})")),
-      (_, Some(username)) => Some(format!("@{username}")),
-      (Some(shown), None) => Some(shown),
-      (None, None) => None,
-   }
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 fn emojis_in(list: &Tree) -> Vec<Emoji> {
@@ -118,12 +91,14 @@ fn emojis_in(list: &Tree) -> Vec<Emoji> {
       .iter()
       .filter_map(|emoji| {
          Some(Emoji {
-            id:        snowflake(emoji.at("id"))?,
-            name:      word(emoji, "name").unwrap_or_else(|| "emoji".to_owned()),
-            animated:  flag(emoji, "animated"),
-            managed:   flag(emoji, "managed"),
+            id:        emoji.id("id")?,
+            name:      emoji.word("name").unwrap_or_else(|| "emoji".to_owned()),
+            animated:  emoji.yes("animated"),
+            managed:   emoji.yes("managed"),
             available: emoji.truth("available").unwrap_or(true),
-            added_by:  adder(emoji),
+            added_by:  emoji
+               .at("user")
+               .and_then(|user| names::both(user.word("global_name"), user.word("username"))),
          })
       })
       .collect()
@@ -236,22 +211,24 @@ fn usage(used: usize, limit: usize, extra_slots: bool) -> (String, String) {
 
 async fn open_inventory(guild: u64) {
    screen::toast("Loading emojis");
-   let info = match fetch(&format!("/guilds/{guild}"), "this server's emojis").await {
+   let info = match rest::load(format!("/guilds/{guild}"), "this server's emojis").await {
       Ok(info) => info,
       Err(reason) => {
          screen::toast(&reason);
          return;
       },
    };
-   let server = word(&info, "name").unwrap_or_else(|| "this server".to_owned());
-   let tier = usize::try_from(number(&info, "premium_tier").unwrap_or(0)).unwrap_or(0);
+   let server = info
+      .word("name")
+      .unwrap_or_else(|| "this server".to_owned());
+   let tier = usize::try_from(info.id("premium_tier").unwrap_or(0)).unwrap_or(0);
    let limit = LIMITS.get(tier).copied().unwrap_or(LIMITS[0]);
    let extra_slots = info
       .list("features")
       .iter()
       .filter_map(Tree::as_text)
       .any(|feature| feature == "MORE_EMOJI");
-   let mut emojis = match fetch(&format!("/guilds/{guild}/emojis"), "the emoji list").await {
+   let mut emojis = match rest::load(format!("/guilds/{guild}/emojis"), "the emoji list").await {
       Ok(list) => emojis_in(&list),
       Err(_) => {
          info
@@ -344,17 +321,8 @@ fn copy_all() {
    ));
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Emoji inventory".to_owned(),
-         icon:   Some(Icon::Named("Inventory".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: false,
-      children:   Vec::new(),
-   }
+fn row_for_menu() -> Row {
+   Row::new("Emoji inventory", "Inventory")
 }
 
 struct EmojiInventory;
@@ -367,18 +335,8 @@ struct EmojiInventory;
 )]
 impl Plugin for EmojiInventory {
    async fn start() -> Result<(), String> {
-      let entry = menu_row();
-      let action = match menus::add(MENU, On::Guild, &entry) {
-         Err(Trouble::OtherSystem) => {
-            menus::add(MENU, Menu::Message, &Row {
-               asks_first: true,
-               ..entry
-            })
-         },
-         placed => placed,
-      }
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      let entry = row_for_menu();
+      menus::keep(MENU, On::Guild, entry)?;
       Ok(())
    }
 

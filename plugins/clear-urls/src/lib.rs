@@ -1,37 +1,23 @@
 mod links;
 mod trackers;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   typing::{
-      self,
-      Moment,
-   },
+   typing,
+   typing::Moment,
 };
 
 const OUTGOING: u32 = 1;
 const INCOMING: u32 = 2;
-
-#[derive(Default)]
-struct State {
-   outgoing: Option<typing::Watch>,
-   incoming: Vec<Listener>,
-}
-
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
 
 struct ClearUrls;
 
@@ -43,15 +29,9 @@ struct ClearUrls;
 impl Plugin for ClearUrls {
    async fn start() -> Result<(), String> {
       let everywhere = Only::ALL;
-      let incoming = vec![
-         events::listen_first(INCOMING, Event::MessageCreate, everywhere)?,
-         events::listen_first(INCOMING, Event::MessageUpdate, everywhere)?,
-      ];
-      let hook = typing::follow(OUTGOING, Moment::Send)?;
-      STATE.with_borrow_mut(|state| {
-         state.outgoing = Some(hook);
-         state.incoming = incoming;
-      });
+      events::listen_first(INCOMING, Event::MessageCreate, everywhere).hold()?;
+      events::listen_first(INCOMING, Event::MessageUpdate, everywhere).hold()?;
+      typing::follow(OUTGOING, Moment::Send).hold()?;
       Ok(())
    }
 

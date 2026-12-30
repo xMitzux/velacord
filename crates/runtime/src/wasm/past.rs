@@ -39,8 +39,8 @@ impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
       values: Vec<String>,
    ) -> Result<Table, String> {
       let files = crate::state()
-         .ok_or("the runtime has not started")?
-         .files_dir();
+         .ok_or("Velacord's core isn't running yet")?
+         .folder_for_files();
       let plugin = owner(accessor);
       let answer = aside(&plugin, move || {
          let database = store::database(&files)?;
@@ -61,14 +61,13 @@ impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
    }
 
    async fn message(accessor: &Accessor<T, Self>, id: u64) -> Option<Resource<Entity>> {
-      let drawn = crate::platform().and_then(|platform| platform.drawn_message(id));
-      let message = match drawn.and_then(|text| serde_json::from_str(&text).ok()) {
-         Some(message) => message,
-         None => {
-            let files = crate::state()?.files_dir();
-            aside(&owner(accessor), move || store::message(&files, id)).await??
-         },
-      };
-      accessor.with(|mut access| access.get().table.push(Entity::owned(message)).ok())
+      let drawn = crate::platform().and_then(|platform| platform.message_on_screen(id));
+      let mut message = drawn.and_then(|text| serde_json::from_str(&text).ok());
+      if message.is_none() {
+         let files = crate::state()?.folder_for_files();
+         message = aside(&owner(accessor), move || store::message(&files, id)).await?;
+      }
+      let message = Entity::owned(message?);
+      accessor.with(|mut access| access.get().keep(message).ok())
    }
 }

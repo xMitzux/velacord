@@ -1,7 +1,4 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    ToJson as _,
@@ -9,21 +6,16 @@ use velacord_sdk::{
    app,
    commands::Hint,
    data::Kind,
-   past::{
-      self,
-      Cell,
-   },
-   rest::{
-      self,
-      Method,
-   },
+   past,
+   rest,
+   rest::Method,
    screen,
    web,
 };
 
 pub const MOST_FILES: usize = 10;
 const MOST_BYTES: usize = 8 << 20;
-const MOST_WAITING: usize = 20;
+const WAITING_AT_MOST: usize = 20;
 const MOST_SUGGESTIONS: usize = 25;
 const SOUNDS_FRESH_MS: u64 = 5 * 60 * 1000;
 pub const GAP: char = '\u{E000}';
@@ -59,9 +51,9 @@ struct Outbox {
    last: u64,
 }
 
-thread_local! {
-   static OUTBOX: RefCell<Outbox> = RefCell::new(Outbox::default());
-   static SOUNDS: RefCell<HashMap<u64, (u64, Vec<Sound>)>> = RefCell::new(HashMap::new());
+velacord_sdk::memory! {
+   OUTBOX: Outbox;
+   SOUNDS: HashMap<u64, (u64, Vec<Sound>)>;
 }
 
 pub fn close_gaps(text: &str) -> String {
@@ -101,7 +93,7 @@ pub fn safe_name(name: &str) -> String {
 
 pub fn queue(job: Job) -> Option<u64> {
    OUTBOX.with_borrow_mut(|outbox| {
-      if outbox.jobs.len() >= MOST_WAITING {
+      if outbox.jobs.len() >= WAITING_AT_MOST {
          return None;
       }
       outbox.last += 1;
@@ -135,11 +127,8 @@ async fn load(url: &str) -> Result<(Vec<u8>, Option<String>), String> {
 }
 
 async fn post(path: String, body: String) -> Result<String, String> {
-   match rest::send(Method::Post, path, Some(body)).await {
-      Ok(response) if (200..300).contains(&response.status) => Ok(response.body.text()),
-      Ok(response) => Err(format!("Discord answered {}", response.status)),
-      Err(err) => Err(format!("Discord couldn't be reached ({})", err.name())),
-   }
+   let answer = rest::finish(Method::Post, path, Some(body)).await?;
+   Ok(answer.body.text())
 }
 
 async fn store(channel: u64, name: &str, kind: &str, bytes: Vec<u8>) -> Result<Sent, String> {
@@ -354,15 +343,6 @@ pub async fn send_sound(channel: u64, sound: &Sound) -> Result<(), String> {
       .map(|_| ())
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
 pub async fn servers(typed: &str) -> Vec<Hint> {
    let query = "SELECT k, COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name')) FROM guilds";
    let Ok(rows) = past::ask(query.to_owned(), Vec::new()).await else {
@@ -373,11 +353,14 @@ pub async fn servers(typed: &str) -> Vec<Hint> {
       .rows
       .iter()
       .filter_map(|row| {
-         let id = cell_text(row.first())?
+         let id = row
+            .any_text(0)?
             .trim_start_matches('0')
             .parse::<u64>()
             .ok()?;
-         let name = cell_text(row.get(1)).filter(|name| name.to_lowercase().contains(&typed))?;
+         let name = row
+            .any_text(1)
+            .filter(|name| name.to_lowercase().contains(&typed))?;
          Some((name, id))
       })
       .collect::<Vec<_>>();

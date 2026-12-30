@@ -5,18 +5,18 @@ use std::{
 
 use phoenix_hook::image::Image;
 
-#[cfg(any(x86_desktop, target_os = "macos"))]
-use crate::redraw::{
-   self,
-   Target,
-};
 use crate::{
    gpui,
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
    modal,
+   redraw::{
+      self,
+      Target,
+   },
    soon::Soon,
 };
 
@@ -31,7 +31,7 @@ mod row;
 pub use self::{
    deleted::install as install_optimistic_delete,
    item::{
-      RenderedAccessory,
+      DrawnExtra,
       Side,
       argb_to_rgba,
       mark_item,
@@ -39,27 +39,26 @@ pub use self::{
    },
    known::{
       active,
-      cached_tint,
-      header_items,
+      known_tint,
+      name_parts,
       redecorate,
    },
    row::{
-      current_rendering_message_id,
+      message_being_drawn,
       set_blurred,
    },
 };
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   if !gpui::supports_accessories() {
-      log::warn!("desktop accessories: GPUI text/push primitives unavailable, skipping");
+   if !gpui::can_take_extras() {
+      log::warn!("rows: text and children can't be added here, nothing is drawn below messages");
       return;
    }
-   let row = match located::MESSAGE_ROW.get(ix) {
-      Ok(row) => row,
-      Err(err) => {
-         log::warn!("desktop accessories: {err}, skipping");
-         return;
-      },
+   let Some(row) = located::MESSAGE_ROW
+      .get(ix)
+      .or_warn("desktop accessories", "skipping")
+   else {
+      return;
    };
    let render = row.draw;
    if row::install(image, row) {
@@ -67,7 +66,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    }
 }
 
-pub fn invalidate_discord_windows() {
+pub fn redraw_all_windows() {
    const GAP: Duration = Duration::from_millis(100);
    static SOON: Soon = Soon::new("velacord-redraw", || {
       modal::force_redraw();
@@ -80,8 +79,5 @@ pub fn invalidate_discord_windows() {
 }
 
 pub fn redraw() {
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   redraw::invalidate_or_fallback(&[Target::Messages]);
-   #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   invalidate_discord_windows();
+   redraw::redraw_somehow(&[Target::Messages]);
 }

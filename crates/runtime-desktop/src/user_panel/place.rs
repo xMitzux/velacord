@@ -16,48 +16,55 @@ use phoenix_sigs::locate::{
    apply_patches,
    user_panel::{
       UserPanel,
-      user_panels,
+      panels_by_user,
    },
    voice_slot::voice_slot,
 };
 
 use super::card;
 use crate::{
-   composer::buttons::ids_hooked,
+   account_in_front,
+   composer::buttons::watches_ids,
    detour::{
       Original,
       guarded,
    },
-   front_account,
    gpui::{
       self,
-      RawDiv,
+      BareBox,
+      FULL_WIDTH,
       RawElement,
-      W_FULL,
    },
    host::{
       WORD,
-      word_at,
+      nth_word,
    },
    located::{
       self,
       LazyMap,
+      OrWarn,
    },
-   modal::DIV_ID,
+   modal::BOX_NAME_CALL,
+   redraw::{
+      self,
+      Target,
+   },
    shape::{
       WIDE,
       holding,
       styled,
    },
    sidebar,
+   switches::ForNow,
 };
 
-type DrawFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
-type WrapFn = unsafe extern "C" fn(place: usize, stack: *mut RawDiv, held: usize) -> usize;
+type DrawCall =
+   unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+type WrapEntry = unsafe extern "C" fn(place: usize, stack: *mut BareBox, held: usize) -> usize;
 #[cfg(arm64_desktop)]
-type WrapFromFn =
-   unsafe extern "C" fn(place: usize, stack: *mut RawDiv, held: usize, back: usize) -> usize;
-type SlotFn = unsafe extern "C" fn(
+type WrapFromCall =
+   unsafe extern "C" fn(place: usize, stack: *mut BareBox, held: usize, back: usize) -> usize;
+type SlotEntry = unsafe extern "C" fn(
    out: *mut u8,
    name: *const u8,
    name_span: usize,
@@ -69,35 +76,37 @@ const MOST_ARGUMENTS: usize = 8;
 const NOT_SHOWN: u8 = 3;
 const NOTHING: u64 = u64::MAX;
 
-static DRAW: Original<DrawFn> = Original::new();
-static WRAP: Original<WrapFn> = Original::new();
-static SLOT: Original<SlotFn> = Original::new();
+static DRAW: Original<DrawCall> = Original::new();
+static WRAP: Original<WrapEntry> = Original::new();
+static SLOT: Original<SlotEntry> = Original::new();
 static FOUND: OnceLock<UserPanel> = OnceLock::new();
 
 thread_local! {
    static IS_DRAWING: Cell<bool> = const { Cell::new(false) };
    static ARE_PLACED: Cell<bool> = const { Cell::new(false) };
-   static WAITING: RefCell<Vec<RawDiv>> = const { RefCell::new(Vec::new()) };
+   static WAITING: RefCell<Vec<BareBox>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if let Err(why) = try_install(image, ix) {
-      log::warn!("user panel: {why}, plugin panels stay off");
+      log::warn!("user panel: {why}, plugins show nothing there");
    }
 }
 
 fn try_install(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), String> {
-   if !ids_hooked() {
+   if !watches_ids() {
       return Err("Div::id is not hooked".to_owned());
    }
-   if !gpui::supports_push_any() {
+   if !gpui::can_append_any() {
       return Err("Div::child for elements was not found".to_owned());
    }
-   let div_id = DIV_ID.load(Ordering::Acquire);
-   if div_id == 0 {
+   let box_name_call = BOX_NAME_CALL.load(Ordering::Acquire);
+   if box_name_call == 0 {
       return Err("Div::id was not found".to_owned());
    }
-   let found = located::get("user_panel::user_panels", || user_panels(ix, div_id))?;
+   let found = located::get("user_panel::panels_by_user", || {
+      panels_by_user(ix, box_name_call)
+   })?;
    if !(1..=MOST_ARGUMENTS).contains(&found.args) || found.anchor.is_empty() {
       return Err(format!(
          "the render takes {} arguments with anchor {:?}",
@@ -105,7 +114,7 @@ fn try_install(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), String> {
       ));
    }
    let found = FOUND.get_or_init(|| found);
-   front_account::install(ix, found.render, found.args);
+   account_in_front::install(ix, found.render, found.args);
    if !hook_wrap(image, found) {
       return Err("the call that wraps the panel is not hooked".to_owned());
    }
@@ -121,7 +130,7 @@ fn try_install(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), String> {
       if found.account_pair {
          "beside the mic"
       } else {
-         "in their own row"
+         "on a row of their own"
       }
    );
    Ok(())
@@ -137,18 +146,17 @@ fn hook_wrap(image: &Image<'static>, found: &UserPanel) -> bool {
    const RETURN: u32 = 3;
 
    let what = "user panel: wrap call";
-   let detour = wrapped_from as WrapFromFn;
+   let detour = wrapped_from as WrapFromCall;
    unsafe { WRAP.at_builder_in(image, found.wrapper, RETURN, detour, what) }
 }
 
 fn hook_slot(image: &Image<'static>, ix: &LazyMap<'_>, render: usize) {
-   let found = match located::get("user_panel::voice_slot_always", || voice_slot(ix, render)) {
-      Ok(found) => found,
-      Err(err) => {
-         return log::warn!("user panel: {err}, plugin panels sit above the panel");
-      },
+   let found = located::get("user_panel::voice_slot_always", || voice_slot(ix, render));
+   let without = "plugin panels sit above the panel";
+   let Some(found) = found.or_warn("user panel", without) else {
+      return;
    };
-   if !unsafe { SLOT.at_call(image, found.slot, slotted, "user panel slot") } {
+   if !unsafe { SLOT.at_call(image, found.slot, slotted, "place in the user panel") } {
       return;
    }
    if let Some(gate) = found.gate {
@@ -173,7 +181,7 @@ pub fn inside() -> bool {
    IS_DRAWING.get()
 }
 
-pub fn is_anchor(id: &[u8]) -> bool {
+pub fn marks_the_spot(id: &[u8]) -> bool {
    FOUND
       .get()
       .is_some_and(|found| found.anchor.as_bytes() == id)
@@ -185,7 +193,7 @@ pub fn join() {
    }
 }
 
-fn all_cards() -> Vec<RawDiv> {
+fn all_cards() -> Vec<BareBox> {
    let mut cards = card::cards();
    if FOUND.get().is_some_and(|found| !found.account_pair) {
       cards.extend(card::account_strip());
@@ -206,20 +214,16 @@ unsafe extern "C" fn drawn(
    let draw = DRAW.function();
    let arguments = [a0, a1, a2, a3, a4, a5, a6, a7];
    let app = arguments[FOUND.wait().args - 1];
-   front_account::observe(&arguments);
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe {
-      crate::redraw::capture_known(crate::redraw::Target::Panel, &arguments);
-   }
-   let was_drawing = IS_DRAWING.replace(true);
+   account_in_front::observe(&arguments);
+   unsafe { redraw::capture_known(Target::Panel, &arguments) };
+   let _drawing = ForNow::set(&IS_DRAWING, true);
    let waiting = WAITING.take();
    ARE_PLACED.set(false);
-   let made = gpui::with_app(ptr::with_exposed_provenance_mut(app), || unsafe {
+   let made = gpui::inside_app(ptr::with_exposed_provenance_mut(app), || unsafe {
       draw(a0, a1, a2, a3, a4, a5, a6, a7)
    });
-   IS_DRAWING.set(was_drawing);
    if !WAITING.replace(waiting).is_empty() {
-      log::warn!("user panel: the render returned before its wrap call");
+      log::warn!("user panel: drawing ended before its wrap call");
    }
    made
 }
@@ -227,7 +231,7 @@ unsafe extern "C" fn drawn(
 #[cfg(arm64_desktop)]
 unsafe extern "C" fn wrapped_from(
    place: usize,
-   stack: *mut RawDiv,
+   stack: *mut BareBox,
    held: usize,
    back: usize,
 ) -> usize {
@@ -237,7 +241,7 @@ unsafe extern "C" fn wrapped_from(
    unsafe { WRAP.function()(place, stack, held) }
 }
 
-unsafe extern "C" fn wrapped(place: usize, stack: *mut RawDiv, held: usize) -> usize {
+unsafe extern "C" fn wrapped(place: usize, stack: *mut BareBox, held: usize) -> usize {
    let is_collapsed = sidebar::collapsed();
    let waiting = WAITING.take();
    let is_first = SLOT.is_hooked() && inside() && !ARE_PLACED.replace(true);
@@ -258,19 +262,19 @@ unsafe extern "C" fn wrapped(place: usize, stack: *mut RawDiv, held: usize) -> u
    unsafe { WRAP.function()(place, stack, held) }
 }
 
-unsafe fn children<'a>(div: *mut RawDiv) -> Option<&'a mut [RawElement]> {
+unsafe fn children<'a>(div: *mut BareBox) -> Option<&'a mut [RawElement]> {
    const INLINE: usize = 2;
    const ROOM: usize = INLINE * size_of::<RawElement>();
 
    let place = gpui::layout()?.div.children;
    unsafe {
       let list = div.cast::<u8>().add(place);
-      let (start, len) = match word_at(list, ROOM) {
+      let (start, len) = match nth_word(list, ROOM) {
          few @ ..=INLINE => (list, few),
          _ => {
             (
-               ptr::with_exposed_provenance_mut(word_at(list, 0)),
-               word_at(list, WORD),
+               ptr::with_exposed_provenance_mut(nth_word(list, 0)),
+               nth_word(list, WORD),
             )
          },
       };
@@ -278,7 +282,7 @@ unsafe fn children<'a>(div: *mut RawDiv) -> Option<&'a mut [RawElement]> {
    }
 }
 
-unsafe fn put_above_account(stack: *mut RawDiv, cards: Vec<RawDiv>) {
+unsafe fn put_above_account(stack: *mut BareBox, cards: Vec<BareBox>) {
    let Some(before) = unsafe { children(stack) }.map(|children| children.len()) else {
       return;
    };
@@ -296,7 +300,7 @@ fn raise<T>(children: &mut [T], before: usize, added: usize) {
 }
 
 const unsafe fn is_empty(element: *const RawElement) -> bool {
-   unsafe { word_at(element.cast(), 0) == 0 }
+   unsafe { nth_word(element.cast(), 0) == 0 }
 }
 
 unsafe extern "C" fn slotted(
@@ -324,16 +328,16 @@ unsafe fn fill(element: *mut RawElement) {
    if cards.is_empty() {
       return;
    }
-   let Some(column) = gpui::v_stack(0.0) else {
+   let Some(column) = gpui::pile_up(0.0) else {
       return;
    };
    let mut column = styled(column, |style| {
-      style.length(style.at.size[WIDE], W_FULL);
+      style.length(style.at.size[WIDE], FULL_WIDTH);
       style.float(style.at.flex.shrink, 0.0);
    });
    let is_free = unsafe { is_empty(element) };
-   if (is_free || gpui::push_any(&mut column, unsafe { &mut *element }))
-      && let Some(column) = gpui::div_any(holding(column, cards))
+   if (is_free || gpui::append_any(&mut column, unsafe { &mut *element }))
+      && let Some(column) = gpui::box_as_any(holding(column, cards))
    {
       unsafe { element.write(column) };
    }

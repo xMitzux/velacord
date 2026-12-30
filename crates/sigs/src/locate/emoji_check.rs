@@ -1,4 +1,4 @@
-use super::stack_arity;
+use super::arguments_on_stack;
 use crate::{
    Found,
    index::{
@@ -97,26 +97,26 @@ fn read_before_test(steps: &[Step]) -> Option<Read> {
 }
 
 fn inlined(ix: &CodeMap<'_>) -> Found<EmojiRule> {
-   const MOST_ARGS: usize = 8;
+   const ARGUMENT_LIMIT: usize = 8;
    let users = ix.source("expressions/src/autocomplete.rs");
    let callees = users.iter().flat_map(Func::calls).settled().into_iter();
    let funcs = callees.filter_map(|callee| ix.func(callee).ok());
    let reads = funcs.filter_map(|func| {
-      let steps = func.flat_steps();
+      let steps = func.plain_steps();
       let read = read_before_test(&steps)?;
       Some((func, steps, read))
    });
-   let (func, steps, read) = reads.single("inlined emoji check")?;
+   let (func, steps, read) = reads.single("emoji check without a function of its own")?;
    let holds_context = |index: &usize| {
       ix.isa.arg(*index).is_some_and(|arg| {
          let copies = RegSet::along(ix.isa, &steps[..=read.at], arg);
          copies.last().is_some_and(|copies| copies.has(read.base))
       })
    };
-   let context = (0..MOST_ARGS).find(holds_context);
+   let context = (0..ARGUMENT_LIMIT).find(holds_context);
    let context = context.ok_or_else(|| format!("{func:?} reads no emoji context it was given"))?;
-   let args = stack_arity(ix, &func).unwrap_or_else(|| ix.isa.arg_regs());
-   if args > MOST_ARGS {
+   let args = arguments_on_stack(ix, &func).unwrap_or_else(|| ix.isa.arg_regs());
+   if args > ARGUMENT_LIMIT {
       return Err(format!("{func:?} takes {args} arguments"));
    }
    EmojiRule::of(&func, read.disp, context, args)

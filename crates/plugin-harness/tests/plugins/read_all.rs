@@ -40,7 +40,7 @@ fn marks_only_servers_with_unread_channels() {
 
       assert_eq!(press(app), [
          "Marking your servers as read",
-         "Marked 1 server as read"
+         "Done, 1 server read"
       ]);
       let acks = bulk_acks(app);
       assert_eq!(acks.len(), 1, "{acks:?}");

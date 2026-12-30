@@ -3,11 +3,7 @@ use std::{
       BTreeMap,
       BTreeSet,
    },
-   fs,
-   io::{
-      self,
-      ErrorKind,
-   },
+   io,
    path::Path,
    sync::Mutex,
 };
@@ -20,10 +16,10 @@ use serde::{
 use crate::{
    Chosen,
    Error,
-   atomic_file,
    io_error,
    shared::held,
    wasm,
+   whole_file,
 };
 
 type Settings = BTreeMap<String, BTreeMap<String, Chosen>>;
@@ -41,12 +37,8 @@ pub(crate) struct Choices {
 static SETTINGS: Mutex<Settings> = Mutex::new(Settings::new());
 
 fn read(path: &Path) -> Result<Choices, Error> {
-   let saved = match fs::read(path) {
-      Ok(saved) => saved,
-      Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Choices::default()),
-      Err(error) => return Err(io_error(path)(error)),
-   };
-   Ok(serde_json::from_slice(&saved).unwrap_or_else(|error| {
+   let saved = whole_file::load_json(path).map_err(io_error(path))?;
+   Ok(saved.unwrap_or_else(|error| {
       log::error!("{}: {error}", path.display());
       Choices::default()
    }))
@@ -64,8 +56,8 @@ pub(crate) fn save() {
    };
    let mut settings = held(&SETTINGS);
    let mut choices = Choices {
-      staff: crate::staff_enabled(),
-      remote_shell: crate::remote_shell_enabled(),
+      staff: crate::is_staff_allowed(),
+      remote_shell: crate::is_shell_allowed(),
       ..Choices::default()
    };
    if let Some(host) = wasm::host() {
@@ -75,18 +67,29 @@ pub(crate) fn save() {
       settings.extend(host.chosen());
    }
    choices.settings.clone_from(&settings);
-   let path = state.choices_path();
+   let path = state.file_of_choices();
    if let Err(error) = write(&path, &choices) {
       log::error!("{}: {error}", path.display());
    }
 }
 
+pub(crate) fn forget_switch(path: &Path, name: &str) -> Result<(), Error> {
+   let mut choices = read(path)?;
+   let was_on = choices.enabled.remove(name);
+   if choices.disabled.remove(name) || was_on {
+      write(path, &choices).map_err(io_error(path))?;
+   }
+   Ok(())
+}
+
 fn write(path: &Path, choices: &Choices) -> io::Result<()> {
-   atomic_file::write_if_changed(path, &serde_json::to_vec(choices)?)
+   whole_file::write_only_changes(path, &serde_json::to_vec(choices)?)
 }
 
 #[cfg(test)]
 mod tests {
+   use std::fs;
+
    use super::*;
 
    #[test]
@@ -97,11 +100,17 @@ mod tests {
       write(&path, &serde_json::from_str(text).unwrap()).unwrap();
       let saved = read(&path).unwrap();
       let written = fs::read_to_string(&path).unwrap();
+      for name in ["b", "c", "gone"] {
+         forget_switch(&path, name).unwrap();
+      }
+      let forgotten = read(&path).unwrap();
       fs::write(&path, "{broken").unwrap();
       let broken = read(&path).unwrap();
       fs::remove_file(&path).unwrap();
       assert!(saved.staff && !saved.remote_shell && saved.settings.contains_key("gone"));
       assert_eq!(written, text);
+      assert!(forgotten.enabled.is_empty() && forgotten.disabled.is_empty());
+      assert!(forgotten.staff && forgotten.settings.contains_key("gone"));
       assert!(broken.settings.is_empty() && !broken.staff);
    }
 }

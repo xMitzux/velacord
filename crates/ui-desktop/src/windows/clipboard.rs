@@ -25,8 +25,8 @@ use windows_sys::Win32::{
 };
 
 use super::{
-   last_error,
    wide,
+   windows_error,
 };
 use crate::Error;
 
@@ -38,7 +38,7 @@ struct Clipboard;
 impl Clipboard {
    fn open() -> Result<Self, Error> {
       if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
-         return Err(last_error("OpenClipboard"));
+         return Err(windows_error("OpenClipboard"));
       }
       Ok(Self)
    }
@@ -54,14 +54,15 @@ struct Memory(HGLOBAL);
 
 impl Memory {
    fn filled(units: &[u16]) -> Result<Self, Error> {
-      let memory = Self(unsafe { GlobalAlloc(GMEM_MOVEABLE, size_of_val(units)) });
-      if memory.0.is_null() {
-         return Err(last_error("GlobalAlloc"));
+      let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, size_of_val(units)) };
+      if memory.is_null() {
+         return Err(windows_error("GlobalAlloc"));
       }
+      let memory = Self(memory);
       unsafe {
          let place = GlobalLock(memory.0).cast::<u16>();
          if place.is_null() {
-            return Err(last_error("GlobalLock"));
+            return Err(windows_error("GlobalLock"));
          }
          place.copy_from_nonoverlapping(units.as_ptr(), units.len());
          GlobalUnlock(memory.0);
@@ -71,7 +72,7 @@ impl Memory {
 
    fn give_to(self, _clipboard: &Clipboard) -> Result<(), Error> {
       if unsafe { SetClipboardData(TEXT, self.0) }.is_null() {
-         return Err(last_error("SetClipboardData"));
+         return Err(windows_error("SetClipboardData"));
       }
       std::mem::forget(self);
       Ok(())
@@ -80,9 +81,7 @@ impl Memory {
 
 impl Drop for Memory {
    fn drop(&mut self) {
-      if !self.0.is_null() {
-         unsafe { GlobalFree(self.0) };
-      }
+      unsafe { GlobalFree(self.0) };
    }
 }
 
@@ -90,7 +89,7 @@ pub fn copy(text: &str) -> Result<(), Error> {
    let memory = Memory::filled(&wide(text))?;
    let clipboard = Clipboard::open()?;
    if unsafe { EmptyClipboard() } == 0 {
-      return Err(last_error("EmptyClipboard"));
+      return Err(windows_error("EmptyClipboard"));
    }
    memory.give_to(&clipboard)
 }

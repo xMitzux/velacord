@@ -1,25 +1,22 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
+   Hold,
    Icon,
    Spot,
+   ToJson,
    app,
+   build,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -48,7 +45,7 @@ use velacord_sdk::{
 
 const KEY: &str = "collections";
 const PICKER_BUTTON: u32 = 1;
-const GIF_ACTION: u32 = 2;
+const ACTION_ON_GIF: u32 = 2;
 const PAGE_ROOT: u32 = 3;
 const NEW_ROOT: u32 = 4;
 const NEW_INPUT: u32 = 5;
@@ -94,14 +91,13 @@ struct Page {
 #[derive(Default)]
 struct State {
    button: Option<(Node, Shown)>,
-   action: Option<Entry>,
    page:   Option<Page>,
    acts:   HashMap<u32, Act>,
    naming: Option<(Shown, Gif, String)>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load() -> Vec<Collection> {
@@ -119,22 +115,6 @@ fn save(collections: &[Collection]) -> bool {
    }
 }
 
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
 fn node(tag: u32, component: &Part) -> Option<Node> {
    Node::new(tag, component)
       .inspect_err(|err| app::warn(&format!("building the collections page: {}", err.name())))
@@ -150,14 +130,7 @@ fn stack(gap: Gap, align: Align, wrap: bool) -> Stack {
 }
 
 fn text(value: &str, style: Lettering) -> Option<Node> {
-   node(
-      0,
-      &Part::Words(Words {
-         text:      value.to_owned(),
-         lettering: style,
-         color:     None,
-      }),
-   )
+   node(0, &Part::from(Words::new(value, style)))
 }
 
 fn button(tag: u32, label: &str, icon: Option<&str>, style: ButtonLook) -> Option<Node> {
@@ -204,18 +177,7 @@ fn badge(value: &str, color: u32) -> Option<Node> {
 }
 
 fn fit(gif: &Gif, width: u32, height: u32) -> (u32, u32) {
-   if gif.width == 0 || gif.height == 0 {
-      return (width, height);
-   }
-   let scale =
-      (f64::from(width) / f64::from(gif.width)).min(f64::from(height) / f64::from(gif.height));
-   #[expect(
-      clippy::cast_possible_truncation,
-      clippy::cast_sign_loss,
-      reason = "fits the box"
-   )]
-   let side = |length: u32| (f64::from(length) * scale).round().max(1.0) as u32;
-   (side(gif.width), side(gif.height))
+   build::fit(gif.width, gif.height, width, height)
 }
 
 fn body(collections: &[Collection]) -> Option<(Node, HashMap<u32, Act>)> {
@@ -380,7 +342,7 @@ fn add_to(collections: &mut Vec<Collection>, index: usize, gif: Gif) -> bool {
    true
 }
 
-fn open_naming(gif: Gif) -> Option<()> {
+fn show_naming(gif: Gif) -> Option<()> {
    let root = node(
       NEW_ROOT,
       &Part::Column(stack(Gap::Medium, Align::Stretch, false)),
@@ -449,7 +411,7 @@ async fn send_gif(channel: u64, url: &str) {
    let result = rest::send(
       Method::Post,
       format!("/channels/{channel}/messages"),
-      Some(format!("{{\"content\":{}}}", quoted(url))),
+      Some(format!("{{\"content\":{}}}", url.to_json())),
    )
    .await;
    match result {
@@ -459,7 +421,7 @@ async fn send_gif(channel: u64, url: &str) {
          screen::toast("Discord didn't send the GIF. You may not be allowed to post here");
       },
       Err(err) => {
-         app::warn(&format!("sending a GIF: {}", err.name()));
+         app::warn(&format!("the GIF can't be sent: {}", err.name()));
          screen::toast("Couldn't send the GIF. Try again in a moment");
       },
    }
@@ -470,12 +432,12 @@ async fn import_favorites() {
       Ok(list) => list,
       Err(err) => {
          app::warn(&format!("reading favorite GIFs: {err:?}"));
-         screen::toast("Couldn't read your favorite GIFs");
+         screen::toast("Your favorite GIFs can't be read");
          return;
       },
    };
    if favorites.is_empty() {
-      screen::toast("You have no favorite GIFs yet");
+      screen::toast("There are no GIFs in your favorites so far");
       return;
    }
    let mut collections = load();
@@ -521,7 +483,7 @@ async fn run_act(act: Act, place: &Spot) {
             return;
          };
          let Some(channel) = place.channel else {
-            screen::toast("Open a channel first");
+            screen::toast("Go to a channel before you do this");
             return;
          };
          send_gif(channel, &gif.url).await;
@@ -532,7 +494,7 @@ async fn run_act(act: Act, place: &Spot) {
             .and_then(|collection| collection.gifs.get(position))
          {
             screen::copy(&gif.url);
-            screen::toast("Copied the GIF link");
+            screen::toast("The GIF's link is copied");
          }
       },
       Act::Remove(index, position) => {
@@ -585,31 +547,25 @@ struct GifCollections;
 )]
 impl Plugin for GifCollections {
    async fn start() -> Result<(), String> {
-      let action = menus::add(
-         GIF_ACTION,
+      menus::add(
+         ACTION_ON_GIF,
          Menu::Gif,
-         &Row::of(Choice {
-            label:  "Add to a collection".to_owned(),
-            icon:   Some(Icon::Drawn(FOLDER.to_owned())),
-            danger: false,
-         }),
+         &Row::of(Choice::new("Add to a collection").drawn(Icon::Drawn(FOLDER.to_owned()))),
       )
-      .map_err(|err| format!("no GIF menu: {}", err.name()))?;
+      .needed("no GIF menu")?;
       let picker = Node::new(
          PICKER_BUTTON,
-         &Part::Button(Button {
-            label:    "Open GIF collections".to_owned(),
-            icon:     Some(Icon::Drawn(FOLDER.to_owned())),
-            look:     ButtonLook::Symbol,
-            active:   false,
-            disabled: false,
-         }),
+         &Part::from(Button::new("Open GIF collections", ButtonLook::Symbol).drawn(FOLDER)),
       )?;
       let mounted = screen::place(Slot::GifPicker, &picker)
-         .inspect_err(|err| app::note(&format!("no GIF picker button: {}", err.name())))
+         .inspect_err(|err| {
+            app::note(&format!(
+               "the GIF picker stays without its button: {}",
+               err.name()
+            ))
+         })
          .ok();
       STATE.with_borrow_mut(|state| {
-         state.action = Some(action);
          state.button = mounted.map(|mounted| (picker, mounted));
       });
       Ok(())
@@ -625,19 +581,9 @@ impl Plugin for GifCollections {
       let mut collections = load();
       let mut options = collections
          .iter()
-         .map(|collection| {
-            Choice {
-               label:  collection.name.clone(),
-               icon:   None,
-               danger: false,
-            }
-         })
+         .map(|collection| Choice::new(collection.name.clone()))
          .collect::<Vec<_>>();
-      options.push(Choice {
-         label:  "New collection".to_owned(),
-         icon:   None,
-         danger: false,
-      });
+      options.push(Choice::new("New collection"));
       let Some(picked) =
          screen::ask(Some("Add to which collection?".to_owned()), None, options).await
       else {
@@ -645,7 +591,7 @@ impl Plugin for GifCollections {
       };
       let index = usize::try_from(picked).unwrap_or(usize::MAX);
       if index >= collections.len() {
-         if open_naming(gif).is_none() {
+         if show_naming(gif).is_none() {
             screen::toast("Couldn't open the new collection box");
          }
          return;

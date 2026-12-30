@@ -1,29 +1,23 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
+   Hold,
    Icon,
    Tree,
    app,
+   lists,
    lists::{
-      self,
       RuleSet,
       Which,
    },
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   options,
+   options::OptionRow,
    screen,
    store,
 };
@@ -41,11 +35,10 @@ enum Hook {
 struct State {
    hidden: BTreeSet<u64>,
    rules:  Option<RuleSet>,
-   menus:  Vec<Entry>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load() -> BTreeSet<u64> {
@@ -110,25 +103,20 @@ fn change(id: u64, hide: bool) {
 }
 
 fn row(label: &str, icon: Option<Icon>) -> Row {
-   Row {
-      face:       Choice {
-         label: label.to_owned(),
-         icon,
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+   Row::of(Choice {
+      label: label.to_owned(),
+      icon,
+      danger: false,
+   })
+   .asking()
 }
 
-fn define_settings() {
-   options::show(&[OptionRow {
-      key:     SHOW_ALL.to_owned(),
-      title:   "Show all hidden servers".to_owned(),
-      about:   Some("Puts every server you hid back into the server list".to_owned()),
-      control: Control::Button(None),
-   }]);
+fn set_up_settings() {
+   options::show(&[OptionRow::button([
+      SHOW_ALL,
+      "Show all hidden servers",
+      "Puts every server you hid back into the server list",
+   ])]);
 }
 
 struct HideServers;
@@ -144,13 +132,13 @@ struct HideServers;
 )]
 impl Plugin for HideServers {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       if !lists::powers(Which::Servers).hide {
          app::note("this Discord build cannot hide servers");
          return Ok(());
       }
       let list_rules = lists::rules(Which::Servers).map_err(|err| err.name().to_owned())?;
-      let menus = [
+      for (hook, action) in [
          (
             Hook::Hide,
             row("Hide server", Some(Icon::Named("EyeSlash".to_owned()))),
@@ -159,18 +147,12 @@ impl Plugin for HideServers {
             Hook::Show,
             row("Show server again", Some(Icon::Named("Eye".to_owned()))),
          ),
-      ]
-      .into_iter()
-      .filter_map(|(hook, action)| {
-         menus::add(hook, On::Guild, &action)
-            .inspect_err(|err| app::note(&format!("no server menu row: {}", err.name())))
-            .ok()
-      })
-      .collect();
+      ] {
+         menus::add(hook, On::Guild, &action).offer("the menu of servers stays without its row");
+      }
       STATE.with_borrow_mut(|state| {
          state.hidden = load();
          state.rules = Some(list_rules);
-         state.menus = menus;
       });
       apply();
       Ok(())

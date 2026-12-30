@@ -1,114 +1,68 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    app,
+   coding,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
       PickedFile,
+      Slash,
       Takes,
    },
    screen,
-   web::{
-      self,
-      WebTrouble,
-   },
+   web,
+   web::WebTrouble,
 };
 
 const NEST_UPLOAD: &str = "https://nest.rip/api/files/upload";
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const NAME_LETTERS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Service {
-   #[offer(value = "zipline", label = "Zipline")]
-   Zipline,
-   #[offer(value = "nest", label = "Nest")]
-   Nest,
-   #[offer(value = "webdav", label = "WebDAV")]
-   WebDav,
-}
+velacord_sdk::options! {
+   service = one_of Service {
+      *Zipline "Zipline",
+      Nest "Nest",
+      WebDav as "webdav" "WebDAV",
+   },
+      "Upload service",
+      "Where /upload puts your files";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "service",
-      title = "Upload service",
-      about = "Where /upload puts your files",
-      usual = Service::Zipline
-   )]
-   service:         Service,
-   #[option(
-      key = "ziplineUrl",
-      title = "Zipline address",
-      about = "The address of your Zipline, like https://files.example.com",
-      usual = ""
-   )]
-   zipline_url:     String,
-   #[option(
-      key = "ziplineToken",
-      title = "Zipline token",
-      about = "Found in your Zipline under Manage token",
-      usual = "",
-      secret
-   )]
-   zipline_token:   String,
-   #[option(
-      key = "nestToken",
-      title = "Nest token",
-      about = "Your Nest API token",
-      usual = "",
-      secret
-   )]
-   nest_token:      String,
-   #[option(
-      key = "webdavFolder",
-      title = "WebDAV folder",
-      about = "The folder address files are saved to, like https://cloud.example.com/remote.php/dav/files/me/uploads",
-      usual = ""
-   )]
-   webdav_folder:   String,
-   #[option(
-      key = "webdavUser",
-      title = "WebDAV user name",
-      about = "Leave empty if no login is needed",
-      usual = ""
-   )]
-   webdav_user:     String,
-   #[option(
-      key = "webdavPassword",
-      title = "WebDAV password",
-      about = "An app password works best",
-      usual = "",
-      secret
-   )]
-   webdav_password: String,
-   #[option(
-      key = "webdavPublic",
-      title = "WebDAV public address",
-      about = "Where others can open the files, like https://files.example.com. Empty uses the folder address",
-      usual = ""
-   )]
-   webdav_public:   String,
-   #[option(
-      key = "randomName",
-      title = "Give files a random name",
-      about = "Hides the original file name, keeps the extension",
-      usual = false
-   )]
-   random_name:     bool,
-   #[option(
-      key = "sendNow",
-      title = "Send the link right away",
-      about = "When off, the link goes into the message box so you can add text first",
-      usual = false
-   )]
-   send_now:        bool,
+   zipline_url = line,
+      "Zipline address",
+      "The address of your Zipline, like https://files.example.com";
+
+   zipline_token = secret,
+      "Zipline token",
+      "Found in your Zipline under Manage token";
+
+   nest_token = secret,
+      "Nest token",
+      "Your Nest API token";
+
+   webdav_folder = line,
+      "WebDAV folder",
+      "The folder address files are saved to, like https://cloud.example.com/remote.php/dav/files/me/uploads";
+
+   webdav_user = line,
+      "WebDAV user name",
+      "Leave empty if no login is needed";
+
+   webdav_password = secret,
+      "WebDAV password",
+      "An app password works best";
+
+   webdav_public = line,
+      "WebDAV public address",
+      "Where others can open the files, like https://files.example.com. Empty uses the folder address";
+
+   random_name = switch(off),
+      "Give files a random name",
+      "Hides the original file name, keeps the extension";
+
+   send_now = switch(off),
+      "Send the link right away",
+      "When off, the link goes into the message box so you can add text first";
 }
 
 #[derive(Clone)]
@@ -150,33 +104,13 @@ impl From<Options> for Setup {
    }
 }
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static SETUP: RefCell<Option<Setup>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
+velacord_sdk::memory! {
+   SETUP: Option<Setup>;
+   BUSY: bool;
 }
 
 fn setup() -> Setup {
    SETUP.with_borrow_mut(|cached| cached.get_or_insert_with(|| Options::load().into()).clone())
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let joined = chunk.iter().enumerate().fold(0u32, |acc, (at, byte)| {
-         acc | (u32::from(*byte) << (16 - 8 * at))
-      });
-      for at in 0..4 {
-         if at <= chunk.len() {
-            out.push(char::from(
-               BASE64[((joined >> (18 - 6 * at)) & 0x3F) as usize],
-            ));
-         } else {
-            out.push('=');
-         }
-      }
-   }
-   out
 }
 
 fn extension(name: &str) -> &str {
@@ -206,33 +140,12 @@ fn random_name(original: &str) -> String {
 }
 
 fn safe_name(name: &str) -> String {
-   let cleaned = name
-      .chars()
-      .map(|letter| {
-         if letter.is_alphanumeric() || matches!(letter, '.' | '-' | '_') {
-            letter
-         } else {
-            '_'
-         }
-      })
-      .collect::<String>();
-   if cleaned.trim_matches('.').is_empty() {
-      "file".to_owned()
-   } else {
-      cleaned
+   let odd = |letter: char| !letter.is_alphanumeric() && !"._-".contains(letter);
+   let name = name.replace(odd, "_");
+   if name.bytes().all(|letter| letter == b'.') {
+      return "file".to_owned();
    }
-}
-
-fn encoded_path(name: &str) -> String {
-   let mut out = String::with_capacity(name.len());
-   for byte in name.bytes() {
-      if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'~') {
-         out.push(char::from(byte));
-      } else {
-         out.push_str(&format!("%{byte:02X}"));
-      }
-   }
-   out
+   name
 }
 
 fn multipart(file: &PickedFile, name: &str) -> (String, Vec<u8>) {
@@ -342,7 +255,7 @@ async fn to_webdav(setup: &Setup, file: &PickedFile, name: &str) -> Result<Strin
    if setup.webdav_folder.is_empty() {
       return Err("Add your WebDAV folder in the plugin settings first.");
    }
-   let path = encoded_path(name);
+   let path = coding::percent(name);
    let mut headers = vec![(
       "Content-Type".to_owned(),
       if file.kind.is_empty() {
@@ -353,7 +266,7 @@ async fn to_webdav(setup: &Setup, file: &PickedFile, name: &str) -> Result<Strin
    )];
    if !setup.webdav_user.is_empty() {
       let login =
-         encode_base64(format!("{}:{}", setup.webdav_user, setup.webdav_password).as_bytes());
+         coding::base64(format!("{}:{}", setup.webdav_user, setup.webdav_password).as_bytes());
       headers.push(("Authorization".to_owned(), format!("Basic {login}")));
    }
    let response = web::fetch(web::Request {
@@ -375,14 +288,8 @@ async fn to_webdav(setup: &Setup, file: &PickedFile, name: &str) -> Result<Strin
    Ok(format!("{base}/{path}"))
 }
 
-fn shape() -> Form {
-   Form::Fields(vec![Field {
-      name: "file".to_owned(),
-      about: "The file to upload".to_owned(),
-      takes: Takes::File,
-      needed: true,
-      ..Default::default()
-   }])
+fn shape() -> Vec<Field> {
+   vec![Field::new(Takes::File, "file", "The file to upload").needed()]
 }
 
 async fn run_upload(file: PickedFile) -> commands::Answer {
@@ -431,15 +338,12 @@ struct FileUpload;
 )]
 impl Plugin for FileUpload {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
+      Slash::new(
          "upload",
          "Uploads a file to your own storage and gives you the link",
-         None,
-         &shape(),
       )
-      .map_err(|_| "Couldn't add the /upload command".to_owned())?;
-      COMMAND.set(Some(command));
+      .asks(shape())
+      .needed(0u32)?;
       Ok(())
    }
 

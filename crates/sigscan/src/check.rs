@@ -3,8 +3,8 @@ use std::fmt::LowerHex;
 use misstep::Report;
 use phoenix_sigs::{
    Found,
-   MACOS_MALLOC,
-   MACOS_REEXEC,
+   MAC_MALLOC,
+   MAC_RESTART,
    file::Machine,
    index::CodeMap,
    locate::{
@@ -44,7 +44,7 @@ impl Results {
             ("MISS", why)
          },
       };
-      println!("{mark}  {name:<20} {text}");
+      println!("{mark}  {name:<36} {text}");
    }
 }
 
@@ -53,7 +53,7 @@ fn hex(addr: impl LowerHex) -> String {
 }
 
 fn needs<'f, T>(found: &'f Found<T>, what: &str) -> Found<&'f T> {
-   found.as_ref().map_err(|_| format!("needs {what}"))
+   found.as_ref().map_err(|_| format!("waits for {what}"))
 }
 
 pub fn named(ix: &CodeMap<'_>, part: &str) {
@@ -70,20 +70,20 @@ pub fn everything(ix: &CodeMap<'_>, machine: Machine, mac: bool) -> misstep::Res
    let mut results = Results::default();
    let registry = ix.registry();
    results.add(
-      "gateway registry",
+      "gateway: list of events",
       registry
          .clone()
          .map(|registry| format!("{} events", registry.iter().count())),
    );
    results.add(
-      "handler ok word",
+      "gateway: answer that means ok",
       registry
-         .and_then(|registry| registry.ok_word(ix.image, ix.isa))
+         .and_then(|registry| registry.word_for_ok(ix.image, ix.isa))
          .map(hex),
    );
 
    let x86 = machine == Machine::X86_64;
-   let arm = machine == Machine::Aarch64 && !ix.image.find_data(DESKTOP_APP).is_empty();
+   let arm = machine == Machine::Aarch64 && !ix.image.search_data(DESKTOP_APP).is_empty();
    if x86 || arm {
       start(&mut results, ix, x86, mac);
       network(&mut results, ix, x86);
@@ -91,11 +91,11 @@ pub fn everything(ix: &CodeMap<'_>, machine: Machine, mac: bool) -> misstep::Res
    }
    if !mac && !ix.image.has_pdata() {
       results.add(
-         "wayland frame",
-         locate::wayland_frame(ix).map(|found| format!("{found:x?}")),
+         "window: frame on wayland",
+         locate::frame_on_wayland(ix).map(|found| format!("{found:x?}")),
       );
       results.add(
-         "primary display",
+         "window: main screen",
          locate::main_screen(ix).map(|found| format!("{found:x?}")),
       );
    }
@@ -104,7 +104,11 @@ pub fn everything(ix: &CodeMap<'_>, machine: Machine, mac: bool) -> misstep::Res
    }
    match results.missed {
       0 => Ok(()),
-      missed => Err(Report::msg(format!("{missed} locators missed this build"))),
+      missed => {
+         Err(Report::msg(format!(
+            "{missed} places weren't found on this build"
+         )))
+      },
    }
 }
 
@@ -112,33 +116,33 @@ fn start(results: &mut Results, ix: &CodeMap<'_>, x86: bool, mac: bool) {
    let windows = ix.image.has_pdata();
    if windows && x86 {
       results.add(
-         "Windows restart",
-         locate::windows_restart_script(ix.image).map(|found| hex(found.at)),
+         "start: restart on windows",
+         locate::script_on_windows(ix.image).map(|found| hex(found.at)),
       );
    }
    if mac {
       results.add(
-         "relaunch",
+         "start: restart on mac",
          macos::relaunch(ix).map(|found| format!("{found:x?}")),
       );
    }
    if mac && !x86 {
       for (name, text, without) in [
          (
-            "malloc re-exec",
-            MACOS_REEXEC,
-            "the loader waits for a restart this build never does",
+            "start: second start for malloc",
+            MAC_RESTART,
+            "here nobody restarts, but the loader would wait for it",
          ),
          (
-            "malloc settings",
-            MACOS_MALLOC,
+            "start: options of malloc",
+            MAC_MALLOC,
             "the loader can't tell a start that never restarts",
          ),
       ] {
-         let place = ix.image.find_data(text.as_bytes()).first().copied();
+         let place = ix.image.search_data(text.as_bytes()).first().copied();
          results.add(name, place.map(hex).ok_or_else(|| without.to_owned()));
       }
-      let pages = macos::pages_under_frame(ix).map(|found| {
+      let pages = macos::shows_pages_below(ix).map(|found| {
          match found {
             macos::UnderFrame::Getter(func) => hex(func),
             macos::UnderFrame::Reads(patches) => {
@@ -149,33 +153,37 @@ fn start(results: &mut Results, ix: &CodeMap<'_>, x86: bool, mac: bool) {
             },
          }
       });
-      results.add("pages under frame", pages);
+      results.add("window: frame around the pages", pages);
    }
    results.add(
-      "access enforced",
+      "access: checks that say no",
       locate::access_enforced_patches(ix).map(|found| format!("{found:x?}")),
    );
    if !mac && !windows {
-      let name = if x86 { "va scaler lookup" } else { "va scaler" };
-      results.add(name, video::va_scaler(ix).map(|skip| hex(skip.site)));
+      let name = if x86 {
+         "video: search for the va scaler"
+      } else {
+         "video: va scaler"
+      };
+      results.add(name, video::scaler_for_va(ix).map(|skip| hex(skip.site)));
    }
 }
 
 fn network(results: &mut Results, ix: &CodeMap<'_>, x86: bool) {
-   let http = http::http_transport(ix);
+   let http = http::transport_for_http(ix);
    let http = http.as_ref().map_err(Clone::clone);
    let transport = http.clone().and_then(|http| {
       if x86 {
-         locate::entry_moved(ix.image, http.send.func)?;
+         locate::entry_bytes_to_move(ix.image, http.send.func)?;
       }
       let (sends, polls) = (http.send.slots.len(), http.poll.slots.len());
       let (send, poll) = (http.send.func, http.poll.func);
       Ok(format!(
-         "send {send:#x} ({sends} slots), poll {poll:#x} ({polls} slots), request {:x?}",
+         "sent by {send:#x} ({sends} slots), polled by {poll:#x} ({polls} slots), asked with {:x?}",
          http.request
       ))
    });
-   results.add("http transport", transport);
+   results.add("requests: way out", transport);
    let responses = http.clone().and_then(|http| {
       let layout = http
          .response
@@ -183,36 +191,43 @@ fn network(results: &mut Results, ix: &CodeMap<'_>, x86: bool) {
          .map_err(|err| format!("{:#x} {err}", http.poll.func))?;
       Ok(format!("{:#x} {layout:x?}", http.poll.func))
    });
-   results.add("http responses", responses);
+   results.add("requests: way back", responses);
    let requests = http
       .clone()
-      .and_then(|http| http::plugin_requests(ix, http));
+      .and_then(|http| http::requests_by_plugins(ix, http));
    results.add(
-      "plugin requests",
+      "requests: sent for plugins",
       requests.map(|found| format!("{found:x?}")),
    );
    let send = gateway::send(ix).map(|send| {
       format!(
-         "{:#x} ({} slots, ok {:#x})",
+         "{:#x} with {} slots, fine when {:#x}",
          send.send,
          send.slots.len(),
          send.sent
       )
    });
-   results.add("gateway send", send);
+   results.add("gateway: way out", send);
    let observers = gateway::dispatch_watch(ix);
    results.add(
-      "dispatch observers",
-      observers.map(|found| format!("register {:#x}, lock {:#x}", found.register, found.lock)),
+      "gateway: watchers",
+      observers.map(|found| {
+         format!(
+            "registers at {:#x}, locks at {:#x}",
+            found.register, found.lock
+         )
+      }),
    );
    if x86 {
       let memory = http.and_then(|http| {
          match (http.heap.alloc, http.heap.free) {
-            (Some(alloc), Some(dealloc)) => Ok(format!("alloc {alloc:#x}, dealloc {dealloc:#x}")),
-            (alloc, dealloc) => Err(format!("alloc {alloc:x?}, dealloc {dealloc:x?}")),
+            (Some(alloc), Some(dealloc)) => {
+               Ok(format!("allocates at {alloc:#x}, frees at {dealloc:#x}"))
+            },
+            (alloc, dealloc) => Err(format!("allocates at {alloc:x?}, frees at {dealloc:x?}")),
          }
       });
-      results.add("host allocator", memory);
+      results.add("memory: allocator", memory);
    }
 }
 
@@ -241,65 +256,78 @@ fn dialog_text(found: &modal::Modal) -> String {
 
 fn windows(results: &mut Results, ix: &CodeMap<'_>, x86: bool) {
    let builders = gpui::gpui(ix);
-   let builders = needs(&builders, "the GPUI builders");
+   let builders = needs(&builders, "what GPUI builds with");
    if !x86 {
       let memory = builders
          .clone()
-         .and_then(|gpui| http::host_allocator(ix, gpui.alloc));
+         .and_then(|gpui| http::allocator_of_discord(ix, gpui.alloc));
       results.add(
-         "host allocator",
-         memory.map(|(alloc, dealloc)| format!("alloc {alloc:#x}, dealloc {dealloc:#x}")),
+         "memory: allocator",
+         memory.map(|(alloc, dealloc)| format!("allocates at {alloc:#x}, frees at {dealloc:#x}")),
       );
    }
    let layouts = builders
       .clone()
-      .and_then(|gpui| gpui_layout::gpui_layouts(ix, gpui));
+      .and_then(|gpui| gpui_layout::all_shapes(ix, gpui));
    results.add(
-      "gpui layouts",
+      "gpui: sizes and fields",
       layouts
          .as_ref()
          .map(|found| format!("{found:x?}"))
          .map_err(Clone::clone),
    );
-   let layouts = needs(&layouts, "the GPUI layouts");
+   let layouts = needs(&layouts, "how GPUI lays things out");
 
    let pictures = layouts
       .clone()
-      .and_then(|layouts| image::img_builders(ix, layouts.div.interactivity.bytes));
-   results.add("img builders", pictures.map(|found| format!("{found:x?}")));
+      .and_then(|layouts| image::img_parts(ix, layouts.div.interactivity.bytes));
+   results.add(
+      "gpui: image nodes",
+      pictures.map(|found| format!("{found:x?}")),
+   );
    let dialog = builders
       .clone()
       .and_then(|gpui| modal::modal(ix, gpui.div.finish, &layouts.clone()?.div));
-   results.add("native modal", dialog.map(|found| dialog_text(&found)));
+   results.add(
+      "dialog: own window",
+      dialog.map(|found| dialog_text(&found)),
+   );
    let clicks = layouts
       .clone()
       .and_then(|layouts| modal::dismiss(ix, &layouts.div));
    if !x86 {
       results.add(
-         "mouse down",
+         "mouse: pressed",
          clicks
             .as_ref()
             .map(|found| format!("{found:x?}"))
             .map_err(Clone::clone),
       );
    }
-   let blocking = clicks
+   let blocking = layouts
+      .clone()
+      .and_then(|layouts| modal::mouse_blocking(ix, &layouts.div));
+   results.add(
+      "mouse: kept from what's behind",
+      blocking.map(|found| format!("{found:x}")),
+   );
+   let behavior = clicks
       .and_then(|clicks| modal::hitbox_behavior(ix, &layouts.clone()?.div, clicks.listeners.at));
    results.add(
-      "hitbox behavior",
-      blocking.map(|found| format!("{found:x?}")),
+      "mouse: what a box lets through",
+      behavior.map(|found| format!("{found:x?}")),
    );
 
    if x86 {
       only_x86(results, ix, builders, layouts);
    } else {
       results.add(
-         "scale fade",
+         "dialog: growing in",
          scale_fade::scale_fade(ix).map(|found| format!("{found:x?}")),
       );
       results.add(
-         "message json",
-         message::message_writer(ix).map(|found| format!("{found:x?}")),
+         "messages: from json",
+         message::writer_to_message(ix).map(|found| format!("{found:x?}")),
       );
    }
 }
@@ -311,19 +339,25 @@ fn only_x86(
    layouts: Found<&GpuiLayout>,
 ) {
    results.add(
-      "style offsets",
+      "gpui: fields of a style",
       layouts
          .clone()
          .map(|layouts| format!("{:x?}", layouts.style)),
    );
-   let hover = builders.and_then(|gpui| gpui::hover_style(ix, gpui, layouts?));
-   results.add("hover style", hover.map(|found| format!("{found:x?}")));
+   let hover = builders.and_then(|gpui| gpui::dress_hover(ix, gpui, layouts?));
    results.add(
-      "icon names",
-      menu::icon_names(ix.image).map(|names| format!("{} names", names.len())),
+      "gpui: style under the mouse",
+      hover.map(|found| format!("{found:x?}")),
    );
-   let header = header::message_header(ix);
+   results.add(
+      "icons: names",
+      menu::names_of_icons(ix.image).map(|names| format!("{} names", names.len())),
+   );
+   let header = header::header_of_message(ix);
    let name =
-      needs(&header, "the message header").and_then(|header| header::name_style(ix, header));
-   results.add("header name style", name.map(|found| format!("{found:x?}")));
+      needs(&header, "the top of a message").and_then(|header| header::style_for_name(ix, header));
+   results.add(
+      "names: style in a header",
+      name.map(|found| format!("{found:x?}")),
+   );
 }

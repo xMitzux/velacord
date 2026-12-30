@@ -1,28 +1,20 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Trouble,
    app,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
    travel,
 };
 
 const JUMP: u32 = 1;
-const COPY_LINK: u32 = 2;
+const COPY_ITS_LINK: u32 = 2;
 
 struct Found {
    guild:   Option<u64>,
@@ -30,23 +22,9 @@ struct Found {
    message: u64,
 }
 
-thread_local! {
-   static ACTIONS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Number(_) | Cell::Nothing => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
 async fn newest_key(query: &str, args: Vec<String>) -> Option<String> {
    match past::ask(query.to_owned(), args).await {
-      Ok(found) => cell_text(found.rows.first()?.first()),
+      Ok(found) => found.rows.first()?.text(0),
       Err(err) => {
          app::warn(&format!("last-message-jump: reading the cache: {err}"));
          None
@@ -119,7 +97,7 @@ async fn jump(user: u64) {
    }
 }
 
-async fn copy_link(user: u64) {
+async fn copy_its_link(user: u64) {
    if nowhere_open() {
       screen::toast("Open a server or chat first");
       return;
@@ -139,23 +117,7 @@ async fn copy_link(user: u64) {
 }
 
 fn entry(label: &str, icon: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   }
-}
-
-fn place_row(tag: u32, row: &Row) -> Result<Entry, Trouble> {
-   match menus::add(tag, On::Person, row) {
-      Err(Trouble::OtherSystem) => menus::add(tag, Menu::Message, row),
-      placed => placed,
-   }
+   Row::new(label, icon).asking()
 }
 
 struct LastMessageJump;
@@ -168,14 +130,18 @@ struct LastMessageJump;
 )]
 impl Plugin for LastMessageJump {
    async fn start() -> Result<(), String> {
-      let jump_row = place_row(JUMP, &entry("Their last message here", "ScreenArrow"))
-         .map_err(|err| err.name().to_owned())?;
-      let mut held = vec![jump_row];
-      match place_row(COPY_LINK, &entry("Copy link to their last message", "Link")) {
-         Ok(action) => held.push(action),
-         Err(err) => app::note(&format!("last-message-jump: no copy row: {}", err.name())),
-      }
-      ACTIONS.set(held);
+      menus::add_somewhere(
+         JUMP,
+         On::Person,
+         entry("Their last message here", "ScreenArrow"),
+      )
+      .hold()?;
+      menus::add_somewhere(
+         COPY_ITS_LINK,
+         On::Person,
+         entry("Copy link to their last message", "Link"),
+      )
+      .offer("the row for copying is missing");
       Ok(())
    }
 
@@ -184,8 +150,8 @@ impl Plugin for LastMessageJump {
    }
 
    async fn row_chosen(tag: u32, _child: Option<u32>, _target: On, id: u64) {
-      if tag == COPY_LINK {
-         copy_link(id).await;
+      if tag == COPY_ITS_LINK {
+         copy_its_link(id).await;
       } else {
          jump(id).await;
       }
@@ -202,8 +168,8 @@ impl Plugin for LastMessageJump {
          screen::toast("The author of this message is not known");
          return;
       };
-      if tag == COPY_LINK {
-         copy_link(author).await;
+      if tag == COPY_ITS_LINK {
+         copy_its_link(author).await;
       } else {
          jump(author).await;
       }

@@ -1,57 +1,46 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::{
-      BTreeSet,
-      HashMap,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
       Entry,
       On,
       Row,
    },
+   names,
+   options,
    options::{
-      self,
       Control,
       OptionRow,
-      Switch,
       Value,
    },
-   past,
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
+   screen,
    screen::{
-      self,
+      Fixed,
+      Fixture,
       Note,
-      Shown,
       Slot,
    },
    store,
+   view,
    view::{
-      self,
       Button,
       ButtonLook,
-      Node,
       Part,
    },
 };
@@ -59,7 +48,7 @@ use velacord_sdk::{
 const CHANNELS_KEY: &str = "channels";
 const DELAY: &str = "delaySeconds";
 const SKIP: &str = "skipKeyword";
-const SHOW_BUTTON: &str = "showButton";
+const PLACE_BUTTON: &str = "showButton";
 const SHOW_MENU: &str = "showMenu";
 const TOAST_ON_TOGGLE: &str = "toastOnToggle";
 const TURN_OFF_ALL: &str = "turnOffEverywhere";
@@ -77,92 +66,73 @@ enum Hook {
    MenuOff,
 }
 
-struct ComposerButton {
-   node:     Node,
-   _mounted: Shown,
+velacord_sdk::memory! {
+   ACTIVE: BTreeSet<u64>;
+   PENDING: HashMap<u64, u64>;
+   static BUTTON: Fixture = Fixture::new(Slot::ComposerActions, Hook::Composer as u32);
+   SHOWN_LOOK: Cell<Option<(Option<u64>, bool, u32)>>;
+   LABEL: (Option<u64>, String) = const { (None, String::new()) };
+   WATCH_ROUND: Cell<u64>;
+   MENUS: Vec<Entry>;
 }
 
-thread_local! {
-   static ACTIVE: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
-   static PENDING: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
-   static BUTTON: RefCell<Option<ComposerButton>> = const { RefCell::new(None) };
-   static SHOWN_LOOK: Cell<Option<(Option<u64>, bool, u32)>> = const { Cell::new(None) };
-   static LABEL: RefCell<(Option<u64>, String)> = const { RefCell::new((None, String::new())) };
-   static WATCH_ROUND: Cell<u64> = const { Cell::new(0) };
-   static MENUS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-   static SUBSCRIPTION: RefCell<Option<Listener>> = const { RefCell::new(None) };
-}
-
-fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Switch(Switch {
-         on:    default,
-         holds: None,
-      }),
-   }
-}
-
-fn button_spec(key: &str, title: &str, description: &str) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Button(None),
-   }
-}
-
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:     DELAY.to_owned(),
-         title:   "Delay seconds".to_owned(),
-         about:   Some("Seconds before deletion (default 30)".to_owned()),
-         control: Control::Number(30.0),
-      },
-      OptionRow {
-         key:     SKIP.to_owned(),
-         title:   "Skip keyword".to_owned(),
-         about:   Some(
-            "Don't delete messages containing this text (leave empty to disable)".to_owned(),
-         ),
-         control: Control::Line("!keep".to_owned()),
-      },
-      switch(
-         SHOW_BUTTON,
-         "Show chat bar button",
-         "Show a chat bar button to quickly toggle it on/off per channel",
+      OptionRow::of(
+         [
+            DELAY,
+            "Delay seconds",
+            "Seconds before deletion (default 30)",
+         ],
+         Control::Number(30.0),
+      ),
+      OptionRow::line(
+         [
+            SKIP,
+            "Skip keyword",
+            "Don't delete messages containing this text (leave empty to disable)",
+         ],
+         "!keep",
+      ),
+      OptionRow::switch(
+         [
+            PLACE_BUTTON,
+            "Button at the message box",
+            "Show a chat bar button to quickly toggle it on/off per channel",
+         ],
          true,
       ),
-      switch(
-         SHOW_MENU,
-         "Show context menu",
-         "Show an auto-delete row in the channel's right-click menu",
+      OptionRow::switch(
+         [
+            SHOW_MENU,
+            "Entry in the menu",
+            "Show an auto-delete row in the channel's right-click menu",
+         ],
          true,
       ),
-      switch(
-         TOAST_ON_TOGGLE,
-         "Toast on toggle",
-         "Show a toast on every toggle",
+      OptionRow::switch(
+         [
+            TOAST_ON_TOGGLE,
+            "Toast on toggle",
+            "Show a toast on every toggle",
+         ],
          true,
       ),
-      button_spec(
+      OptionRow::button([
          LIST_CHANNELS,
          "List active channels",
          "Show every channel and DM where auto-delete is on",
-      ),
-      button_spec(
+      ]),
+      OptionRow::button([
          CANCEL_PENDING,
          "Cancel pending deletes",
          "Keep the messages that are still waiting to be deleted",
-      ),
-      button_spec(
+      ]),
+      OptionRow::button([
          TURN_OFF_ALL,
          "Turn off auto-delete everywhere",
          "Disable every channel and cancel the pending deletes",
-      ),
+      ]),
    ]);
 }
 
@@ -219,29 +189,8 @@ fn is_active(channel: u64) -> bool {
    ACTIVE.with_borrow(|active| active.contains(&channel))
 }
 
-fn cell_text(cell: &past::Cell) -> Option<String> {
-   match cell {
-      past::Cell::Text(text) => Some(text.clone()),
-      past::Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
-async fn channel_name(channel: u64) -> Option<String> {
-   let name = past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ?".to_owned(),
-      vec![format!("%:{channel:0>20}")],
-   )
-   .await
-   .ok()
-   .and_then(|rows| rows.rows.into_iter().next())
-   .and_then(|row| row.first().and_then(cell_text))
-   .filter(|name| !name.is_empty());
-   name.map(|name| format!("#{name}"))
-}
-
 async fn channel_label(channel: u64) -> String {
-   channel_name(channel)
+   names::hashed(channel)
       .await
       .unwrap_or_else(|| "this channel".to_owned())
 }
@@ -252,7 +201,7 @@ async fn learn_label(channel: Option<u64>) {
    }
    let name = match channel {
       Some(channel) => {
-         channel_name(channel)
+         names::hashed(channel)
             .await
             .unwrap_or_else(|| "DM".to_owned())
       },
@@ -279,13 +228,12 @@ fn look(channel: Option<u64>) -> Part {
    } else {
       format!("Auto-delete OFF. Click to turn on{place}")
    };
-   Part::Button(Button {
-      label,
-      icon: Some(Icon::Drawn(trash_icon(on))),
-      look: ButtonLook::Symbol,
-      active: on,
-      disabled: channel.is_none(),
-   })
+   Part::from(
+      Button::new(label, ButtonLook::Symbol)
+         .drawn(trash_icon(on))
+         .lit(on)
+         .locked(channel.is_none()),
+   )
 }
 
 fn trash_icon(on: bool) -> String {
@@ -302,59 +250,24 @@ fn trash_icon(on: bool) -> String {
 fn refresh_button(force: bool) {
    let channel = screen::here().channel;
    let wanted = (channel, channel.is_some_and(is_active), delay_seconds());
-   if !force && SHOWN_LOOK.get() == Some(wanted) {
-      return;
-   }
-   BUTTON.with_borrow(|button| {
-      if let Some(button) = button {
-         let _ = button.node.change(&look(channel));
-         SHOWN_LOOK.set(Some(wanted));
-      }
-   });
-}
-
-fn show_button(on: bool) {
-   if !on {
-      BUTTON.set(None);
-      SHOWN_LOOK.set(None);
-      WATCH_ROUND.set(WATCH_ROUND.get() + 1);
-      return;
-   }
-   if BUTTON.with_borrow(Option::is_some) {
-      return;
-   }
-   let channel = screen::here().channel;
-   let made = Node::new(Hook::Composer.into(), &look(channel))
-      .and_then(|node| Ok((screen::place(Slot::ComposerActions, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         BUTTON.set(Some(ComposerButton {
-            node,
-            _mounted: mounted,
-         }));
-         SHOWN_LOOK.set(None);
-         refresh_button(true);
-         let round = WATCH_ROUND.get() + 1;
-         WATCH_ROUND.set(round);
-         app::later(Hook::Watch, round);
-      },
-      Err(err) => app::note(&format!("no chat bar button: {}", err.name())),
+   if BUTTON.is_shown() && (force || SHOWN_LOOK.get() != Some(wanted)) {
+      BUTTON.draw(|| look(channel));
+      SHOWN_LOOK.set(Some(wanted));
    }
 }
 
-fn menu_row(label: &str, struck: bool) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(
-            if struck { "ClockX" } else { "Timer" }.to_owned(),
-         )),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
+fn place_button(on: bool) {
+   let round = WATCH_ROUND.get() + 1;
+   WATCH_ROUND.set(round);
+   SHOWN_LOOK.set(None);
+   BUTTON.show(on, || look(screen::here().channel));
+   if BUTTON.is_shown() {
+      app::later(Hook::Watch, round);
    }
+}
+
+fn row_for_menu(label: &str, struck: bool) -> Row {
+   Row::new(label, if struck { "ClockX" } else { "Timer" }).asking()
 }
 
 fn show_menu(on: bool) {
@@ -367,12 +280,17 @@ fn show_menu(on: bool) {
    }
    let mut made = Vec::new();
    for (hook, row) in [
-      (Hook::MenuOn, menu_row("Turn on auto-delete", false)),
-      (Hook::MenuOff, menu_row("Turn off auto-delete", true)),
+      (Hook::MenuOn, row_for_menu("Turn on auto-delete", false)),
+      (Hook::MenuOff, row_for_menu("Turn off auto-delete", true)),
    ] {
       match menus::add(hook, On::Channel, &row) {
          Ok(action) => made.push(action),
-         Err(err) => app::note(&format!("no channel menu row: {}", err.name())),
+         Err(err) => {
+            app::note(&format!(
+               "the menu of channels stays without its row: {}",
+               err.name()
+            ))
+         },
       }
    }
    MENUS.set(made);
@@ -444,7 +362,7 @@ fn on_message(payload: &Heard) {
 async fn list_channels() {
    let channels = ACTIVE.with_borrow(|active| active.iter().copied().collect::<Vec<_>>());
    if channels.is_empty() {
-      screen::toast("No active channels");
+      screen::toast("It's on in no channel");
       return;
    }
    let mut lines = Vec::new();
@@ -474,12 +392,11 @@ struct AutoDeleteSent;
 )]
 impl Plugin for AutoDeleteSent {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       load_channels();
       let all = Only::ALL;
-      let subscription = events::listen(Hook::MessageCreate, Event::MessageCreate, all)?;
-      SUBSCRIPTION.set(Some(subscription));
-      show_button(flag(SHOW_BUTTON, true));
+      events::listen(Hook::MessageCreate, Event::MessageCreate, all).hold()?;
+      place_button(flag(PLACE_BUTTON, true));
       show_menu(flag(SHOW_MENU, true));
       Ok(())
    }
@@ -500,7 +417,7 @@ impl Plugin for AutoDeleteSent {
             }
          },
          Hook::Watch => {
-            while WATCH_ROUND.get() == id && BUTTON.with_borrow(Option::is_some) {
+            while WATCH_ROUND.get() == id && BUTTON.is_shown() {
                learn_label(screen::here().channel).await;
                refresh_button(false);
                screen::moved(WATCH_EVERY_MS).await;
@@ -528,24 +445,16 @@ impl Plugin for AutoDeleteSent {
    }
 
    fn row_fits(tag: Hook, _target: On, id: u64) -> bool {
-      match tag {
-         Hook::MenuOn => !is_active(id),
-         Hook::MenuOff => is_active(id),
-         _ => false,
-      }
+      is_active(id) == (tag == Hook::MenuOff)
    }
 
    async fn row_chosen(tag: Hook, _child: Option<u32>, _target: On, id: u64) {
-      match tag {
-         Hook::MenuOn => set_channel(id, true).await,
-         Hook::MenuOff => set_channel(id, false).await,
-         _ => {},
-      }
+      set_channel(id, tag == Hook::MenuOn).await;
    }
 
    async fn changed(key: String, _value: Value) {
       match key.as_str() {
-         SHOW_BUTTON => show_button(flag(SHOW_BUTTON, true)),
+         PLACE_BUTTON => place_button(flag(PLACE_BUTTON, true)),
          SHOW_MENU => show_menu(flag(SHOW_MENU, true)),
          DELAY => refresh_button(true),
          _ => {},

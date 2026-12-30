@@ -29,15 +29,15 @@ type AddText = unsafe extern "C" fn(*mut c_void, *const ShortText) -> *mut c_voi
 type SetName = unsafe extern "C" fn(*mut c_void, *mut Parts) -> *mut c_void;
 type SetTip = unsafe extern "C" fn(*mut c_void, *mut ShortText) -> *mut c_void;
 
-const LEAF_WORDS: usize = 40;
+const WORDS_PER_LEAF: usize = 40;
 pub const SVG_BYTES: usize = 32 * size_of::<u64>();
 const FULL_SIZE: f32 = 24.0;
 
 #[repr(C, align(16))]
-struct Leaf([u64; LEAF_WORDS]);
+struct Leaf([u64; WORDS_PER_LEAF]);
 
 impl Leaf {
-   const EMPTY: Self = Self([0; LEAF_WORDS]);
+   const EMPTY: Self = Self([0; WORDS_PER_LEAF]);
 
    const fn start(&mut self) -> *mut u8 {
       (&raw mut self.0).cast()
@@ -88,7 +88,7 @@ fn alive(node: *mut c_void) -> Option<*mut c_void> {
 }
 
 impl Nodes {
-   pub fn new(add_child: AddChild, svg: header::NodeSvg) -> Self {
+   pub fn new(add_child: AddChild, svg: header::SvgInNode) -> Self {
       Self {
          add_child,
          svg: Svg {
@@ -106,18 +106,18 @@ impl Nodes {
    pub fn with_text(self, ix: &LazyMap<'_>) -> Self {
       let text = located::HEADER_TEXT.get(ix);
       let text = text.inspect_err(|err| {
-         log::warn!("desktop headers: {err}, drawing icons only");
+         log::warn!("names in messages: {err}, so only icons are drawn");
       });
       #[cfg(x86_desktop)]
       let style = || {
-         let style = located::NAME_STYLE.get(ix);
+         let style = located::STYLE_FOR_NAME.get(ix);
          let style = style.inspect_err(|err| {
-            log::warn!("desktop headers: {err}, text keeps the default font");
+            log::warn!("names in messages: {err}, the font stays Discord's");
          });
          style.ok()
       };
       #[cfg(not(x86_desktop))]
-      let style = || None::<header::NameStyle>;
+      let style = || None::<header::StyleForName>;
       let text = text.ok().map(|text| {
          Text {
             new:   function_at(text.make),
@@ -143,7 +143,7 @@ impl Nodes {
          let fits = found.size <= size_of::<Leaf>();
          fits
             .then_some(found)
-            .ok_or_else(|| format!("the node image is {:#x} bytes", found.size))
+            .ok_or_else(|| format!("an image node takes {:#x} bytes", found.size))
       });
       let picture = match found {
          Ok(found) => {
@@ -353,8 +353,8 @@ pub mod tests {
       std::ptr::without_provenance_mut(at)
    }
 
-   unsafe fn text_of(start: *const u8, len: usize) -> String {
-      unsafe { crate::host::text_at(start, len) }
+   unsafe fn text_behind(start: *const u8, len: usize) -> String {
+      unsafe { crate::host::words_at(start, len) }
          .unwrap()
          .to_owned()
    }
@@ -369,7 +369,7 @@ pub mod tests {
    }
 
    unsafe extern "C" fn new_svg(leaf: *mut u8, path: *const u8, len: usize, size: f32) -> *mut u8 {
-      note(format!("svg {} {size}", unsafe { text_of(path, len) }));
+      note(format!("svg {} {size}", unsafe { text_behind(path, len) }));
       leaf
    }
 
@@ -387,7 +387,7 @@ pub mod tests {
       tall: f32,
    ) -> *mut u8 {
       note(format!("picture {} {wide} {tall}", unsafe {
-         text_of(uri, len)
+         text_behind(uri, len)
       }));
       leaf
    }
@@ -412,7 +412,7 @@ pub mod tests {
    unsafe extern "C" fn no_name(_: *mut c_void, name: *mut Parts) -> *mut c_void {
       let name = unsafe { name.read() };
       note(format!("name {}", unsafe {
-         text_of(name.start(), name.len)
+         text_behind(name.start(), name.len)
       }));
       node(60)
    }

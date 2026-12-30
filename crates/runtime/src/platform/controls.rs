@@ -13,7 +13,7 @@ pub enum IconChoice {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ButtonStyle {
+pub enum LookOfButton {
    Danger,
    Ghost,
    Icon,
@@ -36,27 +36,27 @@ pub enum ButtonSpot {
 pub struct ButtonParts {
    pub icon:     Option<IconChoice>,
    pub label:    String,
-   pub style:    ButtonStyle,
-   pub menu:     Vec<MenuEntry>,
+   pub style:    LookOfButton,
+   pub menu:     Vec<EntryInMenu>,
    pub active:   bool,
    pub disabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MenuEntry {
+pub struct EntryInMenu {
    pub tag:   u32,
    pub label: String,
    pub on:    bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RowLook {
+pub struct LookOfRow {
    pub icon:   Option<IconChoice>,
    pub label:  String,
    pub danger: bool,
 }
 
-impl RowLook {
+impl LookOfRow {
    #[must_use]
    pub fn new(label: &str, danger: bool) -> Self {
       let label = label.to_owned();
@@ -69,16 +69,16 @@ impl RowLook {
 }
 
 #[derive(Clone, Debug)]
-pub struct PanelSpec {
+pub struct PanelPlan {
    pub title:    String,
    pub subtitle: String,
    pub image:    Option<String>,
-   pub buttons:  Vec<PanelButtonSpec>,
-   pub progress: Option<ProgressSpec>,
+   pub buttons:  Vec<ButtonOnPanel>,
+   pub progress: Option<ProgressPlan>,
 }
 
 #[derive(Clone, Debug)]
-pub struct PanelButtonSpec {
+pub struct ButtonOnPanel {
    pub id:     u64,
    pub icon:   Option<IconChoice>,
    pub label:  String,
@@ -86,21 +86,21 @@ pub struct PanelButtonSpec {
 }
 
 #[derive(Clone, Debug)]
-pub struct ProgressSpec {
+pub struct ProgressPlan {
    pub start: String,
    pub end:   String,
    pub value: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShortcutSpec {
+pub struct ShortcutPlan {
    pub alt:   bool,
    pub ctrl:  bool,
    pub shift: bool,
    pub key:   Arc<str>,
 }
 
-impl ShortcutSpec {
+impl ShortcutPlan {
    #[must_use]
    pub fn is_function_key(key: &str) -> bool {
       let number = key
@@ -119,17 +119,17 @@ pub enum CoverLook {
 
 #[cfg(test)]
 mod tests {
-   use super::ShortcutSpec;
+   use super::ShortcutPlan;
 
    #[test]
    fn function_keys_run_from_one_to_twenty_four() {
       for key in ["F1", "f9", "F10", "f24"] {
-         assert!(ShortcutSpec::is_function_key(key), "{key}");
+         assert!(ShortcutPlan::is_function_key(key), "{key}");
       }
       for key in [
          "", "F", "1", "F0", "F01", "F25", "F+1", "F-1", "F1 ", "FF1", "F300",
       ] {
-         assert!(!ShortcutSpec::is_function_key(key), "{key}");
+         assert!(!ShortcutPlan::is_function_key(key), "{key}");
       }
    }
 }

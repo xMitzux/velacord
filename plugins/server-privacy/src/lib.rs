@@ -1,22 +1,17 @@
-mod names;
-mod proto;
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Spot,
    app,
    build,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   rest,
-   screen::{
-      self,
-      Shown,
-   },
+   past,
+   proto,
+   proto::Proto,
+   screen,
+   screen::Shown,
    view::{
       Gap,
       Lettering,
@@ -76,48 +71,28 @@ impl Filter {
 
 #[derive(Default)]
 struct State {
-   command: Option<Command>,
    servers: Vec<Server>,
    page:    Option<(Shown, Node, Node, Node)>,
    busy:    bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
-async fn settings_proto() -> Option<Vec<u8>> {
-   let response = rest::get("/users/@me/settings-proto/1".to_owned())
-      .await
-      .inspect_err(|err| app::warn(&format!("{PLUGIN}: settings: {err:?}")))
-      .ok()?;
-   if !(200..300).contains(&response.status) {
-      app::warn(&format!("{PLUGIN}: settings HTTP {}", response.status));
-      return None;
-   }
-   let text = response.body.tree()?.text("settings")?;
-   proto::decode_base64(&text)
-}
-
-async fn servers(privacy: &[u8]) -> Vec<Server> {
-   let no_dms = proto::id_list(privacy, 3);
-   let no_activity = proto::id_list(privacy, 13);
-   let no_joining = proto::id_list(privacy, 15);
-   let rows = names::rows(
-      PLUGIN,
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name'), \
-       json_extract(CAST(v AS TEXT), '$.member_count') FROM guilds",
-      Vec::new(),
-   )
+async fn servers(privacy: &Proto<'_>) -> Vec<Server> {
+   let no_dms = privacy.ids(3);
+   let no_activity = privacy.ids(13);
+   let no_joining = privacy.ids(15);
+   let rows = past::rows("SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name'), \
+       json_extract(CAST(v AS TEXT), '$.member_count') FROM guilds", Vec::new())
    .await;
    let mut found = rows
       .iter()
       .filter_map(|row| {
-         let id: u64 = names::cell_text(row.first())?.parse().ok()?;
-         let name = names::cell_text(row.get(1)).or_else(|| names::cell_text(row.get(2)))?;
-         let members = names::cell_text(row.get(3))
-            .and_then(|count| count.parse().ok())
-            .unwrap_or(0);
+         let id: u64 = row.number(0)?;
+         let name = row.text(1).or_else(|| row.text(2))?;
+         let members = row.number(3).unwrap_or(0);
          Some(Server {
             name,
             members,
@@ -264,14 +239,14 @@ async fn show() {
       screen::toast("Still checking, one moment");
       return;
    }
-   let settings = settings_proto().await;
+   let settings = proto::my_settings().await;
    STATE.with_borrow_mut(|state| state.busy = false);
    let Some(settings) = settings else {
       screen::toast("Discord didn't share your privacy settings right now. Try again in a moment");
       return;
    };
-   let privacy = proto::message(&settings, PRIVACY).unwrap_or(&[]);
-   let found = servers(privacy).await;
+   let privacy = Proto::read(&settings).and_then(|settings| settings.part(PRIVACY));
+   let found = servers(&privacy.unwrap_or_default()).await;
    if found.is_empty() {
       screen::toast("No servers are loaded yet. Try again in a moment");
       return;
@@ -319,15 +294,11 @@ struct ServerPrivacy;
 )]
 impl Plugin for ServerPrivacy {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
+      Slash::new(
          "serverprivacy",
          "See which servers can message you or see your activity",
-         None,
-         &Form::Words,
       )
-      .map_err(|err| format!("no /serverprivacy command: {}", err.name()))?;
-      STATE.with_borrow_mut(|state| state.command = Some(command));
+      .needed(COMMAND)?;
       Ok(())
    }
 

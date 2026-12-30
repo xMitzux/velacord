@@ -1,29 +1,26 @@
-mod cache;
-
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    Verdict,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   past,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
    screen,
+   stay,
 };
 
 const CONFIRM_MS: u64 = 30_000;
@@ -35,37 +32,30 @@ enum Hook {
    Channels,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "between_private",
-      title = "Also between private chats",
-      about = "Ask too when you forward from one DM or group chat into another one",
-      usual = false
-   )]
-   between_private: bool,
+velacord_sdk::options! {
+   between_private as "between_private" = switch(off),
+      "Also between private chats",
+      "Ask too when you forward from one DM or group chat into another one";
 }
 
 #[derive(Default)]
 struct State {
    private:   HashSet<u64>,
    confirmed: Vec<(u64, u64, u64)>,
-   held:      Vec<rest::Watch>,
-   hooks:     Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 async fn load_private() {
-   let rows = cache::rows("SELECT k FROM channels WHERE k LIKE ?", vec![
+   let rows = past::rows("SELECT k FROM channels WHERE k LIKE ?", vec![
       PRIVATE_PREFIX.to_owned(),
    ])
    .await;
    let found = rows
       .iter()
-      .filter_map(|row| cache::cell_text(row.first()))
+      .filter_map(|row| row.text(0))
       .filter_map(|key| key.rsplit(':').next()?.parse::<u64>().ok())
       .collect::<HashSet<_>>();
    STATE.with_borrow_mut(|state| state.private.extend(found));
@@ -77,7 +67,7 @@ fn forwarded_from(body: &Tree) -> Option<(u64, u64)> {
    if reference.whole("type") != Some(1) {
       return None;
    }
-   let channel = reference.id("channel_id")?;
+   let channel = reference.channel()?;
    let message = reference.id("message_id").unwrap_or(channel);
    Some((channel, message))
 }
@@ -94,27 +84,19 @@ struct ForwardGuard;
 )]
 impl Plugin for ForwardGuard {
    async fn start() -> Result<(), String> {
-      let held = rest::hold_requests(
+      stay(rest::hold_requests(
          Hook::Send,
          &Route::to(Endpoint::Messages).only(Method::Post),
-      );
+      ));
       let all = Only::ALL;
-      let mut hooks = Vec::new();
-      match events::listen(Hook::Channels, Event::ChannelCreate, all) {
-         Ok(hook) => hooks.push(hook),
-         Err(err) => app::note(&format!("forward-guard: no channel events: {}", err.name())),
-      }
-      STATE.with_borrow_mut(|state| {
-         state.held = vec![held];
-         state.hooks = hooks;
-      });
+      events::listen(Hook::Channels, Event::ChannelCreate, all).offer("no channel events");
       load_private().await;
       Ok(())
    }
 
    async fn heard(_tag: Hook, payload: &Heard) {
       let json = payload;
-      let private = json.id("guild_id").is_none() && matches!(json.whole("type"), Some(1 | 3));
+      let private = json.guild().is_none() && matches!(json.whole("type"), Some(1 | 3));
       if private && let Some(id) = json.id("id") {
          STATE.with_borrow_mut(|state| state.private.insert(id));
       }

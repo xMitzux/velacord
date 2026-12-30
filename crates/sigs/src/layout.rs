@@ -1,9 +1,9 @@
-pub const DIV_CAP: usize = 0x100;
-pub const SCALE_FADE_CAP: usize = 0x200;
+pub const BOX_SPACE: usize = 0x100;
+pub const FADE_SPACE: usize = 0x200;
 pub const EFFECTED_CAP: usize = 0x100;
 pub const SCRATCH_BYTES: usize = 0x800;
 pub const DRAWING_BYTES: usize = 0x800;
 pub const PICTURE_BYTES: usize = 0x800;
-pub const ANY_ELEMENT: usize = 0x20;
+pub const ELEMENT_SPACE: usize = 0x20;
 pub const ENTITY: usize = 0x20;
-pub const SEPARATOR_TAG: u64 = 4;
+pub const SEPARATOR_KIND: u64 = 4;

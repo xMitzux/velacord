@@ -1,8 +1,6 @@
 mod access;
 mod chase;
 
-use std::cell::RefCell;
-
 use access::Door;
 use chase::{
    Chase,
@@ -12,28 +10,26 @@ use chase::{
    Voices,
 };
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
    Trouble,
    app,
    calls,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
+   names,
+   screen,
    screen::{
-      self,
       Panel,
       PanelButton,
       UserPanel,
@@ -41,7 +37,7 @@ use velacord_sdk::{
    view,
 };
 
-const SETTLE_MS: u32 = 1_500;
+const CALM_DOWN: u32 = 1_500;
 const ARRIVE_MS: u32 = 8_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -60,8 +56,6 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   hooks:  Vec<Listener>,
-   menus:  Vec<Entry>,
    voices: Voices,
    chase:  Option<Chase>,
    panel:  Option<UserPanel>,
@@ -82,12 +76,8 @@ enum Step {
    Nothing,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn id(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<Placed>) {
@@ -98,17 +88,17 @@ fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<Placed>) {
          }
       },
       data::Kind::Object => {
-         let guild = id(json, "guild_id").or(guild);
-         if let Some(user) = id(json, "user_id") {
+         let guild = json.guild().or(guild);
+         if let Some(user) = json.id("user_id") {
             found.push(Placed {
                user,
                guild,
-               channel: id(json, "channel_id"),
+               channel: json.channel(),
             });
             return;
          }
          if let Some(states) = json.at("voice_states") {
-            collect(&states, id(json, "id").or(guild), found);
+            collect(&states, json.id("id").or(guild), found);
          }
          if let Some(guilds) = json.at("guilds") {
             collect(&guilds, None, found);
@@ -220,7 +210,7 @@ fn stop() {
 }
 
 async fn follow(user: u64) {
-   let name = access::user_name(user)
+   let name = names::find_person(user)
       .await
       .unwrap_or_else(|| "this person".to_owned());
    let Some(me) = app::me() else {
@@ -261,7 +251,7 @@ fn plan(round: u64, me: u64) -> Option<(String, Step)> {
          Next::Go(spot) => {
             match chase.pace(at) {
                Pace::Ready => Step::Go(spot, state.voices.others_in(spot.channel, me)),
-               Pace::Wait(ms) => Step::Wait(u32::try_from(ms).unwrap_or(SETTLE_MS)),
+               Pace::Wait(ms) => Step::Wait(u32::try_from(ms).unwrap_or(CALM_DOWN)),
                Pace::TooMany => Step::TooMany,
             }
          },
@@ -369,17 +359,8 @@ async fn enter(round: u64, me: u64, name: &str, spot: Spot, inside: usize) {
    }
 }
 
-fn menu_row(label: &str, icon: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+fn row_for_menu(label: &str, icon: &str) -> Row {
+   Row::new(label, icon).asking()
 }
 
 struct FollowUser;
@@ -396,37 +377,22 @@ struct FollowUser;
 impl Plugin for FollowUser {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![
-         events::listen(Hook::Voice, Event::VoiceStateUpdate, all).map_err(|_| {
-            "This Discord version doesn't share voice updates with plugins".to_owned()
-         })?,
-      ];
-      for (hook, event) in [
+      events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
+         .needed("This Discord version doesn't share voice updates with plugins")?;
+      events::watch([
          (Hook::Batch, Event::VoiceStateUpdateBatch.name()),
          (Hook::Passive, Event::PassiveUpdateV2.name()),
          (Hook::Ready, Event::Ready.name()),
          (Hook::Seed, Event::ReadySupplemental.name()),
          (Hook::Seed, Event::GuildCreate.name()),
          (Hook::GuildGone, Event::GuildDelete.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{event} is not followed: {}", err.name())),
-         }
-      }
-      let mut menus = Vec::new();
+      ]);
       for (hook, row) in [
-         (Hook::Follow, menu_row("Follow into voice", "UserPlay")),
-         (Hook::Stop, menu_row("Stop following", "UserMinus")),
+         (Hook::Follow, row_for_menu("Follow into voice", "UserPlay")),
+         (Hook::Stop, row_for_menu("Stop following", "UserMinus")),
       ] {
-         let action = menus::add(hook, On::Person, &row)
-            .map_err(|err| format!("no menu entry: {}", err.name()))?;
-         menus.push(action);
+         menus::add(hook, On::Person, &row).needed("no menu entry")?;
       }
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.menus = menus;
-      });
       Ok(())
    }
 
@@ -444,7 +410,7 @@ impl Plugin for FollowUser {
             }
          },
          Hook::Passive => {
-            let guild = id(&json, "guild_id");
+            let guild = json.guild();
             let mut found = Vec::new();
             if let Some(updated) = json.at("updated_voice_states") {
                collect(&updated, guild, &mut found);
@@ -469,7 +435,7 @@ impl Plugin for FollowUser {
          Hook::Seed => seed(&json),
          Hook::GuildGone => {
             let gone = json.truth("unavailable") != Some(true);
-            if let Some(guild) = id(&json, "id").filter(|_| gone) {
+            if let Some(guild) = json.id("id").filter(|_| gone) {
                STATE.with_borrow_mut(|state| state.voices.forget_guild(guild));
             }
          },
@@ -479,7 +445,7 @@ impl Plugin for FollowUser {
 
    async fn later(tag: Hook, round: u64) {
       if tag == Hook::Settle {
-         app::sleep(SETTLE_MS).await;
+         app::sleep(CALM_DOWN).await;
       }
       look(round).await;
    }
@@ -498,10 +464,10 @@ impl Plugin for FollowUser {
    }
 
    async fn row_chosen(tag: Hook, _child: Option<u32>, _target: On, user: u64) {
-      match tag {
-         Hook::Follow => follow(user).await,
-         Hook::Stop => stop(),
-         _ => {},
+      if tag == Hook::Follow {
+         follow(user).await;
+      } else {
+         stop();
       }
    }
 

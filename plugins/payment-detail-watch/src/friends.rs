@@ -1,14 +1,9 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::HashSet,
+use std::collections::HashSet;
+
+use velacord_sdk::{
+   Tree,
+   names,
 };
-
-use velacord_sdk::Tree;
-
-use crate::cache;
 
 pub const EVENTS: [&str; 3] = [
    "RELATIONSHIP_ADD",
@@ -16,13 +11,13 @@ pub const EVENTS: [&str; 3] = [
    "RELATIONSHIP_REMOVE",
 ];
 
-thread_local! {
-   static FRIENDS: RefCell<HashSet<u64>> = RefCell::default();
-   static LOADED: Cell<bool> = const { Cell::new(false) };
+velacord_sdk::memory! {
+   FRIENDS: HashSet<u64>;
+   LOADED: Cell<bool>;
 }
 
 pub async fn load() {
-   if let Some(found) = cache::friends().await {
+   if let Some(found) = names::friends().await {
       FRIENDS.set(found);
       LOADED.set(true);
    }
@@ -38,9 +33,9 @@ pub fn handle(event: &str, json: &Tree) {
    };
    let kind = json.whole("type");
    FRIENDS.with_borrow_mut(|friends| {
-      if event == "RELATIONSHIP_REMOVE" || kind.is_some_and(|kind| kind != cache::FRIEND) {
+      if event == "RELATIONSHIP_REMOVE" || kind.is_some_and(|kind| kind != names::FRIEND) {
          friends.remove(&user);
-      } else if kind == Some(cache::FRIEND) {
+      } else if kind == Some(names::FRIEND) {
          friends.insert(user);
       }
    });

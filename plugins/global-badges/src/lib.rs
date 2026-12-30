@@ -1,34 +1,30 @@
 use velacord_sdk::{
    FromJson as _,
-   ToJson as _,
+   ToJson,
 };
 mod answers;
 mod art;
 mod community;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeMap,
-      HashSet,
-   },
+use std::collections::{
+   BTreeMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Tree,
    app,
    data::Kind,
+   marks,
    marks::{
-      self,
-      Art,
       Drawing,
       Marker,
       Piece,
       Place,
       Symbol,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Route,
@@ -37,36 +33,22 @@ use velacord_sdk::{
    web,
 };
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "showCustom",
-      title = "Badge source",
-      about = "In the badge directory, say if a badge comes from Velacord or from the community",
-      usual = true
-   )]
-   show_custom:   bool,
-   #[option(
-      key = "badgeVault",
-      title = "BadgeVault badges",
-      about = "Also show badges people made for themselves on BadgeVault",
-      usual = false
-   )]
-   badge_vault:   bool,
-   #[option(
-      key = "velacordUser",
-      title = "Velacord User badge",
-      about = "Let other Velacord users see that you use Velacord. Sends your Discord ID to velacord.dev, turning it off deletes it there",
-      usual = false
-   )]
-   velacord_user: bool,
-   #[option(
-      key = "nextToNames",
-      title = "Badge next to names",
-      about = "Show Velacord badges next to names in chat, the member list and DMs",
-      usual = true
-   )]
-   next_to_names: bool,
+velacord_sdk::options! {
+   show_custom = switch(on),
+      "Badge source",
+      "In the badge directory, say if a badge comes from Velacord or from the community";
+
+   badge_vault = switch(off),
+      "BadgeVault badges",
+      "Also show badges people made for themselves on BadgeVault";
+
+   velacord_user = switch(off),
+      "Velacord User badge",
+      "Let other Velacord users see that you use Velacord. Sends your Discord ID to velacord.dev, turning it off deletes it there";
+
+   next_to_names = switch(on),
+      "Badge next to names",
+      "Show Velacord badges next to names in chat, the member list and DMs";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -80,9 +62,9 @@ enum Hook {
 
 const API: &str = "https://badges.equicord.org/users";
 const TTL: u64 = 6 * 60 * 60 * 1000;
-const RETRY_DELAY: u64 = 30 * 1000;
+const PAUSE_AFTER_FAILURE: u64 = 30 * 1000;
 const RETRY_DOUBLINGS: u32 = 7;
-const CACHE_KEY: &str = "equibadges";
+const KEY_FOR_CACHE: &str = "equibadges";
 const CACHED_AT_KEY: &str = "equibadgesat";
 const TEAM_API: &str = "https://velacord.dev/badges.json";
 const TEAM_CACHE_KEY: &str = "velacordbadges";
@@ -280,8 +262,8 @@ struct State {
 
 type Interceptor = rest::Watch;
 
-thread_local! {
-   static STATE: RefCell<State> = const { RefCell::new(State {
+velacord_sdk::memory! {
+   STATE: State = const { State {
       refresh_at:      0,
       refresh_fails:   0,
       team:            TeamFile::empty(),
@@ -296,17 +278,17 @@ thread_local! {
       greeted:         None,
       hello:           None,
       tokens:          Vec::new(),
-   }) };
+   } };
 }
 
 fn read_saved() {
-   let cached_at = read_text(CACHED_AT_KEY).and_then(|at| at.parse::<u64>().ok());
-   let hello = read_text(HELLO_KEY).and_then(|text| {
+   let cached_at = text_from(CACHED_AT_KEY).and_then(|at| at.parse::<u64>().ok());
+   let hello = text_from(HELLO_KEY).and_then(|text| {
       text
          .split_once(':')
          .map(|(who, at)| (who.to_owned(), at.parse::<u64>().unwrap_or(0)))
    });
-   let tokens = read_text(TOKEN_KEY)
+   let tokens = text_from(TOKEN_KEY)
       .unwrap_or_default()
       .split(',')
       .filter_map(|pair| pair.split_once(':'))
@@ -362,18 +344,18 @@ fn whole_list(text: &str) -> Option<&str> {
    None
 }
 
-fn retry_wait(fails: u32) -> u64 {
-   RETRY_DELAY << fails.min(RETRY_DOUBLINGS)
+fn pause_after_failure(fails: u32) -> u64 {
+   PAUSE_AFTER_FAILURE << fails.min(RETRY_DOUBLINGS)
 }
 
 fn retry_users_later() {
    STATE.with_borrow_mut(|state| {
-      state.refresh_at = app::clock() + retry_wait(state.refresh_fails);
+      state.refresh_at = app::clock() + pause_after_failure(state.refresh_fails);
       state.refresh_fails = state.refresh_fails.saturating_add(1);
    });
 }
 
-async fn refresh_users() {
+async fn ask_for_people() {
    let response = web::fetch(web::Request {
       method:  web::Method::Get,
       url:     API.to_owned(),
@@ -390,8 +372,8 @@ async fn refresh_users() {
       retry_users_later();
       return;
    };
-   if let Err(err) = store::write(CACHE_KEY, &list) {
-      app::warn(&format!("saving the badge list: {}", err.name()));
+   if let Err(err) = store::write(KEY_FOR_CACHE, &list) {
+      app::warn(&format!("the badges can't be saved: {}", err.name()));
       retry_users_later();
       return;
    }
@@ -403,25 +385,19 @@ async fn refresh_users() {
 }
 
 fn read_team_cache() {
-   let Some(json) = store::read(TEAM_CACHE_KEY) else {
-      return;
-   };
-   let Some(cached) = TeamFile::parse(&json) else {
-      return;
-   };
-   if !cached.readable() {
-      return;
+   let saved = store::load::<TeamFile>(TEAM_CACHE_KEY);
+   if let Some(team) = saved.filter(TeamFile::readable) {
+      STATE.with_borrow_mut(|state| {
+         state.team_refresh_at = team.at + TTL;
+         state.team = team;
+      });
    }
-   STATE.with_borrow_mut(|state| {
-      state.team_refresh_at = cached.at + TTL;
-      state.team = cached;
-   });
 }
 
 async fn refresh_team() {
    let retry_later = || {
       STATE.with_borrow_mut(|state| {
-         state.team_refresh_at = app::clock() + retry_wait(state.team_fails);
+         state.team_refresh_at = app::clock() + pause_after_failure(state.team_fails);
          state.team_fails = state.team_fails.saturating_add(1);
       });
    };
@@ -453,7 +429,10 @@ async fn refresh_team() {
    };
    team.at = app::clock();
    if let Err(err) = store::save(TEAM_CACHE_KEY, &team) {
-      app::warn(&format!("saving the Velacord badge cache: {}", err.name()));
+      app::warn(&format!(
+         "the copy of Velacord's badges can't be saved: {}",
+         err.name()
+      ));
    }
    STATE.with_borrow_mut(|state| {
       state.team = team;
@@ -499,7 +478,7 @@ async fn is_member(user_id: &str) -> bool {
    member
 }
 
-fn read_text(key: &str) -> Option<String> {
+fn text_from(key: &str) -> Option<String> {
    store::read(key).map(|json| json.trim_matches('"').to_owned())
 }
 
@@ -527,21 +506,8 @@ fn keep_tokens(tokens: &[(String, String)]) {
    save_text(TOKEN_KEY, &text);
 }
 
-async fn send(url: &str, body: String) -> Option<(u16, String)> {
-   web::fetch(web::Request {
-      method:  web::Method::Post,
-      url:     url.to_owned(),
-      headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-      body:    Some(body.into_bytes()),
-   })
-   .await
-   .ok()
-   .map(|response| {
-      (
-         response.status,
-         String::from_utf8_lossy(&response.body).into_owned(),
-      )
-   })
+async fn send(url: &str, body: &impl ToJson) -> Option<web::Answer> {
+   web::fetch(web::Request::post_json(url, body)).await.ok()
 }
 
 async fn say_hello(id: String) {
@@ -554,19 +520,15 @@ async fn say_hello(id: String) {
    {
       return;
    }
-   let Some((200, body)) = send(
-      HELLO_API,
-      Hello {
-         id:    id.clone(),
-         token: true,
-      }
-      .to_json(),
-   )
-   .await
-   else {
+   let greeting = Hello {
+      id:    id.clone(),
+      token: true,
+   };
+   let answer = send(HELLO_API, &greeting).await;
+   let Some(answer) = answer.filter(|answer| answer.status == 200) else {
       return;
    };
-   if let Some(welcome) = Welcome::parse(&body)
+   if let Some(welcome) = answer.read::<Welcome>()
       && !welcome.token.is_empty()
    {
       let mut known = tokens();
@@ -585,16 +547,12 @@ async fn say_hello(id: String) {
 async fn say_goodbye() {
    let mut left = Vec::new();
    for (id, token) in tokens() {
-      let answer = send(
-         BYE_API,
-         Bye {
-            id:    id.clone(),
-            token: token.clone(),
-         }
-         .to_json(),
-      )
-      .await;
-      if !matches!(answer, Some((200 | 403, _))) {
+      let farewell = Bye {
+         id:    id.clone(),
+         token: token.clone(),
+      };
+      let answer = send(BYE_API, &farewell).await;
+      if !answer.is_some_and(|answer| matches!(answer.status, 200 | 403)) {
          left.push((id, token));
       }
    }
@@ -611,7 +569,7 @@ async fn keep_lists_fresh() -> u32 {
       refresh_team().await;
    }
    if app::clock() >= STATE.with_borrow(|state| state.refresh_at) {
-      refresh_users().await;
+      ask_for_people().await;
    }
    nap_until(
       STATE.with_borrow(|state| state.refresh_at.min(state.team_refresh_at)),
@@ -643,10 +601,10 @@ async fn keep_fresh() {
    }
 }
 
-fn badges_for(user_id: &str, member: bool) -> Vec<Badge> {
+fn badges_worn_by(user_id: &str, member: bool) -> Vec<Badge> {
    let badge_vault = Options::load().badge_vault;
    let mut badges = STATE.with_borrow(|state| state.team.badges_of(user_id, member));
-   let entries = store::read(CACHE_KEY)
+   let entries = store::read(KEY_FOR_CACHE)
       .and_then(|list| Entries::parse(&format!("{{\"badges\":{}}}", entries_of(&list, user_id)?)))
       .map(|entries| entries.badges)
       .unwrap_or_default();
@@ -712,7 +670,7 @@ fn keep_answer(
       let was = members.get(&key).is_some_and(|(member, _)| *member);
       let (member, until) = match found {
          Some(found) => (found.contains(&key), at + MEMBERS_TTL),
-         None => (was, at + RETRY_DELAY),
+         None => (was, at + PAUSE_AFTER_FAILURE),
       };
       if member != was {
          changed.push(*id);
@@ -827,11 +785,7 @@ fn name_glyph(state: &State, rank: &str) -> Symbol {
       Some(about) if !about.is_empty() => format!("{label} \u{2014} {about}"),
       _ => label.to_owned(),
    };
-   Symbol {
-      art:   Art::Still(art.to_owned()),
-      color: Some(color),
-      link:  icon.map(|icon| format!("{icon}{TIP_MARK}{tip}")),
-   }
+   Symbol::svg(art, color).linked(icon.map(|icon| format!("{icon}{TIP_MARK}{tip}")))
 }
 
 struct GlobalBadges;
@@ -861,21 +815,14 @@ impl Plugin for GlobalBadges {
          let rank = rank_of(state, id)?;
          Some(name_glyph(state, rank))
       })?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    String::new(),
-            color:   None,
-            symbols: vec![icon],
-         }],
-         wash:   None,
-      })
+      Some(Drawing::row([Piece::icons([icon])]))
    }
 
    async fn later(tag: Hook, _id: u64) {
-      match tag {
-         Hook::Fresh => keep_fresh().await,
-         Hook::Ask => ask_members().await,
-         _ => {},
+      if tag == Hook::Fresh {
+         keep_fresh().await;
+      } else {
+         ask_members().await;
       }
    }
 
@@ -896,7 +843,7 @@ impl Plugin for GlobalBadges {
          _ => return None,
       };
       let person = person.to_string();
-      let badges = badges_for(&person, is_member(&person).await);
+      let badges = badges_worn_by(&person, is_member(&person).await);
       if badges.is_empty() {
          return None;
       }
@@ -945,19 +892,19 @@ mod tests {
       Badge,
       MEMBERS_TTL,
       NAP,
-      RETRY_DELAY,
+      PAUSE_AFTER_FAILURE,
       SHORTEST_NAP,
       entries_of,
       has_users,
       keep_answer,
       nap_until,
-      retry_wait,
+      pause_after_failure,
    };
 
    #[test]
    fn the_loop_wakes_up_when_a_list_is_due() {
-      assert_eq!(nap_until(1_000 + RETRY_DELAY, 1_000), 30_000);
-      assert_eq!(nap_until(1_000 + 4 * RETRY_DELAY, 1_000), NAP);
+      assert_eq!(nap_until(1_000 + PAUSE_AFTER_FAILURE, 1_000), 30_000);
+      assert_eq!(nap_until(1_000 + 4 * PAUSE_AFTER_FAILURE, 1_000), NAP);
       assert_eq!(nap_until(u64::MAX, 1_000), NAP);
       assert_eq!(nap_until(0, 1_000), SHORTEST_NAP);
    }
@@ -990,9 +937,9 @@ mod tests {
 
    #[test]
    fn a_service_that_stays_away_is_asked_less_and_less() {
-      assert_eq!(retry_wait(0), RETRY_DELAY);
-      assert_eq!(retry_wait(3), 8 * RETRY_DELAY);
-      assert_eq!(retry_wait(400), 64 * 60 * 1000);
+      assert_eq!(pause_after_failure(0), PAUSE_AFTER_FAILURE);
+      assert_eq!(pause_after_failure(3), 8 * PAUSE_AFTER_FAILURE);
+      assert_eq!(pause_after_failure(400), 64 * 60 * 1000);
    }
 
    #[test]
@@ -1027,7 +974,7 @@ mod tests {
       let mut members = BTreeMap::from([("7".to_owned(), (true, 100))]);
       let changed = keep_answer(&mut members, &[7], None, 200);
       assert!(changed.is_empty());
-      assert_eq!(members["7"], (true, 200 + RETRY_DELAY));
+      assert_eq!(members["7"], (true, 200 + PAUSE_AFTER_FAILURE));
    }
 
    #[test]

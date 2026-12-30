@@ -33,7 +33,7 @@ fn drawable(part: Part) -> Result<Part, Trouble> {
    let Some(control) = part.control() else {
       return Ok(part);
    };
-   let refused = match platform()?.page_control(control) {
+   let refused = match platform()?.page_command(control) {
       Ok(()) => return Ok(part),
       Err(refused) => Trouble::from(refused),
    };
@@ -70,9 +70,8 @@ impl HostNode for Guest {
    fn change(&mut self, node: Resource<Node>, part: Part) -> Result<(), Trouble> {
       self.check(&part)?;
       let tree = self.tree(&node)?;
-      let on_a_button = tree.data().change(part)?;
-      if on_a_button {
-         tree.update_button();
+      if tree.data().change(part)? {
+         tree.refresh_button();
       }
       redraw(&tree);
       Ok(())
@@ -86,13 +85,16 @@ impl HostNode for Guest {
       let old = match parent.put_in(&child, before.as_ref()) {
          Ok(old) => old,
          Err(Misfit::TooDeep) => {
-            log::warn!("[{}] a node tree passed {DEEPEST} levels", self.plugin.name);
+            log::warn!(
+               "[{}] what it draws has over {DEEPEST} layers",
+               self.plugin.name
+            );
             return;
          },
          Err(Misfit::IsAPage | Misfit::IsAbove) => return,
       };
       for changed in old.iter().filter(|old| !old.is(&parent)).chain([&parent]) {
-         changed.update_button();
+         changed.refresh_button();
          redraw(changed);
       }
    }
@@ -101,7 +103,7 @@ impl HostNode for Guest {
       if let (Ok(parent), Ok(child)) = (self.tree(&node), self.tree(&child))
          && parent.take_out(&child)
       {
-         parent.update_button();
+         parent.refresh_button();
          redraw(&parent);
       }
    }
@@ -150,7 +152,6 @@ impl HostNode for Guest {
    }
 
    fn drop(&mut self, node: Resource<Node>) -> wasmtime::Result<()> {
-      self.table.delete(node)?;
-      Ok(())
+      self.release(node)
    }
 }

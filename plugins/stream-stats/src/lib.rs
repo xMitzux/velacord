@@ -1,42 +1,26 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      BTreeSet,
-      HashMap,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
 };
 
 use velacord_sdk::{
+   Hold,
    Spot,
+   ToJson as _,
    Tree,
    app,
+   build,
+   clock,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
-   past::{
-      self,
-      Cell,
-   },
-   screen::{
-      self,
-      Shown,
-   },
+   options,
+   options::OptionRow,
+   past,
+   screen,
+   screen::Shown,
    store,
    view::{
       ButtonLook,
@@ -129,27 +113,19 @@ struct Page {
 
 #[derive(Default)]
 struct State {
-   hooks: Vec<Listener>,
    names: HashMap<u64, String>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static STREAMS: RefCell<Option<Vec<Stream>>> = const { RefCell::new(None) };
-   static RUNNING: RefCell<Option<Vec<Stream>>> = const { RefCell::new(None) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: State;
+   STREAMS: Option<Vec<Stream>>;
+   RUNNING: Option<Vec<Stream>>;
+   SAVING: Cell<bool>;
+   PAGE: Option<Page>;
 }
 
-fn define_settings() {
-   let button = |key: &str, title: &str| {
-      OptionRow {
-         key:     key.to_owned(),
-         title:   title.to_owned(),
-         about:   None,
-         control: Control::Button(None),
-      }
-   };
+fn set_up_settings() {
+   let button = |key: &str, title: &str| OptionRow::button([key, title, ""]);
    options::show(&[
       button("open", "Open stream stats"),
       button("wipe", "Delete all stream stats"),
@@ -172,7 +148,7 @@ fn with_running<R>(work: impl FnOnce(&mut Vec<Stream>) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -241,18 +217,8 @@ fn finish_all(at: Option<u64>) {
       let end = at.unwrap_or(stream.last_seen).max(stream.start);
       finish(stream, end);
    }
-   save_soon();
+   write_shortly();
    refresh_page();
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
 }
 
 async fn learn_names(ids: &BTreeSet<u64>) {
@@ -274,7 +240,7 @@ async fn learn_names(ids: &BTreeSet<u64>) {
    let rows = match past::ask(query, keys).await {
       Ok(rows) => rows,
       Err(err) => {
-         app::warn(&format!("reading viewer names: {err}"));
+         app::warn(&format!("the names of who watches can't be read: {err}"));
          return;
       },
    };
@@ -282,8 +248,8 @@ async fn learn_names(ids: &BTreeSet<u64>) {
       .rows
       .iter()
       .filter_map(|row| {
-         let id = cell_text(row.first())?.parse::<u64>().ok()?;
-         let name = cell_text(row.get(1)).or_else(|| cell_text(row.get(2)))?;
+         let id = row.number::<u64>(0)?;
+         let name = row.text(1).or_else(|| row.text(2))?;
          Some((id, name))
       })
       .collect::<Vec<_>>();
@@ -355,7 +321,7 @@ fn update(key: &str, watching: &BTreeSet<u64>) {
       }
       stream.peak = stream.peak.max(watching.len() as u64);
    });
-   save_soon();
+   write_shortly();
    refresh_page();
 }
 
@@ -374,7 +340,7 @@ fn end_stream(key: &str) {
          at
       };
       finish(stream, end);
-      save_soon();
+      write_shortly();
       refresh_page();
    }
 }
@@ -390,7 +356,7 @@ fn tick() {
       !running.is_empty()
    });
    if touched {
-      save_soon();
+      write_shortly();
    }
 }
 
@@ -431,12 +397,12 @@ async fn place_name(stream: &Stream) -> String {
    .await
    {
       Ok(rows) => rows.rows.into_iter().next().unwrap_or_default(),
-      Err(_) => Vec::new(),
+      Err(_) => past::Record::default(),
    };
-   match cell_text(row.first()) {
+   match row.text(0) {
       Some(name) => format!("In {name}"),
       None if stream.guild == 0 => "In a call".to_owned(),
-      None => "In a voice channel".to_owned(),
+      None => "In some voice channel".to_owned(),
    }
 }
 
@@ -565,7 +531,7 @@ async fn content_node() -> Option<Node> {
       let running = stream.end == 0;
       let title = format!(
          "{} \u{b7} {}",
-         clock::stamp(stream.start),
+         clock::short_recent(stream.start),
          place_name(stream).await
       );
       let Some(card) = build::card(Some(&title), Some(if running { RED } else { VIOLET })) else {
@@ -675,7 +641,7 @@ async fn wipe_all() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    with_streams(Vec::clear);
@@ -694,22 +660,17 @@ struct StreamStats;
 )]
 impl Plugin for StreamStats {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in [STREAM_CREATE, STREAM_UPDATE, STREAM_DELETE] {
-         match events::listen(HOOK_STREAM, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::warn(&format!("{event} is not tracked: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch([
+         (HOOK_STREAM, STREAM_CREATE),
+         (HOOK_STREAM, STREAM_UPDATE),
+         (HOOK_STREAM, STREAM_DELETE),
+      ]) {
          return Err("This Discord build doesn't share stream events".to_owned());
       }
-      if let Ok(ready) = events::listen(HOOK_READY, events::Event::Ready, all) {
-         hooks.push(ready);
-      }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
+      events::listen(HOOK_READY, events::Event::Ready, all)
+         .offer("one of the events can't be followed here");
       let at = app::clock();
       let stale = with_running(|running| {
          running
@@ -725,7 +686,7 @@ impl Plugin for StreamStats {
             let end = stream.last_seen;
             finish(stream, end);
          }
-         save_soon();
+         write_shortly();
       }
       app::later(HOOK_TICK, 0);
       Ok(())
@@ -771,10 +732,10 @@ impl Plugin for StreamStats {
    }
 
    async fn pressed(key: String) {
-      match key.as_str() {
-         "open" => open_stats().await,
-         "wipe" => wipe_all().await,
-         _ => {},
+      if key == "wipe" {
+         wipe_all().await;
+      } else {
+         open_stats().await;
       }
    }
 

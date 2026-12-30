@@ -1,33 +1,25 @@
-mod cache;
 mod friends;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
    Tree,
    app,
+   clock,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
 };
 
-const MINUTE_MS: u64 = 60_000;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+const ONE_MINUTE: u64 = 60_000;
 const NEW_CHAT_MS: u64 = 86_400_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -37,29 +29,18 @@ enum Hook {
    Relations,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "count",
-      title = "Strangers in a wave",
-      about = "How many friend requests and first DMs from strangers count as a wave, from 3 to 50",
-      usual = 5.0
-   )]
-   count:   f64,
-   #[option(
-      key = "minutes",
-      title = "Within minutes",
-      about = "How close together they have to arrive, from 10 to 240 minutes",
-      usual = 60.0
-   )]
-   minutes: f64,
-   #[option(
-      key = "dms",
-      title = "Count first DMs too",
-      about = "Count the first message from people who aren't your friends, not only friend requests",
-      usual = true
-   )]
-   dms:     bool,
+velacord_sdk::options! {
+   count = number(5.0),
+      "Strangers in a wave",
+      "How many friend requests and first DMs from strangers count as a wave, from 3 to 50";
+
+   minutes = number(60.0),
+      "Within minutes",
+      "How close together they have to arrive, from 10 to 240 minutes";
+
+   dms = switch(on),
+      "Count first DMs too",
+      "Count the first message from people who aren't your friends, not only friend requests";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,11 +54,10 @@ struct State {
    arrivals: VecDeque<(u64, u64, Kind, String)>,
    talked:   HashSet<u64>,
    alerted:  u64,
-   hooks:    Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 #[expect(
@@ -97,18 +77,13 @@ fn limits() -> (usize, u64, bool) {
    } else {
       60.0
    };
-   (count as usize, minutes as u64 * MINUTE_MS, options.dms)
+   (count as usize, minutes as u64 * ONE_MINUTE, options.dms)
 }
 
-fn name_of(person: &Tree) -> String {
+fn its_name(person: &Tree) -> String {
    ["global_name", "username"]
       .into_iter()
-      .find_map(|key| {
-         person
-            .field(key)?
-            .as_text()
-            .filter(|name| !name.trim().is_empty())
-      })
+      .find_map(|key| person.text(key).filter(|name| !name.trim().is_empty()))
       .unwrap_or_else(|| "someone".to_owned())
 }
 
@@ -169,7 +144,7 @@ fn tell(wave: &[(u64, u64, Kind, String)], window: u64) {
       .take(4)
       .collect::<Vec<_>>()
       .join(", ");
-   let minutes = window / MINUTE_MS;
+   let minutes = window / ONE_MINUTE;
    screen::notify(
       &Note::new("A wave of strangers", &format!(
          "{} from strangers in the last {minutes} minutes, like {names}. Your name may have been posted somewhere. You can limit who may add or message you under Privacy & Safety",
@@ -189,34 +164,11 @@ struct RequestWaveAlert;
 )]
 impl Plugin for RequestWaveAlert {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Requests, Event::RelationshipAdd.name()),
          (Hook::Messages, Event::MessageCreate.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => {
-               app::note(&format!(
-                  "request-wave-alert: no {event} events: {}",
-                  err.name()
-               ))
-            },
-         }
-      }
-      for event in friends::EVENTS {
-         match events::listen(Hook::Relations, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => {
-               app::note(&format!(
-                  "request-wave-alert: no {event} events: {}",
-                  err.name()
-               ))
-            },
-         }
-      }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
+      ]);
+      events::watch(friends::EVENTS.map(|event| (Hook::Relations, event)));
       friends::load().await;
       Ok(())
    }
@@ -224,7 +176,7 @@ impl Plugin for RequestWaveAlert {
    async fn heard(tag: Hook, payload: &Heard) {
       let json = payload;
       match tag {
-         Hook::Relations => friends::handle(&payload.name.clone(), &json),
+         Hook::Relations => friends::handle(&payload.name, &json),
          Hook::Requests => {
             if json.whole("type") != Some(3) {
                return;
@@ -233,7 +185,7 @@ impl Plugin for RequestWaveAlert {
                return;
             };
             if let Some(id) = user.id("id") {
-               arrive(id, Kind::Request, name_of(&user));
+               arrive(id, Kind::Request, its_name(&user));
             }
          },
          Hook::Messages => {
@@ -259,10 +211,10 @@ impl Plugin for RequestWaveAlert {
             if !STATE.with_borrow_mut(|state| state.talked.insert(id)) {
                return;
             }
-            let channel = json.id("channel_id").unwrap_or(0);
-            let opened = (channel >> 22) + DISCORD_EPOCH;
+            let channel = json.channel().unwrap_or(0);
+            let opened = clock::made(channel);
             if app::clock().saturating_sub(opened) < NEW_CHAT_MS {
-               arrive(id, Kind::Dm, name_of(&author));
+               arrive(id, Kind::Dm, its_name(&author));
             }
          },
       }

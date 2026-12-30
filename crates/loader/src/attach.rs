@@ -33,7 +33,7 @@ mod windows {
       if queued == 0 {
          let err = io::Error::last_os_error();
          crate::journal::open();
-         log::error!("phoenix could not queue its start: {err}");
+         log::error!("Discord didn't take on Velacord's start: {err}");
       }
       LOADED
    }
@@ -89,15 +89,15 @@ mod unix {
    #[cfg(target_os = "macos")]
    fn settled_in(program: &Path) -> bool {
       use phoenix_sigs::{
-         MACOS_MALLOC,
-         MACOS_REEXEC,
+         MAC_MALLOC,
+         MAC_RESTART,
       };
 
       let in_bundle = program
          .parent()
          .is_some_and(|dir| dir.ends_with("Contents/MacOS"));
       in_bundle
-         && [MACOS_REEXEC, MACOS_MALLOC]
+         && [MAC_RESTART, MAC_MALLOC]
             .iter()
             .any(|mark| env::var_os(mark).is_some())
    }

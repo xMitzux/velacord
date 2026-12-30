@@ -18,7 +18,7 @@ use phoenix_runtime::fetch::{
 };
 use phoenix_themes::import::{
    self,
-   MAX_THEME_BYTES,
+   THEME_LIMIT,
 };
 
 use super::{
@@ -37,13 +37,9 @@ use super::{
       frame,
       grid,
    },
-   raw::RawDiv,
+   raw::BareBox,
 };
 use crate::{
-   gpui_theme::{
-      self,
-      ThemeCard,
-   },
    looks::{
       self,
       Owner,
@@ -52,6 +48,10 @@ use crate::{
    modal,
    settings,
    switches::locked,
+   window_theme::{
+      self,
+      ThemeCard,
+   },
 };
 
 mod dialog;
@@ -60,9 +60,9 @@ static LAST: Mutex<Option<Result<String, String>>> = Mutex::new(None);
 
 fn report(result: Result<String, String>) {
    match &result {
-      Ok(done) => log::info!("velacord themes: {done}"),
+      Ok(done) => log::info!("themes command: {done}"),
       Err(err) => {
-         log::warn!("velacord themes: {err}");
+         log::warn!("trouble with the themes command: {err}");
          phoenix_ui_desktop::toast(err);
       },
    }
@@ -71,54 +71,57 @@ fn report(result: Result<String, String>) {
 }
 
 fn is_active(file: &str) -> bool {
-   looks::active_file().as_deref() == Some(file)
+   looks::file_in_use().as_deref() == Some(file)
 }
 
 fn turn(file: &str, on: bool) -> Result<String, String> {
    if on {
-      looks::apply_file(Owner::Settings, file)?;
-      return Ok(format!("Theme {file} on"));
+      looks::use_file(Owner::Settings, file)?;
+      return Ok(format!("{file} is switched on"));
    }
    if !is_active(file) {
-      return Ok(format!("Theme {file} is off"));
+      return Ok(format!("{file} is turned off"));
    }
-   looks::clear_theme();
-   Ok(format!("Theme {file} off"))
+   looks::forget_theme();
+   Ok(format!("{file} is switched off"))
 }
 
 fn delete(file: &str) -> Result<String, String> {
    if is_active(file) {
-      looks::clear_theme();
+      looks::forget_theme();
    }
    let forgotten = dialog::forget(file, || {
-      import::delete(&looks::themes_dir(), file).map_err(|err| err.to_string())
+      import::delete(&looks::theme_folder(), file).map_err(|err| err.to_string())
    })?;
    match forgotten {
       Ok(()) => Ok(format!("Deleted {file}")),
       Err(err) => {
          Err(format!(
-            "Deleted {file}, but its settings stay in themes.json for now: {err}"
+            "{file} is gone, but themes.json still has its settings for now: {err}"
          ))
       },
    }
 }
 
 fn save(name: &str, css: &[u8]) -> Result<String, String> {
-   let theme = import::prepare(name, css).map_err(|err| format!("Not imported: {err}"))?;
-   let replaced = import::save(&looks::themes_dir(), &theme).map_err(|err| err.to_string())?;
-   let done = if replaced { "Updated" } else { "Imported" };
-   Ok(format!("{done} {}", theme.file))
+   let theme =
+      import::prepare(name, css).map_err(|err| format!("The import didn't work: {err}"))?;
+   match import::save(&looks::theme_folder(), &theme) {
+      Ok(true) => Ok(format!("Updated {}", theme.file)),
+      Ok(false) => Ok(format!("Imported {}", theme.file)),
+      Err(err) => Err(err.to_string()),
+   }
 }
 
 fn read_some(path: &Path) -> io::Result<Vec<u8>> {
    let mut bytes = Vec::new();
-   let too_many = MAX_THEME_BYTES as u64 + 1;
+   let too_many = THEME_LIMIT as u64 + 1;
    File::open(path)?.take(too_many).read_to_end(&mut bytes)?;
    Ok(bytes)
 }
 
 fn import_file() {
-   let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::THEME) else {
+   let Some(path) = phoenix_ui_desktop::choose_path(&phoenix_ui_desktop::Pick::THEME) else {
       return;
    };
    let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -127,36 +130,38 @@ fn import_file() {
 }
 
 fn ask_for_link() {
-   modal::open_prompt(modal::Prompt {
-      title:     "Theme link (https://.../name.theme.css)".to_owned(),
-      on_submit: Arc::new(|link| report(download(&link))),
+   modal::ask_for_text("Address of a theme file, ending in .theme.css", |link| {
+      report(download(&link));
    });
 }
 
 fn download(link: &str) -> Result<String, String> {
-   let is_safe = |link: &str| link.starts_with("https://");
-   if !is_safe(link) {
-      return Err("Theme links must start with https://".to_owned());
+   const SAFE: &str = "https://";
+   if !link.starts_with(SAFE) {
+      return Err(format!("Theme links must start with {SAFE}"));
    }
    let request = Request {
-      url:       link.to_owned(),
       method:    "GET".to_owned(),
+      url:       link.to_owned(),
       headers:   Vec::new(),
       body:      None,
       redirects: false,
    };
-   let failed = |why: String| format!("Downloading the theme: {why}");
-   let answer = fetch::send_checked(request, is_safe).map_err(|err| failed(err.to_string()))?;
-   if answer.status / 100 != 2 {
-      return Err(failed(format!("HTTP {}", answer.status)));
-   }
-   save(link, &answer.body)
+   let css = match fetch::send_checked(request, |link| link.starts_with(SAFE)) {
+      Ok(answer) if answer.status / 100 == 2 => Ok(answer.body),
+      Ok(answer) => Err(format!("HTTP {}", answer.status)),
+      Err(err) => Err(err.to_string()),
+   };
+   save(
+      link,
+      &css.map_err(|why| format!("The theme couldn't be downloaded: {why}"))?,
+   )
 }
 
-pub(super) fn draw(ui: &Ui, root: RawDiv) -> RawDiv {
+pub(super) fn draw(ui: &Ui, root: BareBox) -> BareBox {
    let supported = mana_theme::is_supported();
-   let active = looks::active_file();
-   let cards: Vec<RawDiv> = gpui_theme::list(&looks::themes_dir())
+   let active = looks::file_in_use();
+   let cards: Vec<BareBox> = window_theme::list(&looks::theme_folder())
       .into_iter()
       .map(|theme| {
          let on = active.as_ref() == Some(&theme.file);
@@ -169,7 +174,7 @@ pub(super) fn draw(ui: &Ui, root: RawDiv) -> RawDiv {
       .with(grid(ui, "Themes", cards.len(), cards, empty))
 }
 
-fn tools(ui: &Ui, supported: bool) -> RawDiv {
+fn tools(ui: &Ui, supported: bool) -> BareBox {
    let buttons = ui.buttons(ui.row(6.0), [
       Button::small(
          "velacord-theme-import-file",
@@ -181,17 +186,17 @@ fn tools(ui: &Ui, supported: bool) -> RawDiv {
       Button::small(
          "velacord-theme-folder",
          "Open Folder",
-         click_apart(|| gpui_theme::open_dir(&looks::themes_dir())),
+         click_apart(|| window_theme::show_directory(&looks::theme_folder())),
       ),
    ]);
-   let about = "One theme shows at a time. Turning it off brings back Discord's colors.";
+   let about = "Only one theme is on at a time. Without one, Discord's own colors are back.";
    let row = ui
       .spread_row(10.0)
       .with_all(ui.text(about, ui.colors.muted, 13.0))
       .with(buttons);
    let line = |text: &str, color: Hsla| ui.text(text, color, 13.0);
    let unsupported = (!supported).then(|| {
-      let text = "This Discord build can't be themed, so themes can be managed but not shown.";
+      let text = "Themes don't show on this Discord build. You can still manage them.";
       line(text, ui.colors.bad)
    });
    let last = locked(&LAST).clone().map(|last| {
@@ -211,7 +216,7 @@ fn tools(ui: &Ui, supported: bool) -> RawDiv {
       .with_all(last.flatten())
 }
 
-fn card(ui: &Ui, theme: ThemeCard, on: Option<bool>) -> RawDiv {
+fn card(ui: &Ui, theme: ThemeCard, on: Option<bool>) -> BareBox {
    let ThemeCard {
       file,
       name,
@@ -234,7 +239,7 @@ fn card(ui: &Ui, theme: ThemeCard, on: Option<bool>) -> RawDiv {
       let file = file.clone();
       let (icon, otherwise) = GEAR;
       let open = click_apart(move || dialog::open(&file));
-      ui.icon_button(icon, otherwise, open)
+      ui.button_with_icon(icon, otherwise, open)
    });
    let delete_id = format!("velacord-theme-delete-{file}");
    let switch_id = format!("velacord-theme-{file}");

@@ -5,15 +5,15 @@ use super::tree::{
 };
 use crate::{
    Align,
-   ButtonStyle,
    DialogSize,
+   EntryInSelect,
+   KindOfPage,
    Lead,
    ListItem,
-   PageKind,
-   PageNode,
-   RowLook,
-   SelectEntry,
-   SliderMark,
+   LookOfButton,
+   LookOfRow,
+   MarkOnSlider,
+   NodeOnPage,
    Space,
    TextStyle,
    wasm::bindings::velacord::api::{
@@ -55,7 +55,7 @@ impl From<Lean> for Align {
    }
 }
 
-impl From<ButtonLook> for ButtonStyle {
+impl From<ButtonLook> for LookOfButton {
    fn from(look: ButtonLook) -> Self {
       match look {
          ButtonLook::Main => Self::Primary,
@@ -90,13 +90,13 @@ impl From<Front> for Lead {
 }
 
 impl Tree {
-   pub(super) fn draw(&self, keys: &mut Keys) -> PageNode {
+   pub(super) fn draw(&self, keys: &mut Keys) -> NodeOnPage {
       let (key, kind) = {
          let data = self.data();
          (data.key, data.kind())
       };
       keys.insert(key, self.weak());
-      PageNode {
+      NodeOnPage {
          key,
          kind,
          children: self
@@ -109,9 +109,9 @@ impl Tree {
 }
 
 impl Data {
-   fn options(&self, pick: &Pick) -> (Vec<SelectEntry>, Option<String>) {
+   fn options(&self, pick: &Pick) -> (Vec<EntryInSelect>, Option<String>) {
       let entries = pick.offers.iter().map(|offer| {
-         SelectEntry {
+         EntryInSelect {
             value: offer.value.clone(),
             label: offer.label.clone(),
          }
@@ -134,55 +134,55 @@ impl Data {
       }
    }
 
-   fn kind(&self) -> PageKind {
+   fn kind(&self) -> KindOfPage {
       match &self.part {
          Part::Row(row) => {
-            PageKind::Row {
+            KindOfPage::Row {
                gap:   row.gap.into(),
                align: row.align.into(),
                wrap:  row.wraps,
             }
          },
          Part::Column(column) => {
-            PageKind::Column {
+            KindOfPage::Column {
                gap:   column.gap.into(),
                align: column.align.into(),
             }
          },
          Part::Split(split) => {
-            PageKind::Split {
+            KindOfPage::Split {
                side:   split.side_width,
                height: split.height,
             }
          },
          Part::Scroll(scroll) => {
-            PageKind::Scroll {
+            KindOfPage::Scroll {
                max_height: scroll.tallest,
                columns:    scroll.columns,
             }
          },
          Part::Card(card) => {
-            PageKind::Card {
+            KindOfPage::Card {
                title:  card.title.clone(),
                accent: card.edge,
             }
          },
-         Part::Line => PageKind::Divider,
+         Part::Line => KindOfPage::Divider,
          Part::Words(words) => {
-            PageKind::Text {
+            KindOfPage::Text {
                text:  words.text.clone(),
                color: words.color,
                style: self.style(words.lettering),
             }
          },
          Part::Badge(badge) => {
-            PageKind::Badge {
+            KindOfPage::Badge {
                text:  badge.text.clone(),
                color: badge.color,
             }
          },
          Part::Stat(stat) => {
-            PageKind::Stat {
+            KindOfPage::Stat {
                label:  stat.label.clone(),
                value:  stat.value.clone(),
                hint:   stat.hint.clone(),
@@ -190,27 +190,27 @@ impl Data {
             }
          },
          Part::Picture(picture) => {
-            PageKind::Image {
+            KindOfPage::Image {
                url:       picture.url.clone(),
                width:     picture.width,
                height:    picture.height,
                pressable: self.tag != 0,
             }
          },
-         Part::Icon(icon) => PageKind::Icon(icon.clone().into()),
+         Part::Icon(icon) => KindOfPage::Icon(icon.clone().into()),
          Part::Item(item) => {
-            PageKind::ListItem(ListItem {
+            KindOfPage::ListItem(ListItem {
                label:     item.label.clone(),
                color:     item.color,
                lead:      item.front.clone().map(Lead::from),
                active:    item.active,
                pressable: item.pressable,
-               menu:      item.menu.iter().cloned().map(RowLook::from).collect(),
+               menu:      item.menu.iter().cloned().map(LookOfRow::from).collect(),
                profile:   self.profile,
             })
          },
          Part::Button(button) => {
-            PageKind::Button {
+            KindOfPage::Button {
                label:    button.label.clone(),
                icon:     button.icon.clone().map(Into::into),
                style:    button.look.into(),
@@ -219,7 +219,7 @@ impl Data {
             }
          },
          Part::Input(input) => {
-            PageKind::Input {
+            KindOfPage::Input {
                text:        self.typed.as_ref().unwrap_or(&input.text).clone(),
                placeholder: input.hint.clone(),
                multiline:   input.many_lines,
@@ -227,37 +227,37 @@ impl Data {
             }
          },
          Part::Toggle(check) => {
-            PageKind::Toggle {
+            KindOfPage::Toggle {
                label: check.label.clone(),
                on:    check.on,
             }
          },
          Part::Checkbox(check) => {
-            PageKind::Checkbox {
+            KindOfPage::Checkbox {
                label:   check.label.clone(),
                checked: check.on,
             }
          },
          Part::Dropdown(pick) => {
             let (entries, selected) = self.options(pick);
-            PageKind::Select { entries, selected }
+            KindOfPage::Select { entries, selected }
          },
          Part::Segments(pick) => {
             let (entries, selected) = self.options(pick);
-            PageKind::Segmented { entries, selected }
+            KindOfPage::Segmented { entries, selected }
          },
          Part::Radio(pick) => {
             let (entries, selected) = self.options(pick);
-            PageKind::Radio { entries, selected }
+            KindOfPage::Radio { entries, selected }
          },
          Part::Slider(slider) => {
             let marks = slider.notches.iter().map(|notch| {
-               SliderMark {
+               MarkOnSlider {
                   value: notch.at,
                   label: notch.label.clone(),
                }
             });
-            PageKind::Slider {
+            KindOfPage::Slider {
                min:   slider.least,
                max:   slider.most,
                step:  slider.step,
@@ -266,7 +266,7 @@ impl Data {
             }
          },
          Part::Progress(progress) => {
-            PageKind::Progress {
+            KindOfPage::Progress {
                value: progress.done.max(0.0).min(1.0),
                label: progress.label.clone(),
             }
@@ -279,7 +279,7 @@ impl Data {
 mod tests {
    use super::*;
 
-   fn drawn(part: Part, typed: Option<&str>) -> PageKind {
+   fn drawn(part: Part, typed: Option<&str>) -> KindOfPage {
       let tree = Tree::new(0, part);
       tree.data().typed = typed.map(str::to_owned);
       tree.draw(&mut Keys::new()).kind
@@ -296,9 +296,11 @@ mod tests {
          })
       };
       assert!(
-         matches!(drawn(input(), None), PageKind::Input { text, search: true, .. } if text == "first")
+         matches!(drawn(input(), None), KindOfPage::Input { text, search: true, .. } if text == "first")
       );
-      assert!(matches!(drawn(input(), Some("")), PageKind::Input { text, .. } if text.is_empty()));
+      assert!(
+         matches!(drawn(input(), Some("")), KindOfPage::Input { text, .. } if text.is_empty())
+      );
       let select = || {
          Part::Radio(Pick {
             chosen: Some("a".to_owned()),
@@ -306,10 +308,10 @@ mod tests {
          })
       };
       assert!(
-         matches!(drawn(select(), Some("b")), PageKind::Radio { selected: Some(chosen), .. } if chosen == "b")
+         matches!(drawn(select(), Some("b")), KindOfPage::Radio { selected: Some(chosen), .. } if chosen == "b")
       );
       assert!(
-         matches!(drawn(select(), None), PageKind::Radio { selected: Some(chosen), .. } if chosen == "a")
+         matches!(drawn(select(), None), KindOfPage::Radio { selected: Some(chosen), .. } if chosen == "a")
       );
    }
 
@@ -323,7 +325,7 @@ mod tests {
             }),
             None,
          ) {
-            PageKind::Progress { value, .. } => value,
+            KindOfPage::Progress { value, .. } => value,
             _ => f32::NAN,
          }
       };

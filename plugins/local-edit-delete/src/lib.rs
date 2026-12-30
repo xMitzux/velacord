@@ -1,24 +1,18 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Spot,
    Trouble,
    app,
-   events::{
-      self,
-      Event,
-   },
+   events,
+   events::Event,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -54,34 +48,20 @@ struct Editing {
    _mounted: Shown,
 }
 
-thread_local! {
-   static ACTIONS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-   static EDITING: RefCell<Option<Editing>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   EDITING: Option<Editing>;
 }
 
 fn row(label: &str, icon: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: false,
-      children:   Vec::new(),
-   }
+   Row::new(label, icon)
 }
 
 fn hide(message: &Message) -> Result<(), String> {
-   let (Some(id), Some(channel)) = (message.id("id"), message.channel()) else {
-      return Err("message without id or channel".to_owned());
-   };
-   let guild = message
-      .guild()
-      .map(|guild| format!(r#","guild_id":"{guild}""#))
-      .unwrap_or_default();
-   let delete = format!(r#"{{"id":"{id}","channel_id":"{channel}"{guild}}}"#);
-   events::feed(events::Event::MessageDelete, &delete).map_err(|err| format!("{err:?}"))
+   let (id, channel) = message
+      .id("id")
+      .zip(message.channel())
+      .ok_or("message without id or channel")?;
+   events::remove_message(channel, id, message.guild()).map_err(|why| why.name().to_owned())
 }
 
 fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
@@ -89,29 +69,14 @@ fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
 }
 
 fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, style)))
 }
 
-fn open_editor(message: &Message) -> Result<(), String> {
+fn show_editor(message: &Message) -> Result<(), String> {
    let copy = message.copy().ok_or("this message can't be copied")?;
    let current = copy.content().unwrap_or_default();
    let ui = |err: Trouble| err.name().to_owned();
-   let stack = |align| {
-      Stack {
-         gap: Gap::Small,
-         align,
-         wraps: false,
-      }
-   };
+   let stack = |align| Stack::new(Gap::Small, align);
    let root = node(Hook::Part, &Part::Column(stack(Align::Stretch))).map_err(ui)?;
    let field = node(
       Hook::Field,
@@ -179,19 +144,18 @@ struct LocalEditDelete;
 )]
 impl Plugin for LocalEditDelete {
    async fn start() -> Result<(), String> {
-      let hide_action = menus::add(
+      menus::add(
          Hook::Hide,
          Menu::Message,
          &row("Hide on this device", "EyeSlash"),
       )
-      .map_err(|err| err.name())?;
-      let edit_action = menus::add(
+      .hold()?;
+      menus::add(
          Hook::Edit,
          Menu::Message,
          &row("Edit on this device", "Pencil"),
       )
-      .map_err(|err| err.name())?;
-      ACTIONS.set(vec![hide_action, edit_action]);
+      .hold()?;
       Ok(())
    }
 
@@ -207,7 +171,7 @@ impl Plugin for LocalEditDelete {
             }
          },
          Hook::Edit => {
-            if let Err(err) = open_editor(message) {
+            if let Err(err) = show_editor(message) {
                app::warn(&format!("local-edit-delete: {err}"));
                screen::toast("Couldn't open the editor for this message");
             }

@@ -98,7 +98,7 @@ pub(super) fn answer(
    to.write_all(body)
 }
 
-pub(crate) fn percent_decode(raw: &str) -> String {
+pub(crate) fn undo_percent(raw: &str) -> String {
    let mut rest = raw.as_bytes();
    let decoded = iter::from_fn(|| {
       let (&first, after) = rest.split_first()?;
@@ -124,10 +124,10 @@ fn hex(high: u8, low: u8) -> Option<u8> {
 }
 
 #[must_use]
-pub fn query_param(query: &str, key: &str) -> Option<String> {
+pub fn value_in_query(query: &str, key: &str) -> Option<String> {
    let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
    let (_, value) = pairs.find(|(name, _)| *name == key)?;
-   Some(percent_decode(value))
+   Some(undo_percent(value))
 }
 
 #[cfg(test)]
@@ -173,9 +173,9 @@ mod tests {
          ("%zz%C3%A4", "%zzä"),
       ];
       for (raw, plain) in cases {
-         assert_eq!(percent_decode(raw), plain);
+         assert_eq!(undo_percent(raw), plain);
       }
-      assert_eq!(query_param("a&b=1&b=2", "b").as_deref(), Some("1"));
-      assert_eq!(query_param("a&b=1", "a"), None);
+      assert_eq!(value_in_query("a&b=1&b=2", "b").as_deref(), Some("1"));
+      assert_eq!(value_in_query("a&b=1", "a"), None);
    }
 }

@@ -82,7 +82,7 @@ pub fn run(
 ) -> Option<Result<()>> {
    let apps = asked.map_or_else(
       || discord::installs(local),
-      |folder| vec![discord::app_in(folder).unwrap_or_else(|| folder.to_owned())],
+      |folder| vec![discord::discord_inside(folder).unwrap_or_else(|| folder.to_owned())],
    );
    let before = home.picked_discord();
    let picked = apps
@@ -125,7 +125,7 @@ impl Job {
          .collect()
    }
 
-   pub fn first_page(&self) -> Page {
+   pub fn opening_page(&self) -> Page {
       if self.apps.iter().any(|app| discord::phoenix(app).is_some()) {
          return Page::Ready;
       }
@@ -168,7 +168,7 @@ impl Job {
                   channel,
                   updated_itself: true,
                }
-               .first_time(&mut seen)
+               .never_ran(&mut seen)
             });
          let _ = tell.send(match done {
             Ok(()) => {

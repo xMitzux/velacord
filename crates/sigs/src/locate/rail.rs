@@ -12,7 +12,7 @@ use crate::{
       flow,
    },
    locate::{
-      entry_hookable,
+      check_entry_for_hook,
       terms::{
          Term,
          evaluate,
@@ -41,14 +41,14 @@ pub struct RailTips {
 }
 
 fn hooked(ix: &CodeMap<'_>, func: usize) -> Found<usize> {
-   entry_hookable(ix, func).map(|()| func)
+   check_entry_for_hook(ix, func).map(|()| func)
 }
 
 pub(crate) fn loader(ix: &CodeMap<'_>, key: &[u8]) -> Found<usize> {
    let name = String::from_utf8_lossy(key);
    let users = ix.text_uses(key).map(|site| {
       let func = ix.function(site).map(|func| func.start);
-      func.ok_or_else(|| format!("the {name} load at {site:#x} is in no function"))
+      func.ok_or_else(|| format!("{site:#x} reads {name}, but no function is there"))
    });
    let users = users.collect::<Found<Vec<_>>>()?;
    users.into_iter().agreed(&format!("{name} loader"))
@@ -99,7 +99,7 @@ pub fn item(ix: &CodeMap<'_>) -> Found<usize> {
       .all(|func| func.start == home);
    if home != folder && !draws_for_home {
       return Err(format!(
-         "Home is drawn by {home:#x} and folders by {folder:#x}"
+         "two places draw the server list, Home at {home:#x} and folders at {folder:#x}"
       ));
    }
    if ix.func(home)?.callers().is_empty() {
@@ -117,7 +117,7 @@ fn indexes_entries(ix: &CodeMap<'_>, func: usize) -> Found<bool> {
    const HEAD: usize = 64;
    let this = Term::Arg(ix.isa.takes_after_slot(0)?);
    let index = Term::Arg(ix.isa.takes_after_slot(1)?);
-   let mut head = ix.func(func)?.flat_steps();
+   let mut head = ix.func(func)?.plain_steps();
    head.truncate(HEAD);
    let (mut words, mut lengths) = (Vec::new(), Vec::new());
    evaluate(ix, &head, |now| {
@@ -178,7 +178,7 @@ fn keeps_floats(ix: &CodeMap<'_>, zone: usize) -> bool {
 
 pub fn list(ix: &CodeMap<'_>) -> Found<List> {
    let render = ix.func(loader(ix, LIST)?)?;
-   render.callers().one("the server list render's caller")?;
+   render.callers().one("who draws the server list")?;
    let this = Term::Arg(ix.isa.takes_after_slot(0)?);
    let mut borrowed = Vec::new();
    evaluate_flat(ix, &render, |now| {
@@ -191,7 +191,7 @@ pub fn list(ix: &CodeMap<'_>) -> Found<List> {
    });
    let (field, borrow) = borrowed
       .into_iter()
-      .agreed("the server list's list field")?;
+      .agreed("the list inside the server list")?;
    let states = ix.source("virtual_list/state.rs");
    let remeasures = states.iter().map(|func| func.start).filter(|&func| {
       let borrows = Borrow::first_in(ix, func);
@@ -201,7 +201,7 @@ pub fn list(ix: &CodeMap<'_>) -> Found<List> {
       render: hooked(ix, render.start)?,
       field,
       borrow,
-      measure_anew: remeasures.single("the server list's remeasure")?,
+      measure_anew: remeasures.single("measuring the server list once more")?,
    })
 }
 

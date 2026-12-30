@@ -1,26 +1,20 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    FromJson,
    app,
+   coding,
    web,
 };
 
 use crate::{
    Language,
    Translated,
-   web::{
-      ask,
-      escaped,
-   },
+   web::ask,
 };
 
-const TRANSLATE: &str = "https://translate-pa.googleapis.com/v1/translate?";
-const LANGUAGES: &str =
-   "https://translate-pa.googleapis.com/v1/supportedLanguages?client=gtx&display_language=en&key=";
+const SERVICE: &str = "https://translate-pa.googleapis.com/v1";
+const CLIENT: &str = "gtx";
 const PUBLIC_KEY: &str = "AIzaSyDLEeFI5OtFBwYBIoK_jj5m32rZK5CkCXA";
 
 #[derive(velacord_sdk::FromJson)]
@@ -42,23 +36,22 @@ struct NamedLanguage {
    name:     String,
 }
 
-thread_local! {
-   static NAMES: RefCell<HashMap<String, String>> = RefCell::default();
+velacord_sdk::memory! {
+   NAMES: HashMap<String, String>;
 }
 
-fn get(url: String) -> web::Request {
-   web::Request {
-      method: web::Method::Get,
-      url,
-      headers: Vec::new(),
-      body: None,
+fn address(page: &str, wishes: &[(&str, &str)]) -> String {
+   let mut url = format!("{SERVICE}/{page}?key={PUBLIC_KEY}");
+   for (wish, value) in wishes {
+      url.extend(["&", wish, "=", &coding::percent(value)]);
    }
+   url
 }
 
 async fn read<T: FromJson>(url: String) -> Result<T, String> {
-   let answer = ask(get(url)).await?;
+   let answer = ask(web::Request::get(url)).await?;
    if answer.status != 200 {
-      return Err(format!("Google answered {}", answer.status));
+      return Err(format!("Google's answer was {}", answer.status));
    }
    answer
       .json
@@ -67,20 +60,21 @@ async fn read<T: FromJson>(url: String) -> Result<T, String> {
 }
 
 pub async fn translate(text: &str, target: &str) -> Result<Translated, String> {
-   let query = [
-      ("params.client", "gtx"),
-      ("dataTypes", "TRANSLATION"),
-      ("key", PUBLIC_KEY),
-      ("query.sourceLanguage", "auto"),
-      ("query.targetLanguage", target),
+   let url = address("translate", &[
       ("query.text", text),
-   ]
-   .map(|(name, value)| format!("{name}={}", escaped(value)))
-   .join("&");
-   let answer = read::<TranslateAnswer>(format!("{TRANSLATE}{query}")).await?;
+      ("query.targetLanguage", target),
+      ("query.sourceLanguage", "auto"),
+      ("dataTypes", "TRANSLATION"),
+      ("params.client", CLIENT),
+   ]);
+   let TranslateAnswer {
+      translation,
+      source,
+   } = read(url).await?;
+   let named = |code| Language { code, name: None };
    Ok(Translated {
-      text:     answer.translation,
-      language: answer.source.map(|code| Language { code, name: None }),
+      text:     translation,
+      language: source.map(named),
    })
 }
 
@@ -90,9 +84,13 @@ fn known_name(code: &str) -> Option<String> {
    NAMES.with_borrow(|names| names.get(&code).or_else(|| names.get(base)).cloned())
 }
 
-pub async fn language_name(code: &str) -> String {
+pub async fn name_of_language(code: &str) -> String {
    if NAMES.with_borrow(HashMap::is_empty) {
-      match read::<LanguagesAnswer>(format!("{LANGUAGES}{PUBLIC_KEY}")).await {
+      let list = address("supportedLanguages", &[
+         ("client", CLIENT),
+         ("display_language", "en"),
+      ]);
+      match read::<LanguagesAnswer>(list).await {
          Ok(answer) => {
             NAMES.with_borrow_mut(|names| {
                for language in answer.sources {

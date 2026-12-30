@@ -13,18 +13,18 @@ use phoenix_themes::Color;
 
 use super::toolkit::{
    Toolkit,
-   host_alloc,
+   discords_alloc,
    toolkit,
 };
 use crate::{
-   host::text_at,
-   mana_theme::color_to_hsla,
+   host::words_at,
+   mana_theme::color_as_hsla,
    switches::locked,
 };
 
-pub type RawDiv = Scratch<{ layout::DIV_CAP }>;
-pub type RawButton = Scratch<{ layout::SCRATCH_BYTES }>;
-pub type ElementIdBuf = Scratch<0x30>;
+pub type BareBox = Scratch<{ layout::BOX_SPACE }>;
+pub type BareButton = Scratch<{ layout::SCRATCH_BYTES }>;
+pub type IdSpace = Scratch<0x30>;
 
 #[repr(C, align(16))]
 pub struct Scratch<const N: usize>([u8; N]);
@@ -71,11 +71,11 @@ impl<const N: usize> Scratch<N> {
 }
 
 #[repr(C, align(8))]
-pub struct RawElement(pub(crate) [u8; layout::ANY_ELEMENT]);
+pub struct RawElement(pub(crate) [u8; layout::ELEMENT_SPACE]);
 
 impl RawElement {
    pub fn built(build: impl FnOnce(*mut Self) -> *mut Self) -> Self {
-      let mut place = Self([0; layout::ANY_ELEMENT]);
+      let mut place = Self([0; layout::ELEMENT_SPACE]);
       build(&raw mut place);
       place
    }
@@ -113,7 +113,7 @@ impl TextRef {
 
    fn counted(text: &str) -> Option<Self> {
       let bytes = (Self::COUNTS + text.len()).next_multiple_of(align_of::<usize>());
-      let block = host_alloc(bytes, align_of::<usize>()).filter(|block| !block.is_null())?;
+      let block = discords_alloc(bytes, align_of::<usize>()).filter(|block| !block.is_null())?;
       unsafe {
          block.cast::<[usize; 2]>().write_unaligned([1; 2]);
          let start = block.add(Self::COUNTS);
@@ -132,11 +132,11 @@ impl TextRef {
          },
          _ => return None,
       };
-      unsafe { text_at(start, len) }
+      unsafe { words_at(start, len) }
    }
 }
 
-pub unsafe fn shared_str(text: *const TextRef) -> Option<String> {
+pub unsafe fn shared_words(text: *const TextRef) -> Option<String> {
    let text = unsafe { text.as_ref() }?;
    unsafe { text.text() }.map(str::to_owned)
 }
@@ -153,13 +153,13 @@ pub fn intern_str(text: &str) -> &'static str {
 }
 
 #[repr(C)]
-pub struct RcInner {
+pub struct RcParts {
    strong: usize,
    weak:   usize,
    value:  u64,
 }
 
-impl RcInner {
+impl RcParts {
    pub const fn counted(count: usize, value: u64) -> Self {
       Self {
          strong: count,
@@ -169,15 +169,15 @@ impl RcInner {
    }
 }
 
-pub fn pinned_rc_u64(value: u64) -> *mut RcInner {
-   Box::into_raw(Box::new(RcInner::counted(usize::MAX / 4, value)))
+pub fn lasting_rc_number(value: u64) -> *mut RcParts {
+   Box::into_raw(Box::new(RcParts::counted(usize::MAX / 4, value)))
 }
 
-pub fn alloc_rc_u64(value: u64) -> Option<*mut RcInner> {
+pub fn new_rc_number(value: u64) -> Option<*mut RcParts> {
    toolkit().map(|kit| kit.shared(value))
 }
 
-pub fn alloc_rc_box<T>(capture: Box<T>) -> Option<*mut RcInner> {
+pub fn new_rc_box<T>(capture: Box<T>) -> Option<*mut RcParts> {
    let kit = toolkit()?;
    let capture = Box::into_raw(capture).expose_provenance();
    Some(kit.shared(capture as u64))
@@ -214,8 +214,19 @@ impl ClosureTable {
       Self::new(ptr::null(), call, size, align)
    }
 
+   pub const fn holding<T>(call: *const c_void) -> Self {
+      Self::sized(call, size_of::<T>(), align_of::<T>())
+   }
+
    pub const fn for_u64(call: *const c_void) -> Self {
-      Self::sized(call, size_of::<u64>(), align_of::<u64>())
+      Self::holding::<u64>(call)
+   }
+
+   pub const fn owning<T>(call: *const c_void) -> Self {
+      Self {
+         drop_in_place: free_kept::<T> as *const c_void,
+         ..Self::for_u64(call)
+      }
    }
 
    pub const fn zst(call: *const c_void) -> Self {
@@ -225,10 +236,14 @@ impl ClosureTable {
 
 pub const unsafe extern "C" fn keep_data(_: *mut u8) {}
 
+unsafe extern "C" fn free_kept<T>(kept: *mut *mut T) {
+   drop(unsafe { Box::from_raw(kept.read()) });
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Handler {
-   capture: *mut RcInner,
+   capture: *mut RcParts,
    table:   *const ClosureTable,
 }
 
@@ -246,7 +261,7 @@ const REMS: u64 = 1;
 const SHARE: u64 = 2;
 const ROOT_PX: f32 = 16.0;
 
-pub const W_FULL: u64 = share_done(1.0);
+pub const FULL_WIDTH: u64 = share_done(1.0);
 
 const fn length(number: f32, unit: u64) -> u64 {
    (number.to_bits() as u64) << 32 | unit
@@ -268,14 +283,14 @@ pub const fn share_done(share: f32) -> u64 {
    length(share, SHARE)
 }
 
-pub fn argb_to_hsla(argb: u32) -> [f32; 4] {
+pub fn argb_as_hsla(argb: u32) -> [f32; 4] {
    let [alpha, r, g, b] = argb.to_be_bytes();
    let a = if alpha == 0 && argb != 0 {
       u8::MAX
    } else {
       alpha
    };
-   color_to_hsla(Color { r, g, b, a }, None)
+   color_as_hsla(Color { r, g, b, a })
 }
 
 #[cfg(test)]
@@ -289,7 +304,7 @@ mod tests {
       assert_eq!(unsafe { counted.text() }, Some("hello"));
       let fixed = TextRef::from_static("fixed");
       assert_eq!(
-         unsafe { shared_str(&raw const fixed) }.as_deref(),
+         unsafe { shared_words(&raw const fixed) }.as_deref(),
          Some("fixed")
       );
       let mut short = TextRef::new(3, ptr::null(), 0);
@@ -304,9 +319,9 @@ mod tests {
       let empty = TextRef::new(TextRef::STATIC, ptr::null(), 4);
       let uncounted = TextRef::new(TextRef::ARC, ptr::null(), 4);
       for text in [unknown, broken, empty, uncounted] {
-         assert_eq!(unsafe { shared_str(&raw const text) }, None);
+         assert_eq!(unsafe { shared_words(&raw const text) }, None);
       }
-      assert_eq!(unsafe { shared_str(ptr::null()) }, None);
+      assert_eq!(unsafe { shared_words(ptr::null()) }, None);
    }
 
    #[test]
@@ -330,7 +345,7 @@ mod tests {
 
    #[test]
    fn lengths_carry_their_unit() {
-      assert_eq!(W_FULL, 0x3F80_0000_0000_0002);
+      assert_eq!(FULL_WIDTH, 0x3F80_0000_0000_0002);
       assert_eq!(gpui_px(1.0), 0x3F80_0000_0000_0000);
       assert_eq!(zoomed(16.0), gpui_rems(1.0));
       assert_eq!(gpui_rems(1.0), 0x3F80_0000_0000_0001);
@@ -339,7 +354,7 @@ mod tests {
    #[test]
    fn colors_turn_into_hue_strength_and_light() {
       let near = |argb: u32, wanted: [f32; 4]| {
-         let got = argb_to_hsla(argb);
+         let got = argb_as_hsla(argb);
          let close = got
             .iter()
             .zip(wanted)

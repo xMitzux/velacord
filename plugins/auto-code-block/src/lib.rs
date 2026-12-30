@@ -1,42 +1,29 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Tree,
    Verdict,
-   app,
    data,
    screen,
-   typing::{
-      self,
-      Moment,
-   },
+   typing,
+   typing::Moment,
 };
 
 const LEAST_LINES: usize = 3;
 const MOST_CHARS: usize = 1900;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "language",
-      title = "Add the language",
-      about = "Guess the language so Discord colors the code",
-      usual = true
-   )]
-   language: bool,
-   #[option(
-      key = "quiet",
-      title = "Stay quiet",
-      about = "Wrap code without showing a message",
-      usual = false
-   )]
-   quiet:    bool,
+velacord_sdk::options! {
+   language = switch(on),
+      "Add the language",
+      "Guess the language so Discord colors the code";
+
+   quiet = switch(off),
+      "Stay quiet",
+      "Wrap code without showing a message";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
 }
 
 fn options() -> Options {
@@ -220,15 +207,7 @@ struct AutoCodeBlock;
 )]
 impl Plugin for AutoCodeBlock {
    async fn start() -> Result<(), String> {
-      match typing::follow(0u32, Moment::Paste) {
-         Ok(hook) => HOOK.set(Some(hook)),
-         Err(err) => {
-            app::note(&format!(
-               "auto-code-block: no paste hook in this build: {}",
-               err.name()
-            ))
-         },
-      }
+      typing::follow(0u32, Moment::Paste).offer("pasting can't be followed here");
       Ok(())
    }
 

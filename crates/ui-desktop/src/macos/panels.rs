@@ -6,7 +6,7 @@ use super::objc::{
    class,
    string,
    tell,
-   text_of,
+   text_behind,
 };
 use crate::Pick;
 
@@ -53,7 +53,7 @@ unsafe fn ask(title: &str, endings: &[&str], save_as: Option<&str>) -> Option<Pa
       if address.is_null() {
          return None;
       }
-      text_of(tell!(address, c"path"; Id))
+      text_behind(tell!(address, c"path"; Id))
          .filter(|path| !path.is_empty())
          .map(PathBuf::from)
    }

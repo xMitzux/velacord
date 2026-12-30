@@ -1,49 +1,25 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
-   Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
 };
 
 const FRIEND: u64 = 1;
-const INCOMING_REQUEST: u64 = 3;
+const REQUEST_CAME_IN: u64 = 3;
 const REQUEST_GREY: u32 = 0xFFB5_BAC1;
 const MOST_MARKS: usize = 5_000;
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Tint {
-   #[default]
-   #[offer(value = "gold", label = "Gold")]
-   Gold,
-   #[offer(value = "pink", label = "Pink")]
-   Pink,
-   #[offer(value = "blue", label = "Blue")]
-   Blue,
-   #[offer(value = "green", label = "Green")]
-   Green,
-   #[offer(value = "purple", label = "Purple")]
-   Purple,
-}
 
 impl Tint {
    const fn argb(self) -> u32 {
@@ -57,22 +33,20 @@ impl Tint {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "color",
-      title = "Star color",
-      about = "The color of the star next to your friends",
-      usual = Tint::Gold
-   )]
-   color:    Tint,
-   #[option(
-      key = "requests",
-      title = "Also mark friend requests",
-      about = "Show wants to be friends next to people who sent you a friend request",
-      usual = false
-   )]
-   requests: bool,
+velacord_sdk::options! {
+   color = one_of Tint {
+      *Gold "Gold",
+      Pink "Pink",
+      Blue "Blue",
+      Green "Green",
+      Purple "Purple",
+   },
+      "Star color",
+      "The color of the star next to your friends";
+
+   requests = switch(off),
+      "Also mark friend requests",
+      "Show wants to be friends next to people who sent you a friend request";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -90,48 +64,17 @@ struct State {
    requests: bool,
    rules:    Option<RuleSet>,
    shown:    Vec<(u64, String, u32)>,
-   hooks:    Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   match cell? {
-      Cell::Text(text) => text.trim().parse().ok(),
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
-      _ => None,
-   }
-}
-
-fn id_of(value: &Tree) -> Option<u64> {
-   value
-      .as_text()
-      .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.as_id())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 async fn relationships() -> BTreeMap<u64, u64> {
-   let query = "SELECT k, json_extract(CAST(v AS TEXT), '$.user_id'), \
-                json_extract(CAST(v AS TEXT), '$.type') FROM relationships";
-   match past::ask(query.to_owned(), Vec::new()).await {
-      Ok(rows) => {
-         rows
-            .rows
-            .iter()
-            .filter_map(|row| {
-               let user = cell_id(row.get(1)).or_else(|| cell_id(row.first()))?;
-               Some((user, cell_id(row.get(2))?))
-            })
-            .collect()
-      },
-      Err(err) => {
-         app::warn(&format!("reading friends: {err}"));
-         BTreeMap::new()
-      },
-   }
+   let ties = names::ties().await.unwrap_or_default().into_iter();
+   ties
+      .filter_map(|tie| Some((tie.user, tie.kind.try_into().ok()?)))
+      .collect()
 }
 
 fn publish() {
@@ -145,7 +88,7 @@ fn publish() {
          .filter_map(|(user, kind)| {
             match *kind {
                FRIEND => Some((*user, "★".to_owned(), state.color)),
-               INCOMING_REQUEST if state.requests => {
+               REQUEST_CAME_IN if state.requests => {
                   Some((*user, "wants to be friends".to_owned(), REQUEST_GREY))
                },
                _ => None,
@@ -181,7 +124,7 @@ async fn reload() {
 
 fn relation(payload: &Heard, removed: bool) {
    let json = payload;
-   let Some(user) = json.at("id").as_ref().and_then(id_of) else {
+   let Some(user) = json.id("id") else {
       return;
    };
    let kind = json.id("type");
@@ -224,24 +167,15 @@ impl Plugin for FriendMarks {
          return Ok(());
       }
       let list_rules = lists::rules(Which::Members).map_err(|err| err.name().to_owned())?;
-      let all = Only::ALL;
-      let hooks = [
+      events::watch([
          (Hook::Ready, Event::Ready),
          (Hook::Added, Event::RelationshipAdd),
          (Hook::Changed, Event::RelationshipUpdate),
          (Hook::Removed, Event::RelationshipRemove),
-      ]
-      .into_iter()
-      .filter_map(|(hook, event)| {
-         events::listen(hook, event, all)
-            .inspect_err(|err| app::warn(&format!("no {} events: {err:?}", event.name())))
-            .ok()
-      })
-      .collect();
+      ]);
       take_options(&Options::load());
       STATE.with_borrow_mut(|state| {
          state.rules = Some(list_rules);
-         state.hooks = hooks;
          state.shown.clear();
       });
       reload().await;

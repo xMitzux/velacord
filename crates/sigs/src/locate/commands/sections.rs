@@ -40,11 +40,11 @@ pub struct SectionTags {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommandSections {
-   pub browse:      Callee,
-   pub typed:       usize,
-   pub item_stride: usize,
-   pub section:     SectionRecord,
-   pub tag:         SectionTags,
+   pub browse:         Callee,
+   pub typed:          usize,
+   pub bytes_per_item: usize,
+   pub section:        SectionRecord,
+   pub tag:            SectionTags,
 }
 
 pub fn command_sections(
@@ -58,20 +58,20 @@ pub fn command_sections(
    const STRING: usize = 0x18;
    let label = label(ix, code.matcher.call.at)?;
    let labels = |steps: &[Step]| steps.iter().filter(|step| loads(step, label)).count();
-   let is_labeled = |func: &Func<'_>| labels(&func.flat_steps()) > 0;
+   let is_labeled = |func: &Func<'_>| labels(&func.plain_steps()) > 0;
    let listing = listing(ix, table)?.start;
    let lists = [listing, code.collect.at];
 
    let browses = ix.funcs(ix.uses(label)).filter(|func| {
-      let steps = func.flat_steps();
+      let steps = func.plain_steps();
       let listed = steps.iter().filter_map(|step| step.op.callee());
       let listed = listed.filter(|callee| lists.contains(callee)).count();
       func.start != code.matcher.call.at && labels(&steps) == 2 && listed == 2
    });
    let browse = browses.one("list of all built-in commands")?;
-   let steps = browse.flat_steps();
+   let steps = browse.plain_steps();
    let (builtin_tag, section_size) = section_of(ix, &steps, label)?;
-   let app_tag = app_tag(&steps, builtin_tag)?;
+   let app_kind = app_kind(&steps, builtin_tag)?;
 
    let item_size = code.command.size + ITEM_HEAD;
    let is_asked = |func: &Func<'_>| {
@@ -92,18 +92,18 @@ pub fn command_sections(
    at_most(ix, browse.start, 7, "list")?;
    at_most(ix, typed.start, 1, "typed list")?;
    Ok(CommandSections {
-      browse:      Callee::of(ix, &browse),
-      typed:       typed.start,
-      item_stride: item_size,
-      section:     SectionRecord {
+      browse:         Callee::of(ix, &browse),
+      typed:          typed.start,
+      bytes_per_item: item_size,
+      section:        SectionRecord {
          size:        section_size,
          app_id_at:   APP_ID_AT,
          name_at:     NAME_AT,
          commands_at: NAME_AT + STRING,
       },
-      tag:         SectionTags {
+      tag:            SectionTags {
          builtin: builtin_tag,
-         app:     app_tag,
+         app:     app_kind,
       },
    })
 }
@@ -116,7 +116,7 @@ fn loads(step: &Step, wanted: usize) -> bool {
 fn label(ix: &CodeMap<'_>, matcher: usize) -> Found<usize> {
    const KEY: &[u8] = b"COMMAND_SECTION_BUILT_IN_NAME";
    let texts = ix.text(KEY).into_iter();
-   let strs = texts.flat_map(|text| ix.strs_over(text).filter(move |slot| slot.ptr == text));
+   let strs = texts.flat_map(|text| ix.words_above(text).filter(move |slot| slot.ptr == text));
    let slots = strs
       .filter(|slot| slot.len == KEY.len())
       .map(|slot| slot.slot);
@@ -131,7 +131,7 @@ fn reads_env_first(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    for arg in (0..ARGS).filter_map(|index| ix.isa.arg(index)) {
       given.add(arg);
    }
-   for step in func.flat_steps() {
+   for step in func.plain_steps() {
       let read = step.op.loads().next().map(|(_, from)| from.base);
       if let Some(read) = read.filter(|&read| given.has(read)) {
          return ix.isa.arg(0) == Some(read);
@@ -141,7 +141,7 @@ fn reads_env_first(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    false
 }
 
-fn app_tag(browse: &[Step], builtin_tag: u64) -> Found<u64> {
+fn app_kind(browse: &[Step], builtin_tag: u64) -> Found<u64> {
    const NEAR: usize = 2;
    let tags = browse.iter().enumerate().filter_map(|(at, step)| {
       if let Some((place, tag)) = step.op.compares() {

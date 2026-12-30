@@ -1,18 +1,15 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    app,
+   coding,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
    web,
 };
 
@@ -23,18 +20,8 @@ const OFFICE: &[&str] = &[
    "docx", "xlsx", "pptx", "docm", "xlsm", "pptm", "dotx", "odt", "ods", "odp",
 ];
 
-thread_local! {
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> Option<usize> {
-   Some(usize::from(u16::from_le_bytes(
-      bytes.get(at..at + 2)?.try_into().ok()?,
-   )))
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
-   usize::try_from(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).ok()
+fn number_at(bytes: &[u8], at: usize, width: usize) -> Option<usize> {
+   coding::little(bytes, at, width)?.try_into().ok()
 }
 
 fn zip_entry(bytes: &[u8], wanted: &str) -> Option<Vec<u8>> {
@@ -42,22 +29,22 @@ fn zip_entry(bytes: &[u8], wanted: &str) -> Option<Vec<u8>> {
    let end = (search_from..bytes.len().saturating_sub(21))
       .rev()
       .find(|at| bytes[*at..].starts_with(b"PK\x05\x06"))?;
-   let count = u16_at(bytes, end + 10)?;
-   let mut at = u32_at(bytes, end + 16)?;
+   let count = number_at(bytes, end + 10, 2)?;
+   let mut at = number_at(bytes, end + 16, 4)?;
    for _ in 0..count {
       if !bytes.get(at..)?.starts_with(b"PK\x01\x02") {
          return None;
       }
-      let method = u16_at(bytes, at + 10)?;
-      let packed = u32_at(bytes, at + 20)?;
-      let name_len = u16_at(bytes, at + 28)?;
-      let extra_len = u16_at(bytes, at + 30)?;
-      let comment_len = u16_at(bytes, at + 32)?;
-      let local = u32_at(bytes, at + 42)?;
+      let method = number_at(bytes, at + 10, 2)?;
+      let packed = number_at(bytes, at + 20, 4)?;
+      let name_len = number_at(bytes, at + 28, 2)?;
+      let extra_len = number_at(bytes, at + 30, 2)?;
+      let comment_len = number_at(bytes, at + 32, 2)?;
+      let local = number_at(bytes, at + 42, 4)?;
       let name = bytes.get(at + 46..at + 46 + name_len)?;
       if name == wanted.as_bytes() {
-         let local_name = u16_at(bytes, local + 26)?;
-         let local_extra = u16_at(bytes, local + 28)?;
+         let local_name = number_at(bytes, local + 26, 2)?;
+         let local_extra = number_at(bytes, local + 28, 2)?;
          let start = local + 30 + local_name + local_extra;
          let data = bytes.get(start..start + packed)?;
          return match method {
@@ -290,8 +277,7 @@ impl Plugin for FileAuthorCheck {
          guild:   None,
          author:  app::me(),
       };
-      let hook = events::listen(0u32, Event::MessageCreate, all)?;
-      HOOKS.set(vec![hook]);
+      events::listen(0u32, Event::MessageCreate, all).hold()?;
       Ok(())
    }
 

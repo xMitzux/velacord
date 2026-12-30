@@ -15,12 +15,12 @@ use std::{
 use phoenix_runtime::{
    Align,
    DialogSize,
-   PageControl,
-   PageKind,
-   PageNode,
+   EntryInSelect,
+   KindOfPage,
+   NodeOnPage,
+   PageCommand,
    PageTouch,
    Platform as _,
-   SelectEntry,
    Space,
    TextStyle,
 };
@@ -28,12 +28,12 @@ use phoenix_themes::{
    Knob,
    KnobKind,
    Picked,
-   ThemeSpec,
+   ThemePlan,
+   load_theme,
    params::{
       parse_hex,
       to_hex,
    },
-   read_theme,
 };
 use serde_json::{
    Number,
@@ -83,7 +83,7 @@ static UNSAVED: Mutex<Unsaved> = Mutex::new(Unsaved {
    saving: false,
 });
 
-fn next_tree() -> u64 {
+fn following_tree() -> u64 {
    static NEXT: AtomicU64 = AtomicU64::new(1 << 62);
    NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -95,12 +95,12 @@ pub(super) fn open(file: &str) {
 }
 
 fn read_params(file: &str) -> Result<(String, Vec<Knob>), String> {
-   let spec = read_theme(&looks::themes_dir(), file)
-      .and_then(|css| ThemeSpec::parse_file(file, &css))
+   let spec = load_theme(&looks::theme_folder(), file)
+      .and_then(|css| ThemePlan::parse_file(file, &css))
       .map_err(|err| format!("Reading {file}: {err}"))?;
    let meta = spec.meta;
    if meta.params.is_empty() {
-      return Err(format!("{file} has no settings"));
+      return Err(format!("{file} comes without settings"));
    }
    let title = if meta.name.is_empty() {
       file.to_owned()
@@ -112,27 +112,25 @@ fn read_params(file: &str) -> Result<(String, Vec<Knob>), String> {
 
 fn try_open(file: &str) -> Result<(), String> {
    if !modal::hooked() {
-      return Err(
-         "Theme settings need Discord's dialogs, which this build doesn't have".to_owned(),
-      );
+      return Err("This Discord build has no dialogs, and theme settings need one".to_owned());
    }
    let (title, params) = read_params(file)?;
    let turn = locked(&TURN);
-   if !looks::themes_dir().join(file).is_file() {
-      return Err(format!("{file} was deleted"));
+   if !looks::theme_folder().join(file).is_file() {
+      return Err(format!("{file} no longer exists"));
    }
    let unsaved = locked(&UNSAVED).picked.get(file).cloned();
-   let tree = next_tree();
+   let tree = following_tree();
    let mut dialog = Dialog {
       page: 0,
       tree,
       file: file.to_owned(),
       title,
       params,
-      picked: unsaved.unwrap_or_else(|| mana_theme::theme_settings(file)),
+      picked: unsaved.unwrap_or_else(|| mana_theme::values_of_theme(file)),
    };
-   modal::refill_page_fields();
-   dialog.page = modal::open_page_closing(dialog.spec(), Some(Arc::new(move || closed(tree))));
+   modal::fill_fields_again();
+   dialog.page = modal::open_page_instead_of(dialog.spec(), Some(Arc::new(move || closed(tree))));
    let before = locked(&DIALOG).replace(dialog);
    drop(turn);
    if let Some(before) = before {
@@ -148,16 +146,16 @@ pub(super) fn forget(
    let turn = locked(&TURN);
    let shown = locked(&DIALOG).take_if(|dialog| dialog.file == file);
    if let Some(shown) = shown {
-      modal::close_page(shown.page);
+      modal::take_page_down(shown.page);
       modal::recycle_page(shown.tree);
    }
    let forgotten = {
       let _writing = locked(&WRITING);
       locked(&UNSAVED).picked.remove(file);
-      if mana_theme::theme_settings(file).is_empty() {
+      if mana_theme::values_of_theme(file).is_empty() {
          Ok(())
       } else {
-         mana_theme::set_theme_settings(file, Picked::new()).inspect_err(|_| {
+         mana_theme::keep_theme_values(file, Picked::new()).inspect_err(|_| {
             locked(&UNSAVED)
                .picked
                .insert(file.to_owned(), Picked::new());
@@ -167,7 +165,7 @@ pub(super) fn forget(
    let deleted = delete();
    drop(turn);
    if forgotten.is_err() {
-      save_soon();
+      plan_saving();
    }
    deleted.map(|()| forgotten)
 }
@@ -184,14 +182,14 @@ fn closed(tree: u64) {
    }
    modal::recycle_page(tree);
    if !locked(&UNSAVED).picked.is_empty() {
-      save_soon();
+      plan_saving();
    }
 }
 
 fn done(tree: u64) {
    let page = shown(tree).and_then(|dialog| dialog.as_ref().map(|dialog| dialog.page));
    if let Some(page) = page {
-      modal::close_page(page);
+      modal::take_page_down(page);
    }
    closed(tree);
 }
@@ -212,13 +210,13 @@ fn change(tree: u64, is_reset: bool, change: impl FnOnce(&mut Dialog) -> bool) {
    let (page, spec) = (dialog.page, dialog.spec());
    drop(held);
    if is_reset {
-      modal::refill_page_fields();
+      modal::fill_fields_again();
    }
-   modal::replace_page(page, spec);
-   save_soon();
+   modal::swap_page(page, spec);
+   plan_saving();
 }
 
-fn save_soon() {
+fn plan_saving() {
    let mut unsaved = locked(&UNSAVED);
    unsaved.asked = true;
    if !unsaved.saving {
@@ -233,7 +231,7 @@ fn save_until_quiet() {
    loop {
       thread::sleep(PAUSE);
       locked(&UNSAVED).asked = false;
-      save_unsaved();
+      store_leftover();
       let mut unsaved = locked(&UNSAVED);
       unsaved.saving = unsaved.asked;
       if !unsaved.saving {
@@ -242,40 +240,44 @@ fn save_until_quiet() {
    }
 }
 
-fn save_unsaved() {
+fn store_leftover() {
    let _writing = locked(&WRITING);
    let waiting = locked(&UNSAVED).picked.clone();
    for (file, picked) in waiting {
-      match mana_theme::set_theme_settings(&file, picked.clone()) {
+      match mana_theme::keep_theme_values(&file, picked.clone()) {
          Ok(()) => {
             let mut unsaved = locked(&UNSAVED);
             if unsaved.picked.get(&file) == Some(&picked) {
                unsaved.picked.remove(&file);
             }
          },
-         Err(err) => report(Err(format!("Saving {file}'s settings: {err}"))),
+         Err(err) => {
+            report(Err(format!(
+               "the settings of {file} couldn't be saved: {err}"
+            )))
+         },
       }
    }
 }
 
 impl Dialog {
    fn pick(&mut self, event: PageTouch) -> bool {
+      let change = self.change_for(event);
+      let is_new = change.is_some();
+      self.picked.extend(change);
+      is_new
+   }
+
+   fn change_for(&self, event: PageTouch) -> Option<(String, Value)> {
       let (key, value) = match event {
          PageTouch::Typed(key, text) => (key, Value::String(text)),
          PageTouch::Toggled(key, on) => (key, Value::Bool(on)),
-         PageTouch::Pressed(_) | PageTouch::Dismissed => return false,
+         PageTouch::Pressed(_) | PageTouch::Dismissed => return None,
       };
-      let number = (key / KEYS_PER_SETTING).checked_sub(1);
-      let param = number.and_then(|number| self.params.get(number as usize));
-      let Some((param, value)) = param.and_then(|param| Some((param, chosen(param, value)?)))
-      else {
-         return false;
-      };
-      if param.value(&self.picked) == value {
-         return false;
-      }
-      self.picked.insert(param.name.clone(), value);
-      true
+      let number = (key / KEYS_PER_SETTING).checked_sub(1)?;
+      let param = self.params.get(number as usize)?;
+      let value = chosen(param, value)?;
+      (param.value(&self.picked) != value).then(|| (param.name.clone(), value))
    }
 
    fn reset(&mut self) -> bool {
@@ -290,7 +292,7 @@ impl Dialog {
          let value = param.value(&self.picked);
          setting(number * KEYS_PER_SETTING, param, &value)
       });
-      let root = PageNode {
+      let root = NodeOnPage {
          children: settings.collect(),
          ..stack(0, Space::Lg)
       };
@@ -313,7 +315,9 @@ impl Dialog {
                on_event: Arc::new(move |event| change(tree, false, |dialog| dialog.pick(event))),
             },
             DialogSection::Dialog {
-               subtitle: Some("Changes show right away and stay with this theme.".to_owned()),
+               subtitle: Some(
+                  "You see changes immediately, and they're saved for this theme.".to_owned(),
+               ),
                size:     DialogSize::Small,
             },
             DialogSection::Footer(vec![
@@ -357,7 +361,7 @@ impl Steps {
 
    fn shown(min: f64, max: f64) -> Option<Self> {
       let steps = Self { min, max };
-      (steps.can_be_told_apart() && has(PageControl::Slider)).then_some(steps)
+      (steps.can_be_told_apart() && has(PageCommand::Slider)).then_some(steps)
    }
 
    fn size(self) -> f64 {
@@ -382,7 +386,7 @@ impl Steps {
    }
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "the slider takes f32")]
+#[expect(clippy::cast_possible_truncation, reason = "the slider wants an f32")]
 const fn single(number: f64) -> f32 {
    number as f32
 }
@@ -415,36 +419,36 @@ fn written(number: f64) -> String {
    }
 }
 
-fn has(control: PageControl) -> bool {
-   crate::Desktop.page_control(control).is_ok()
+fn has(control: PageCommand) -> bool {
+   crate::Desktop.page_command(control).is_ok()
 }
 
-const fn node(key: u32, kind: PageKind) -> PageNode {
-   PageNode {
+const fn node(key: u32, kind: KindOfPage) -> NodeOnPage {
+   NodeOnPage {
       key,
       kind,
       children: Vec::new(),
    }
 }
 
-const fn stack(key: u32, gap: Space) -> PageNode {
-   node(key, PageKind::Column {
+const fn stack(key: u32, gap: Space) -> NodeOnPage {
+   node(key, KindOfPage::Column {
       gap,
       align: Align::Stretch,
    })
 }
 
-const fn label(key: u32, text: String, style: TextStyle) -> PageNode {
-   node(key, PageKind::Text {
+const fn label(key: u32, text: String, style: TextStyle) -> NodeOnPage {
+   node(key, KindOfPage::Text {
       text,
       style,
       color: None,
    })
 }
 
-fn field(key: u32, text: String, placeholder: String) -> PageNode {
-   if modal::has_entities() {
-      return node(key, PageKind::Input {
+fn field(key: u32, text: String, placeholder: String) -> NodeOnPage {
+   if modal::has_fields() {
+      return node(key, KindOfPage::Input {
          text,
          placeholder,
          search: false,
@@ -452,12 +456,12 @@ fn field(key: u32, text: String, placeholder: String) -> PageNode {
       });
    }
    let shown = if text.is_empty() { placeholder } else { text };
-   let text = format!("{shown} (this Discord build can't edit it here)");
+   let text = format!("{shown} (can't be edited on this Discord build)");
    label(key, text, TextStyle::Muted)
 }
 
-fn slider(key: u32, steps: Steps, value: f64) -> PageNode {
-   node(key, PageKind::Slider {
+fn slider(key: u32, steps: Steps, value: f64) -> NodeOnPage {
+   node(key, KindOfPage::Slider {
       min:   single(steps.min),
       max:   single(steps.max),
       step:  single(steps.size()),
@@ -466,48 +470,48 @@ fn slider(key: u32, steps: Steps, value: f64) -> PageNode {
    })
 }
 
-fn color(key: u32, hex: String, usual: [u8; 3]) -> PageNode {
+fn color(key: u32, hex: String, usual: [u8; 3]) -> NodeOnPage {
    let [red, green, blue] = parse_hex(&hex).unwrap_or(usual);
-   let sample = has(PageControl::Badge).then(|| {
-      node(key + SAMPLE_KEY, PageKind::Badge {
+   let sample = has(PageCommand::Badge).then(|| {
+      node(key + SAMPLE_KEY, KindOfPage::Badge {
          text:  hex.clone(),
          color: Some(u32::from_be_bytes([0, red, green, blue])),
       })
    });
    let field = field(key + CONTROL_KEY, hex, to_hex(usual));
-   let row = PageKind::Row {
+   let row = KindOfPage::Row {
       gap:   Space::Sm,
       align: Align::Center,
       wrap:  false,
    };
-   PageNode {
+   NodeOnPage {
       children: sample.into_iter().chain([field]).collect(),
       ..node(key + ROW_KEY, row)
    }
 }
 
-fn choice(key: u32, options: &[String], value: &Value) -> PageNode {
+fn choice(key: u32, options: &[String], value: &Value) -> NodeOnPage {
    const FIT_IN_A_ROW: usize = 3;
    let entry = |option: &String| {
-      SelectEntry {
+      EntryInSelect {
          value: option.clone(),
          label: option.clone(),
       }
    };
    let entries = options.iter().map(entry).collect();
    let selected = value.as_str().map(str::to_owned);
-   let kind = if options.len() <= FIT_IN_A_ROW && has(PageControl::Segmented) {
-      PageKind::Segmented { entries, selected }
+   let kind = if options.len() <= FIT_IN_A_ROW && has(PageCommand::Segmented) {
+      KindOfPage::Segmented { entries, selected }
    } else {
-      PageKind::Select { entries, selected }
+      KindOfPage::Select { entries, selected }
    };
    node(key + CONTROL_KEY, kind)
 }
 
-fn setting(key: u32, param: &Knob, value: &Value) -> PageNode {
+fn setting(key: u32, param: &Knob, value: &Value) -> NodeOnPage {
    let control = match &param.kind {
       KnobKind::Switch { .. } => {
-         return node(key + CONTROL_KEY, PageKind::Toggle {
+         return node(key + CONTROL_KEY, KindOfPage::Toggle {
             label: param.label.clone(),
             on:    value.as_bool().unwrap_or_default(),
          });
@@ -529,7 +533,7 @@ fn setting(key: u32, param: &Knob, value: &Value) -> PageNode {
       KnobKind::Select { options } => choice(key, options, value),
    };
    let title = label(key + LABEL_KEY, param.label.clone(), TextStyle::Label);
-   PageNode {
+   NodeOnPage {
       children: vec![title, control],
       ..stack(key, Space::Xs)
    }

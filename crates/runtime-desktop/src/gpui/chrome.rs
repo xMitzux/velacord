@@ -4,26 +4,26 @@ use super::{
       Action,
       CHOSEN,
       CLICKED,
-      OnClick,
+      CalledOnClick,
       OnTurn,
       TURNED,
    },
    hosted,
-   pictures::svg_any,
+   pictures::svg_as_any,
    raw::{
+      BareBox,
+      BareButton,
       ClosureTable,
       Handler,
-      RawButton,
-      RawDiv,
       RawElement,
       gpui_px,
       share_done,
       zoomed,
    },
-   select::native_select,
+   select::discords_select,
    style::WRAP,
    toolkit::{
-      BtnSize,
+      ButtonHeight,
       ButtonKind,
       Toolkit,
       toolkit,
@@ -31,7 +31,7 @@ use super::{
    view,
 };
 use crate::mana_theme::{
-   color_to_hsla,
+   color_as_hsla,
    velacord_palette,
 };
 
@@ -54,15 +54,14 @@ pub struct Colors {
 impl Colors {
    fn now() -> Self {
       let now = velacord_palette();
-      let hsla = |color| color_to_hsla(color, None);
       Self {
-         text:   hsla(now.text),
-         muted:  hsla(now.quiet_text),
-         accent: hsla(now.accent),
-         bad:    hsla(now.danger),
-         good:   hsla(now.approve),
-         line:   hsla(now.border),
-         field:  hsla(now.code_back),
+         text:   color_as_hsla(now.text),
+         muted:  color_as_hsla(now.quiet_text),
+         accent: color_as_hsla(now.accent),
+         bad:    color_as_hsla(now.danger),
+         good:   color_as_hsla(now.approve),
+         line:   color_as_hsla(now.border),
+         field:  color_as_hsla(now.code_back),
       }
    }
 }
@@ -82,12 +81,12 @@ pub struct Button<'a> {
    pub id:      &'a str,
    pub label:   &'a str,
    pub variant: ButtonKind,
-   pub size:    BtnSize,
-   pub run:     OnClick,
+   pub size:    ButtonHeight,
+   pub run:     CalledOnClick,
 }
 
 impl<'a> Button<'a> {
-   const fn new(id: &'a str, label: &'a str, size: BtnSize, run: OnClick) -> Self {
+   const fn new(id: &'a str, label: &'a str, size: ButtonHeight, run: CalledOnClick) -> Self {
       Self {
          id,
          label,
@@ -97,12 +96,12 @@ impl<'a> Button<'a> {
       }
    }
 
-   pub const fn small(id: &'a str, label: &'a str, run: OnClick) -> Self {
-      Self::new(id, label, BtnSize::Small, run)
+   pub const fn small(id: &'a str, label: &'a str, run: CalledOnClick) -> Self {
+      Self::new(id, label, ButtonHeight::Small, run)
    }
 
-   pub const fn medium(id: &'a str, label: &'a str, run: OnClick) -> Self {
-      Self::new(id, label, BtnSize::Medium, run)
+   pub const fn medium(id: &'a str, label: &'a str, run: CalledOnClick) -> Self {
+      Self::new(id, label, ButtonHeight::Medium, run)
    }
 
    pub const fn critical(mut self) -> Self {
@@ -126,7 +125,7 @@ type NewChoice = fn(&str, &[&str], Option<usize>, *const ClosureTable, u64) -> O
 
 pub struct Choice<'a> {
    pub id:      &'static str,
-   pub options: Vec<(&'a str, OnClick)>,
+   pub options: Vec<(&'a str, CalledOnClick)>,
    pub chosen:  Option<usize>,
    pub none:    &'a str,
 }
@@ -162,31 +161,35 @@ impl Ui {
       (self.size)(pixels)
    }
 
-   pub fn stack(&self, gap: f32) -> RawDiv {
+   pub fn stack(&self, gap: f32) -> BareBox {
       self.kit.stacked(gpui_px(gap))
    }
 
-   pub fn row(&self, gap: f32) -> RawDiv {
+   pub fn row(&self, gap: f32) -> BareBox {
       self.kit.lined_up(gpui_px(gap), false)
    }
 
-   pub fn spread_row(&self, gap: f32) -> RawDiv {
+   pub fn spread_row(&self, gap: f32) -> BareBox {
       self.kit.lined_up(gpui_px(gap), true)
    }
 
-   pub fn wrapping_row(&self, gap: f32) -> RawDiv {
+   pub fn wrapping_row(&self, gap: f32) -> BareBox {
       self.row(gap).styled(|s| s.set(s.at.flex.wrap, WRAP))
    }
 
-   pub fn card(&self, look: &Card) -> RawDiv {
-      self.stack(look.gap).styled(|s| {
+   pub fn card(&self, look: &Card) -> BareBox {
+      self.framed(self.stack(look.gap), look)
+   }
+
+   pub fn framed(&self, div: BareBox, look: &Card) -> BareBox {
+      div.styled(|s| {
          s.outline(faded(self.colors.line, look.line));
          s.round(look.round);
          s.pad(look.pad);
       })
    }
 
-   pub fn divider(&self) -> RawDiv {
+   pub fn divider(&self) -> BareBox {
       self.kit.div().styled(|s| {
          s.length(s.at.border.widths[2], gpui_px(1.0));
          s.length(s.at.size[1], gpui_px(1.0));
@@ -194,20 +197,26 @@ impl Ui {
       })
    }
 
-   pub fn text(&self, text: &str, color: Hsla, pixels: f32) -> Option<RawDiv> {
+   pub fn text(&self, text: &str, color: Hsla, pixels: f32) -> Option<BareBox> {
       self.line(text, color, pixels, None)
    }
 
-   pub fn title(&self, text: &str, color: Hsla, pixels: f32) -> Option<RawDiv> {
+   pub fn title(&self, text: &str, color: Hsla, pixels: f32) -> Option<BareBox> {
       self.line(text, color, pixels, SEMI_BOLD)
    }
 
-   pub fn line(&self, text: &str, color: Hsla, pixels: f32, weight: Option<f32>) -> Option<RawDiv> {
+   pub fn line(
+      &self,
+      text: &str,
+      color: Hsla,
+      pixels: f32,
+      weight: Option<f32>,
+   ) -> Option<BareBox> {
       let element = self.kit.text(text)?;
       let line = self.kit.div().styled(|s| {
          s.length(s.at.text.size, self.scaled(pixels));
          s.length(
-            s.at.text.line_height,
+            s.at.text.height_of_line,
             self.scaled(pixels + SPACE_BETWEEN_LINES),
          );
          s.hsla(s.at.text.color, color);
@@ -216,63 +225,73 @@ impl Ui {
       line.holding(element)
    }
 
-   pub fn titled(&self, title: (&str, f32), about: (&str, Hsla, f32), gap: f32) -> RawDiv {
+   pub fn titled(&self, title: (&str, f32), about: (&str, Hsla, f32), gap: f32) -> BareBox {
       let lines = (
          self.title(title.0, self.colors.text, title.1),
          self.text(about.0, about.1, about.2),
       );
       match lines {
          (Some(title), Some(about)) => self.stack(gap).with(title).with(about),
-         _ => self.stack(gap).with(self.kit.text_block(title.0, about.0)),
+         _ => {
+            self
+               .stack(gap)
+               .with(self.kit.block_of_text(title.0, about.0))
+         },
       }
    }
 
-   fn tag(&self, label: &str, text: Hsla, background: Hsla, [x, y]: [f32; 2]) -> Option<RawDiv> {
+   fn tag(&self, label: &str, text: Hsla, background: Hsla, [x, y]: [f32; 2]) -> Option<BareBox> {
       let tag = self.text(label, text, 12.0)?;
       Some(tag.styled(|s| {
-         s.solid_background(background);
+         s.plain_ground(background);
          s.round(6.0);
-         s.pad_xy(x, y);
+         s.inset_both(x, y);
       }))
    }
 
-   pub fn chip(&self, label: &str, tint: Hsla, alpha: f32) -> Option<RawDiv> {
+   pub fn chip(&self, label: &str, tint: Hsla, alpha: f32) -> Option<BareBox> {
       self.tag(label, tint, faded(tint, alpha), [9.0, 3.0])
    }
 
-   pub fn badge(&self, label: &str, text: Hsla, background: Hsla) -> Option<RawDiv> {
+   pub fn badge(&self, label: &str, text: Hsla, background: Hsla) -> Option<BareBox> {
       self.tag(label, text, background, [10.0, 4.0])
    }
 
    #[cfg(any(windows, target_os = "linux"))]
-   pub fn progress_bar(&self, done: f32) -> RawDiv {
-      use super::raw::W_FULL;
+   pub fn bar_of_progress(&self, done: f32) -> BareBox {
+      use super::raw::FULL_WIDTH;
       const TALL: f32 = 6.0;
       let bar = |wide, color| {
          self.kit.div().styled(|s| {
             s.size([wide, gpui_px(TALL)]);
             s.round(TALL / 2.0);
-            s.solid_background(color);
+            s.plain_ground(color);
          })
       };
       let filled = bar(share_done(done.clamp(0.0, 1.0)), self.colors.accent);
-      bar(W_FULL, faded(self.colors.line, 0.35)).with(filled)
+      bar(FULL_WIDTH, faded(self.colors.line, 0.35)).with(filled)
    }
 
-   pub fn button(&self, button: Button<'_>) -> RawButton {
+   pub fn button(&self, button: Button<'_>) -> BareButton {
       let number = ACTIONS.keep(Action::Click(button.run));
-      let on_click = Handler::new(self.kit, &raw const CLICKED, number);
+      let called_on_click = Handler::new(self.kit, &raw const CLICKED, number);
       let look = (button.variant, button.size);
-      self.kit.button(button.id, button.label, look, on_click)
+      self
+         .kit
+         .button(button.id, button.label, look, called_on_click)
    }
 
-   pub fn buttons<'a>(&self, row: RawDiv, buttons: impl IntoIterator<Item = Button<'a>>) -> RawDiv {
+   pub fn buttons<'a>(
+      &self,
+      row: BareBox,
+      buttons: impl IntoIterator<Item = Button<'a>>,
+   ) -> BareBox {
       buttons
          .into_iter()
          .fold(row, |row, button| row.with_button(self.button(button)))
    }
 
-   pub fn tip_button(&self, mut row: RawDiv, button: Button<'_>, tip: &str) -> RawDiv {
+   pub fn tip_button(&self, mut row: BareBox, button: Button<'_>, tip: &str) -> BareBox {
       let again = Button {
          run: button.run.clone(),
          ..button
@@ -284,15 +303,15 @@ impl Ui {
          .with_button(self.button(button));
       let tipped = with_tip(cell, &format!("{id}-tip"), tip);
       if let Some(mut tipped) = tipped
-         && super::push_any(&mut row, &mut tipped)
+         && super::append_any(&mut row, &mut tipped)
       {
          return row;
       }
       row.with_button(self.button(again))
    }
 
-   pub fn action_row(&self, title: &str, about: &str, button: Button<'_>) -> RawDiv {
-      self.kit.action_row(title, about, self.button(button))
+   pub fn row_with_action(&self, title: &str, about: &str, button: Button<'_>) -> BareBox {
+      self.kit.row_with_action(title, about, self.button(button))
    }
 
    pub fn switch(
@@ -302,19 +321,25 @@ impl Ui {
       about: Option<&str>,
       on: bool,
       run: OnTurn,
-   ) -> RawDiv {
+   ) -> BareBox {
       let number = ACTIONS.keep(Action::Turn(run));
       let on_change = Handler::new(self.kit, &raw const TURNED, number);
       self.kit.switch(id, label, about, on, on_change)
    }
 
-   pub fn icon_button(&self, svg: &str, otherwise: &str, run: OnClick) -> Option<RawDiv> {
+   pub fn button_with_icon(
+      &self,
+      svg: &str,
+      otherwise: &str,
+      run: CalledOnClick,
+   ) -> Option<BareBox> {
       let color = self.colors.muted;
       let button = self.kit.flex(self.kit.div()).styled(|s| {
          s.pad(4.0);
          s.round(4.0);
       });
-      let icon = crate::icons::register(svg).and_then(|path| svg_any(path, gpui_px(18.0), color));
+      let icon =
+         crate::icons::register(svg).and_then(|path| svg_as_any(path, gpui_px(18.0), color));
       let button = match icon {
          Some(icon) => button.holding(icon)?,
          None => button.with(self.text(otherwise, color, 16.0)?),
@@ -326,7 +351,7 @@ impl Ui {
       if !self.kit.holds_elements() {
          return None;
       }
-      let (names, runs): (Vec<&str>, Vec<OnClick>) = choice.options.iter().cloned().unzip();
+      let (names, runs): (Vec<&str>, Vec<CalledOnClick>) = choice.options.iter().cloned().unzip();
       let number = ACTIONS.keep(Action::Choose(runs.into()));
       new(choice.id, &names, choice.chosen, &raw const CHOSEN, number)
    }
@@ -335,12 +360,12 @@ impl Ui {
       self.native(choice, hosted::segmented)
    }
 
-   pub fn native_choice(&self, choice: &Choice<'_>, wide: u64) -> Option<RawDiv> {
-      let select = self.native(choice, native_select)?;
+   pub fn native_choice(&self, choice: &Choice<'_>, wide: u64) -> Option<BareBox> {
+      let select = self.native(choice, discords_select)?;
       self.kit.div().styled(|s| s.wide(wide)).holding(select)
    }
 
-   pub fn own_choice(&self, choice: &Choice<'_>) -> (RawDiv, Option<RawDiv>) {
+   pub fn own_choice(&self, choice: &Choice<'_>) -> (BareBox, Option<BareBox>) {
       let is_chosen = |at| choice.chosen == Some(at);
       let options: Vec<(&str, bool)> = choice
          .options
@@ -364,12 +389,12 @@ impl Ui {
       })
    }
 
-   fn input_surface(&self, div: RawDiv) -> RawDiv {
+   fn field_ground(&self, div: BareBox) -> BareBox {
       div.styled(|s| {
          s.outline(faded(self.colors.line, 0.6));
          s.round(8.0);
-         s.pad_xy(12.0, 10.0);
-         s.solid_background(self.colors.field);
+         s.inset_both(12.0, 10.0);
+         s.plain_ground(self.colors.field);
       })
    }
 
@@ -377,8 +402,8 @@ impl Ui {
       &self,
       (shown, open, checks): (&str, bool, bool),
       options: &[(&str, bool)],
-      clickable: impl Fn(RawDiv, Option<usize>) -> RawDiv,
-   ) -> (RawDiv, Option<RawDiv>) {
+      clickable: impl Fn(BareBox, Option<usize>) -> BareBox,
+   ) -> (BareBox, Option<BareBox>) {
       const HALF: u64 = share_done(0.5);
       let Colors {
          text,
@@ -388,7 +413,7 @@ impl Ui {
       } = self.colors;
       let arrow = if open { "\u{25b4}" } else { "\u{25be}" };
       let picker = self
-         .input_surface(self.spread_row(8.0))
+         .field_ground(self.spread_row(8.0))
          .styled(|s| s.wide(HALF))
          .with_all(self.text(shown, text, 15.0))
          .with_all(self.text(arrow, muted, 14.0));
@@ -396,7 +421,7 @@ impl Ui {
       if !open {
          return (picker, None);
       }
-      let menu = self.input_surface(self.stack(2.0)).styled(|s| {
+      let menu = self.field_ground(self.stack(2.0)).styled(|s| {
          s.pad(4.0);
          s.wide(HALF);
       });
@@ -409,10 +434,10 @@ impl Ui {
             line
          };
          let line = line.styled(|s| {
-            s.pad_xy(10.0, 8.0);
+            s.inset_both(10.0, 8.0);
             s.round(6.0);
             if chosen {
-               s.solid_background(faded(accent, 0.18));
+               s.plain_ground(faded(accent, 0.18));
             }
          });
          Some(clickable(line, Some(at)))
@@ -423,11 +448,11 @@ impl Ui {
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
-fn with_tip(button: RawDiv, id: &str, tip: &str) -> Option<RawElement> {
-   crate::composer::buttons::with_tooltip(button, id, tip)
+fn with_tip(button: BareBox, id: &str, tip: &str) -> Option<RawElement> {
+   crate::composer::buttons::add_tooltip(button, id, tip)
 }
 
 #[cfg(not(any(x86_desktop, target_os = "macos")))]
-const fn with_tip(_button: RawDiv, _id: &str, _tip: &str) -> Option<RawElement> {
+const fn with_tip(_button: BareBox, _id: &str, _tip: &str) -> Option<RawElement> {
    None
 }

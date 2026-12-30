@@ -7,7 +7,7 @@ const MAJOR: u32 = 1;
 const LARGEST_BOUND: u32 = 0x10_0000;
 const MOST_WORDS: usize = 0x10_0000;
 
-const OP_ENTRY_POINT: u32 = 15;
+const ENTRY_POINT_OP: u32 = 15;
 const OP_TYPE_STRUCT: u32 = 30;
 const OP_FUNCTION: u32 = 54;
 const OP_MEMBER_DECORATE: u32 = 72;
@@ -15,10 +15,10 @@ const DECORATION_OFFSET: u32 = 35;
 
 pub fn reflects(image: &Image<'_>, entry: &[u8], offsets: &[u32]) -> bool {
    image
-      .find_data(&MAGIC)
+      .search_data(&MAGIC)
       .into_iter()
       .filter_map(|at| Module::parse(image, at))
-      .any(|module| module.entries.iter().any(|name| name == entry) && module.has_struct(offsets))
+      .any(|module| module.entries.iter().any(|name| name == entry) && module.knows_struct(offsets))
 }
 
 #[derive(Default)]
@@ -52,7 +52,7 @@ impl Module {
             .map(|n| word(next + 4 * n))
             .collect::<Option<Vec<_>>>()?;
          match op {
-            OP_ENTRY_POINT if count > 3 => {
+            ENTRY_POINT_OP if count > 3 => {
                let bytes = words[3..]
                   .iter()
                   .flat_map(|word| word.to_le_bytes())
@@ -74,7 +74,7 @@ impl Module {
       None
    }
 
-   fn has_struct(&self, offsets: &[u32]) -> bool {
+   fn knows_struct(&self, offsets: &[u32]) -> bool {
       self.members.iter().any(|(&id, &count)| {
          count == offsets.len()
             && offsets

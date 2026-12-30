@@ -33,7 +33,7 @@ const SECONDS: RangeInclusive<u32> = 10..=300;
 
 async fn record<R: Send + 'static>(
    plugin: &Arc<Shared>,
-   work: impl FnOnce(&dyn Platform, &str) -> Result<R, RecordingRefusal> + Send + 'static,
+   work: impl FnOnce(&(dyn Platform + 'static), &str) -> Result<R, RecordingRefusal> + Send + 'static,
 ) -> Result<R, Trouble> {
    if !allowed(plugin, Permission::Recording) {
       return Err(Trouble::NotAllowed);
@@ -84,10 +84,7 @@ impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
    }
 
    async fn keep(accessor: &Accessor<T, Self>) -> Result<String, Trouble> {
-      record(&owner(accessor), |platform, name| {
-         platform.save_recording(name)
-      })
-      .await
+      record(&owner(accessor), <dyn Platform>::save_recording).await
    }
 
    async fn end(accessor: &Accessor<T, Self>) {
@@ -96,7 +93,7 @@ impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
          return;
       };
       let name = plugin.name.clone();
-      if aside(&plugin, move || platform.stop_recording(&name))
+      if aside(&plugin, move || platform.end_recording(&name))
          .await
          .is_none()
       {

@@ -1,13 +1,8 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    app,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
@@ -15,10 +10,6 @@ use velacord_sdk::{
 };
 
 const LONGEST_MESSAGE: usize = 2000;
-
-thread_local! {
-   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
-}
 
 fn words_of(message: &Message) -> Option<String> {
    message
@@ -37,18 +28,11 @@ struct SayItToo;
 )]
 impl Plugin for SayItToo {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Say it too".to_owned(),
-            icon:   Some(Icon::Named("ChatPlus".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ROW.set(Some(action));
+      menus::keep(
+         0u32,
+         Menu::Message,
+         Row::new("Say it too", "ChatPlus").asking(),
+      )?;
       Ok(())
    }
 
@@ -57,15 +41,10 @@ impl Plugin for SayItToo {
    }
 
    async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
-      let Some(text) = words_of(message) else {
-         screen::toast("This message has no text to repeat");
-         return;
-      };
+      let text = words_of(message).unwrap_or_default();
       if text.chars().count() > LONGEST_MESSAGE {
          screen::toast("This message is too long to repeat");
-         return;
-      }
-      if let Err(err) = screen::write(&text) {
+      } else if let Err(err) = screen::write(&text) {
          app::note(&format!("say-it-too: insert: {}", err.name()));
          screen::copy(&text);
          screen::toast("Copied, paste it to say it too");

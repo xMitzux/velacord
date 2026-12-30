@@ -17,13 +17,13 @@ use crate::{
       Step,
       flow::Val,
    },
-   locate::CodePatch,
+   locate::PatchOfCode,
    pick::Pick,
 };
 
-pub fn stay_after_forward(ix: &CodeMap<'_>) -> Found<CodePatch> {
+pub fn keep_place(ix: &CodeMap<'_>) -> Found<PatchOfCode> {
    const X86_RET: [u8; 1] = [0xC3];
-   const ARM64_RET: u32 = 0xD65F_03C0;
+   const ARM64_RETURN: u32 = 0xD65F_03C0;
    let dialog = ix.isa.takes(0)?;
    let toasts = ix.literal(b"Message forwarded!");
    let around = toasts.callers();
@@ -36,17 +36,19 @@ pub fn stay_after_forward(ix: &CodeMap<'_>) -> Found<CodePatch> {
       .iter()
       .flat_map(|func| {
          let calls = func.calls().into_iter();
-         calls.map(|callee| func.through_outlined(callee).unwrap_or(callee))
+         calls.map(|callee| func.past_split_parts(callee).unwrap_or(callee))
       })
       .filter(|&callee| is_switch(ix, callee, dialog))
       .settled();
    if switches.is_empty() {
-      return inlined_switch(ix, &dialogs, dialog);
+      return switch_in_place(ix, &dialogs, dialog);
    }
-   let switch = switches.into_iter().single("forward channel switch")?;
+   let switch = switches
+      .into_iter()
+      .single("going to the channel after forwarding")?;
    match ix.isa {
-      Isa::X86_64 { .. } => CodePatch::at(ix, switch, &X86_RET),
-      Isa::Aarch64 => CodePatch::at(ix, switch, &ARM64_RET.to_le_bytes()),
+      Isa::X86_64 { .. } => PatchOfCode::at(ix, switch, &X86_RET),
+      Isa::Aarch64 => PatchOfCode::at(ix, switch, &ARM64_RETURN.to_le_bytes()),
    }
 }
 
@@ -83,11 +85,11 @@ struct Skip {
    branch: Step,
 }
 
-fn inlined_switch(ix: &CodeMap<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<CodePatch> {
+fn switch_in_place(ix: &CodeMap<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<PatchOfCode> {
    let mut skips = dialogs
       .iter()
       .flat_map(|func| {
-         let body = Body::given(ix, func.flat_steps(), &[(dialog, 0)]);
+         let body = Body::given(ix, func.plain_steps(), &[(dialog, 0)]);
          let body = Body::given(ix, reloaded(ix, &body), &[(dialog, 0)]);
          (0..body.steps.len())
             .filter_map(|at| skip_at(&body, at))
@@ -96,13 +98,15 @@ fn inlined_switch(ix: &CodeMap<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<
       .collect::<Vec<_>>();
    skips.sort_unstable_by_key(|skip| skip.branch.at);
    skips.dedup_by_key(|skip| skip.branch.at);
-   let Skip { test, branch } = skips.into_iter().single("inlined forward channel switch")?;
+   let Skip { test, branch } = skips
+      .into_iter()
+      .single("going to the channel after forwarding, without a function of its own")?;
 
    let unequal = match branch.native {
       Native::Arm64(insn) => matches!(insn, Insn::BCond { cond: 1, .. }),
       Native::X86(mnemonic) => mnemonic == iced_x86::Mnemonic::Jne,
    };
-   let patch = CodePatch::always(ix, &branch)?;
+   let patch = PatchOfCode::always(ix, &branch)?;
    if unequal && !(patch.len == 2 && patch.straddles()) {
       return Ok(patch);
    }
@@ -115,7 +119,7 @@ fn inlined_switch(ix: &CodeMap<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<
       && compare.is_some_and(compares_with_1)
    {
       const NEVER: [u8; 1] = [0x80];
-      return CodePatch::at(ix, branch.at - 1, &NEVER);
+      return PatchOfCode::at(ix, branch.at - 1, &NEVER);
    }
    Err(format!(
       "the inlined forward switch at {:#x} can't be patched",

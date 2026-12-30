@@ -18,11 +18,13 @@ use image::{
    RgbaImage,
 };
 
+use crate::located::OrWarn as _;
+
 const PACKAGE: &str = "https://cdn.jsdelivr.net/npm/emoji-datasource-apple@16.0.0";
 const READY: &str = "ready";
 const CELL: u32 = 66;
 const PICTURE: u32 = 64;
-const LONGEST_NAME: usize = 96;
+const LETTERS_PER_NAME: usize = 96;
 
 static DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 static SHEET: Mutex<Option<Sheet>> = Mutex::new(None);
@@ -34,20 +36,16 @@ struct Sheet {
 }
 
 pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   if !crate::X86_CODE {
+   if !crate::X86_STUB {
       return;
    }
    let found = crate::located::get("svg::emoji_sheet_url", || {
       phoenix_sigs::locate::svg::emoji_sheet_url(ix)
    });
-   let at = match found {
-      Ok(at) => at,
-      Err(err) => {
-         log::warn!("emoji style: {err}, the emoji picker keeps its own pictures");
-         return;
-      },
+   let Some(at) = found.or_warn("emoji style", "the emoji picker keeps its own pictures") else {
+      return;
    };
-   let Some(shipped) = image.read(at, phoenix_sigs::locate::X86_RETURN_FALSE.len()) else {
+   let Some(shipped) = image.read(at, phoenix_sigs::locate::X86_ANSWER_NO.len()) else {
       log::warn!("emoji style: the emoji sheet lookup @ {at:#x} can't be read");
       return;
    };
@@ -98,7 +96,7 @@ fn sheets(on: bool) {
    let code: &[u8] = if on {
       &sheet.shipped
    } else {
-      &phoenix_sigs::locate::X86_RETURN_FALSE
+      &phoenix_sigs::locate::X86_ANSWER_NO
    };
    match unsafe { state.image.write_code(sheet.at, code) } {
       Ok(()) => sheet.off = !on,
@@ -109,7 +107,7 @@ fn sheets(on: bool) {
 pub fn picture(path: &str) -> Option<Vec<u8>> {
    let name = path.strip_prefix("emoji/")?.strip_suffix(".svg")?;
    if name.is_empty()
-      || name.len() > LONGEST_NAME
+      || name.len() > LETTERS_PER_NAME
       || !name
          .bytes()
          .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
@@ -146,12 +144,12 @@ pub fn prepare(dir: &Path) -> Result<u32, String> {
       return Err("No emoji pictures were found. Try again later.".to_owned());
    }
    fs::write(dir.join(READY), count.to_string())
-      .map_err(|err| format!("The emoji folder could not be written: {err}"))?;
+      .map_err(|err| format!("Writing the emoji folder failed: {err}"))?;
    Ok(count)
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
-   phoenix_runtime::fetch::get_with(url, vec![("User-Agent".to_owned(), "Velacord".to_owned())])
+   phoenix_runtime::fetch::get_using(url, vec![("User-Agent".to_owned(), "Velacord".to_owned())])
       .map_err(|_| {
          "The emoji pictures could not be downloaded. Check your connection and try again."
             .to_owned()
@@ -218,7 +216,7 @@ fn names(code: &str) -> Vec<String> {
    }
    names
       .into_iter()
-      .filter(|name| !name.is_empty() && name.len() <= LONGEST_NAME)
+      .filter(|name| !name.is_empty() && name.len() <= LETTERS_PER_NAME)
       .collect()
 }
 
@@ -234,7 +232,7 @@ fn write(dir: &Path, sheet: &RgbaImage, code: &str, x: u32, y: u32) -> Result<bo
       .map_err(|_| "An emoji picture could not be saved.".to_owned())?;
    for name in names(code) {
       fs::write(dir.join(format!("{name}.png")), &png)
-         .map_err(|err| format!("The emoji folder could not be written: {err}"))?;
+         .map_err(|err| format!("Writing the emoji folder failed: {err}"))?;
    }
    Ok(true)
 }

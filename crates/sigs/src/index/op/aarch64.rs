@@ -12,7 +12,7 @@ use phoenix_hook::{
 use super::{
    Native,
    Op,
-   PAIR_REACH,
+   PAIR_SPAN,
    Reg,
    Step,
    Value,
@@ -58,8 +58,20 @@ pub(super) fn decode(
    }
 }
 
+fn leads_to(insn: Insn) -> Option<Op> {
+   let (way, target): (fn(usize) -> Op, _) = match insn {
+      Insn::Bl { target } => (Op::Call, target),
+      Insn::B { target } => (Op::Jump, target),
+      Insn::BCond { target, .. } | Insn::Cbz { target, .. } | Insn::Tbz { target, .. } => {
+         (Op::Fork, target)
+      },
+      _ => return None,
+   };
+   Some(way(target))
+}
+
 fn past_thunk(image: &Image<'_>, op: Op) -> Op {
-   let behind = |target: usize| arm64::thunk_target(image, target).unwrap_or(target);
+   let behind = |target: usize| arm64::where_thunk_leads(image, target).unwrap_or(target);
    match op {
       Op::Call(target) => Op::Call(behind(target)),
       Op::Jump(target) => Op::Jump(behind(target)),
@@ -79,7 +91,7 @@ struct Known {
 impl Known {
    fn page(&self, base: Reg) -> Option<usize> {
       let (set, page) = self.pages[usize::from(base)];
-      let is_near = || self.passed - set <= PAIR_REACH;
+      let is_near = || self.passed - set <= PAIR_SPAN;
       (self.paged.has(base) && is_near()).then_some(page)
    }
 
@@ -123,54 +135,65 @@ impl Known {
       (self.lower_plain(insn, word), None)
    }
 
-   fn lower_plain(&self, insn: Insn, word: Word) -> Op {
-      let global = |base: Reg, disp: usize, store: bool| {
-         let target = self.page(base)?.wrapping_add(disp);
-         Some(Op::Global { target, store })
-      };
-      match insn {
-         Insn::Bl { target } => Op::Call(target),
-         Insn::B { target } => Op::Jump(target),
-         Insn::BCond { target, .. } | Insn::Cbz { target, .. } | Insn::Tbz { target, .. } => {
-            Op::Fork(target)
-         },
-         Insn::Ret => Op::Ret,
-         Insn::Adrp {
+   fn lower_paged(&self, insn: Insn) -> Option<Op> {
+      let (base, disp) = match insn {
+         Insn::AddImm { rn, imm, .. } => (rn, imm),
+         Insn::Load { rt, rn, disp, .. } if u32::from(rt) != ZERO => (rn, disp),
+         Insn::Store { rn, disp, .. } => (rn, disp),
+         Insn::Adr { rd: reg, target }
+         | Insn::Adrp {
             rd: reg,
             page: target,
-         }
-         | Insn::Adr { rd: reg, target } => Op::Addr { reg, target },
-         Insn::AddImm { rd, rn, imm } => {
-            match self.page(rn) {
-               Some(page) => {
-                  Op::Addr {
-                     reg:    rd,
-                     target: page.wrapping_add(imm),
-                  }
-               },
-               None if imm == 0 => Op::Move { dst: rd, src: rn },
-               None => {
-                  Op::Offset {
-                     reg:  rd,
-                     base: rn,
-                     disp: imm.cast_signed(),
-                  }
-               },
+         } => {
+            return Some(Op::Addr { reg, target });
+         },
+         _ => return None,
+      };
+      let target = self.page(base)?.wrapping_add(disp);
+      Some(match insn {
+         Insn::AddImm { rd: reg, .. } => Op::Addr { reg, target },
+         _ => {
+            Op::Global {
+               target,
+               store: matches!(insn, Insn::Store { .. }),
+            }
+         },
+      })
+   }
+
+   fn lower_plain(&self, insn: Insn, word: Word) -> Op {
+      if let Some(op) = self.lower_paged(insn) {
+         return op;
+      }
+      match insn {
+         Insn::AddImm {
+            rd: dst,
+            rn: src,
+            imm: 0,
+         } => Op::Move { dst, src },
+         Insn::AddImm {
+            rd: reg,
+            rn: base,
+            imm,
+         } => {
+            Op::Offset {
+               reg,
+               base,
+               disp: imm.cast_signed(),
             }
          },
          Insn::Load {
-            rt,
+            rt: reg,
             rn: base,
             disp,
             size,
-         } if u32::from(rt) != ZERO => {
-            let load = Op::Load {
-               reg: rt,
+         } if u32::from(reg) != ZERO => {
+            Op::Load {
+               reg,
                base,
                disp: disp.cast_signed(),
                size: size.to_le_bytes()[0],
-            };
-            global(base, disp, false).unwrap_or(load)
+            }
          },
          Insn::Store {
             rt,
@@ -178,13 +201,12 @@ impl Known {
             disp,
             size,
          } => {
-            let store = Op::Store {
+            Op::Store {
                value: Value::Reg(rt),
                base,
                disp: disp.cast_signed(),
                size: size.to_le_bytes()[0],
-            };
-            global(base, disp, true).unwrap_or(store)
+            }
          },
          Insn::LdAdd { .. } | Insn::Other(_) => {
             Op::Atomic {
@@ -192,7 +214,8 @@ impl Known {
                disp: 0,
             }
          },
-         _ => self.lower_number(insn),
+         Insn::Ret => Op::Ret,
+         _ => leads_to(insn).unwrap_or_else(|| self.lower_number(insn)),
       }
    }
 

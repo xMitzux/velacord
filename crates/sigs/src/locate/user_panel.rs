@@ -11,9 +11,9 @@ use crate::{
       Step,
       Value,
       flow::Val,
-      last_write,
+      newest_write,
    },
-   locate::stack_arity,
+   locate::arguments_on_stack,
    pick::Pick,
 };
 
@@ -30,12 +30,12 @@ pub struct UserPanel {
 const PANELS: &str = "user-panels";
 const WIN64: Isa = Isa::X86_64 { win64: true };
 
-pub fn user_panels(ix: &CodeMap<'_>, div_id: usize) -> Found<UserPanel> {
+pub fn panels_by_user(ix: &CodeMap<'_>, box_name_call: usize) -> Found<UserPanel> {
    let (mut fits, mut misses) = (Vec::new(), Vec::new());
    for render in ix.literal(PANELS.as_bytes()).iter() {
-      match read(ix, render, div_id) {
+      match read(ix, render, box_name_call) {
          Ok(found) => fits.push(found),
-         Err(err) => misses.push(format!("user panel render {render:?}: {err}")),
+         Err(err) => misses.push(format!("{render:?} should draw the user panel: {err}")),
       }
    }
    if fits.is_empty() && !misses.is_empty() {
@@ -43,35 +43,35 @@ pub fn user_panels(ix: &CodeMap<'_>, div_id: usize) -> Found<UserPanel> {
    }
    let found = fits.into_iter().single("render that names user-panels")?;
    Ok(UserPanel {
-      account_pair: names_account_pair(ix, div_id),
+      account_pair: names_account_pair(ix, box_name_call),
       ..found
    })
 }
 
-fn read(ix: &CodeMap<'_>, render: &Func<'_>, div_id: usize) -> Found<UserPanel> {
-   let steps = render.flat_steps();
+fn read(ix: &CodeMap<'_>, render: &Func<'_>, box_name_call: usize) -> Found<UserPanel> {
+   let steps = render.plain_steps();
    render.callers().one("its caller")?;
    let call = Wrap::locate(ix.isa, &steps)?;
    let wrapper = call
       .op
       .callee()
-      .and_then(|target| render.through_outlined(target));
+      .and_then(|target| render.past_split_parts(target));
    Ok(UserPanel {
       render:       render.start,
       wrap:         call.at,
       wrapper:      wrapper.ok_or_else(|| format!("the call at {:#x} reaches nothing", call.at))?,
       args:         args(ix, render)?,
-      anchor:       anchor(ix, render, div_id)?,
+      anchor:       anchor(ix, render, box_name_call)?,
       account_pair: true,
    })
 }
 
-fn anchor(ix: &CodeMap<'_>, render: &Func<'_>, div_id: usize) -> Found<String> {
+fn anchor(ix: &CodeMap<'_>, render: &Func<'_>, box_name_call: usize) -> Found<String> {
    const LONGEST: u64 = 32;
    let body = render.flat_body();
    let named = body
       .lines()
-      .filter(|line| line.op() == Op::Call(div_id))
+      .filter(|line| line.op() == Op::Call(box_name_call))
       .filter_map(|line| {
          let (Val::Addr(text), Val::Imm(len @ ..=LONGEST)) =
             (line.after_slot(1), line.after_slot(2))
@@ -94,7 +94,7 @@ fn args(ix: &CodeMap<'_>, render: &Func<'_>) -> Found<usize> {
    if ix.isa != WIN64 {
       return Ok(IN_REGS + 1);
    }
-   let arity = stack_arity(ix, render).ok_or("the render reads no stack argument")?;
+   let arity = arguments_on_stack(ix, render).ok_or("the render reads no stack argument")?;
    if arity <= IN_REGS || arity > MOST {
       return Err(format!("the render takes {arity} arguments"));
    }
@@ -104,7 +104,7 @@ fn args(ix: &CodeMap<'_>, render: &Func<'_>) -> Found<usize> {
       .single("call of the render")?;
    let caller = ix
       .function(site)
-      .ok_or("the render's call is in no function")?;
+      .ok_or("the call that draws belongs to no function")?;
    let steps = caller.steps();
    let at = steps
       .iter()
@@ -144,13 +144,15 @@ fn args(ix: &CodeMap<'_>, render: &Func<'_>) -> Found<usize> {
    Err("the last render argument is not read out of the context".to_owned())
 }
 
-fn names_account_pair(ix: &CodeMap<'_>, div_id: usize) -> bool {
+fn names_account_pair(ix: &CodeMap<'_>, box_name_call: usize) -> bool {
    const PAIR: &[u8] = b"account-input-pair";
    ix.text(PAIR).into_iter().any(|text| {
       let id = (Val::Addr(text), Val::Imm(PAIR.len() as u64));
       ix.funcs(ix.uses(text)).iter().any(|func| {
          let body = func.flat_body();
-         let mut calls = body.lines().filter(|line| line.op() == Op::Call(div_id));
+         let mut calls = body
+            .lines()
+            .filter(|line| line.op() == Op::Call(box_name_call));
          calls.any(|line| (line.after_slot(1), line.after_slot(2)) == id)
       })
    })
@@ -202,9 +204,11 @@ impl<'s> Wrap<'s> {
 
    fn is_wrapped(&self, at: usize, [slot, div, rc]: [Reg; 3]) -> bool {
       const SETUP: usize = 16;
-      const CALL_LENS: [u8; 2] = [5, 6];
+      const LENGTHS_OF_CALL: [u8; 2] = [5, 6];
       let call = &self.steps[at];
-      if call.op.callee().is_none() || self.isa != Isa::Aarch64 && !CALL_LENS.contains(&call.len) {
+      if call.op.callee().is_none()
+         || self.isa != Isa::Aarch64 && !LENGTHS_OF_CALL.contains(&call.len)
+      {
          return false;
       }
       let near = at.saturating_sub(SETUP);
@@ -223,7 +227,7 @@ impl<'s> Wrap<'s> {
    }
 
    fn framed(&self, mut steps: &[Step], reg: Reg) -> bool {
-      while let Some(at) = last_write(steps, reg) {
+      while let Some(at) = newest_write(steps, reg) {
          match steps[at].op {
             Op::Offset { base, .. } if base == self.frame => return true,
             Op::Offset { base, .. } if base == reg => steps = &steps[..at],
@@ -234,7 +238,7 @@ impl<'s> Wrap<'s> {
    }
 
    fn local(&self, before: &[Step], setup: &[Step], reg: Reg) -> bool {
-      match last_write(setup, reg).map(|at| setup[at].op) {
+      match newest_write(setup, reg).map(|at| setup[at].op) {
          Some(Op::Move { src, .. }) if self.survives(src) => self.framed(before, src),
          _ => self.framed(setup, reg),
       }
@@ -242,13 +246,13 @@ impl<'s> Wrap<'s> {
 
    fn reloads(&self, before: &[Step], setup: &[Step], reg: Reg) -> bool {
       let loads = |steps: &[Step], reg: Reg| {
-         let last = last_write(steps, reg).and_then(|at| steps[at].op.load());
+         let last = newest_write(steps, reg).and_then(|at| steps[at].op.load());
          last == Some((reg, self.slot))
       };
       if loads(setup, reg) {
          return true;
       }
-      match last_write(setup, reg).map(|at| setup[at].op) {
+      match newest_write(setup, reg).map(|at| setup[at].op) {
          Some(Op::Move { src, .. }) => {
             (self.isa == Isa::Aarch64 || self.survives(src)) && loads(before, src)
          },

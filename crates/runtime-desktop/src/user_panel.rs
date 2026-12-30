@@ -1,15 +1,17 @@
 use std::{
-   sync::{
-      Mutex,
-      Once,
-   },
+   sync::Mutex,
    thread,
    time::Duration,
 };
 
 use crate::{
    gpui,
-   switches::locked,
+   redraw::Target,
+   switches::{
+      Flag,
+      locked,
+   },
+   threads,
 };
 
 mod card;
@@ -19,14 +21,15 @@ pub use self::place::{
    hooked,
    inside,
    install,
-   is_anchor,
    join,
+   marks_the_spot,
 };
 
 const TICK: Duration = Duration::from_millis(500);
 const MOST_AHEAD: u64 = 1500;
 
 static PANELS: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
+static TICKING: Flag = Flag::off();
 
 pub struct Button {
    pub id:     u64,
@@ -85,14 +88,15 @@ fn seconds(clock: &str) -> Option<u64> {
 }
 
 pub fn set(panel: Panel) {
-   if panel.progress.is_some() {
-      keep_moving();
-   }
+   let moves = panel.moves();
    let shown = Shown {
       panel,
-      since: gpui::now_ms(),
+      since: gpui::millis_now(),
    };
    put(&mut locked(&PANELS), shown);
+   if moves {
+      keep_moving();
+   }
    redraw();
 }
 
@@ -115,29 +119,28 @@ pub fn remove(ids: &[u64]) {
 }
 
 pub fn redraw() {
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Panel]);
-   #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   crate::accessories::invalidate_discord_windows();
+   crate::redraw::redraw_somehow(&[Target::Panel]);
 }
 
 fn keep_moving() {
-   static STARTED: Once = Once::new();
-
-   STARTED.call_once(|| {
-      let ticker = thread::Builder::new().name("velacord-panel-tick".to_owned());
-      let tick = || {
-         loop {
-            thread::sleep(TICK);
-            if locked(&PANELS).iter().any(|shown| shown.panel.moves()) {
-               redraw();
-            }
+   if !TICKING.turn(true) {
+      return;
+   }
+   let started = threads::spawn("velacord-panel-tick", || {
+      loop {
+         thread::sleep(TICK);
+         let panels = locked(&PANELS);
+         if !panels.iter().any(|shown| shown.panel.moves()) {
+            TICKING.turn(false);
+            return;
          }
-      };
-      if let Err(err) = ticker.spawn(tick) {
-         log::warn!("user panel: the progress does not move on its own: {err}");
+         drop(panels);
+         redraw();
       }
    });
+   if let Err(err) = started {
+      log::warn!("user panel: the progress does not move on its own: {err}");
+   }
 }
 
 #[cfg(test)]

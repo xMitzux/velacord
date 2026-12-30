@@ -1,41 +1,30 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
+   ToJson,
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
    screen,
+   stay,
 };
 
 const CREATED: u32 = 1;
 const UPDATED: u32 = 2;
 const LOADED: u32 = 3;
 const MOST_WORDS: usize = 300;
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Cover {
-   #[default]
-   #[offer(value = "stars", label = "Stars ****")]
-   Stars,
-   #[offer(value = "dots", label = "Dots ••••")]
-   Dots,
-   #[offer(value = "blocks", label = "Blocks ████")]
-   Blocks,
-}
 
 impl Cover {
    const fn piece(self) -> &'static str {
@@ -47,51 +36,38 @@ impl Cover {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "words",
-      title = "Words to hide",
-      about = "One per line or separated by commas. Upper and lower case don't matter",
-      usual = "",
-      lines
-   )]
-   words:  String,
-   #[option(
-      key = "cover",
-      title = "Cover them with",
-      about = "What shows in place of each letter",
-      usual = Cover::Stars
-   )]
-   cover:  Cover,
-   #[option(
-      key = "firstLetter",
-      title = "Keep the first letter",
-      about = "Shows the first letter so you can still tell which word it was",
-      usual = false
-   )]
-   first:  bool,
-   #[option(
-      key = "inside",
-      title = "Also inside longer words",
-      about = "When off, only whole words are covered, so a short word doesn't hit longer harmless words",
-      usual = false
-   )]
-   inside: bool,
+velacord_sdk::options! {
+   words = lines,
+      "Words to hide",
+      "One per line or separated by commas. Upper and lower case don't matter";
+
+   cover = one_of Cover {
+      *Stars "Stars ****",
+      Dots "Dots ••••",
+      Blocks "Blocks ████",
+   },
+      "Cover them with",
+      "What shows in place of each letter";
+
+   first as "firstLetter" = switch(off),
+      "Keep the first letter",
+      "Shows the first letter so you can still tell which word it was";
+
+   inside = switch(off),
+      "Also inside longer words",
+      "When off, only whole words are covered, so a short word doesn't hit longer harmless words";
 }
 
 #[derive(Default)]
 struct State {
-   words:        Vec<Vec<char>>,
-   cover:        Cover,
-   first:        bool,
-   inside:       bool,
-   hooks:        Vec<Listener>,
-   interceptors: Vec<rest::Watch>,
+   words:  Vec<Vec<char>>,
+   cover:  Cover,
+   first:  bool,
+   inside: bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn fold(letter: char) -> char {
@@ -209,22 +185,6 @@ fn censor(content: &str) -> Option<String> {
    })
 }
 
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
 fn mine(message: &Tree) -> bool {
    let author = message
       .at("author")
@@ -239,7 +199,7 @@ fn clean(message: &Tree) -> bool {
       && let Some(content) = message.text("content")
       && let Some(covered) = censor(&content)
    {
-      changed |= message.change("content", &quoted(&covered));
+      changed |= message.change("content", &covered.to_json());
    }
    if let Some(reference) = message
       .at("referenced_message")
@@ -263,20 +223,12 @@ impl Plugin for WordCensor {
    async fn start() -> Result<(), String> {
       apply(&Options::load());
       let all = Only::ALL;
-      let hooks = vec![
-         events::listen_first(CREATED, Event::MessageCreate, all)
-            .map_err(|err| format!("no message events: {err:?}"))?,
-         events::listen_first(UPDATED, Event::MessageUpdate, all)
-            .map_err(|err| format!("no message events: {err:?}"))?,
-      ];
-      let interceptors = vec![rest::hold_answers(
+      events::listen_first(CREATED, Event::MessageCreate, all).needed("no message events")?;
+      events::listen_first(UPDATED, Event::MessageUpdate, all).needed("no message events")?;
+      stay(rest::hold_answers(
          LOADED,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      )];
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.interceptors = interceptors;
-      });
+      ));
       Ok(())
    }
 

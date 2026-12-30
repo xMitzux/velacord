@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    Verdict,
@@ -10,13 +8,10 @@ use velacord_sdk::{
       Route,
       Target,
    },
+   stay,
 };
 
 const NO_CONTENT: u16 = 204;
-
-thread_local! {
-   static GATES: RefCell<Vec<rest::Watch>> = const { RefCell::new(Vec::new()) };
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -48,22 +43,14 @@ impl Hook {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "science",
-      title = "Block analytics events",
-      about = "Reports about what you click and open in Discord",
-      usual = true
-   )]
-   science: bool,
-   #[option(
-      key = "metrics",
-      title = "Block client metrics",
-      about = "Reports about how fast Discord runs and which errors it had",
-      usual = true
-   )]
-   metrics: bool,
+velacord_sdk::options! {
+   science = switch(on),
+      "No reports about your clicks",
+      "Reports about what you click and open in Discord";
+
+   metrics = switch(on),
+      "No reports about speed and errors",
+      "Reports about how fast Discord runs and which errors it had";
 }
 
 struct NoTelemetry;
@@ -77,7 +64,7 @@ struct NoTelemetry;
 )]
 impl Plugin for NoTelemetry {
    async fn start() -> Result<(), String> {
-      GATES.set(vec![Hook::Events.gate(), Hook::Counters.gate()]);
+      stay([Hook::Events, Hook::Counters].map(Hook::gate));
       Ok(())
    }
 

@@ -14,7 +14,7 @@ use crate::{
       CodeMap,
       Isa,
    },
-   locate::CodePatch,
+   locate::PatchOfCode,
 };
 
 const VOICE_PANEL: &[u8] = b"voice-panel";
@@ -25,7 +25,7 @@ const EMPTY: u64 = u64::MAX;
 pub struct VoiceSlot {
    pub slot: usize,
    #[serde(default)]
-   pub gate: Option<CodePatch>,
+   pub gate: Option<PatchOfCode>,
 }
 
 pub fn voice_slot(ix: &CodeMap<'_>, render: usize) -> Found<VoiceSlot> {
@@ -86,7 +86,7 @@ pub fn voice_slot(ix: &CodeMap<'_>, render: usize) -> Found<VoiceSlot> {
    }
 }
 
-fn gate(ix: &CodeMap<'_>, code: &[Instruction], call: usize) -> Option<CodePatch> {
+fn gate(ix: &CodeMap<'_>, code: &[Instruction], call: usize) -> Option<PatchOfCode> {
    let start = call.saturating_sub(LOOK_BACK);
    let (at, skip) = code[start..call]
       .iter()
@@ -104,5 +104,5 @@ fn gate(ix: &CodeMap<'_>, code: &[Instruction], call: usize) -> Option<CodePatch
    if tested.code() != Code::Test_rm64_r64 || !empties || skip.len() != 2 {
       return None;
    }
-   CodePatch::at(ix, usize::try_from(skip.ip()).ok()?, &[0x90, 0x90]).ok()
+   PatchOfCode::at(ix, usize::try_from(skip.ip()).ok()?, &[0x90, 0x90]).ok()
 }

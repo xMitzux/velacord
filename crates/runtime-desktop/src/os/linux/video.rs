@@ -10,94 +10,64 @@ use std::{
    },
    sync::{
       OnceLock,
-      atomic::{
-         AtomicPtr,
-         Ordering,
-      },
+      atomic::AtomicPtr,
    },
 };
 
-use phoenix_hook::{
-   Inline,
-   image::Image,
-};
+use phoenix_hook::image::Image;
 use phoenix_sigs::locate::video;
 
 use crate::{
    detour::{
       Original,
-      function_at,
+      function_in,
    },
-   host::text_at,
+   host::words_at,
+   library::Library,
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
 };
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    skip_the_scaler(image, ix);
    allow_the_plain_decoder(image, ix);
-   offer_system_frames();
+   propose_own_frames();
    #[cfg(target_arch = "x86_64")]
    play_while_loading(image, ix);
 }
 
 fn skip_the_scaler(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = located::get("locate::video::va_scaler", || video::va_scaler(ix));
-   let found = found.inspect_err(|why| log::warn!("desktop video: {why}, clips keep vapostproc"));
-   let Ok(skip) = found else {
-      return;
-   };
-   let written = unsafe { image.write_code(skip.site, &skip.patched[..skip.len]) };
-   if let Err(why) = written {
-      log::warn!("desktop video: {why}");
-   } else {
-      log::info!("desktop video: skipping vapostproc @ {:#x}", skip.site);
+   let found = located::get("locate::video::scaler_for_va", || video::scaler_for_va(ix));
+   if let Some(skip) = found.or_warn("desktop video", "clips still go through vapostproc")
+      && rewrite(image, skip.site, &skip.patched[..skip.len])
+   {
+      log::info!("video: leaving out vapostproc at {:#x}", skip.site);
    }
+}
+
+fn rewrite(image: &Image<'static>, site: usize, code: &[u8]) -> bool {
+   let written = unsafe { image.write_code(site, code) };
+   written.or_warn("desktop video", "").is_some()
 }
 
 #[cfg(target_arch = "x86_64")]
 fn play_while_loading(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let place = located::get("locate::http_source_check", || video::http_source_check(ix));
-   let place = match place {
-      Ok(place) => place,
-      Err(err) => {
-         log::warn!("desktop video: {err}, HTTP video keeps downloading before playback");
-         return;
-      },
+   let found = located::get("locate::checks_http_source", || {
+      video::checks_http_source(ix)
+   });
+   let otherwise = "videos are downloaded before they play";
+   let Some(check) = found.or_warn("desktop video", otherwise) else {
+      return;
    };
-   if place.shipped == place.patched {
+   if check.shipped == check.patched {
       log::info!("desktop video: Discord already looks for an HTTP source");
-      return;
-   }
-   if !has_tls() {
-      log::warn!(
-         "desktop video: no GIO TLS backend, HTTPS video keeps downloading before playback"
-      );
-      return;
-   }
-   match unsafe { image.write_code(place.site, &place.patched[..place.len]) } {
-      Ok(()) => log::info!("desktop video: enabled HTTP source detection"),
-      Err(err) => log::warn!("desktop video: {err}"),
-   }
-}
-
-struct Library(NonNull<c_void>);
-
-impl Library {
-   fn open(name: &CStr) -> Option<Self> {
-      NonNull::new(unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW) }).map(Self)
-   }
-
-   fn address(&self, name: &CStr) -> Option<NonNull<c_void>> {
-      NonNull::new(unsafe { libc::dlsym(self.0.as_ptr(), name.as_ptr()) })
-   }
-
-   #[cfg(target_arch = "x86_64")]
-   fn function<F: Copy>(&self, name: &CStr) -> Option<F> {
-      let address = self.address(name)?;
-      Some(function_at(address.expose_provenance().get()))
+   } else if !has_tls() {
+      log::warn!("video: GIO has no TLS, so HTTPS videos are downloaded before they play");
+   } else if rewrite(image, check.site, &check.patched[..check.len]) {
+      log::info!("video: sources on HTTP are recognized");
    }
 }
 
@@ -106,14 +76,14 @@ fn has_tls() -> bool {
    type Backend = unsafe extern "C" fn() -> *mut c_void;
    type SupportsTls = unsafe extern "C" fn(*mut c_void) -> libc::c_int;
 
-   let asked = || {
+   let supports_tls = || unsafe {
       let gio = Library::open(c"libgio-2.0.so.0")?;
-      let backend = gio.function::<Backend>(c"g_tls_backend_get_default")?;
-      let supports = gio.function::<SupportsTls>(c"g_tls_backend_supports_tls")?;
-      let backend = NonNull::new(unsafe { backend() })?;
-      Some(unsafe { supports(backend.as_ptr()) } != 0)
+      let backend: Backend = gio.get(c"g_tls_backend_get_default").ok()?;
+      let supports: SupportsTls = gio.get(c"g_tls_backend_supports_tls").ok()?;
+      let backend = backend();
+      Some(!backend.is_null() && supports(backend) != 0)
    };
-   asked().unwrap_or(false)
+   supports_tls().unwrap_or(false)
 }
 
 #[repr(C)]
@@ -129,23 +99,21 @@ static IS_LISTED: Original<IsListed> = Original::new();
 static REFUSED: OnceLock<usize> = OnceLock::new();
 
 fn allow_the_plain_decoder(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = located::get("locate::video_fallbacks", || video::video_fallbacks(ix));
-   let found = match found {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("desktop video: {err}, avdec_h264 stays refused");
-         return;
-      },
+   let found = located::get("locate::other_ways_to_play", || {
+      video::other_ways_to_play(ix)
+   });
+   let Some(found) = found.or_warn("desktop video", "avdec_h264 stays refused") else {
+      return;
    };
    REFUSED.get_or_init(|| found.table);
    if unsafe { IS_LISTED.at_entry(image, found.contains, on_is_listed, "desktop video") } {
-      log::info!("desktop video: avdec_h264 allowed @ {:#x}", found.contains);
+      log::info!("video: avdec_h264 may be used at {:#x}", found.contains);
    }
 }
 
 unsafe extern "C" fn on_is_listed(names: *const [Name; 2], table: usize, len: usize) -> bool {
    if REFUSED.get() == Some(&table) {
-      let names = unsafe { names.read() }.map(|name| unsafe { text_at(name.ptr, name.len) });
+      let names = unsafe { names.read() }.map(|name| unsafe { words_at(name.ptr, name.len) });
       if names == [Some("libav"), Some("avdec_h264")] {
          return true;
       }
@@ -157,33 +125,31 @@ type CapsOf = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 
 static CAPS_OF: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
-fn offer_system_frames() {
+fn propose_own_frames() {
    let Some(gstreamer) = Library::open(c"libgstreamer-1.0.so.0") else {
-      log::info!("desktop video: no libgstreamer, zero-copy caps stay");
+      log::info!("video: libgstreamer is missing, the zero-copy caps stay");
       return;
    };
-   let detour = NonNull::new((on_caps_of as *const ()).cast_mut().cast());
-   let places = gstreamer.address(c"gst_caps_from_string").zip(detour);
-   let Some((target, detour)) = places else {
-      log::warn!("desktop video: libgstreamer has no gst_caps_from_string");
-      return;
-   };
-   match unsafe { Inline::attach_into(target, detour, &CAPS_OF) } {
-      Ok(_) => log::info!("desktop video: zero-copy sink also takes system memory"),
-      Err(err) => log::warn!("desktop video: {err}"),
+   let caps_of = on_caps_of as *const ();
+   match unsafe { gstreamer.hook(c"gst_caps_from_string", caps_of, &CAPS_OF) } {
+      Ok(()) => log::info!("video: the zero-copy sink works with normal memory too"),
+      Err(None) => log::warn!("video: gst_caps_from_string isn't in libgstreamer"),
+      Err(Some(err)) => log::warn!("trouble with videos: {err}"),
    }
 }
 
 fn with_system_memory(caps: &CStr) -> Option<Vec<u8>> {
-   const ZERO_COPY: &[u8] = b"video/x-raw(memory:DMABuf),format=DMA_DRM,";
+   const WITHOUT_COPY: &[u8] = b"video/x-raw(memory:DMABuf),format=DMA_DRM,";
    const SYSTEM: &[u8] = b";video/x-raw,format=(string){NV12,I420}\0";
 
    let caps = caps.to_bytes();
-   caps.starts_with(ZERO_COPY).then(|| [caps, SYSTEM].concat())
+   caps
+      .starts_with(WITHOUT_COPY)
+      .then(|| [caps, SYSTEM].concat())
 }
 
 unsafe extern "C" fn on_caps_of(text: *const c_char) -> *mut c_void {
-   let caps_of: CapsOf = function_at(CAPS_OF.load(Ordering::Acquire).expose_provenance());
+   let caps_of: CapsOf = function_in(&CAPS_OF);
    let caps = NonNull::new(text.cast_mut());
    let longer = caps.and_then(|caps| with_system_memory(unsafe { CStr::from_ptr(caps.as_ptr()) }));
    let text = longer

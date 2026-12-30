@@ -1,35 +1,27 @@
-mod clock;
-mod names;
-mod page;
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Spot,
    Tree,
-   app::{
-      self,
-      Level,
-   },
+   app,
+   app::Level,
    build,
+   clock,
+   clock::Moment,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data,
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
-   past::Cell,
+   options,
+   options::OptionRow,
+   page,
+   page::Page,
+   past,
    screen,
    store,
    view::{
@@ -39,14 +31,12 @@ use velacord_sdk::{
       Node,
       Touch,
    },
+   wording,
 };
-
-use crate::page::Page;
 
 const SNAPSHOT_LIMIT: usize = 400;
 const FIRST_LOOK_MS: u32 = 20_000;
 const LOOK_EVERY_MS: u32 = 3_600_000;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const ADMINISTRATOR: u64 = 8;
 
 const HOOK_LOOP: u32 = 1;
@@ -93,9 +83,8 @@ struct Shown {
    me:   u64,
 }
 
-thread_local! {
-   static PAGE: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<Command>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PAGE: Option<Shown>;
 }
 
 fn storage_key(me: u64) -> String {
@@ -113,7 +102,7 @@ fn load_history(me: u64) -> History {
       })
 }
 
-fn save_history(me: u64, history: &History) -> bool {
+fn write_history(me: u64, history: &History) -> bool {
    match store::save(&storage_key(me), history) {
       Ok(()) => true,
       Err(err) => {
@@ -123,22 +112,12 @@ fn save_history(me: u64, history: &History) -> bool {
    }
 }
 
-fn define_settings() {
-   options::show(&[OptionRow {
-      key:         "open".to_owned(),
-      title:       "Open account stats".to_owned(),
-      about: Some(
-         "See your account's age, servers, friends and requests and how they changed. You can also type /accountstats"
-            .to_owned(),
-      ),
-      control:        Control::Button(None),
-   }]);
-}
-
-fn number(cell: Option<&Cell>) -> u64 {
-   names::cell_text(cell)
-      .and_then(|text| text.parse().ok())
-      .unwrap_or(0)
+fn set_up_settings() {
+   options::show(&[OptionRow::button([
+      "open",
+      "Open account stats",
+      "See your account's age, servers, friends and requests and how they changed. You can also type /accountstats",
+   ])]);
 }
 
 fn role_permissions(roles: &str) -> HashMap<u64, u64> {
@@ -167,38 +146,33 @@ async fn measure(me: u64) -> Snapshot {
       day: clock::day(app::clock()),
       ..Snapshot::default()
    };
-   let member_roles = names::rows(
-      "SELECT substr(k, 1, 20), json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k LIKE ?",
-      vec![format!("%:{me:020}")],
-   )
+   let member_roles = past::rows("SELECT substr(k, 1, 20), json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k LIKE ?", vec![format!("%:{me:020}")])
    .await
    .into_iter()
    .filter_map(|row| {
-      let guild = names::cell_text(row.first())?.parse::<u64>().ok()?;
-      Some((guild, names::cell_text(row.get(1)).map(|text| id_list(&text)).unwrap_or_default()))
+      let guild = row.number::<u64>(0)?;
+      Some((guild, row.text(1).map(|text| id_list(&text)).unwrap_or_default()))
    })
    .collect::<HashMap<_, _>>();
-   let guilds = names::rows(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.owner_id'), \
-       json_extract(CAST(v AS TEXT), '$.owner_id'), json_extract(CAST(v AS TEXT), '$.roles') FROM guilds",
-      Vec::new(),
-   )
+   let guilds = past::rows("SELECT k, json_extract(CAST(v AS TEXT), '$.properties.owner_id'), \
+       json_extract(CAST(v AS TEXT), '$.owner_id'), json_extract(CAST(v AS TEXT), '$.roles') FROM guilds", Vec::new())
    .await;
    for row in &guilds {
-      let Some(guild) = names::cell_text(row.first()).and_then(|key| key.parse::<u64>().ok())
-      else {
+      let Some(guild) = row.number::<u64>(0) else {
          continue;
       };
       snapshot.servers += 1;
-      let owner = names::cell_text(row.get(1))
-         .or_else(|| names::cell_text(row.get(2)))
+      let owner = row
+         .text(1)
+         .or_else(|| row.text(2))
          .and_then(|id| id.parse::<u64>().ok());
       if owner == Some(me) {
          snapshot.owned += 1;
          snapshot.admin += 1;
          continue;
       }
-      let permissions = names::cell_text(row.get(3))
+      let permissions = row
+         .text(3)
          .map(|text| role_permissions(&text))
          .unwrap_or_default();
       let mine = member_roles.get(&guild);
@@ -210,14 +184,14 @@ async fn measure(me: u64) -> Snapshot {
          snapshot.admin += 1;
       }
    }
-   for row in names::rows(
+   for row in past::rows(
       "SELECT json_extract(CAST(v AS TEXT), '$.type'), COUNT(*) FROM relationships GROUP BY 1",
       Vec::new(),
    )
    .await
    {
-      let count = number(row.get(1));
-      match number(row.first()) {
+      let count = row.id(1).unwrap_or(0);
+      match row.id(0).unwrap_or(0) {
          1 => snapshot.friends += count,
          2 => snapshot.blocked += count,
          3 => snapshot.incoming += count,
@@ -225,15 +199,15 @@ async fn measure(me: u64) -> Snapshot {
          _ => {},
       }
    }
-   for row in names::rows(
+   for row in past::rows(
       "SELECT json_extract(CAST(v AS TEXT), '$.type'), COUNT(*) FROM channels \
        WHERE json_extract(CAST(v AS TEXT), '$.type') IN (1, 3) GROUP BY 1",
       Vec::new(),
    )
    .await
    {
-      let count = number(row.get(1));
-      match number(row.first()) {
+      let count = row.id(1).unwrap_or(0);
+      match row.id(0).unwrap_or(0) {
          1 => snapshot.dms += count,
          3 => snapshot.groups += count,
          _ => {},
@@ -274,34 +248,28 @@ async fn take_snapshot() -> Option<(u64, Snapshot)> {
          let extra = history.snapshots.len() - SNAPSHOT_LIMIT;
          history.snapshots.drain(..extra);
       }
-      save_history(me, &history);
+      write_history(me, &history);
    }
    Some((me, snapshot))
 }
 
-fn created_at(id: u64) -> u64 {
-   (id >> 22) + DISCORD_EPOCH
-}
-
 fn age_words(created: u64) -> String {
-   let (from_year, from_month, from_day) = clock::civil(clock::day(created));
-   let (to_year, to_month, to_day) = clock::civil(clock::day(app::clock()));
-   let month_gap = i64::try_from(to_month).unwrap_or(0) - i64::try_from(from_month).unwrap_or(0);
-   let months = (to_year - from_year) * 12 + month_gap - i64::from(to_day < from_day);
+   let [from, to] = [created, app::clock()].map(|at| Moment::here(at).date());
+   let months = (to.year - from.year) * 12 + to.month - from.month - i64::from(to.day < from.day);
    if months < 1 {
-      let days = clock::day(app::clock()) - clock::day(created);
-      return page::plural(u64::try_from(days).unwrap_or(0), "day", "days");
+      let days = to.number() - from.number();
+      return wording::count(u64::try_from(days).unwrap_or(0), "day", "days");
    }
    let years = u64::try_from(months / 12).unwrap_or(0);
    let rest = u64::try_from(months % 12).unwrap_or(0);
    match (years, rest) {
-      (0, rest) => page::plural(rest, "month", "months"),
-      (years, 0) => page::plural(years, "year", "years"),
+      (0, rest) => wording::count(rest, "month", "months"),
+      (years, 0) => wording::count(years, "year", "years"),
       (years, rest) => {
          format!(
             "{} and {}",
-            page::plural(years, "year", "years"),
-            page::plural(rest, "month", "months")
+            wording::count(years, "year", "years"),
+            wording::count(rest, "month", "months")
          )
       },
    }
@@ -328,7 +296,7 @@ fn change_words(
    Some(match gap {
       0 => format!("no change in {days} days"),
       gap if gap > 0 => format!("+{gap} in {days} days"),
-      gap => format!("\u{2212}{} in {days} days", -gap),
+      gap => format!("\u{2212}{} over {days} days", -gap),
    })
 }
 
@@ -339,8 +307,8 @@ const ROWS: [Row; 9] = [
    ("Servers you own", |snapshot| snapshot.owned),
    ("Servers you admin", |snapshot| snapshot.admin),
    ("Friends", |snapshot| snapshot.friends),
-   ("Incoming friend requests", |snapshot| snapshot.incoming),
-   ("Outgoing friend requests", |snapshot| snapshot.outgoing),
+   ("Friend requests to you", |snapshot| snapshot.incoming),
+   ("Friend requests from you", |snapshot| snapshot.outgoing),
    ("Blocked", |snapshot| snapshot.blocked),
    ("Direct messages", |snapshot| snapshot.dms),
    ("Group DMs", |snapshot| snapshot.groups),
@@ -382,7 +350,7 @@ fn lines(current: &Snapshot, history: &History) -> Vec<(String, String)> {
 fn history_note(history: &History) -> String {
    let note = format!(
       "Counting since {}. One snapshot is kept per day.",
-      clock::date(history.since)
+      clock::short_date(history.since)
    );
    if base_for(history, 7).is_none() {
       format!("{note} Changes show up once there are snapshots from 7 and 30 days ago.")
@@ -394,8 +362,8 @@ fn history_note(history: &History) -> String {
 fn created_line(me: u64) -> String {
    format!(
       "{}, {} ago",
-      clock::date(created_at(me)),
-      age_words(created_at(me))
+      clock::short_date(clock::made(me)),
+      age_words(clock::made(me))
    )
 }
 
@@ -424,12 +392,12 @@ fn content_node(me: u64, current: &Snapshot, history: &History) -> Option<Node> 
    }
    let account = build::card(Some("Your account"), Some(VIOLET))?;
    let tiles = build::row(0, Gap::Small)?;
-   let created = created_at(me);
+   let created = clock::made(me);
    build::add(
       &tiles,
       build::stat(
          "Account created",
-         &clock::date(created),
+         &clock::short_date(created),
          Some(&format!("{} ago", age_words(created))),
          Some(VIOLET),
       ),
@@ -462,11 +430,11 @@ fn content_node(me: u64, current: &Snapshot, history: &History) -> Option<Node> 
    let footer = build::row(0, Gap::Small)?;
    build::add(
       &footer,
-      build::button(COPY_TEXT, "Copy as text", ButtonLook::Second),
+      build::button(COPY_TEXT, "Copy it as text", ButtonLook::Second),
    );
    build::add(
       &footer,
-      build::button(COPY_ID, "Copy your user ID", ButtonLook::Second),
+      build::button(COPY_ID, "Copy your ID", ButtonLook::Second),
    );
    build::add(
       &footer,
@@ -501,7 +469,7 @@ async fn open_stats() {
       screen::toast("Account stats are not ready yet, try again in a moment");
       return;
    };
-   match Page::open("Account stats", PAGE_ROOT) {
+   match Page::open("Account stats", PAGE_ROOT, None) {
       Some(page) => {
          PAGE.set(Some(Shown { page, me }));
          fill_page().await;
@@ -540,7 +508,7 @@ async fn reset() {
    )
    .await
    {
-      screen::toast("Nothing was deleted");
+      screen::toast("Your history stays as it is");
       return;
    }
    let Some(me) = app::me() else {
@@ -561,17 +529,12 @@ struct AccountStats;
 )]
 impl Plugin for AccountStats {
    async fn start() -> Result<(), String> {
-      define_settings();
-      let command = commands::add(
-         COMMAND,
+      set_up_settings();
+      Slash::new(
          "accountstats",
          "Shows your account's age, servers, friends and how they changed",
-         None,
-         &Form::Words,
       )
-      .inspect_err(|err| app::note(&format!("account-stats: no /accountstats: {err:?}")))
-      .ok();
-      HELD.set(command);
+      .offer(COMMAND);
       app::later(HOOK_LOOP, 0);
       Ok(())
    }

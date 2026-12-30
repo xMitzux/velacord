@@ -3,6 +3,6 @@ dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "platform-indicators"
-version = "1.0.7"
+version = "1.0.8"
 publish.workspace = true
 edition.workspace = true

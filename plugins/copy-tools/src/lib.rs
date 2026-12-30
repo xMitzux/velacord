@@ -1,15 +1,11 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Tree,
    Trouble,
    app,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       On,
       Row,
@@ -25,37 +21,17 @@ enum Hook {
    ChannelMention,
 }
 
-thread_local! {
-   static ACTIONS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-}
-
 fn row(label: &str, icon: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: false,
-      children:   Vec::new(),
-   }
+   Row::new(label, icon)
 }
 
-fn place_user_row(hook: Hook, menu_label: &str, message_label: &str, icon: &str) -> Option<Entry> {
-   let placed = match menus::add(hook, On::Person, &row(menu_label, icon)) {
-      Err(Trouble::OtherSystem) => menus::add(hook, Menu::Message, &row(message_label, icon)),
-      placed => placed,
-   };
-   match placed {
-      Ok(action) => Some(action),
-      Err(err) => {
-         app::note(&format!(
-            "copy-tools: {menu_label} is not available: {}",
-            err.name()
-         ));
-         None
+fn place_user_row(hook: Hook, menu_label: &str, message_label: &str) -> bool {
+   let missing = format!("{menu_label} stays out of the menu");
+   match menus::add(hook, On::Person, &row(menu_label, "Copy")) {
+      Err(Trouble::OtherSystem) => {
+         menus::add(hook, Menu::Message, &row(message_label, "Copy")).offer(&missing)
       },
+      placed => placed.offer(&missing),
    }
 }
 
@@ -115,31 +91,19 @@ struct CopyTools;
 )]
 impl Plugin for CopyTools {
    async fn start() -> Result<(), String> {
-      let mut actions = Vec::new();
-      actions.extend(place_user_row(
-         Hook::Mention,
-         "Copy mention",
-         "Copy author mention",
-         "Copy",
-      ));
-      actions.extend(place_user_row(
-         Hook::Bio,
-         "Copy bio",
-         "Copy author bio",
-         "Copy",
-      ));
-      match menus::add(
-         Hook::ChannelMention,
-         On::Channel,
-         &row("Copy channel mention", "Copy"),
-      ) {
-         Ok(action) => actions.push(action),
-         Err(err) => app::note(&format!("copy-tools: no channel menu row: {}", err.name())),
-      }
-      if actions.is_empty() {
+      let placed = [
+         place_user_row(Hook::Mention, "Copy mention", "Copy author mention"),
+         place_user_row(Hook::Bio, "Copy bio", "Copy author bio"),
+         menus::add(
+            Hook::ChannelMention,
+            On::Channel,
+            &row("Copy channel mention", "Copy"),
+         )
+         .offer("the menu of channels stays without its row"),
+      ];
+      if !placed.contains(&true) {
          return Err("No menu could take the copy rows on this platform".to_owned());
       }
-      ACTIONS.set(actions);
       Ok(())
    }
 

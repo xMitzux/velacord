@@ -11,8 +11,9 @@ use iced_x86::{
 
 use super::{
    Fields,
-   GifLayout,
    MediaItem,
+   ShapeOfGif,
+   bytes_per_item,
    flow::{
       self,
       Abi,
@@ -20,8 +21,7 @@ use super::{
       Flow,
       Val,
    },
-   item_stride,
-   renderer_abi,
+   how_it_is_called,
 };
 use crate::{
    Found,
@@ -38,7 +38,7 @@ const STRING: i64 = 24;
 const NONE: u64 = u64::MAX;
 
 pub fn fields(ix: &CodeMap<'_>, abi: Abi) -> Found<Fields> {
-   let gif = gif_layout(ix, abi)?;
+   let gif = shape_of_gif(ix, abi)?;
    let renders = ix
       .literal(b"media-{}")
       .into_iter()
@@ -50,7 +50,8 @@ pub fn fields(ix: &CodeMap<'_>, abi: Abi) -> Found<Fields> {
          animations
             .into_iter()
             .filter(|&animation| {
-               usize::try_from(animation).is_ok_and(|disp| renderer_abi(ix, func, disp).is_some())
+               usize::try_from(animation)
+                  .is_ok_and(|disp| how_it_is_called(ix, func, disp).is_some())
             })
             .filter_map(|animation| {
                Some((
@@ -61,14 +62,14 @@ pub fn fields(ix: &CodeMap<'_>, abi: Abi) -> Found<Fields> {
             })
             .collect::<Vec<_>>()
       });
-   let (render, animation, url) = renders.agreed("attachment media renderer")?;
-   let body = Body::at(ix, abi, render).ok_or("attachment renderer is unreadable")?;
+   let (render, animation, url) = renders.agreed("what draws attached media")?;
+   let body = Body::at(ix, abi, render).ok_or("what draws an attachment can't be read")?;
    let flow = body.flow(ix);
    let favorites = favorites(ix, abi, &flow, &gif).into_iter();
    let favorite = favorites.agreed("favorite field")?;
    let kind = kinds(&flow).into_iter().agreed("media kind field")?;
-   let (build, ..) = super::media_builder(ix, abi, &gif)?;
-   let size = item_stride(ix, abi, build)?;
+   let (build, ..) = super::builds_media(ix, abi, &gif)?;
+   let size = bytes_per_item(ix, abi, build)?;
    let sizes = sizes(ix, abi, &body, build, size).into_iter();
    let width = sizes.agreed("media size field")?;
    let at = |disp: i64| usize::try_from(disp).map_err(|err| err.to_string());
@@ -114,7 +115,7 @@ fn animations(flow: &Flow) -> Vec<i64> {
       .collect()
 }
 
-fn favorites(ix: &CodeMap<'_>, abi: Abi, flow: &Flow, gif: &GifLayout) -> Vec<i64> {
+fn favorites(ix: &CodeMap<'_>, abi: Abi, flow: &Flow, gif: &ShapeOfGif) -> Vec<i64> {
    let strings = [Some(gif.url), Some(gif.src), gif.gif_src]
       .into_iter()
       .flatten()
@@ -146,7 +147,7 @@ fn favorites(ix: &CodeMap<'_>, abi: Abi, flow: &Flow, gif: &GifLayout) -> Vec<i6
       .collect()
 }
 
-fn cloned_favorites(ix: &CodeMap<'_>, abi: Abi, flow: &Flow, gif: &GifLayout) -> Vec<i64> {
+fn cloned_favorites(ix: &CodeMap<'_>, abi: Abi, flow: &Flow, gif: &ShapeOfGif) -> Vec<i64> {
    const SOURCE: usize = 1;
    let field = |by: usize| {
       match i64::try_from(by).ok()? {
@@ -337,7 +338,7 @@ fn sizes(ix: &CodeMap<'_>, abi: Abi, render: &Body, build: Func<'_>, size: usize
       .collect()
 }
 
-fn gif_layout(ix: &CodeMap<'_>, abi: Abi) -> Found<GifLayout> {
+fn shape_of_gif(ix: &CodeMap<'_>, abi: Abi) -> Found<ShapeOfGif> {
    const MOST: usize = 1024;
    let checks = ix
       .literal(b"gif")
@@ -348,8 +349,8 @@ fn gif_layout(ix: &CodeMap<'_>, abi: Abi) -> Found<GifLayout> {
       .into_iter()
       .filter(|func| func.size() <= MOST)
       .filter_map(|func| filled(ix, abi, func));
-   let [url, src, width, height, video, gif_src] = found.agreed("filled GIF favorite")?;
-   GifLayout::new([url, src, width, height, video], Some(gif_src))
+   let [url, src, width, height, video, gif_src] = found.agreed("a GIF that is a favorite")?;
+   ShapeOfGif::new([url, src, width, height, video], Some(gif_src))
 }
 
 fn filled(ix: &CodeMap<'_>, abi: Abi, func: Func<'_>) -> Option<[usize; 6]> {

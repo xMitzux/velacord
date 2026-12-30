@@ -9,17 +9,17 @@ use phoenix_runtime::{
       ApiFault,
       PendingCall,
       RequestVerdict,
-      track_response,
+      expect_response,
+      follow_response,
       watch_call,
-      watch_response,
    },
    fetch::Response,
 };
 use phoenix_sigs::locate::http::{
    self,
    HostHeap,
-   HttpTransport,
-   RequestLayout,
+   ShapeOfRequest,
+   TransportForHttp,
 };
 
 mod authorize;
@@ -45,7 +45,7 @@ use self::{
 use crate::{
    detour::{
       Original,
-      X86_CODE,
+      X86_STUB,
       function_at,
       guarded,
    },
@@ -53,19 +53,20 @@ use crate::{
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
 };
 
-type SendFn = unsafe fn(*const c_void, *mut c_void) -> Object;
-pub type HostAllocFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
-pub type HostDeallocFn = unsafe extern "C" fn(*mut u8, usize, usize);
-type Allocator = (Option<HostAllocFn>, Option<HostDeallocFn>);
+type SendCall = unsafe fn(*const c_void, *mut c_void) -> Object;
+pub type HostAllocCall = unsafe extern "C" fn(usize, usize) -> *mut u8;
+pub type HostDeallocCall = unsafe extern "C" fn(*mut u8, usize, usize);
+type Allocator = (Option<HostAllocCall>, Option<HostDeallocCall>);
 
-static SEND: Original<SendFn> = Original::new();
-static LAYOUT: OnceLock<RequestLayout> = OnceLock::new();
+static SEND: Original<SendCall> = Original::new();
+static LAYOUT: OnceLock<ShapeOfRequest> = OnceLock::new();
 static ALLOCATOR: OnceLock<Allocator> = OnceLock::new();
 
-pub fn host_allocator() -> Allocator {
+pub fn allocator_of_discord() -> Allocator {
    #[cfg(test)]
    if let Some(allocator) = tests::allocator() {
       return allocator;
@@ -78,40 +79,43 @@ pub fn hooked() -> bool {
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = match located::get("http::http_transport", || http::http_transport(ix)) {
-      Ok(found) => found,
-      Err(err) => return log::warn!("discord desktop: HTTP transport: {err}"),
+   let Some(found) = located::get("http::transport_for_http", || http::transport_for_http(ix))
+      .or_warn("Discord's HTTP code", "")
+   else {
+      return;
    };
    LAYOUT.get_or_init(|| found.request);
    ALLOCATOR.get_or_init(|| find_allocator(ix, &found));
    replies::find(&found);
-   let what = "discord desktop: HTTP send not hooked";
-   if unsafe { SEND.at_entry(image, found.send.func, send_detour, what) } {
+   let what = "Discord's sending isn't followed";
+   if unsafe { SEND.at_entry(image, found.send.func, send_instead, what) } {
       outgoing::install(ix, &found);
       replies::watch(image, &found.poll.slots);
    }
 }
 
-fn find_allocator(ix: &LazyMap<'_>, found: &HttpTransport) -> Allocator {
+fn find_allocator(ix: &LazyMap<'_>, found: &TransportForHttp) -> Allocator {
    let mut heap = found.heap;
-   if !X86_CODE
+   if !X86_STUB
       && heap.alloc.is_none()
-      && let Some(near) = gpui::alloc_or_oom_addr()
+      && let Some(near) = gpui::allocator_address()
    {
-      match located::get("http::host_allocator", || http::host_allocator(ix, near)) {
+      match located::get("http::allocator_of_discord", || {
+         http::allocator_of_discord(ix, near)
+      }) {
          Ok((alloc, free)) => {
             heap = HostHeap {
                alloc: Some(alloc),
                free:  Some(free),
             };
          },
-         Err(err) => log::warn!("discord desktop: {err}, response bodies can't grow"),
+         Err(err) => log::warn!("answers: {err}, so a body keeps its length"),
       }
    }
    (heap.alloc.map(function_at), heap.free.map(function_at))
 }
 
-unsafe fn send_detour(client: *const c_void, place: *mut c_void) -> Object {
+unsafe fn send_instead(client: *const c_void, place: *mut c_void) -> Object {
    let watched = match LAYOUT.get() {
       Some(&layout) if !place.is_null() => unsafe { look_at(client, place, layout) },
       _ => None,
@@ -120,7 +124,7 @@ unsafe fn send_detour(client: *const c_void, place: *mut c_void) -> Object {
    if let Some(watched) = watched
       && !future.data.is_null()
    {
-      track_response(future.data.addr() as u64, watched);
+      follow_response(future.data.addr() as u64, watched);
    }
    future
 }
@@ -136,7 +140,7 @@ fn checked<T>(work: impl FnOnce() -> T) -> Option<T> {
 unsafe fn look_at(
    client: *const c_void,
    place: *mut c_void,
-   layout: RequestLayout,
+   layout: ShapeOfRequest,
 ) -> Option<PendingCall> {
    let action = checked(|| unsafe {
       let request = Request::at(place, layout);
@@ -160,7 +164,7 @@ unsafe fn look_at(
       }
       replies::known()?;
       let sent = unsafe { request.read() };
-      let watched = watch_response(&sent.method, &sent.url);
+      let watched = expect_response(&sent.method, &sent.url);
       watch_call(&sent.method, &sent.url, &sent.headers, sent.body, watched)
    };
    checked(act).flatten()

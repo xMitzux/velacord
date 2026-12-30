@@ -1,30 +1,26 @@
-mod clock;
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
+   FromJson,
    Message,
    Spot,
-   Tree,
+   ToJson,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   menus,
    menus::{
-      self,
       Choice,
       Entry,
       Menu,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   names,
+   screen,
+   screen::Shown,
    store,
    travel,
    view::{
@@ -51,60 +47,39 @@ const LONGEST_TEXT: usize = 600;
 const MOST_COLLECTIONS: usize = 12;
 const MOST_SHOWN: usize = 300;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "collections",
-      title = "Your collections",
-      about = "One name per line. They show when you pick Save to collection on a message",
-      usual = "Favorites\nTo answer\nFunny\nUseful",
-      lines
-   )]
-   collections: String,
+velacord_sdk::options! {
+   collections = lines("Favorites\nTo answer\nFunny\nUseful"),
+      "Your collections",
+      "One name per line. They show when you pick Save to collection on a message";
 }
 
-#[derive(Clone)]
+#[derive(Clone, FromJson, ToJson)]
 struct Saved {
    id:         u64,
    channel:    u64,
+   #[json(usual)]
    guild:      Option<u64>,
+   #[json(usual)]
    author:     String,
+   #[json(usual)]
    text:       String,
+   #[json(usual)]
    at:         u64,
    collection: String,
 }
 
 #[derive(Default)]
 struct State {
-   saved:   Vec<Saved>,
-   names:   Vec<String>,
-   action:  Option<Entry>,
-   command: Option<Command>,
-   page:    Option<(Shown, Node, Node)>,
-   filter:  String,
-   shown:   Vec<u64>,
+   saved:  Vec<Saved>,
+   names:  Vec<String>,
+   action: Option<Entry>,
+   page:   Option<(Shown, Node, Node)>,
+   filter: String,
+   shown:  Vec<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         b'\t' => "\\t".to_owned(),
-         b'\r' => String::new(),
-         _ => " ".to_owned(),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn collection_names(text: &str) -> Vec<String> {
@@ -125,80 +100,28 @@ fn collection_names(text: &str) -> Vec<String> {
 }
 
 fn load() -> Vec<Saved> {
-   let Some(list) = store::load::<Tree>(KEY) else {
-      return Vec::new();
-   };
-   list
-      .items()
-      .iter()
-      .filter_map(|item| {
-         let id = |key: &str| {
-            item
-               .field(key)
-               .and_then(|value| value.as_id().or_else(|| value.as_text()?.parse().ok()))
-         };
-         Some(Saved {
-            id:         id("id")?,
-            channel:    id("channel")?,
-            guild:      id("guild").filter(|guild| *guild != 0),
-            author:     item.text("author").unwrap_or_default(),
-            text:       item.text("text").unwrap_or_default(),
-            at:         id("at").unwrap_or(0),
-            collection: item.text("collection")?,
-         })
-      })
-      .collect()
-}
-
-fn save(saved: &[Saved]) -> bool {
-   let items = saved
-      .iter()
-      .map(|entry| {
-         format!(
-            "{{\"id\":\"{}\",\"channel\":\"{}\",\"guild\":\"{}\",\"author\":{},\"text\":{},\"at\":{},\"collection\":{}}}",
-            entry.id,
-            entry.channel,
-            entry.guild.unwrap_or(0),
-            quoted(&entry.author),
-            quoted(&entry.text),
-            entry.at,
-            quoted(&entry.collection)
-         )
-      })
-      .collect::<Vec<_>>();
-   match store::write(KEY, &format!("[{}]", items.join(","))) {
-      Ok(()) => true,
-      Err(err) => {
-         app::warn(&format!("{PLUGIN}: saving: {err:?}"));
-         false
-      },
+   let mut saved: Vec<Saved> = store::load(KEY).unwrap_or_default();
+   for entry in &mut saved {
+      entry.guild = entry.guild.filter(|guild| *guild != 0);
    }
+   saved
 }
 
-fn register_action(names: &[String]) {
-   let children = names
-      .iter()
-      .map(|name| {
-         Choice {
-            label:  name.clone(),
-            icon:   None,
-            danger: false,
-         }
-      })
-      .collect();
+fn offer_action(names: &[String]) {
+   let children = names.iter().map(|name| Choice::new(name.clone())).collect();
    let old = STATE.with_borrow_mut(|state| state.action.take());
    drop(old);
-   let action = menus::add(ACTION, Menu::Message, &Row {
-      face: Choice {
-         label:  "Save to collection".to_owned(),
-         icon:   Some(Icon::Named("Collection".to_owned())),
-         danger: false,
-      },
-      order: 0,
-      asks_first: false,
-      children,
+   let action = menus::add(
+      ACTION,
+      Menu::Message,
+      &Row::new("Save to collection", "Collection").with(children),
+   )
+   .inspect_err(|err| {
+      app::warn(&format!(
+         "{PLUGIN}: messages stay without the button: {}",
+         err.name()
+      ))
    })
-   .inspect_err(|err| app::warn(&format!("{PLUGIN}: no message action: {}", err.name())))
    .ok();
    STATE.with_borrow_mut(|state| {
       state.action = action;
@@ -227,20 +150,6 @@ fn summary(message: &Message) -> String {
    text.chars().take(LONGEST_TEXT).collect()
 }
 
-fn author_of(message: &Message) -> String {
-   let json = message;
-   json
-      .at("author")
-      .and_then(|author| {
-         author
-            .text("global_name")
-            .filter(|name| !name.is_empty())
-            .or_else(|| author.text("username"))
-      })
-      .or_else(|| message.text("author/username"))
-      .unwrap_or_else(|| "Someone".to_owned())
-}
-
 fn add(message: &Message, collection: String) {
    let (Some(id), Some(channel)) = (message.id("id"), message.channel()) else {
       screen::toast("This message can't be saved yet");
@@ -250,7 +159,7 @@ fn add(message: &Message, collection: String) {
       id,
       channel,
       guild: message.guild(),
-      author: author_of(message),
+      author: names::author(message),
       text: summary(message),
       at: app::clock(),
       collection: collection.clone(),
@@ -267,11 +176,11 @@ fn add(message: &Message, collection: String) {
          return Some("Your collections are full. Remove a few saved messages first".to_owned());
       }
       state.saved.insert(0, entry);
-      if save(&state.saved) {
+      if store::keep(KEY, &state.saved) {
          None
       } else {
          state.saved.remove(0);
-         Some("Couldn't save the message".to_owned())
+         Some("The message wasn't saved".to_owned())
       }
    });
    screen::toast(&outcome.unwrap_or_else(|| format!("Saved to {collection}")));
@@ -323,7 +232,7 @@ fn listing(saved: &[Saved], names: &[String], filter: &str) -> Option<(Node, Vec
                &format!(
                   "{} · written {}",
                   entry.author,
-                  clock::short(clock::snowflake_ms(entry.id))
+                  clock::long_recent(clock::made(entry.id))
                ),
                Lettering::Quiet,
             ),
@@ -435,17 +344,8 @@ impl Plugin for MessageCollections {
    async fn start() -> Result<(), String> {
       let saved = load();
       STATE.with_borrow_mut(|state| state.saved = saved);
-      register_action(&collection_names(&Options::load().collections));
-      let command = commands::add(
-         COMMAND,
-         "collections",
-         "Show your saved messages",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("{PLUGIN}: no command: {}", err.name())))
-      .ok();
-      STATE.with_borrow_mut(|state| state.command = command);
+      offer_action(&collection_names(&Options::load().collections));
+      Slash::new("collections", "Show your saved messages").offer(COMMAND);
       Ok(())
    }
 
@@ -481,12 +381,12 @@ impl Plugin for MessageCollections {
                state
                   .saved
                   .retain(|known| !(known.id == entry.id && known.collection == entry.collection));
-               save(&state.saved)
+               store::keep(KEY, &state.saved)
             });
             screen::toast(if saved {
                "Removed"
             } else {
-               "Couldn't save the change"
+               "Your change wasn't saved"
             });
             redraw();
          },
@@ -514,6 +414,6 @@ impl Plugin for MessageCollections {
    }
 
    async fn changed(_key: OptionsKey, options: Options) {
-      register_action(&collection_names(&options.collections));
+      offer_action(&collection_names(&options.collections));
    }
 }

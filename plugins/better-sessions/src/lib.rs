@@ -1,25 +1,17 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeMap,
-      HashMap,
-   },
+use std::collections::{
+   BTreeMap,
+   HashMap,
 };
 
 use velacord_sdk::{
    Spot,
    Trouble,
-   app,
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   clock,
+   options,
+   options::OptionRow,
    rest,
-   screen::{
-      self,
-      Shown,
-   },
+   screen,
+   screen::Shown,
    store,
    view::{
       Align,
@@ -42,7 +34,7 @@ use velacord_sdk::{
 
 const NAMES_KEY: &str = "names";
 const SEEN_KEY: &str = "seen";
-const OPEN_KEY: &str = "openSessions";
+const KEY_TO_OPEN: &str = "openSessions";
 
 const PAGE: u32 = 0;
 const REFRESH: u32 = 1;
@@ -52,10 +44,6 @@ const CLEAR_BASE: u32 = 3000;
 
 const VIOLET: u32 = 0x7C_5CF6;
 const GREEN: u32 = 0x57_F287;
-
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
 
 #[derive(velacord_sdk::FromJson)]
 struct ClientInfo {
@@ -93,8 +81,8 @@ struct State {
    loading: bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn names() -> BTreeMap<String, String> {
@@ -106,29 +94,15 @@ fn seen() -> Vec<String> {
 }
 
 fn stack(gap: Gap, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wraps: false,
-   }
+   Stack::new(gap, align)
 }
 
 fn text(value: String, style: Lettering) -> Part {
-   Part::Words(Words {
-      text:      value,
-      lettering: style,
-      color:     None,
-   })
+   Part::from(Words::new(value, style))
 }
 
 fn button(label: &str, style: ButtonLook) -> Part {
-   Part::Button(Button {
-      label:    label.to_owned(),
-      icon:     None,
-      look:     style,
-      active:   false,
-      disabled: false,
-   })
+   Part::from(Button::new(label, style))
 }
 
 fn card(title: Option<&str>, accent: Option<u32>) -> Result<Node, Trouble> {
@@ -160,62 +134,8 @@ fn summary_stat(count: Option<usize>) -> Stat {
    }
 }
 
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let before = usize::try_from(month - 1).unwrap_or(0);
-   new_year(year) + month_lengths(year).iter().take(before).sum::<i64>() + day - 1
-}
-
-fn civil_from_days(days: i64) -> (i64, usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
-}
-
-fn iso_millis(text: &str) -> Option<i64> {
-   let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
-   let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-   let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-   let days = days_from_civil(year, month, day);
-   Some(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000)
-}
-
-fn civil(millis: i64) -> (i64, usize, i64, i64, i64) {
-   let minutes = millis.div_euclid(60_000);
-   let (year, month, day) = civil_from_days(minutes.div_euclid(1440));
-   let clock = minutes.rem_euclid(1440);
-   (year, month, day, clock / 60, clock % 60)
-}
-
 fn exact_time(iso: &str) -> Option<String> {
-   let utc = iso_millis(iso)?;
-   let offset = u64::try_from(utc)
-      .ok()
-      .and_then(app::utc_offset)
-      .map_or(0, |seconds| i64::from(seconds) * 1000);
-   let (year, month, day, hour, minute) = civil(utc + offset);
-   Some(format!(
-      "{day} {} {year}, {hour:02}:{minute:02}",
-      MONTHS.get(month)?
-   ))
+   clock::read(iso).map(clock::short_stamp)
 }
 
 fn device_name(info: Option<&ClientInfo>) -> String {
@@ -324,11 +244,7 @@ fn build_page() -> Result<Page, Trouble> {
    let overview = card(Some("Your devices"), Some(VIOLET))?;
    let header = Node::new(
       PAGE,
-      &Part::Row(Stack {
-         gap:   Gap::Medium,
-         align: Align::Middle,
-         wraps: true,
-      }),
+      &Part::Row(Stack::new(Gap::Medium, Align::Middle).wrapping()),
    )?;
    let summary = Node::new(PAGE, &Part::Stat(summary_stat(None)))
       .or_else(|_| Node::new(PAGE, &text("Loading devices…".to_owned(), Lettering::Label)))?;
@@ -368,7 +284,7 @@ async fn fetch_sessions() -> Result<Vec<Session>, &'static str> {
       .map_err(|err| {
          match err {
             Trouble::NotReady => "Discord is still starting. Try again in a moment",
-            _ => "Could not load your devices",
+            _ => "Your devices didn't load",
          }
       })?;
    match response.status {
@@ -379,7 +295,7 @@ async fn fetch_sessions() -> Result<Vec<Session>, &'static str> {
             .ok_or("Could not read your devices")
       },
       429 => Err("Discord asked to slow down. Try again in a minute"),
-      _ => Err("Could not load your devices"),
+      _ => Err("Your devices didn't load"),
    }
 }
 
@@ -452,7 +368,7 @@ fn open() {
    }
    match build_page() {
       Ok(page) => STATE.with_borrow_mut(|state| state.page = Some(page)),
-      Err(_) => screen::toast("Could not open the devices page"),
+      Err(_) => screen::toast("The page of your devices didn't open"),
    }
 }
 
@@ -476,7 +392,7 @@ fn save_name(index: u32, name: Option<String>) {
       },
    };
    if store::save(NAMES_KEY, &custom).is_err() {
-      screen::toast("Could not save the name");
+      screen::toast("The name wasn't saved");
       return;
    }
    screen::toast(if cleared {
@@ -496,17 +412,16 @@ struct BetterSessions;
 )]
 impl Plugin for BetterSessions {
    async fn start() -> Result<(), String> {
-      options::show(&[OptionRow {
-         key:     OPEN_KEY.to_owned(),
-         title:   "Open devices page".to_owned(),
-         about:   Some("See every device signed in to your account".to_owned()),
-         control: Control::Button(None),
-      }]);
+      options::show(&[OptionRow::button([
+         KEY_TO_OPEN,
+         "Go to your devices",
+         "See every device signed in to your account",
+      ])]);
       Ok(())
    }
 
    async fn pressed(key: String) {
-      if key == OPEN_KEY {
+      if key == KEY_TO_OPEN {
          open();
          reload(false).await;
       }
@@ -531,7 +446,7 @@ impl Plugin for BetterSessions {
                   save_name(index, Some(draft));
                   reload(false).await;
                },
-               None => screen::toast("Type a name first"),
+               None => screen::toast("The name is still empty"),
             }
          },
          (tag, Touch::Pressed) if tag >= CLEAR_BASE => {

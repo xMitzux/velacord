@@ -4,11 +4,11 @@ use std::{
       self,
       DirEntry,
    },
-   io::{
-      self,
-      ErrorKind,
+   io,
+   path::{
+      Path,
+      PathBuf,
    },
-   path::Path,
 };
 
 use super::{
@@ -23,82 +23,79 @@ use super::{
 };
 use crate::{
    Error,
-   atomic_file,
    installs,
    io_error,
    parallel,
+   whole_file::{
+      self,
+      if_present,
+   },
 };
 
 const FOLDER: &str = "plugins.next";
 const VERSION_FILE: &str = "loader";
 
-fn or_missing(done: io::Result<()>) -> io::Result<()> {
-   match done {
-      Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-      done => done,
-   }
+fn emptied_folder() -> Result<PathBuf, String> {
+   let state = crate::state().ok_or("the runtime isn't up")?;
+   let folder = state.home.join(FOLDER);
+   if_present(fs::remove_dir_all(&folder))
+      .and_then(|_| fs::create_dir_all(&folder))
+      .map_err(|error| format!("{}: {error}", folder.display()))
+      .inspect_err(|problem| log::error!("preparing plugins: {problem}"))?;
+   Ok(folder)
 }
 
 #[must_use]
-pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
-   let Some(state) = crate::state() else {
-      return vec!["runtime not started".to_owned()];
+pub fn lay_plugins_ready(version: &str, update: &Update) -> Vec<String> {
+   let folder = match emptied_folder() {
+      Ok(folder) => folder,
+      Err(problem) => return vec![problem],
    };
-   let folder = state.home.join(FOLDER);
-   let emptied = or_missing(fs::remove_dir_all(&folder)).and_then(|()| fs::create_dir_all(&folder));
-   if let Err(error) = emptied {
-      let problem = format!("{}: {error}", folder.display());
-      log::error!("staging plugins: {problem}");
-      return vec![problem];
-   }
    let names = &update.plugins;
    let codes = parallel::map(names, AT_ONCE, |name| download(update, name));
-   let mut problems = Vec::new();
-   for (name, code) in names.iter().zip(codes) {
-      match code.and_then(|code| stage(&folder, name, &code)) {
-         Ok(true) => log::info!("staged plugin {name} for {version}"),
-         Ok(false) => {},
-         Err(error) => {
-            log::error!("staging {name} failed: {error}");
-            problems.push(format!("{name}: {error}"));
-         },
-      }
-   }
-   if let Err(error) = atomic_file::replace(&folder.join(VERSION_FILE), version.as_bytes()) {
-      log::error!("staging plugins: {error}");
-      problems.push(format!("write stage marker: {error}"));
+   let failed = names.iter().zip(codes).filter_map(|(name, code)| {
+      let staged = code.and_then(|code| stage(&folder, version, name, &code));
+      let error = staged.err()?;
+      log::error!("couldn't prepare {name}: {error}");
+      Some(format!("{name}: {error}"))
+   });
+   let mut problems = failed.collect::<Vec<_>>();
+   if let Err(error) = whole_file::replace(&folder.join(VERSION_FILE), version.as_bytes()) {
+      log::error!("preparing plugins: {error}");
+      problems.push(format!("marking what waits failed: {error}"));
    }
    problems
 }
 
-fn stage(folder: &Path, name: &str, code: &[u8]) -> Result<bool, String> {
+fn stage(folder: &Path, version: &str, name: &str, code: &[u8]) -> Result<(), String> {
    let _files = installs::file_lock();
    check_installed(name)?;
    let added = added_reach(name, code)?;
    if !added.is_empty() {
-      log::info!("not staging {name}, it asks for {added:?}");
-      return Ok(false);
+      log::info!("{name} doesn't wait for the restart, it wants {added:?} too");
+      return Ok(());
    }
    let file = folder.join(format!("{name}.wasm"));
-   atomic_file::replace(&file, code).map_err(|error| error.to_string())?;
-   Ok(true)
+   whole_file::replace(&file, code).map_err(|error| error.to_string())?;
+   log::info!("{name} waits for {version}");
+   Ok(())
 }
 
-pub fn discard_staged(home: &Path, name: &str) -> Result<(), Error> {
+pub fn drop_ready(home: &Path, name: &str) -> Result<(), Error> {
    let file = home.join(FOLDER).join(format!("{name}.wasm"));
-   or_missing(fs::remove_file(&file)).map_err(io_error(&file))
+   if_present(fs::remove_file(&file)).map_err(io_error(&file))?;
+   Ok(())
 }
 
-pub fn adopt_staged(home: &Path, plugins: &Path) {
+pub fn take_ready(home: &Path, plugins: &Path) {
    let folder = home.join(FOLDER);
-   let version = match fs::read_to_string(folder.join(VERSION_FILE)) {
-      Ok(version) => version,
-      Err(error) => {
-         if error.kind() != ErrorKind::NotFound {
-            log::error!("reading staged plugin version: {error}");
-         }
-         return;
-      },
+   let version = if_present(fs::read_to_string(folder.join(VERSION_FILE)));
+   let version = version.unwrap_or_else(|error| {
+      log::error!("the version of what waits can't be read: {error}");
+      None
+   });
+   let Some(version) = version else {
+      return;
    };
    let version = version.trim();
    if version.is_empty() || version > VERSION {
@@ -107,17 +104,17 @@ pub fn adopt_staged(home: &Path, plugins: &Path) {
    match move_in(&folder, plugins) {
       Ok(true) => {},
       Ok(false) => {
-         log::warn!("some plugins staged for {version} could not be moved, keeping them for retry");
+         log::warn!("not every plugin for {version} could move in, the next start tries again");
          return;
       },
       Err(error) => {
-         log::error!("staged plugins: {error}");
+         log::error!("the prepared plugins: {error}");
          return;
       },
    }
    match fs::remove_dir_all(&folder) {
-      Ok(()) => log::info!("moved in the plugins staged for {version}"),
-      Err(error) => log::error!("cleaning up staged plugins: {error}"),
+      Ok(()) => log::info!("the plugins for {version} moved in"),
+      Err(error) => log::error!("clearing what waited failed: {error}"),
    }
 }
 
@@ -126,7 +123,7 @@ fn move_in(folder: &Path, plugins: &Path) -> io::Result<bool> {
    let mut moved_all = true;
    for entry in fs::read_dir(folder)? {
       if let Err(error) = entry.and_then(|entry| move_one(&entry, plugins)) {
-         log::error!("staged plugin: {error}");
+         log::error!("a prepared plugin: {error}");
          moved_all = false;
       }
    }
@@ -141,7 +138,10 @@ fn move_one(entry: &DirEntry, plugins: &Path) -> io::Result<()> {
    let to = plugins.join(entry.file_name());
    let moved = entry.file_type().and_then(|kind| {
       if !kind.is_file() {
-         return Err(io::Error::new(ErrorKind::InvalidData, "not a regular file"));
+         return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+         ));
       }
       fs::rename(&from, &to)
    });
@@ -163,7 +163,7 @@ mod tests {
    impl Home {
       fn new(name: &str) -> Self {
          let home = env::temp_dir().join(format!("velacord-staged-{}-{name}", process::id()));
-         or_missing(fs::remove_dir_all(&home)).unwrap();
+         if_present(fs::remove_dir_all(&home)).unwrap();
          fs::create_dir_all(home.join(FOLDER)).unwrap();
          Self(home)
       }
@@ -177,7 +177,7 @@ mod tests {
       }
 
       fn adopt(&self) {
-         adopt_staged(&self.0, &self.0.join("plugins"));
+         take_ready(&self.0, &self.0.join("plugins"));
       }
 
       fn waits(&self) -> bool {
@@ -217,8 +217,8 @@ mod tests {
       home.stage("edited.wasm", "older");
       home.stage("other.wasm", "update");
       home.stage(VERSION_FILE, VERSION);
-      discard_staged(&home.0, "edited").unwrap();
-      discard_staged(&home.0, "edited").unwrap();
+      drop_ready(&home.0, "edited").unwrap();
+      drop_ready(&home.0, "edited").unwrap();
       home.adopt();
       assert!(!home.plugin("edited.wasm").exists() && home.plugin("other.wasm").exists());
    }

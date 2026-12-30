@@ -6,7 +6,7 @@ use iced_x86::{
    Register,
 };
 
-use super::MessageHeader;
+use super::HeaderOfMessage;
 use crate::{
    Found,
    index::{
@@ -21,7 +21,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct NameStyle {
+pub struct StyleForName {
    pub font:   NameFont,
    pub height: NameHeight,
 }
@@ -39,11 +39,11 @@ pub struct NameHeight {
    pub value: f32,
 }
 
-pub fn name_color(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<Vec<usize>> {
+pub fn color_for_name(ix: &CodeMap<'_>, header: &HeaderOfMessage) -> Found<Vec<usize>> {
    const REACH: usize = 0x100;
    let color = ix.isa.takes(3)?;
    let reads_tag = |func: &Func<'_>| {
-      let mut steps = func.flat_steps();
+      let mut steps = func.plain_steps();
       steps.truncate(REACH);
       let holds = RegSet::along(ix.isa, &steps, color);
       steps.iter().zip(holds).any(|(step, holds)| {
@@ -63,25 +63,25 @@ pub fn name_color(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<Vec<usize>>
    Ok(producers)
 }
 
-pub fn name_style(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<NameStyle> {
+pub fn style_for_name(ix: &CodeMap<'_>, header: &HeaderOfMessage) -> Found<StyleForName> {
    let mut funcs = header.builders();
    for builder in header.builders() {
       funcs.extend(ix.func(builder)?.calls());
    }
    let funcs = funcs.into_iter().settled().into_iter();
    funcs
-      .filter_map(|func| styles_name(ix, &ix.func(func).ok()?))
+      .filter_map(|func| dresses_name(ix, &ix.func(func).ok()?))
       .alike("name style")
 }
 
-fn styles_name(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<NameStyle> {
+fn dresses_name(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<StyleForName> {
    const REACH: usize = 47;
    let body = func.flat_body();
    body.lines().find_map(|line| {
       let picked = Picked::before(ix, &body, line).or_else(|| Picked::by(ix, &body, line))?;
       let after = body.after(picked.at).take(REACH).collect::<Vec<_>>();
-      let height = called_scale(ix, &after).or_else(|| inlined_scale(ix, &after))?;
-      Some(NameStyle {
+      let height = scale_by_call(ix, &after).or_else(|| scale_in_place(ix, &after))?;
+      Some(StyleForName {
          font: picked.font,
          height,
       })
@@ -93,7 +93,7 @@ struct Picked {
    font: NameFont,
 }
 
-fn style_at(disp: isize) -> Option<u32> {
+fn style_behind(disp: isize) -> Option<u32> {
    const STYLES: u32 = 0x100;
    u32::try_from(disp).ok().filter(|&style| style < STYLES)
 }
@@ -104,7 +104,7 @@ impl Picked {
       let Op::Offset { reg, base, disp } = line.op() else {
          return None;
       };
-      let style = style_at(disp).filter(|_| reg == base && reg != ix.isa.sp())?;
+      let style = style_behind(disp).filter(|_| reg == base && reg != ix.isa.sp())?;
       let dst = ix.isa.arg(1)?;
       let mut moved = reg == dst;
       for next in body.after(line.at).take(REACH) {
@@ -125,12 +125,12 @@ impl Picked {
       let made = body.call_behind(line.at, ix.isa.arg(1)?)?;
       let picker = ix.func(made.op().callee()?).ok();
       let picker = picker.filter(|func| func.size() <= PICKER)?;
-      let style = picker.flat_steps().iter().find_map(|step| {
+      let style = picker.plain_steps().iter().find_map(|step| {
          match step.op {
             Op::Offset { reg, base, disp }
                if reg == ix.isa.ret() && Some(base) == ix.isa.arg(0) =>
             {
-               style_at(disp)
+               style_behind(disp)
             },
             _ => None,
          }
@@ -155,7 +155,7 @@ fn text_height(ix: &CodeMap<'_>, line: &Line<'_>) -> Option<f32> {
       .filter(|height| (8.0..=64.0).contains(height))
 }
 
-fn called_scale(ix: &CodeMap<'_>, after: &[Line<'_>]) -> Option<NameHeight> {
+fn scale_by_call(ix: &CodeMap<'_>, after: &[Line<'_>]) -> Option<NameHeight> {
    after.windows(2).enumerate().find_map(|(at, pair)| {
       let value = text_height(ix, &pair[0])?;
       let scale = pair[1].op().callee()?;
@@ -165,8 +165,8 @@ fn called_scale(ix: &CodeMap<'_>, after: &[Line<'_>]) -> Option<NameHeight> {
    })
 }
 
-fn inlined_scale(ix: &CodeMap<'_>, after: &[Line<'_>]) -> Option<NameHeight> {
-   let calls = calls_in(after);
+fn scale_in_place(ix: &CodeMap<'_>, after: &[Line<'_>]) -> Option<NameHeight> {
+   let calls = calls_within(after);
    calls.windows(4).find_map(|calls| {
       let &[flag, read, again, (_, set)] = calls else {
          return None;
@@ -175,7 +175,7 @@ fn inlined_scale(ix: &CodeMap<'_>, after: &[Line<'_>]) -> Option<NameHeight> {
       let value = after[read.0..again.0]
          .iter()
          .find_map(|line| text_height(ix, line))?;
-      let callers = ix.func(flag.1).ok()?.flat_callers();
+      let callers = ix.func(flag.1).ok()?.plain_callers();
       let mut scales = callers
          .iter()
          .filter(|func| scales(ix, func, [flag.1, read.1, read.1], keys).unwrap_or(false));
@@ -184,19 +184,21 @@ fn inlined_scale(ix: &CodeMap<'_>, after: &[Line<'_>]) -> Option<NameHeight> {
    })
 }
 
-fn calls_in(lines: &[Line<'_>]) -> Vec<(usize, usize)> {
+fn calls_within(lines: &[Line<'_>]) -> Vec<(usize, usize)> {
    let calls = lines.iter().enumerate();
-   calls
-      .filter_map(|(at, line)| Some((at, line.op().callee()?)))
-      .collect()
+   let calls = calls.filter_map(|(at, line)| Some((at, line.op().callee()?)));
+   calls.collect()
 }
 
 fn thread_local(ix: &CodeMap<'_>, getter: usize) -> Option<usize> {
    const LONGEST: usize = 0x10;
-   let getter = ix.func(getter).ok().filter(|func| func.size() <= LONGEST)?;
-   let steps = getter.flat_steps();
-   let (reg, slot) = steps.iter().filter_map(|step| step.op.address()).lone()?;
-   (Some(reg) == ix.isa.arg(0)).then_some(slot)
+   let getter = ix.func(getter).ok()?;
+   if getter.size() > LONGEST {
+      return None;
+   }
+   let named = getter.plain_steps().into_iter();
+   let (reg, slot) = named.filter_map(|step| step.op.address()).lone()?;
+   (ix.isa.arg(0) == Some(reg)).then_some(slot)
 }
 
 fn scale_keys(
@@ -211,7 +213,7 @@ fn scale_keys(
          .rev()
          .filter_map(|line| line.op().address());
       let (_, slot) = addresses.find(|&(reg, _)| reg == this)?;
-      let key = ix.image.read_usize(slot)?;
+      let key = ix.image.one_word_from(slot)?;
       Some(thread_local(ix, key).unwrap_or(key))
    };
    let same = read.1 == again.1;
@@ -230,7 +232,7 @@ fn scales(
    }
    let body = func.flat_body();
    let lines = body.lines().collect::<Vec<_>>();
-   let &[flag, read, again] = &calls_in(&lines)[..] else {
+   let &[flag, read, again] = &calls_within(&lines)[..] else {
       return Some(false);
    };
    let code = body.steps.iter().map(|step| ix.x86(step));

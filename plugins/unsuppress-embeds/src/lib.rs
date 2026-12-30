@@ -1,34 +1,23 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    app,
    data::mark,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
    screen,
 };
 
 const TOGGLE: u32 = 1;
 const FORBIDDEN: u16 = 403;
 
-thread_local! {
-   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
-}
-
 async fn toggle(message: &Message) -> Result<&'static str, &'static str> {
    let (Some(channel), Some(id)) = (message.channel(), message.id("id")) else {
-      return Err("Could not update embeds");
+      return Err("The embeds stayed as they were");
    };
    let flags = message.marks() ^ mark::EMBEDS_HIDDEN;
    let status = match rest::send(
@@ -44,16 +33,16 @@ async fn toggle(message: &Message) -> Result<&'static str, &'static str> {
             "unsuppress-embeds: Discord was not reached: {}",
             err.name()
          ));
-         return Err("Could not update embeds");
+         return Err("The embeds stayed as they were");
       },
    };
    match status {
       200..=299 if (flags & mark::EMBEDS_HIDDEN != 0) => Ok("Embeds suppressed"),
       200..=299 => Ok("Embeds unsuppressed"),
-      FORBIDDEN => Err("Could not update embeds (missing permission)"),
+      FORBIDDEN => Err("The embeds stayed as they were (missing permission)"),
       other => {
          app::warn(&format!("unsuppress-embeds: Discord answered {other}"));
-         Err("Could not update embeds")
+         Err("The embeds stayed as they were")
       },
    }
 }
@@ -67,17 +56,11 @@ struct UnsuppressEmbeds;
 )]
 impl Plugin for UnsuppressEmbeds {
    async fn start() -> Result<(), String> {
-      let row = menus::add(TOGGLE, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Toggle embed suppression".to_owned(),
-            icon:   Some(Icon::Named("Embed".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })?;
-      ROW.set(Some(row));
+      menus::keep(
+         TOGGLE,
+         Menu::Message,
+         Row::new("Hide or Show the Embeds", "Embed").asking(),
+      )?;
       Ok(())
    }
 
@@ -86,9 +69,7 @@ impl Plugin for UnsuppressEmbeds {
    }
 
    async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
-      match toggle(message).await {
-         Ok(done) => screen::toast(done),
-         Err(reason) => screen::toast(reason),
-      }
+      let (Ok(told) | Err(told)) = toggle(message).await;
+      screen::toast(told);
    }
 }

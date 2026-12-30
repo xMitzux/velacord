@@ -1,50 +1,26 @@
-use std::{
-   cell::{
-      Cell as Counter,
-      RefCell,
-   },
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    app,
+   clock,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
 };
 
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const HOUR_MS: u64 = 3_600_000;
 const CHECK_EVERY_MS: u32 = 300_000;
 const GHOST: &str = "👻";
 const DM_KEYS: &str = "00000000000000000000:%";
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Wait {
-   #[offer(value = "1", label = "1 hour")]
-   Hour,
-   #[default]
-   #[offer(value = "12", label = "12 hours")]
-   HalfDay,
-   #[offer(value = "24", label = "1 day")]
-   Day,
-   #[offer(value = "72", label = "3 days")]
-   ThreeDays,
-}
 
 impl Wait {
    const fn hours(self) -> u64 {
@@ -57,15 +33,15 @@ impl Wait {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "wait",
-      title = "Show the ghost after",
-      about = "How long a message can stay unanswered before the ghost appears",
-      usual = Wait::HalfDay
-   )]
-   wait: Wait,
+velacord_sdk::options! {
+   wait = one_of Wait {
+      Hour as "1" "1 hour",
+      *HalfDay as "12" "12 hours",
+      Day as "24" "1 day",
+      ThreeDays as "72" "3 days",
+   },
+      "Show the ghost after",
+      "How long a message can stay unanswered before the ghost appears";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -81,21 +57,11 @@ struct State {
    last:   HashMap<u64, (u64, bool)>,
    wait:   u64,
    rules:  Option<RuleSet>,
-   hooks:  Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static ROUND: Counter<u64> = const { Counter::new(0) };
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   match cell? {
-      Cell::Text(text) => text.trim().parse().ok(),
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
-      _ => None,
-   }
+velacord_sdk::memory! {
+   STATE: State;
+   ROUND: Cell<u64>;
 }
 
 async fn direct_messages() -> HashMap<u64, u64> {
@@ -106,7 +72,7 @@ async fn direct_messages() -> HashMap<u64, u64> {
          rows
             .rows
             .iter()
-            .filter_map(|row| Some((cell_id(row.first())?, cell_id(row.get(1))?)))
+            .filter_map(|row| Some((row.id(0)?, row.id(1)?)))
             .collect()
       },
       Err(err) => {
@@ -126,9 +92,9 @@ async fn last_messages(me: Option<u64>) -> HashMap<u64, (u64, bool)> {
             .rows
             .iter()
             .filter_map(|row| {
-               let author = cell_id(row.get(2));
+               let author = row.id(2);
                let theirs = author.is_some() && author != me;
-               Some((cell_id(row.first())?, (cell_id(row.get(1))?, theirs)))
+               Some((row.id(0)?, (row.id(1)?, theirs)))
             })
             .collect()
       },
@@ -150,7 +116,7 @@ fn publish() {
          .iter()
          .filter_map(|(channel, user)| {
             let &(message, theirs) = state.last.get(channel)?;
-            let sent = (message >> 22) + DISCORD_EPOCH_MS;
+            let sent = clock::made(message);
             (theirs && at.saturating_sub(sent) >= state.wait * HOUR_MS).then(|| {
                Label {
                   about: *user,
@@ -217,21 +183,13 @@ impl Plugin for Ghosted {
          return Ok(());
       }
       let list_rules = lists::rules(Which::Chats).map_err(|err| err.name().to_owned())?;
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Created, Event::MessageCreate),
          (Hook::Ready, Event::Ready),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::warn(&format!("no {} events: {err:?}", event.name())),
-         }
-      }
+      ]);
       let wait = Options::load().wait.hours();
       STATE.with_borrow_mut(|state| {
          state.rules = Some(list_rules);
-         state.hooks = hooks;
          state.wait = wait;
       });
       reload().await;
@@ -257,10 +215,10 @@ impl Plugin for Ghosted {
    }
 
    async fn heard(tag: Hook, payload: &Heard) {
-      match tag {
-         Hook::Created => arrived(payload).await,
-         Hook::Ready => reload().await,
-         Hook::Tick => {},
+      if tag == Hook::Created {
+         arrived(payload).await;
+      } else {
+         reload().await;
       }
    }
 }

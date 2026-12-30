@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
    screen::{
@@ -60,18 +58,14 @@ struct Open {
    submit:      Node,
 }
 
-thread_local! {
-   static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPEN: Option<Open>;
 }
 
 fn column(tag: Hook) -> Option<Node> {
    Node::new(
       tag.into(),
-      &Part::Column(Stack {
-         gap:   Gap::Medium,
-         align: Align::Stretch,
-         wraps: false,
-      }),
+      &Part::Column(Stack::new(Gap::Medium, Align::Stretch)),
    )
    .ok()
 }
@@ -79,11 +73,7 @@ fn column(tag: Hook) -> Option<Node> {
 fn row() -> Option<Node> {
    Node::new(
       Hook::Inert.into(),
-      &Part::Row(Stack {
-         gap:   Gap::Small,
-         align: Align::End,
-         wraps: false,
-      }),
+      &Part::Row(Stack::new(Gap::Small, Align::End)),
    )
    .ok()
 }
@@ -102,21 +92,11 @@ fn input(tag: Hook, placeholder: &str) -> Option<Node> {
 }
 
 fn error_text(text: &str) -> Part {
-   Part::Words(Words {
-      text:      text.to_owned(),
-      lettering: Lettering::Normal,
-      color:     Some(0x00F2_3F43),
-   })
+   Part::from(Words::new(text, Lettering::Normal).tinted(0x00F2_3F43))
 }
 
 fn button(label: &str, style: ButtonLook, disabled: bool) -> Part {
-   Part::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      look: style,
-      active: false,
-      disabled,
-   })
+   Part::from(Button::new(label, style).locked(disabled))
 }
 
 fn submit_label(mode: Mode) -> &'static str {
@@ -135,12 +115,7 @@ pub fn ask(mode: Mode, done: Done) {
       if mode == Mode::Set {
          let note = Node::new(
             Hook::Inert.into(),
-            &Part::Words(Words {
-               text: "You unlock Hidden Chats with this PIN. Only a hash of it is stored, never the PIN itself."
-                  .to_owned(),
-               lettering: Lettering::Quiet,
-               color: None,
-            }),
+            &Part::from(Words::new("You unlock Hidden Chats with this PIN. Only a hash of it is stored, never the PIN itself.", Lettering::Quiet)),
          )
          .ok()?;
          root.put(&note, None);
@@ -265,7 +240,7 @@ async fn submit() {
    show_error("");
    if mode == Mode::Set {
       if pin.chars().count() < MIN_PIN {
-         show_error("At least 4 characters.");
+         show_error("It needs 4 characters or more.");
          return;
       }
       if pin != repeat {

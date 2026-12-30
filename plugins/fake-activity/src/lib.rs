@@ -1,37 +1,31 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    Icon,
    Spot,
+   ToJson,
    Tree,
    Verdict,
    app,
+   options,
    options::{
-      self,
-      Choice,
-      Control,
       OptionRow,
-      Switch,
       Value,
    },
+   screen,
    screen::{
-      self,
-      Shown,
+      Fixed,
+      Fixture,
       Slot,
    },
    store,
+   view,
    view::{
-      self,
       Button,
       ButtonLook,
-      Node,
       Part,
    },
+   wire,
    wire::{
-      self,
       Op,
       State,
    },
@@ -41,7 +35,7 @@ const KIND: &str = "kind";
 const NAME: &str = "name";
 const DETAILS: &str = "details";
 const URL: &str = "url";
-const SHOW_BUTTON: &str = "showButton";
+const PLACE_BUTTON: &str = "showButton";
 const ACTIVE_KEY: &str = "active";
 const LONGEST_TEXT: usize = 128;
 
@@ -92,70 +86,56 @@ impl Activity {
    }
 }
 
-struct PanelButton {
-   node:     Node,
-   _mounted: Shown,
+velacord_sdk::memory! {
+   ACTIVE: Cell<bool> = true;
+   static BUTTON: Fixture = Fixture::new(Slot::AccountActions, Hook::Button as u32);
 }
 
-thread_local! {
-   static ACTIVE: Cell<bool> = const { Cell::new(true) };
-   static HOOK: RefCell<Option<wire::Watch>> = const { RefCell::new(None) };
-   static BUTTON: RefCell<Option<PanelButton>> = const { RefCell::new(None) };
-}
-
-fn choice(value: &str, label: &str) -> options::Offer {
-   options::Offer {
-      value: value.to_owned(),
-      label: label.to_owned(),
-   }
-}
-
-fn text_spec(key: &str, title: &str, description: &str) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Line(String::new()),
-   }
-}
-
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:     KIND.to_owned(),
-         title:   "Activity type".to_owned(),
-         about:   Some("What others see in front of the name".to_owned()),
-         control: Control::Choice(Choice {
-            offers: vec![
-               choice("playing", "Playing"),
-               choice("streaming", "Streaming"),
-               choice("listening", "Listening to"),
-               choice("watching", "Watching"),
-               choice("competing", "Competing in"),
-            ],
-            usual:  "playing".to_owned(),
-         }),
-      },
-      text_spec(
-         NAME,
-         "Name",
-         "The game, show or thing others see, like Minecraft. Nothing is shown while this is empty",
+      OptionRow::one_of(
+         [
+            KIND,
+            "Activity type",
+            "What others see in front of the name",
+         ],
+         "playing",
+         &[
+            ["playing", "Playing"],
+            ["streaming", "Streaming"],
+            ["listening", "Listening to"],
+            ["watching", "Watching"],
+            ["competing", "Competing in"],
+         ],
       ),
-      text_spec(DETAILS, "Details", "An optional second line under the name"),
-      text_spec(
-         URL,
-         "Stream link",
-         "A Twitch or YouTube link, only used for Streaming. Discord ignores other links",
+      OptionRow::line(
+         [
+            NAME,
+            "Name",
+            "The game, show or thing others see, like Minecraft. Nothing is shown while this is empty",
+         ],
+         "",
       ),
-      OptionRow {
-         key:     SHOW_BUTTON.to_owned(),
-         title:   "Button next to your mic".to_owned(),
-         about:   Some("Show a button to turn the fake activity on or off".to_owned()),
-         control: Control::Switch(Switch {
-            on:    true,
-            holds: None,
-         }),
-      },
+      OptionRow::line(
+         [DETAILS, "Details", "An optional second line under the name"],
+         "",
+      ),
+      OptionRow::line(
+         [
+            URL,
+            "Stream link",
+            "A Twitch or YouTube link, only used for Streaming. Discord ignores other links",
+         ],
+         "",
+      ),
+      OptionRow::switch(
+         [
+            PLACE_BUTTON,
+            "Button next to your mic",
+            "Show a button to turn the fake activity on or off",
+         ],
+         true,
+      ),
    ]);
 }
 
@@ -175,22 +155,6 @@ fn flag(key: &str, default: bool) -> bool {
 
 fn kind() -> Activity {
    Activity::parse(&text(KIND))
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
 }
 
 fn stream_url(url: &str) -> Option<&str> {
@@ -215,17 +179,17 @@ fn activity_json() -> Option<String> {
    }
    let kind = kind();
    let mut fields = vec![
-      format!("\"name\":{}", quoted(&name)),
+      format!("\"name\":{}", name.to_json()),
       format!("\"type\":{}", kind.code()),
    ];
    let details = text(DETAILS);
    if !details.is_empty() {
-      fields.push(format!("\"details\":{}", quoted(&details)));
+      fields.push(format!("\"details\":{}", details.to_json()));
    }
    if kind == Activity::Streaming {
       let url = text(URL);
       if let Some(url) = stream_url(&url) {
-         fields.push(format!("\"url\":{}", quoted(url)));
+         fields.push(format!("\"url\":{}", url.to_json()));
       }
    }
    Some(format!("{{{}}}", fields.join(",")))
@@ -268,46 +232,22 @@ fn icon() -> Icon {
 }
 
 fn look(on: bool) -> Part {
-   Part::Button(Button {
-      label:    if on {
-         "Fake activity: on".to_owned()
-      } else {
-         "Fake activity: off".to_owned()
-      },
-      icon:     Some(icon()),
-      look:     ButtonLook::Symbol,
-      active:   on,
-      disabled: false,
-   })
+   Part::from(
+      Button::new(
+         if on {
+            "Fake activity: on".to_owned()
+         } else {
+            "Fake activity: off".to_owned()
+         },
+         ButtonLook::Symbol,
+      )
+      .with(icon())
+      .lit(on),
+   )
 }
 
 fn redraw() {
-   BUTTON.with_borrow(|button| {
-      if let Some(button) = button {
-         let _ = button.node.change(&look(ACTIVE.get()));
-      }
-   });
-}
-
-fn show_button(on: bool) {
-   if !on {
-      BUTTON.set(None);
-      return;
-   }
-   if BUTTON.with_borrow(Option::is_some) {
-      return;
-   }
-   let made = Node::new(Hook::Button.into(), &look(ACTIVE.get()))
-      .and_then(|node| Ok((screen::place(Slot::AccountActions, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         BUTTON.set(Some(PanelButton {
-            node,
-            _mounted: mounted,
-         }));
-      },
-      Err(err) => app::note(&format!("no account button: {}", err.name())),
-   }
+   BUTTON.draw(|| look(ACTIVE.get()));
 }
 
 fn describe() -> String {
@@ -315,7 +255,7 @@ fn describe() -> String {
    format!("{} {name}", kind().phrase())
 }
 
-fn set_active(on: bool) {
+fn make_active(on: bool) {
    ACTIVE.set(on);
    if let Err(err) = store::write(ACTIVE_KEY, if on { "true" } else { "false" }) {
       app::warn(&format!("saving {ACTIVE_KEY}: {}", err.name()));
@@ -371,11 +311,10 @@ struct FakeActivity;
 )]
 impl Plugin for FakeActivity {
    async fn start() -> Result<(), String> {
-      define_settings();
-      let hook = wire::follow(Hook::PresenceSend, Op::Presence)?;
-      HOOK.set(Some(hook));
+      set_up_settings();
+      wire::follow(Hook::PresenceSend, Op::Presence).hold()?;
       ACTIVE.set(store::read(ACTIVE_KEY).as_deref() != Some("false"));
-      show_button(flag(SHOW_BUTTON, true));
+      BUTTON.show(flag(PLACE_BUTTON, true), || look(ACTIVE.get()));
       Ok(())
    }
 
@@ -389,13 +328,13 @@ impl Plugin for FakeActivity {
 
    async fn touched(tag: Hook, event: view::Touch, _place: Spot) {
       if tag == Hook::Button && matches!(event, view::Touch::Pressed) {
-         set_active(!ACTIVE.get());
+         make_active(!ACTIVE.get());
       }
    }
 
    async fn changed(key: String, _value: Value) {
       match key.as_str() {
-         SHOW_BUTTON => show_button(flag(SHOW_BUTTON, true)),
+         PLACE_BUTTON => BUTTON.show(flag(PLACE_BUTTON, true), || look(ACTIVE.get())),
          KIND => {
             if !ACTIVE.get() {
                screen::toast("Saved");

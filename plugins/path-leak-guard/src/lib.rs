@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
@@ -13,7 +12,7 @@ use velacord_sdk::{
 
 const CONFIRM_MS: u64 = 60_000;
 const RESTORE: u32 = 1;
-const RESTORE_DELAY_MS: u32 = 300;
+const WAIT_BEFORE_RESTORE: u32 = 300;
 const ROOTS: &[&str] = &["users\\", "users/", "documents and settings\\", "home/"];
 const SHARED: &[&str] = &[
    "public",
@@ -37,37 +36,21 @@ const SHARED: &[&str] = &[
    "...",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Mode {
-   #[offer(value = "replace", label = "Swap the name for a placeholder")]
-   Replace,
-   #[offer(value = "hold", label = "Hold the message back and ask")]
-   Hold,
-}
+velacord_sdk::options! {
+   mode = one_of Mode {
+      *Replace "Swap the name for a placeholder",
+      Hold "Hold the message back and ask",
+   },
+      "When a path shows your name",
+      "Swap the name right away, or hold the message back so you can decide";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "mode",
-      title = "When a path shows your name",
-      about = "Swap the name right away, or hold the message back so you can decide",
-      usual = Mode::Replace
-   )]
-   mode:        Mode,
-   #[option(
-      key = "placeholder",
-      title = "Placeholder",
-      about = "What goes in place of the name in a path",
-      usual = "user"
-   )]
-   placeholder: String,
-   #[option(
-      key = "extra",
-      title = "Other names to hide",
-      about = "More names that show up in your paths or logs, like your PC name, separated by commas",
-      usual = ""
-   )]
-   extra:       String,
+   placeholder = line("user"),
+      "Placeholder",
+      "What goes in place of the name in a path";
+
+   extra = line,
+      "Other names to hide",
+      "More names that show up in your paths or logs, like your PC name, separated by commas";
 }
 
 struct Held {
@@ -76,10 +59,9 @@ struct Held {
    at:      u64,
 }
 
-thread_local! {
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static RESTORING: RefCell<Option<String>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   HELD: Option<Held>;
+   RESTORING: Option<String>;
 }
 
 fn name_end(text: &str, from: usize) -> usize {
@@ -107,7 +89,7 @@ fn inside_link(lower: &str, at: usize) -> bool {
    lower[token_start..at].contains("://") || lower[token_start..at].contains("www.")
 }
 
-fn names_in(text: &str) -> Vec<(usize, usize)> {
+fn names_found_in(text: &str) -> Vec<(usize, usize)> {
    let lower = text.to_ascii_lowercase();
    let mut found = Vec::new();
    for root in ROOTS {
@@ -150,7 +132,7 @@ fn extra_names(extra: &str) -> Vec<String> {
 }
 
 fn cleaned(text: &str, placeholder: &str, extra: &[String]) -> Option<String> {
-   let spans = names_in(text);
+   let spans = names_found_in(text);
    let mut out = String::with_capacity(text.len());
    let mut last = 0;
    for (start, end) in &spans {
@@ -205,7 +187,7 @@ struct PathLeakGuard;
 )]
 impl Plugin for PathLeakGuard {
    async fn start() -> Result<(), String> {
-      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
+      typing::follow(0u32, Moment::Send).hold()?;
       Ok(())
    }
 
@@ -247,7 +229,7 @@ impl Plugin for PathLeakGuard {
       if tag != RESTORE {
          return;
       }
-      app::sleep(RESTORE_DELAY_MS).await;
+      app::sleep(WAIT_BEFORE_RESTORE).await;
       let Some(text) = RESTORING.take() else {
          return;
       };

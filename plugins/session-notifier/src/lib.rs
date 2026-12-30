@@ -1,25 +1,15 @@
 use velacord_sdk::FromJson as _;
-mod clock;
 mod devices;
 
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
    app,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
    rest,
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
    store,
 };
 
@@ -38,24 +28,19 @@ const LOGIN_CHANGED: &str = "AUTH_SESSION_CHANGE";
 
 const SHORTEST_MINUTES: f64 = 5.0;
 const LONGEST_MINUTES: f64 = 60.0;
-const MINUTE_MS: f64 = 60_000.0;
+const ONE_MINUTE: f64 = 60_000.0;
 const MOST_KINDS: usize = 200;
-const SETTLE_MS: u32 = 3_000;
+const CALM_DOWN: u32 = 3_000;
 const NOT_READY_MS: u32 = 60_000;
 
 const TITLE: &str = "A new device signed in to your account";
 const ADVICE: &str =
    "If this wasn't you, log it out in Settings, Devices and change your password.";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "interval",
-      title = "Check every (minutes)",
-      about = "The time between two looks at your signed-in devices, 5 to 60 minutes",
-      usual = 20.0
-   )]
-   interval: f64,
+velacord_sdk::options! {
+   interval = number(20.0),
+      "Minutes between two checks",
+      "The time between two looks at your signed-in devices, 5 to 60 minutes";
 }
 
 impl Options {
@@ -65,7 +50,7 @@ impl Options {
       } else {
          LONGEST_MINUTES
       };
-      (minutes * MINUTE_MS) as u32
+      (minutes * ONE_MINUTE) as u32
    }
 }
 
@@ -83,11 +68,10 @@ struct State {
    checking:  bool,
    clients:   HashSet<String>,
    announced: HashSet<String>,
-   listeners: Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn seen_by(account: u64) -> Option<Seen> {
@@ -198,7 +182,7 @@ fn restart_timer() {
    app::later(TIMER, round);
 }
 
-fn check_soon() {
+fn look_shortly() {
    let request = STATE.with_borrow_mut(|state| {
       state.request += 1;
       state.request
@@ -241,15 +225,7 @@ struct SessionNotifier;
 )]
 impl Plugin for SessionNotifier {
    async fn start() -> Result<(), String> {
-      let everywhere = Only::ALL;
-      let mut listeners = Vec::new();
-      for (tag, event) in [(CLIENTS, CLIENTS_CHANGED), (LOGIN, LOGIN_CHANGED)] {
-         match events::listen(tag, event, everywhere) {
-            Ok(listener) => listeners.push(listener),
-            Err(err) => app::note(&format!("no {event} here: {}", err.name())),
-         }
-      }
-      STATE.with_borrow_mut(|state| state.listeners = listeners);
+      events::watch([(CLIENTS, CLIENTS_CHANGED), (LOGIN, LOGIN_CHANGED)]);
       restart_timer();
       Ok(())
    }
@@ -259,7 +235,7 @@ impl Plugin for SessionNotifier {
          keep_checking(id).await;
          return;
       }
-      app::sleep(SETTLE_MS).await;
+      app::sleep(CALM_DOWN).await;
       if STATE.with_borrow(|state| state.request == id)
          && let Err(Trouble::NotReady) = check().await
       {
@@ -269,12 +245,12 @@ impl Plugin for SessionNotifier {
 
    async fn heard(tag: u32, payload: &Heard) {
       if tag == LOGIN || new_client(payload) {
-         check_soon();
+         look_shortly();
       }
    }
 
    async fn account(_user: u64) {
-      check_soon();
+      look_shortly();
    }
 
    async fn changed(_key: OptionsKey, _options: Options) {

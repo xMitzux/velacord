@@ -426,7 +426,7 @@ fn host_of(url: &str) -> String {
    Url::parse(url).map(|url| url.host).unwrap_or_default()
 }
 
-pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+pub const ONE_DAY: i64 = 24 * 60 * 60 * 1000;
 
 pub fn analyze(input: &ScanInput<'_>) -> Option<Analysis> {
    let mut findings: Vec<Finding> = Vec::new();
@@ -524,7 +524,7 @@ pub fn analyze(input: &ScanInput<'_>) -> Option<Analysis> {
       ));
    }
 
-   let age_days = (input.now - input.author.created_at).div_euclid(DAY_MS);
+   let age_days = (input.now - input.author.created_at).div_euclid(ONE_DAY);
    if age_days >= 0 && age_days < input.new_account_days {
       let when = match age_days {
          0 => "today".to_owned(),

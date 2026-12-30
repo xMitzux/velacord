@@ -4,11 +4,11 @@ mod attach;
 #[path = "../../inject/src/channel.rs"]
 mod channel;
 #[cfg(windows)] mod crash;
-#[cfg(windows)] mod data_home;
+#[cfg(windows)] mod home_folder;
 mod journal;
 mod place;
 #[cfg(windows)] mod start_times;
-mod zone;
+#[cfg(not(target_os = "macos"))] mod zone;
 
 use std::{
    any::Any,
@@ -28,14 +28,19 @@ const GATE_ONLY: &str = "VELACORD_GATE_ONLY";
 
 fn begin() {
    journal::open();
+   #[cfg(not(target_os = "macos"))]
    zone::settle();
    let home = place::home();
    #[cfg(windows)]
    crash::watch(&home);
 
    if env::var_os(GATE_ONLY).is_some() {
-      if guarded("open the access gate", || desktop::open_gate_only(&home)).is_some() {
-         log::info!("{GATE_ONLY}: only the access gate is open");
+      if guarded("let you past the access gate", || {
+         desktop::only_lift_gate(&home)
+      })
+      .is_some()
+      {
+         log::info!("{GATE_ONLY} is there, so this start only opens the access gate");
       }
       return;
    }
@@ -45,7 +50,7 @@ fn begin() {
    let before = Instant::now();
    guarded("hook Discord", || desktop::prepare(&home));
    let took = before.elapsed();
-   log::info!("hooked Discord in {took:?}");
+   log::info!("Discord is hooked after {took:?}");
    #[cfg(windows)]
    start_times::hooked(took);
 
@@ -61,7 +66,7 @@ fn finish() {
    #[cfg(windows)]
    let bundled = Vec::new();
    let Some(running) = guarded("start", || desktop::start(place::home(), bundled)) else {
-      log::error!("phoenix did not start");
+      log::error!("Discord didn't come up");
       return;
    };
    #[cfg(windows)]
@@ -73,9 +78,9 @@ fn finish() {
    }
    let build = running
       .build
-      .map_or("no build ID".to_owned(), |id| id.to_string());
+      .map_or("build ID missing".to_owned(), |id| id.to_string());
    log::info!(
-      "phoenix started on {} ({build}), plugins: {:?}",
+      "Discord {} ({build}) is up, plugins are: {:?}",
       running.target,
       running.plugins
    );
@@ -87,7 +92,7 @@ fn guarded<T, E: Display>(goal: &str, work: impl FnOnce() -> Result<T, E>) -> Op
       Ok(Err(err)) => err.to_string(),
       Err(thrown) => format!("panicked: {}", words(thrown.as_ref())),
    };
-   log::error!("phoenix could not {goal}: {problem}");
+   log::error!("Discord can't {goal}: {problem}");
    None
 }
 

@@ -22,13 +22,13 @@ pub use dialogs::{
    open,
    pick,
 };
-pub use keys::alt_gr_down;
+pub use keys::is_alt_gr_pressed;
 pub use startup::{
    add_user_font,
-   claim_links,
-   claim_startup,
    launcher,
-   set_autostart,
+   open_with_system,
+   own_links,
+   own_startup,
 };
 pub use toast::{
    ask,
@@ -37,10 +37,12 @@ pub use toast::{
 };
 pub use tray::{
    notify,
-   start as start_tray,
+   start as put_in_tray,
 };
 
 use crate::Error;
+
+pub const SHORTCUT_FOR_DEVTOOLS: &str = "Ctrl+Shift+X";
 
 pub const fn reads_clipboard() -> bool {
    true
@@ -52,6 +54,6 @@ fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
    units
 }
 
-fn last_error(call: &str) -> Error {
+fn windows_error(call: &str) -> Error {
    Error::new(format!("{call}: {}", std::io::Error::last_os_error()))
 }

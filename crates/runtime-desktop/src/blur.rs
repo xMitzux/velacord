@@ -14,20 +14,25 @@ use phoenix_sigs::{
 };
 
 use crate::{
+   detour::function_at,
    gpui::{
       RawElement,
       Scratch,
    },
-   located::LazyMap,
-   sret_wrap,
+   located::{
+      self,
+      LazyMap,
+      OrWarn as _,
+   },
+   with_result_place,
 };
 
 type RawEffected = Scratch<{ layout::EFFECTED_CAP }>;
-type IntoAnyFn = unsafe extern "C" fn(*mut RawElement, *mut RawEffected) -> *mut RawElement;
-type ScopeFn = unsafe extern "C" fn() -> *const [u8; 16];
+type IntoAnyCall = unsafe extern "C" fn(*mut RawElement, *mut RawEffected) -> *mut RawElement;
+type ScopeCall = unsafe extern "C" fn() -> *const [u8; 16];
 
 enum ScopeAt {
-   Getter(ScopeFn),
+   Getter(ScopeCall),
    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
    Thread(isize),
 }
@@ -52,8 +57,30 @@ impl ScopeAt {
    }
 }
 
+impl TryFrom<&Scope> for ScopeAt {
+   type Error = String;
+
+   fn try_from(found: &Scope) -> Result<Self, String> {
+      match *found {
+         Scope::Getter(getter) => Ok(Self::Getter(function_at(getter))),
+         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+         Scope::Thread(offset) => {
+            isize::try_from(offset)
+               .map(Self::Thread)
+               .map_err(|_| format!("the scope is {offset:#x} from the thread"))
+         },
+         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+         Scope::Thread(offset) => {
+            Err(format!(
+               "the scope is {offset:#x} from the thread, which is only read on Linux"
+            ))
+         },
+      }
+   }
+}
+
 struct Symbols {
-   into_any: IntoAnyFn,
+   into_any: IntoAnyCall,
    scope:    ScopeAt,
    layout:   EffectedLayout,
    presets:  [Option<Preset>; PRESETS],
@@ -65,12 +92,9 @@ pub fn install(ix: &LazyMap<'_>) {
    if SYMBOLS.get().is_some() {
       return;
    }
-   let found = match crate::located::BLUR.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("blur: {err}, blurred elements stay sharp");
-         return;
-      },
+   let found = located::BLUR.get(ix);
+   let Some(found) = found.or_warn("blur", "blurred elements stay sharp") else {
+      return;
    };
    if found.layout.size > layout::EFFECTED_CAP {
       log::warn!(
@@ -80,41 +104,20 @@ pub fn install(ix: &LazyMap<'_>) {
       );
       return;
    }
-   let into_any = match sret_wrap(found.into_any) {
-      Ok(into_any) => into_any,
-      Err(err) => {
-         log::warn!("blur: {err}");
-         return;
-      },
-   };
-   let scope = match found.scope {
-      Scope::Getter(getter) => {
-         ScopeAt::Getter(unsafe { std::mem::transmute::<usize, ScopeFn>(getter) })
-      },
-      #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-      Scope::Thread(offset) => {
-         let Ok(offset) = isize::try_from(offset) else {
-            log::warn!("blur: the scope is {offset:#x} from the thread");
-            return;
-         };
-         ScopeAt::Thread(offset)
-      },
-      #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-      Scope::Thread(offset) => {
-         log::warn!("blur: the scope is {offset:#x} from the thread, which is only read on Linux");
-         return;
-      },
-   };
-   let symbols = unsafe {
-      Symbols {
-         into_any: std::mem::transmute::<usize, IntoAnyFn>(into_any),
-         scope,
-         layout: found.layout,
-         presets: found.presets,
-      }
-   };
-   let _ = SYMBOLS.set(symbols);
-   log::info!("blur: resolved Effected {found:x?}");
+   let symbols = with_result_place(found.into_any)
+      .map_err(str::to_owned)
+      .and_then(|into_any| {
+         Ok(Symbols {
+            into_any: function_at(into_any),
+            scope:    ScopeAt::try_from(&found.scope)?,
+            layout:   found.layout,
+            presets:  found.presets,
+         })
+      });
+   if let Some(symbols) = symbols.or_warn("blur", "") {
+      SYMBOLS.get_or_init(|| symbols);
+      log::info!("blur: resolved Effected {found:x?}");
+   }
 }
 
 pub fn ready() -> bool {

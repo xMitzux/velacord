@@ -2,9 +2,9 @@ use std::ptr;
 
 use crate::{
    discord::{
-      HostAllocFn,
-      HostDeallocFn,
-      host_allocator,
+      HostAllocCall,
+      HostDeallocCall,
+      allocator_of_discord,
    },
    os,
 };
@@ -48,21 +48,21 @@ impl Parts {
 }
 
 pub fn peek<const N: usize>(address: usize) -> Option<[usize; N]> {
-   let bytes = os::read_memory(address, N * WORD)?;
+   let bytes = os::copy_from_process(address, N * WORD)?;
    let words = bytes.as_chunks::<WORD>().0;
    (words.len() == N).then(|| std::array::from_fn(|at| usize::from_ne_bytes(words[at])))
 }
 
-pub fn peek_text(address: usize, longest: usize) -> Option<String> {
+pub fn glance_at_text(address: usize, longest: usize) -> Option<String> {
    let held = Parts::peek(address)?;
    match held.len {
       0 => Some(String::new()),
-      len if len <= longest => String::from_utf8(os::read_memory(held.ptr, len)?).ok(),
+      len if len <= longest => String::from_utf8(os::copy_from_process(held.ptr, len)?).ok(),
       _ => None,
    }
 }
 
-pub const unsafe fn word_at(base: *const u8, offset: usize) -> usize {
+pub const unsafe fn nth_word(base: *const u8, offset: usize) -> usize {
    unsafe { base.add(offset).cast::<usize>().read_unaligned() }
 }
 
@@ -70,7 +70,7 @@ pub const unsafe fn put_word(base: *mut u8, offset: usize, word: usize) {
    unsafe { base.add(offset).cast::<usize>().write_unaligned(word) }
 }
 
-pub const unsafe fn text_at<'a>(start: *const u8, len: usize) -> Option<&'a str> {
+pub const unsafe fn words_at<'a>(start: *const u8, len: usize) -> Option<&'a str> {
    if start.is_null() || len > isize::MAX as usize {
       return None;
    }
@@ -82,13 +82,13 @@ pub const unsafe fn text_at<'a>(start: *const u8, len: usize) -> Option<&'a str>
 
 #[derive(Clone, Copy)]
 pub struct Heap {
-   alloc: HostAllocFn,
-   free:  HostDeallocFn,
+   alloc: HostAllocCall,
+   free:  HostDeallocCall,
 }
 
 impl Heap {
    pub fn discord() -> Option<Self> {
-      let (alloc, free) = host_allocator();
+      let (alloc, free) = allocator_of_discord();
       Some(Self {
          alloc: alloc?,
          free:  free?,
@@ -227,12 +227,12 @@ pub mod tests {
       let mut held = heap().text("before").unwrap();
       assert!(unsafe { heap().replace_text(place(&mut held), "now") });
       assert_eq!(
-         peek_text((&raw const held).expose_provenance(), 32).as_deref(),
+         glance_at_text((&raw const held).expose_provenance(), 32).as_deref(),
          Some("now")
       );
       assert_eq!(open_bytes(), 3);
       assert!(!unsafe { full_heap().replace_text(place(&mut held), "lost") });
-      assert_eq!(unsafe { text_at(held.start(), held.len) }, Some("now"));
+      assert_eq!(unsafe { words_at(held.start(), held.len) }, Some("now"));
       unsafe { heap().free_text(held) };
       assert_eq!(open_bytes(), 0);
    }
@@ -276,8 +276,8 @@ pub mod tests {
          ptr: text.as_ptr().expose_provenance(),
          len: 3,
       };
-      assert_eq!(peek_text(address(&whole), 32).as_deref(), Some(text));
-      assert_eq!(peek_text(address(&whole), 2), None);
+      assert_eq!(glance_at_text(address(&whole), 32).as_deref(), Some(text));
+      assert_eq!(glance_at_text(address(&whole), 2), None);
       let longer_than_its_room = Parts { cap: 1, ..whole };
       assert_eq!(Parts::peek(address(&longer_than_its_room)), None);
       let nowhere = Parts { ptr: 0, ..whole };

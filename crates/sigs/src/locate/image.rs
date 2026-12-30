@@ -24,7 +24,7 @@ use crate::{
       },
    },
    locate::{
-      gpui::AppBorrow,
+      gpui::BorrowOfApp,
       parts::Element,
       terms::gpr,
    },
@@ -32,7 +32,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ImgBuilders {
+pub struct ImgParts {
    pub element:   Element,
    pub style:     usize,
    pub takes_app: bool,
@@ -59,13 +59,13 @@ pub struct ForgetSteps {
    pub drop_set:  usize,
 }
 
-pub fn forget_media(ix: &CodeMap<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
+pub fn forget_media(ix: &CodeMap<'_>, app: &BorrowOfApp) -> Found<ForgetMedia> {
    const REACH: usize = 12;
-   let arg = |index| ix.isa.arg(index).ok_or("no argument register");
+   let arg = |index| ix.isa.arg(index).ok_or("the argument has no register");
    let (urls, count, cx) = (arg(0)?, arg(1)?, arg(2)?);
    let mut found = Vec::new();
    for task in ix.source("desktop-shared/src/media.rs").iter() {
-      let steps = task.flat_steps();
+      let steps = task.plain_steps();
       for (at, step) in steps.iter().enumerate() {
          if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Inc)) {
             continue;
@@ -136,7 +136,7 @@ fn forget_steps(
    steps: &[Step],
    entered: usize,
    owner: Reg,
-   app: &AppBorrow,
+   app: &BorrowOfApp,
 ) -> Option<ForgetSteps> {
    const BEFORE: usize = 8;
    const REACH: usize = 64;
@@ -295,54 +295,35 @@ fn empty_set(
    set: isize,
 ) -> Option<usize> {
    const KEYS: isize = 0x20;
-   let keyed = steps
-      .iter()
-      .zip(regs)
-      .filter_map(|(step, regs)| {
-         match step.op {
-            Op::Store {
-               base,
-               disp,
-               size: 8,
-               ..
-            } => {
-               match regs[usize::from(base)] {
-                  Val::Stack(slot) => Some(slot + disp - set),
-                  _ => None,
-               }
-            },
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   if keyed != [KEYS, KEYS + 8] {
+   let keyed = steps.iter().zip(regs).filter_map(|(step, regs)| {
+      let (_, into) = step.op.store().filter(|(_, into)| into.size == 8)?;
+      match regs[usize::from(into.base)] {
+         Val::Stack(slot) => Some(slot + into.disp - set),
+         _ => None,
+      }
+   });
+   if !keyed.eq([KEYS, KEYS + 8]) {
       return None;
    }
-   let mut blank = steps
-      .iter()
-      .filter_map(|step| {
-         match step.op {
-            Op::Global {
-               target,
-               store: false,
-            }
-            | Op::VecGlobal { target, .. } => Some(target),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
+   let reads = steps.iter().filter_map(|step| {
+      match step.op {
+         Op::VecGlobal { target, .. } => Some(target),
+         op => op.reads_global(),
+      }
+   });
+   let mut blank = reads.collect::<Vec<_>>();
    blank.sort_unstable();
    let &[empty_set, rest] = blank.as_slice() else {
       return None;
    };
-   let group = ix.image.read_usize(empty_set)?;
+   let group = ix.image.one_word_from(empty_set)?;
    (rest == empty_set + 0x10
       && ix.image.read(group, 0x10) == Some(&[0xFF; 0x10][..])
       && ix.image.read(empty_set + 8, 0x18) == Some(&[0; 0x18][..]))
    .then_some(empty_set)
 }
 
-pub fn img_builders(ix: &CodeMap<'_>, interactivity: usize) -> Found<ImgBuilders> {
+pub fn img_parts(ix: &CodeMap<'_>, interactivity: usize) -> Found<ImgParts> {
    let (new, callers) = image_new(ix, interactivity)?;
    let journeys = callers
       .into_iter()
@@ -365,22 +346,22 @@ pub fn img_builders(ix: &CodeMap<'_>, interactivity: usize) -> Found<ImgBuilders
       into_any.extend(inlined);
    }
    let into_any = into_any.into_iter().leading("Img::into_any_element", 1)?;
-   let bytes = element_size(ix, into_any, interactivity).ok_or("Img size not found")?;
+   let bytes = element_size(ix, into_any, interactivity).ok_or("the size of an Img is unknown")?;
    let boxes = journeys.into_iter().flat_map(|journey| journey.boxes);
-   Ok(ImgBuilders {
+   Ok(ImgParts {
       element:   Element {
          make: new,
          finish: into_any,
          bytes,
       },
-      style:     style_box(ix, &boxes.filter(|&field| field + 8 <= bytes).tally())?,
-      takes_app: takes_cx(ix, new)?,
+      style:     box_of_style(ix, &boxes.filter(|&field| field + 8 <= bytes).tally())?,
+      takes_app: wants_context(ix, new)?,
       fit:       fit(ix, new, interactivity, bytes),
    })
 }
 
-fn style_box(ix: &CodeMap<'_>, votes: &[(usize, usize)]) -> Found<usize> {
-   let svg = super::svg::svg_builders(ix).map(|svg| svg.style);
+fn box_of_style(ix: &CodeMap<'_>, votes: &[(usize, usize)]) -> Found<usize> {
+   let svg = super::svg::builders_of_svg(ix).map(|svg| svg.style);
    let named = votes.iter().find(|&&(_, field)| Ok(field) == svg);
    match (votes, named) {
       (&[(_, only)], _) => Ok(only),
@@ -407,7 +388,7 @@ struct Journey {
 
 impl Journey {
    fn of(caller: &Func<'_>, new: usize) -> Self {
-      const STYLE_FIELDS: std::ops::Range<usize> = 0x100..0x800;
+      const FIELDS_OF_STYLE: std::ops::Range<usize> = 0x100..0x800;
       let isa = caller.index().isa;
       let body = caller.flat_body();
       let mut journey = Self::default();
@@ -430,7 +411,7 @@ impl Journey {
             let fields = images
                .iter()
                .filter_map(|image| usize::try_from(at - image).ok());
-            let mut fields = fields.filter(|field| STYLE_FIELDS.contains(field));
+            let mut fields = fields.filter(|field| FIELDS_OF_STYLE.contains(field));
             pointers.extend(fields.next().map(|field| (reg, field)));
          }
          if let Some(at) = stored.and_then(on_stack) {
@@ -549,7 +530,7 @@ fn image_new(ix: &CodeMap<'_>, interactivity: usize) -> Found<(usize, Vec<usize>
       .filter(|users| users.len() >= LEAST_USERS && copies_interactivity(users[0].0));
    let users = builders
       .max_by_key(|users| users.len())
-      .ok_or("no element builder takes asset paths")?;
+      .ok_or("asset paths go into no element")?;
    Ok((users[0].0, users.iter().map(|&(_, user)| user).collect()))
 }
 
@@ -567,15 +548,15 @@ fn is_asset_path(ix: &CodeMap<'_>, text: Val, len: Val) -> bool {
       })
 }
 
-fn takes_cx(ix: &CodeMap<'_>, new: usize) -> Found<bool> {
+fn wants_context(ix: &CodeMap<'_>, new: usize) -> Found<bool> {
    let cx = ix.isa.takes_after_slot(2)?;
-   let steps = ix.func(new)?.flat_steps();
-   Ok(reads_before_writing(ix.isa, Some(ix.image), &steps, cx))
+   let steps = ix.func(new)?.plain_steps();
+   Ok(reads_first(ix.isa, Some(ix.image), &steps, cx))
 }
 
-fn reads_before_writing(isa: Isa, image: Option<&Image<'_>>, steps: &[Step], reg: Reg) -> bool {
+fn reads_first(isa: Isa, image: Option<&Image<'_>>, steps: &[Step], reg: Reg) -> bool {
    let ends = |at: usize, step: &Step| {
-      step.sets(reg) || flow::calls(step) && !flow::probes_stack(isa, steps, at)
+      step.sets(reg) || flow::calls(step) && !flow::checks_stack(isa, steps, at)
    };
    let mut uses = steps.iter().enumerate().filter_map(|(at, step)| {
       let reads = reads(image, step, reg);
@@ -600,7 +581,7 @@ fn reads(image: Option<&Image<'_>>, step: &Step, reg: Reg) -> bool {
          let is_x86 = matches!(step.native, Native::X86(_));
          let code = image.filter(|_| is_x86);
          let code = code.and_then(|image| image.read(step.at, usize::from(step.len)));
-         let read = code.map(|code| x86_bytes_read_reg(code, step.at as u64, reg));
+         let read = code.map(|code| does_x86_read_register(code, step.at as u64, reg));
          step.moved_base.is_some_and(|(base, _)| base == reg)
             || read.unwrap_or_else(|| step.sets(reg))
       },
@@ -610,7 +591,7 @@ fn reads(image: Option<&Image<'_>>, step: &Step, reg: Reg) -> bool {
    named || stored || step.op.base() == Some(reg)
 }
 
-fn x86_bytes_read_reg(code: &[u8], ip: u64, reg: Reg) -> bool {
+fn does_x86_read_register(code: &[u8], ip: u64, reg: Reg) -> bool {
    use iced_x86::{
       Decoder,
       DecoderOptions,
@@ -658,15 +639,15 @@ mod tests {
 
    fn uses(isa: Isa, ops: &[Op], reg: Reg) -> bool {
       let steps = ops.iter().copied().map(plain).collect::<Vec<_>>();
-      reads_before_writing(isa, None, &steps, reg)
+      reads_first(isa, None, &steps, reg)
    }
 
-   fn branches_on(native: Insn) -> bool {
+   fn decides_by(native: Insn) -> bool {
       let branch = Step {
          native: Native::Arm64(native),
          ..plain(Op::Fork(0x2000))
       };
-      reads_before_writing(Isa::Aarch64, None, &[branch, plain(CALL)], THIRD)
+      reads_first(Isa::Aarch64, None, &[branch, plain(CALL)], THIRD)
    }
 
    #[test]
@@ -744,12 +725,12 @@ mod tests {
    #[test]
    fn branches_and_unknown_writers_read_the_argument() {
       let (rt, target, nonzero) = (THIRD, 0x2000, false);
-      assert!(branches_on(Insn::Cbz {
+      assert!(decides_by(Insn::Cbz {
          rt,
          nonzero,
          target
       }));
-      assert!(branches_on(Insn::Tbz {
+      assert!(decides_by(Insn::Tbz {
          rt,
          bit: 0,
          nonzero,
@@ -760,7 +741,7 @@ mod tests {
          ..plain(Op::Other)
       };
       let steps = [unknown, plain(CALL)];
-      assert!(reads_before_writing(Isa::Aarch64, None, &steps, THIRD));
+      assert!(reads_first(Isa::Aarch64, None, &steps, THIRD));
    }
 
    #[test]
@@ -775,7 +756,7 @@ mod tests {
       const LEA_RAX_R9_RDX_8: [u8; 4] = [0x49, 0x8D, 0x04, 0xD1];
       const TEST_R9_R9: [u8; 3] = [0x4D, 0x85, 0xC9];
       const POP_R9: [u8; 2] = [0x41, 0x59];
-      let reads = |code: &[u8], reg| x86_bytes_read_reg(code, 0x1000, reg);
+      let reads = |code: &[u8], reg| does_x86_read_register(code, 0x1000, reg);
       assert!(reads(&LEA_RAX_R9_RDX_8, FOURTH));
       assert!(!reads(&LEA_RAX_R9_RDX_8, 8));
       assert!(reads(&TEST_R9_R9, FOURTH));

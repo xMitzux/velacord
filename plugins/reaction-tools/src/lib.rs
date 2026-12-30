@@ -1,25 +1,19 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Tree,
    app,
    build,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -38,7 +32,7 @@ const WHO: u32 = 0;
 const SAME: u32 = 1;
 const REMOVE: u32 = 2;
 const COPY: u32 = 3;
-const GAP_MS: u32 = 350;
+const TIME_BETWEEN: u32 = 350;
 const MOST_PEOPLE: usize = 100;
 const MOST_REACTIONS: usize = 20;
 
@@ -57,9 +51,8 @@ struct Shown {
    _root:    Node,
 }
 
-thread_local! {
-   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
 fn encode(text: &str) -> String {
@@ -148,7 +141,7 @@ async fn fresh_reactions(message: &Message) -> Result<Vec<Reaction>, String> {
       .unwrap_or_else(|| reactions_in(message)))
 }
 
-fn name_of(user: &Tree) -> String {
+fn its_name(user: &Tree) -> String {
    ["global_name", "username"]
       .into_iter()
       .find_map(|key| {
@@ -170,7 +163,7 @@ async fn people(channel: u64, id: u64, reaction: &Reaction) -> Vec<String> {
          response
             .body
             .tree()
-            .map(|list| list.items().iter().map(name_of).collect())
+            .map(|list| list.items().iter().map(its_name).collect())
             .unwrap_or_default()
       },
       Ok(response) => {
@@ -206,7 +199,7 @@ async fn show_who(message: &Message) {
    let mut groups = Vec::new();
    for (index, reaction) in reactions.iter().enumerate() {
       if index > 0 {
-         app::sleep(GAP_MS).await;
+         app::sleep(TIME_BETWEEN).await;
       }
       groups.push((reaction.clone(), people(channel, id, reaction).await));
    }
@@ -304,7 +297,7 @@ async fn change(message: &Message, add: bool) {
    let mut done = 0;
    for (index, reaction) in wanted.iter().enumerate() {
       if index > 0 {
-         app::sleep(GAP_MS).await;
+         app::sleep(TIME_BETWEEN).await;
       }
       match rest::send(
          if add { Method::Put } else { Method::Delete },
@@ -356,11 +349,7 @@ async fn copy_reactions(message: &Message) {
 }
 
 fn child(label: &str, icon: &str, danger: bool) -> Choice {
-   Choice {
-      label: label.to_owned(),
-      icon: Some(Icon::Named(icon.to_owned())),
-      danger,
-   }
+   Choice::new(label).icon(icon).risky_if(danger)
 }
 
 struct ReactionTools;
@@ -373,19 +362,18 @@ struct ReactionTools;
 )]
 impl Plugin for ReactionTools {
    async fn start() -> Result<(), String> {
-      let action = menus::add(ACTION, Menu::Message, &Row {
-         face:       child("Reactions", "Reaction", false),
-         order:      0,
-         asks_first: true,
-         children:   vec![
-            child("See who reacted", "ViewReaction", false),
-            child("React with the same emojis", "ReactionPlus", false),
-            child("Remove my reactions", "RemoveReaction", true),
-            child("Copy reactions", "Copy", false),
-         ],
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ROW.set(Some(action));
+      menus::keep(
+         ACTION,
+         Menu::Message,
+         Row::of(child("Reactions", "Reaction", false))
+            .asking()
+            .with(vec![
+               child("See who reacted", "ViewReaction", false),
+               child("React with the same emojis", "ReactionPlus", false),
+               child("Remove my reactions", "RemoveReaction", true),
+               child("Copy reactions", "Copy", false),
+            ]),
+      )?;
       Ok(())
    }
 

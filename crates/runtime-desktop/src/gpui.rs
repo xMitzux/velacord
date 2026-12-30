@@ -9,10 +9,10 @@ mod general;
 pub mod hosted;
 mod markup;
 mod page;
+mod page_of_plugin;
 mod people;
 mod pictures;
 mod pieces;
-mod plugin_page;
 mod plugins;
 mod raw;
 mod seen;
@@ -38,7 +38,7 @@ use self::actions::{
    Click,
 };
 
-const RELEASE: &str = env!("CARGO_PKG_VERSION");
+pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
 pub fn render_velacord_page(place: *mut RawElement, window: *mut c_void, app: *mut c_void) -> bool {
    let Some(kit) = toolkit::toolkit() else {

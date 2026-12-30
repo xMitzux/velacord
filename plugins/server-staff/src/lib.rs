@@ -1,40 +1,24 @@
-mod cache;
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Tree,
-   Trouble,
    build,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   past,
+   screen,
+   screen::Shown,
    view::{
       Gap,
       Lettering,
       Node,
       Touch,
    },
-};
-
-use crate::cache::{
-   cell_text,
-   first_row,
-   rows,
 };
 
 const MENU: u32 = 1;
@@ -51,7 +35,7 @@ const ADMINISTRATOR: u64 = 1 << 3;
 const MANAGE_SERVER: u64 = 1 << 5;
 const MANAGE_MESSAGES: u64 = 1 << 13;
 const MANAGE_ROLES: u64 = 1 << 28;
-const TIME_OUT: u64 = 1 << 40;
+const RAN_OUT_OF_TIME: u64 = 1 << 40;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Rank {
@@ -82,28 +66,8 @@ struct Page {
    _root:    Node,
 }
 
-thread_local! {
-   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-}
-
-fn bits(value: Option<Tree>) -> u64 {
-   let Some(value) = value else {
-      return 0;
-   };
-   value
-      .as_text()
-      .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.as_id())
-      .unwrap_or(0)
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value
-      .as_text()
-      .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.as_id())
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 fn powers_of(permissions: u64) -> Vec<&'static str> {
@@ -113,7 +77,7 @@ fn powers_of(permissions: u64) -> Vec<&'static str> {
       (MANAGE_ROLES, "Manage roles"),
       (BAN, "Ban"),
       (KICK, "Kick"),
-      (TIME_OUT, "Time out"),
+      (RAN_OUT_OF_TIME, "Time out"),
       (MANAGE_MESSAGES, "Delete messages"),
    ]
    .into_iter()
@@ -125,14 +89,14 @@ fn powers_of(permissions: u64) -> Vec<&'static str> {
 fn rank_of(permissions: u64) -> Option<Rank> {
    if permissions & (ADMINISTRATOR | MANAGE_SERVER) != 0 {
       Some(Rank::Admin)
-   } else if permissions & (BAN | KICK | TIME_OUT | MANAGE_MESSAGES | MANAGE_ROLES) != 0 {
+   } else if permissions & (BAN | KICK | RAN_OUT_OF_TIME | MANAGE_MESSAGES | MANAGE_ROLES) != 0 {
       Some(Rank::Moderator)
    } else {
       None
    }
 }
 
-fn role_color(role: &Tree) -> u32 {
+fn color_of_role(role: &Tree) -> u32 {
    let plain = role.id("color").unwrap_or(0);
    let primary = role.id("colors/primary_color").unwrap_or(0);
    u32::try_from(if plain != 0 { plain } else { primary }).unwrap_or(0) & 0x00FF_FFFF
@@ -143,17 +107,17 @@ fn staff_roles(guild: u64, server: &Tree) -> Vec<StaffRole> {
       .list("roles")
       .iter()
       .filter_map(|role| {
-         let id = id_of(role.at("id"))?;
+         let id = role.id("id")?;
          if id == guild {
             return None;
          }
-         let permissions = bits(role.at("permissions"));
+         let permissions = role.id("permissions").unwrap_or(0);
          Some(StaffRole {
             id,
             name: role
                .text("name")
                .unwrap_or_else(|| "Unnamed role".to_owned()),
-            color: role_color(role),
+            color: color_of_role(role),
             position: role.whole("position").unwrap_or(0),
             rank: rank_of(permissions)?,
             powers: powers_of(permissions),
@@ -166,33 +130,37 @@ fn staff_roles(guild: u64, server: &Tree) -> Vec<StaffRole> {
 }
 
 async fn staff_people(guild: u64, roles: &[StaffRole]) -> Vec<Person> {
-   let found = rows(
-      "SELECT json_extract(CAST(m.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), '$.nick'), \
+   let found = past::rows("SELECT json_extract(CAST(m.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), '$.nick'), \
        json_extract(CAST(u.v AS TEXT), '$.global_name'), json_extract(CAST(u.v AS TEXT), '$.username'), \
        json_extract(CAST(u.v AS TEXT), '$.bot') FROM members m LEFT JOIN users u ON u.k = substr(m.k, 22) \
-       WHERE m.k LIKE ?",
-      vec![format!("{guild:020}:%")],
-   )
+       WHERE m.k LIKE ?", vec![format!("{guild:020}:%")])
    .await;
    let by_id: HashMap<u64, &StaffRole> = roles.iter().map(|role| (role.id, role)).collect();
    let mut people: Vec<(i64, Person)> = Vec::new();
    for row in &found {
-      let Some(list) = cell_text(row.first()).and_then(|text| Tree::parse(&text)) else {
+      let Some(list) = row.tree(0) else {
          continue;
       };
       let best = list
          .items()
          .into_iter()
-         .filter_map(|role| by_id.get(&id_of(Some(role))?).copied())
+         .filter_map(|role| {
+            by_id
+               .get(&Some(role).and_then(|value| value.id(""))?)
+               .copied()
+         })
          .min_by_key(|role| (role.rank, std::cmp::Reverse(role.position)));
       let Some(best) = best else {
          continue;
       };
-      let name = cell_text(row.get(1))
-         .or_else(|| cell_text(row.get(2)))
-         .or_else(|| cell_text(row.get(3)))
+      let name = row
+         .text(1)
+         .or_else(|| row.text(2))
+         .or_else(|| row.text(3))
          .unwrap_or_else(|| "Unknown member".to_owned());
-      let bot = cell_text(row.get(4)).is_some_and(|flag| flag == "1" || flag == "true");
+      let bot = row
+         .text(4)
+         .is_some_and(|flag| flag == "1" || flag == "true");
       people.push((best.position, Person {
          name,
          rank: best.rank,
@@ -227,32 +195,29 @@ fn person_line(person: &Person) -> Option<Node> {
 }
 
 async fn owner_name(guild: u64, owner: u64) -> String {
-   let row = first_row(
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.nick') FROM members WHERE k = ? LIMIT 1",
       vec![format!("{guild:020}:{owner:020}")],
    )
    .await;
-   if let Some(name) = cell_text(row.first()) {
+   if let Some(name) = row.text(0) {
       return name;
    }
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') \
-       FROM users WHERE k = ? LIMIT 1",
-      vec![format!("{owner:020}")],
-   )
+   let row = past::first("SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') \
+       FROM users WHERE k = ? LIMIT 1", vec![format!("{owner:020}")])
    .await;
-   cell_text(row.first())
-      .or_else(|| cell_text(row.get(1)))
+   row.text(0)
+      .or_else(|| row.text(1))
       .unwrap_or_else(|| format!("User {owner}"))
 }
 
 async fn open_team(guild: u64) {
-   let row = first_row(
+   let row = past::first(
       "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1",
       vec![format!("{guild:020}")],
    )
    .await;
-   let Some(server) = cell_text(row.first()).and_then(|text| Tree::parse(&text)) else {
+   let Some(server) = row.tree(0) else {
       screen::toast("This server isn't loaded yet. Open it once and try again");
       return;
    };
@@ -264,7 +229,7 @@ async fn open_team(guild: u64) {
       .unwrap_or_else(|| "this server".to_owned());
    let owner = properties
       .as_ref()
-      .and_then(|properties| id_of(properties.at("owner_id")));
+      .and_then(|properties| properties.id("owner_id"));
    let roles = staff_roles(guild, &server);
    let people = staff_people(guild, &roles).await;
    let owner = match owner {
@@ -401,27 +366,8 @@ struct ServerStaff;
 )]
 impl Plugin for ServerStaff {
    async fn start() -> Result<(), String> {
-      let entry = Row {
-         face:       Choice {
-            label:  "Server team".to_owned(),
-            icon:   Some(Icon::Named("ShieldUser".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      };
-      let action = match menus::add(MENU, On::Guild, &entry) {
-         Err(Trouble::OtherSystem) => {
-            menus::add(MENU, Menu::Message, &Row {
-               asks_first: true,
-               ..entry
-            })
-         },
-         placed => placed,
-      }
-      .map_err(|err| err.name().to_owned())?;
-      ROW.set(Some(action));
+      let entry = Row::new("Server team", "ShieldUser");
+      menus::keep(MENU, On::Guild, entry)?;
       Ok(())
    }
 

@@ -11,27 +11,19 @@ use velacord_sdk::{
 const STRIP: &str = "image-metadata";
 const ANNOUNCE: &str = "image-metadata.toasts";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "enabled",
-      title = "Enabled",
-      about = "Strip metadata from images before they are uploaded.",
-      usual = true
-   )]
-   enabled: bool,
-   #[option(
-      key = "notify",
-      title = "Notify",
-      about = "Show a short toast whenever an image was cleaned.",
-      usual = false
-   )]
-   notify:  bool,
+velacord_sdk::options! {
+   enabled = switch(on),
+      "Enabled",
+      "Strip metadata from images before they are uploaded.";
+
+   notify = switch(off),
+      "Notify",
+      "Show a short toast whenever an image was cleaned.";
 }
 
-thread_local! {
-   static STRIPPING: RefCell<Option<Kept>> = const { RefCell::new(None) };
-   static ANNOUNCING: RefCell<Option<Kept>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STRIPPING: Option<Kept>;
+   ANNOUNCING: Option<Kept>;
 }
 
 fn hold(slot: &'static std::thread::LocalKey<RefCell<Option<Kept>>>, id: &str, wanted: bool) {

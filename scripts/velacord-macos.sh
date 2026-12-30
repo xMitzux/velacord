@@ -66,7 +66,7 @@ main() {
    "$registry" -f "$app" 2>/dev/null || :
 
    if [ -n "$refresh" ] && [ -f "$home/libphoenix.dylib" ]; then
-      echo "Velacord's launcher is up to date."
+      echo "Velacord's launcher is the newest one."
       return
    fi
    echo "Downloading Velacord${channel:+ ($channel)}..."
@@ -101,7 +101,7 @@ check_choices() {
       '' | stable | prerelease) ;;
       *) stop "Velacord has no channel '$channel', only stable and prerelease." ;;
    esac
-   [ "$(uname -s)" = Darwin ] || stop "This installer is for macOS."
+   [ "$(uname -s)" = Darwin ] || stop "This only works on macOS."
    case $site/ in
       https://*) protocol=https ;;
       http://127.0.0.1[:/]* | http://localhost[:/]*) protocol=http ;;
@@ -270,7 +270,7 @@ settings=${LIBDISCORD_DATA_DIR:-$HOME/Library/Application Support/libdiscord}/ve
 loader=$home/libphoenix.dylib
 copy=$home/Velacord.app
 lock=$home/rebuild.lock
-look=5
+look=6
 update= problem=
 [ "${1-}" != --update ] || update=1
 
@@ -481,12 +481,18 @@ make_copy() {
    fi
    /usr/bin/xattr -cr "$bundle"
    name_copy "$bundle/Contents/Info.plist" || give_up "Velacord couldn't set up its copy of Discord Phoenix."
-   /usr/bin/codesign --force --sign - "$bundle" >/dev/null 2>&1 || give_up "Velacord couldn't sign its copy of Discord Phoenix."
+   sign_copy || give_up "Velacord couldn't sign its copy of Discord Phoenix."
    rm -rf "$copy" "$home/Discord.app"
    mv "$bundle" "$copy"
    rmdir "$work"
    echo "$stamp" >"$home/stamp"
    "$registry" -f "$copy" 2>/dev/null
+}
+
+sign_copy() {
+   identifier=$(plist_value "$bundle" CFBundleIdentifier) || return
+   case $identifier in '' | *[!A-Za-z0-9.-]*) return 1 ;; esac
+   /usr/bin/codesign --force --sign - -r="designated => identifier \"$identifier\"" "$bundle" >/dev/null 2>&1
 }
 
 give_up() {

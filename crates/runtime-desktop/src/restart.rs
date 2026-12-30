@@ -10,7 +10,7 @@ use std::{
 };
 
 pub fn restart() -> Result<(), String> {
-   let launcher = phoenix_ui_desktop::launcher().ok_or("the Velacord launcher is not installed")?;
+   let launcher = phoenix_ui_desktop::launcher().ok_or("there's no Velacord launcher here")?;
    leave_to(&launcher, once_we_are_gone(&launcher))
 }
 
@@ -18,7 +18,7 @@ pub fn restart() -> Result<(), String> {
 pub fn restart_in_background() -> Result<(), String> {
    use std::os::windows::process::CommandExt as _;
 
-   let launcher = redirect::own_launcher().ok_or("the Velacord launcher is not installed")?;
+   let launcher = redirect::own_launcher().ok_or("there's no Velacord launcher here")?;
    let mut command = once_we_are_gone(&launcher);
    match redirect::own_arguments() {
       Some(arguments) => command.raw_arg(arguments),

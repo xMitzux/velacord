@@ -1,12 +1,12 @@
 use super::{
    ArgumentRule,
    Choice,
-   ParameterKind,
+   KindOfBranch,
+   KindOfValue,
    Subcommand,
-   SubcommandKind,
 };
 
-const LONGEST_NAME: usize = 32;
+const LETTERS_PER_NAME: usize = 32;
 const LONGEST_DESCRIPTION: usize = 100;
 const MOST: usize = 25;
 
@@ -19,14 +19,15 @@ impl KnownNames<'_> {
    fn take(&mut self, name: &str) -> Result<String, String> {
       let what = self.what;
       let name = name.trim().to_lowercase();
-      let fits = (1..=LONGEST_NAME).contains(&name.chars().count());
+      let fits = (1..=LETTERS_PER_NAME).contains(&name.chars().count());
       if !fits || name.contains(char::is_whitespace) {
          return Err(format!(
-            "{what} {name:?} needs a name of 1 to {LONGEST_NAME} characters without spaces"
+            "{what} {name:?} can't be named like that: 1 to {LETTERS_PER_NAME} characters and no \
+             spaces"
          ));
       }
       if self.used.contains(&name) {
-         return Err(format!("{what} {name:?} is declared twice"));
+         return Err(format!("{what} {name:?} exists more than once"));
       }
       self.used.push(name.clone());
       Ok(name)
@@ -41,7 +42,7 @@ fn describe(description: &str, name: &str) -> String {
 
 pub fn validate(parameters: Vec<ArgumentRule>) -> Result<Vec<ArgumentRule>, String> {
    if parameters.len() > MOST {
-      return Err(format!("more than {MOST} parameters"));
+      return Err(format!("a command can't have over {MOST} parameters"));
    }
    let mut names = KnownNames {
       what: "parameter",
@@ -54,7 +55,7 @@ pub fn validate(parameters: Vec<ArgumentRule>) -> Result<Vec<ArgumentRule>, Stri
       if parameter.required && optional {
          let name = &parameter.name;
          return Err(format!(
-            "required parameter {name:?} comes after an optional one"
+            "{name:?} is required, so it can't follow an optional one"
          ));
       }
       optional = !parameter.required;
@@ -78,57 +79,63 @@ fn problem(parameter: &ArgumentRule) -> Option<String> {
       ..
    } = parameter;
    let takes = kind.facts().words;
-   let text = *kind == ParameterKind::Text;
+   let text = *kind == KindOfValue::Text;
    let has_bounds = floor_value.or(*ceiling_value).is_some();
    let has_lengths = min_chars.or(*max_chars).is_some();
 
    if choices.len() > MOST {
-      return Some(format!("{name} has more than {MOST} choices"));
+      return Some(format!("{name} offers over {MOST} choices"));
    }
    if !choices.is_empty() && !text && !kind.counts() {
-      return Some(format!("{name} takes {takes}, which has no choices"));
+      return Some(format!("{name} is for {takes}, choices don't work there"));
    }
    if let Some(Choice { name: choice, .. }) = choices.iter().find(|choice| !fits(*kind, choice)) {
       return Some(format!(
-         "{name}'s choice {choice:?} needs a name and {takes}"
+         "the choice {choice:?} of {name} has to have a name and be {takes}"
       ));
    }
    if has_bounds && !kind.counts() {
-      return Some(format!("{name} takes {takes}, which has no bounds"));
+      return Some(format!(
+         "{name} is for {takes}, a lowest and highest don't work there"
+      ));
    }
    if has_lengths && !text {
-      return Some(format!("{name} takes {takes}, which has no length"));
+      return Some(format!(
+         "{name} is for {takes}, a length doesn't work there"
+      ));
    }
-   if !parameter.channel_types.is_empty() && *kind != ParameterKind::Channel {
-      return Some(format!("{name} takes {takes}, not a channel"));
+   if !parameter.channel_types.is_empty() && *kind != KindOfValue::Channel {
+      return Some(format!(
+         "{name} is for {takes}, kinds of channels don't work there"
+      ));
    }
    if parameter.suggested && !(text && choices.is_empty()) {
       return Some(format!(
-         "{name} only takes suggestions as text without choices"
+         "{name} can only suggest things if it's text and has no choices"
       ));
    }
    let low = floor_value.unwrap_or(f64::MIN);
    let high = ceiling_value.unwrap_or(f64::MAX);
    let lengths = min_chars.unwrap_or(0)..=max_chars.unwrap_or(u32::MAX);
    if !low.is_finite() || !high.is_finite() || low > high || lengths.is_empty() {
-      return Some(format!("{name}'s bounds are out of order"));
+      return Some(format!("the lowest of {name} is above its highest"));
    }
    None
 }
 
-fn fits(kind: ParameterKind, choice: &Choice) -> bool {
+fn fits(kind: KindOfValue, choice: &Choice) -> bool {
    let given = choice.value.kind();
-   let widens = kind == ParameterKind::Number && given == ParameterKind::Integer;
+   let widens = kind == KindOfValue::Number && given == KindOfValue::Integer;
    !choice.name.trim().is_empty() && (given == kind || widens)
 }
 
-pub fn validate_subcommands(subcommands: Vec<Subcommand>) -> Result<Vec<Subcommand>, String> {
+pub fn check_branches(subcommands: Vec<Subcommand>) -> Result<Vec<Subcommand>, String> {
    check_level(subcommands, true)
 }
 
 fn check_level(level: Vec<Subcommand>, groups: bool) -> Result<Vec<Subcommand>, String> {
    if !(1..=MOST).contains(&level.len()) {
-      return Err(format!("a group holds 1 to {MOST} subcommands"));
+      return Err(format!("a group can have 1 to {MOST} subcommands"));
    }
    let mut names = KnownNames {
       what: "subcommand",
@@ -137,12 +144,10 @@ fn check_level(level: Vec<Subcommand>, groups: bool) -> Result<Vec<Subcommand>, 
    let checked = level.into_iter().map(|subcommand| {
       let name = names.take(&subcommand.name)?;
       let kind = match subcommand.kind {
-         SubcommandKind::Leaf(parameters) => SubcommandKind::Leaf(validate(parameters)?),
-         SubcommandKind::Group(level) if groups => {
-            SubcommandKind::Group(check_level(level, false)?)
-         },
-         SubcommandKind::Group(_) => {
-            return Err(format!("group {name:?} sits in another group"));
+         KindOfBranch::Leaf(parameters) => KindOfBranch::Leaf(validate(parameters)?),
+         KindOfBranch::Group(level) if groups => KindOfBranch::Group(check_level(level, false)?),
+         KindOfBranch::Group(_) => {
+            return Err(format!("the group {name:?} is inside another one"));
          },
       };
       Ok(Subcommand {

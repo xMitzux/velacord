@@ -1,10 +1,7 @@
 use velacord_sdk::{
+   ToJson,
    Tree,
-   app,
-   past::{
-      self,
-      Cell,
-   },
+   past,
 };
 
 use crate::copies;
@@ -25,38 +22,22 @@ impl Home {
    }
 }
 
-pub fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Nothing | Cell::Whole(_) | Cell::Number(_) => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-pub async fn rows(query: String, args: Vec<String>) -> Vec<Vec<Cell>> {
-   match past::ask(query, args).await {
-      Ok(found) => found.rows,
-      Err(err) => {
-         app::warn(&format!("asking Discord's cache: {err}"));
-         Vec::new()
-      },
-   }
-}
-
-async fn first_text(query: &str, arg: String) -> Option<String> {
-   cell_text(rows(query.to_owned(), vec![arg]).await.first()?.first())
+async fn text_that_comes_first(query: &str, arg: String) -> Option<String> {
+   past::rows(&query.to_owned(), vec![arg])
+      .await
+      .first()?
+      .text(0)
 }
 
 pub async fn message(id: u64, channel: Option<u64>) -> Option<Tree> {
    let found = match channel {
       Some(channel) => {
          let query = "SELECT CAST(v AS TEXT) FROM messages WHERE k = ? LIMIT 1";
-         first_text(query, format!("{channel:020}:{id:020}")).await
+         text_that_comes_first(query, format!("{channel:020}:{id:020}")).await
       },
       None => {
          let query = "SELECT CAST(v AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1";
-         first_text(query, format!("%:{id:020}")).await
+         text_that_comes_first(query, format!("%:{id:020}")).await
       },
    };
    let found = found?;
@@ -66,7 +47,7 @@ pub async fn message(id: u64, channel: Option<u64>) -> Option<Tree> {
 
 pub async fn home_of(channel: u64) -> Home {
    let query = "SELECT k FROM channels WHERE k LIKE ? LIMIT 1";
-   let key = first_text(query, format!("%:{channel:020}")).await;
+   let key = text_that_comes_first(query, format!("%:{channel:020}")).await;
    match key
       .as_deref()
       .and_then(|key| key.split(':').next()?.parse().ok())
@@ -78,32 +59,22 @@ pub async fn home_of(channel: u64) -> Home {
 }
 
 pub async fn nicknames(server: u64, people: &[u64]) -> Vec<(u64, String)> {
-   if people.is_empty() {
-      return Vec::new();
-   }
-   let marks = vec!["?"; people.len()].join(",");
-   let query = format!(
-      "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.nick') FROM members WHERE k IN ({marks})"
-   );
+   let query = "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.nick') FROM members \
+                WHERE k IN (SELECT value FROM json_each(?))";
    let keys = people
       .iter()
       .map(|person| format!("{server:020}:{person:020}"))
-      .collect();
-   rows(query, keys)
-      .await
+      .collect::<Vec<_>>();
+   let found = past::rows(query, vec![keys.to_json()]).await;
+   let named = found
       .iter()
-      .filter_map(|row| {
-         Some((
-            cell_text(row.first())?.parse().ok()?,
-            cell_text(row.get(1))?,
-         ))
-      })
-      .collect()
+      .filter_map(|row| row.number(0).zip(row.text(1)));
+   named.collect()
 }
 
 pub async fn roles(server: u64) -> Vec<(u64, String)> {
    let query = "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1";
-   let Some(roles) = first_text(query, format!("{server:020}"))
+   let Some(roles) = text_that_comes_first(query, format!("{server:020}"))
       .await
       .as_deref()
       .and_then(Tree::parse)

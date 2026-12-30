@@ -50,7 +50,7 @@ fn keeps_a_link_with_nothing_to_strip() {
 fn strips_trackers_from_a_message_someone_else_sent() {
    with_plugin(|app| {
       let tracked = Message::new(900).text("https://example.com/post?utm_source=mail&id=3");
-      let shown = app.passes_on(&tracked).expect("Discord takes the message");
+      let shown = app.send_in(&tracked).expect("Discord lets the message in");
       assert_eq!(shown.at("/content"), "https://example.com/post?id=3");
    });
 }

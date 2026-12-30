@@ -1,12 +1,8 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
@@ -15,10 +11,6 @@ use velacord_sdk::{
 
 const FENCE: &str = "```";
 const MOST_CHOICES: usize = 12;
-
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-}
 
 struct Block {
    language: Option<String>,
@@ -121,18 +113,11 @@ struct CopyCodeBlocks;
 )]
 impl Plugin for CopyCodeBlocks {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Copy code".to_owned(),
-            icon:   Some(Icon::Named("AngleBrackets".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         0u32,
+         Menu::Message,
+         Row::new("Copy code", "AngleBrackets").asking(),
+      )?;
       Ok(())
    }
 
@@ -152,19 +137,9 @@ impl Plugin for CopyCodeBlocks {
                .iter()
                .take(MOST_CHOICES)
                .enumerate()
-               .map(|(index, block)| {
-                  Choice {
-                     label:  block.label(index + 1),
-                     icon:   None,
-                     danger: false,
-                  }
-               })
+               .map(|(index, block)| Choice::new(block.label(index + 1)))
                .collect();
-            rows.push(Choice {
-               label:  format!("All {count} blocks"),
-               icon:   None,
-               danger: false,
-            });
+            rows.push(Choice::new(format!("All {count} blocks")));
             let all = rows.len() - 1;
             let Some(picked) = screen::ask(Some("Copy which code?".to_owned()), None, rows).await
             else {

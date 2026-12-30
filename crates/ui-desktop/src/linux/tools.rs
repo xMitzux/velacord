@@ -43,11 +43,11 @@ pub fn leave_running(mut command: Command) -> Result<(), Error> {
    let mut child = command
       .spawn()
       .map_err(|err| Error::new(format!("{program}: {err}")))?;
-   crate::in_background("velacord-reap", move || {
+   crate::run_beside("velacord-reap", move || {
       match child.wait() {
          Ok(status) if !status.success() => log::info!("desktop ui: {program} ended with {status}"),
          Ok(_) => {},
-         Err(err) => log::info!("desktop ui: {program}: {err}"),
+         Err(err) => log::info!("trouble with {program}: {err}"),
       }
    });
    Ok(())

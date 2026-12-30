@@ -1,13 +1,13 @@
 use velacord_sdk::{
    FromJson as _,
    ToJson as _,
+   stay,
+   wording,
 };
 mod gif;
 mod giphy;
 mod tenor;
 mod web;
-
-use std::cell::RefCell;
 
 use gif::{
    Ask,
@@ -54,25 +54,14 @@ const PICKED_REPORT: &str = "/gifs/select";
 const MOST_RESULTS: usize = 100;
 const USUAL_TRENDING: usize = 50;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Provider {
-   #[offer(value = "tenor", label = "Tenor")]
-   Tenor,
-   #[offer(value = "giphy", label = "Giphy")]
-   Giphy,
-   #[offer(value = "klipy", label = "Klipy (Discord's own)")]
-   Klipy,
-}
-
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "provider",
-      title = "GIF provider",
-      about = "The site the GIF picker shows results from. The menu in the GIF picker switches it too",
-      usual = Provider::Tenor
-   )]
-   provider: Provider,
+velacord_sdk::options! {
+   provider = one_of Provider {
+      *Tenor "Tenor",
+      Giphy "Giphy",
+      Klipy "Klipy, as Discord does it",
+   },
+      "GIF provider",
+      "The site the GIF picker shows results from. The menu in the GIF picker switches it too";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -85,22 +74,16 @@ enum Hook {
    PickKlipy,
 }
 
-impl Hook {
-   const fn picks(self) -> Option<Provider> {
-      match self {
-         Self::PickTenor => Some(Provider::Tenor),
-         Self::PickGiphy => Some(Provider::Giphy),
-         Self::PickKlipy => Some(Provider::Klipy),
-         Self::Answers | Self::Reports | Self::Menu => None,
-      }
-   }
-}
-
-const MENU_ROWS: [(Hook, Provider, &str); 3] = [
+const ROWS_FOR_MENU: [(Hook, Provider, &str); 3] = [
    (Hook::PickTenor, Provider::Tenor, "Tenor"),
    (Hook::PickGiphy, Provider::Giphy, "Giphy"),
    (Hook::PickKlipy, Provider::Klipy, "Klipy"),
 ];
+
+fn picked_with(hook: Hook) -> Option<Provider> {
+   let row = ROWS_FOR_MENU.iter().find(|row| row.0 == hook)?;
+   Some(row.1)
+}
 
 struct Menu {
    _mounted: Shown,
@@ -110,12 +93,11 @@ struct Menu {
 
 #[derive(Default)]
 struct State {
-   interceptors: Vec<rest::Watch>,
-   menu:         Option<Menu>,
+   menu: Option<Menu>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn row(name: &str, ticked: bool) -> Part {
@@ -128,16 +110,10 @@ fn row(name: &str, ticked: bool) -> Part {
 fn build_menu(chosen: Provider) -> Result<Menu, Trouble> {
    let button = Node::new(
       Hook::Menu.into(),
-      &Part::Button(Button {
-         label:    "GIF provider".to_owned(),
-         icon:     None,
-         look:     ButtonLook::Second,
-         active:   false,
-         disabled: false,
-      }),
+      &Part::from(Button::new("GIF provider", ButtonLook::Second)),
    )?;
-   let mut rows = Vec::with_capacity(MENU_ROWS.len());
-   for (hook, provider, name) in MENU_ROWS {
+   let mut rows = Vec::with_capacity(ROWS_FOR_MENU.len());
+   for (hook, provider, name) in ROWS_FOR_MENU {
       let entry = Node::new(hook.into(), &row(name, provider == chosen))?;
       button.put(&entry, None);
       rows.push(entry);
@@ -155,7 +131,7 @@ fn tick(chosen: Provider) {
       let Some(menu) = &state.menu else {
          return;
       };
-      for (entry, (_, provider, name)) in menu.rows.iter().zip(MENU_ROWS) {
+      for (entry, (_, provider, name)) in menu.rows.iter().zip(ROWS_FOR_MENU) {
          if let Err(err) = entry.change(&row(name, provider == chosen)) {
             app::warn(&format!(
                "gif-provider-switcher: the menu shows an old choice: {}",
@@ -180,11 +156,7 @@ fn move_old_choice() -> Result<(), String> {
 }
 
 fn parameter(request: &Request, name: &str) -> Option<String> {
-   request
-      .query
-      .iter()
-      .find(|(key, value)| key == name && !value.is_empty())
-      .map(|(_, value)| value.clone())
+   rest::asked(&request.query, name).and_then(wording::filled)
 }
 
 fn ask_in(request: &Request, usual_limit: usize) -> Ask {
@@ -200,7 +172,7 @@ fn ask_in(request: &Request, usual_limit: usize) -> Ask {
 }
 
 #[derive(velacord_sdk::ToJson)]
-struct FrontPage {
+struct PageAtFront {
    categories: Vec<Category>,
    gifs:       Vec<Gif>,
 }
@@ -250,13 +222,13 @@ impl Service {
       }
    }
 
-   async fn front_page(self, ask: &Ask) -> Result<String, String> {
+   async fn page_at_front(self, ask: &Ask) -> Result<String, String> {
       let categories = match self {
          Self::Tenor => tenor::categories(ask).await?,
          Self::Giphy => giphy::categories(ask).await?,
       };
       let gifs = self.trending(ask).await?;
-      Ok(FrontPage { categories, gifs }.to_json())
+      Ok(PageAtFront { categories, gifs }.to_json())
    }
 
    async fn answer(self, request: &Request) -> Option<Result<String, String>> {
@@ -269,7 +241,7 @@ impl Service {
          "/gifs/search" if !ask.words.is_empty() => Some(self.search(&ask).await),
          "/gifs/suggest" if !ask.words.is_empty() => Some(self.suggest(&ask).await),
          "/gifs/trending-gifs" => Some(self.trending(&ask).await.map(|gifs| gifs.to_json())),
-         "/gifs/trending" => Some(self.front_page(&Ask { limit: 1, ..ask }).await),
+         "/gifs/trending" => Some(self.page_at_front(&Ask { limit: 1, ..ask }).await),
          _ => None,
       }
    }
@@ -289,14 +261,14 @@ struct GifProviderSwitcher;
 impl Plugin for GifProviderSwitcher {
    async fn start() -> Result<(), String> {
       move_old_choice()?;
-      let answers = rest::hold_answers(
+      stay(rest::hold_answers(
          Hook::Answers,
          &Route::to(Target::Path(GIF_REQUESTS.to_owned())).only(Method::Get),
-      );
-      let reports = rest::hold_requests(
+      ));
+      stay(rest::hold_requests(
          Hook::Reports,
          &Route::to(Target::Path(PICKED_REPORT.to_owned())).only(Method::Post),
-      );
+      ));
       let menu = build_menu(Options::load().provider);
       if let Err(err) = &menu {
          app::note(&format!(
@@ -305,7 +277,6 @@ impl Plugin for GifProviderSwitcher {
          ));
       }
       STATE.with_borrow_mut(|state| {
-         state.interceptors = vec![answers, reports];
          state.menu = menu.ok();
       });
       Ok(())
@@ -339,7 +310,7 @@ impl Plugin for GifProviderSwitcher {
    }
 
    async fn touched(tag: Hook, event: Touch, _place: Spot) {
-      let (Some(provider), Touch::Switched(_)) = (tag.picks(), event) else {
+      let (Some(provider), Touch::Switched(_)) = (picked_with(tag), event) else {
          return;
       };
       if !options::change(SETTING, &Value::Text(provider.name().to_owned())) {

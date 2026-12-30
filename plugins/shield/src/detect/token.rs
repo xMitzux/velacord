@@ -1,5 +1,7 @@
 use std::sync::LazyLock;
 
+use velacord_sdk::coding;
+
 use super::pattern::Pattern;
 
 static TOKEN: LazyLock<Pattern> = LazyLock::new(|| {
@@ -8,34 +10,9 @@ static TOKEN: LazyLock<Pattern> = LazyLock::new(|| {
 static MFA_TOKEN: LazyLock<Pattern> =
    LazyLock::new(|| Pattern::new(r"\bmfa\.[A-Za-z0-9_-]{20,}\b"));
 
-fn sextet(byte: u8) -> Option<u32> {
-   match byte {
-      b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-      b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-      b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-      b'+' | b'-' => Some(62),
-      b'/' | b'_' => Some(63),
-      _ => None,
-   }
-}
-
 pub fn base64url_to_text(part: &str) -> Option<String> {
-   let part = part.trim_end_matches('=');
-   if part.len() % 4 == 1 {
-      return None;
-   }
-   let mut out = String::new();
-   let mut buffer = 0u32;
-   let mut bits = 0;
-   for byte in part.bytes() {
-      buffer = (buffer << 6) | sextet(byte)?;
-      bits += 6;
-      if bits >= 8 {
-         bits -= 8;
-         out.push(char::from(((buffer >> bits) & 0xFF) as u8));
-      }
-   }
-   Some(out)
+   let bytes = coding::from_base64(part)?;
+   Some(bytes.into_iter().map(char::from).collect())
 }
 
 pub fn contains_own_token(text: &str, user_id: &str) -> bool {

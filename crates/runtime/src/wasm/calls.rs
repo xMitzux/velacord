@@ -23,7 +23,10 @@ use crate::wasm::{
    bindings::velacord::api::view::Touch,
    lock,
    places,
-   session::Session,
+   session::{
+      Call,
+      Session,
+   },
    trouble::Trouble,
 };
 
@@ -48,15 +51,12 @@ impl Target {
 }
 
 pub(crate) fn touched(session: &Arc<Session>, tag: u32, touch: Touch) {
-   let spot = places::here();
-   session.run(Box::new(move |accessor, exports| {
-      Box::pin(async move {
-         match &exports.touch {
-            Some(ui) => ui.call_touched(accessor, tag, touch, spot).await,
-            None => Ok(()),
-         }
-      })
-   }));
+   session.run(Call::Touched {
+      tag,
+      touch,
+      spot: places::here(),
+      page: None,
+   });
 }
 
 pub struct Entry<T> {
@@ -102,7 +102,7 @@ impl<T> Registry<T> {
    }
 }
 
-pub(crate) fn hand_over<T: Send + 'static>(
+pub(crate) fn pass_along<T: Send + 'static>(
    accessor: &Accessor<Guest>,
    thing: T,
 ) -> wasmtime::Result<Resource<T>> {
@@ -120,7 +120,7 @@ pub(crate) fn ask<R: Send + 'static>(
    + 'static,
 ) -> Option<R> {
    let (answer, answered) = mpsc::channel();
-   session.run(Box::new(move |accessor, exports| {
+   session.run(Call::Own(Box::new(move |accessor, exports| {
       Box::pin(async move {
          let given = call(accessor, exports).await?;
          if answer.send(given).is_err() {
@@ -128,7 +128,7 @@ pub(crate) fn ask<R: Send + 'static>(
          }
          Ok(())
       })
-   }));
+   })));
    answered.recv_timeout(most).ok()
 }
 
@@ -143,6 +143,11 @@ impl Guest {
 
    pub(crate) fn keep<T: Send + 'static>(&mut self, thing: T) -> Result<Resource<T>, Trouble> {
       self.table.push(thing).map_err(|_| Trouble::Failed)
+   }
+
+   pub(crate) fn release<T: 'static>(&mut self, thing: Resource<T>) -> wasmtime::Result<()> {
+      self.table.delete(thing)?;
+      Ok(())
    }
 }
 

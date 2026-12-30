@@ -28,6 +28,7 @@ pub(super) struct Manifest {
    version:             Option<String>,
    author:              Option<String>,
    description:         Option<String>,
+   risk:                Option<String>,
 }
 
 impl Manifest {
@@ -43,21 +44,18 @@ impl Manifest {
    }
 
    pub(super) fn checked(name: &str, bytes: &[u8]) -> Result<Self, WasmError> {
-      let manifest = Self::read(bytes).ok_or_else(|| {
-         WasmError::Manifest {
-            name: name.to_owned(),
-         }
-      })?;
+      let manifest = Self::read(bytes)
+         .ok_or_else(|| WasmError::of(name, "its velacord:manifest can't be read as JSON"))?;
       let min = manifest
          .min_velacord
          .as_deref()
          .filter(|_| manifest.platform.supported());
       match min {
          Some(min) if crate::update::outdated(min) => {
-            Err(WasmError::TooOld {
-               name: name.to_owned(),
-               min:  min.to_owned(),
-            })
+            Err(WasmError::of(
+               name,
+               format!("it only runs on Velacord {min} and newer"),
+            ))
          },
          _ => Ok(manifest),
       }
@@ -76,6 +74,7 @@ impl Manifest {
          default_off:  self.off_by_default(),
          platform:     self.platform,
          description:  self.description,
+         risk:         self.risk.filter(|risk| !risk.trim().is_empty()),
          version:      self.version,
          author:       self.author,
          min_velacord: self.min_velacord,
@@ -85,7 +84,7 @@ impl Manifest {
 }
 
 #[must_use]
-pub fn version_of(bytes: &[u8]) -> Option<String> {
+pub fn version_in(bytes: &[u8]) -> Option<String> {
    Manifest::read(bytes)?.version
 }
 
@@ -119,20 +118,13 @@ pub(super) fn needs(import: &str) -> Option<Option<Permission>> {
    Some(Some(permission))
 }
 
-pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
-   let imports = own_imports(bytes).map_err(|err| {
-      WasmError::Compile {
-         name:    name.to_owned(),
-         message: err.to_string(),
-      }
-   })?;
+pub fn rights_in(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
+   let imports = own_imports(bytes).map_err(|err| WasmError::not_compiled(name, err))?;
    if imports
       .iter()
       .any(|import| import.starts_with(OLD_INTERFACE))
    {
-      return Err(WasmError::Outdated {
-         name: name.to_owned(),
-      });
+      return Err(WasmError::Outdated(name.to_owned()));
    }
    let needed = imports.into_iter().filter_map(needs).flatten();
    Ok(Permissions(needed.collect()))
@@ -186,11 +178,24 @@ pub(super) mod tests {
    }
 
    #[test]
+   fn only_a_plugin_that_names_a_risk_has_one() {
+      let risk = |text: &str| Manifest::read(&plugin_with(text)).unwrap().header().risk;
+      assert_eq!(risk(r#"{"warning":"Keeps notes on this PC"}"#), None);
+      assert_eq!(risk(r#"{"risk":" "}"#), None);
+      let told = risk(r#"{"warning":"Keeps notes","risk":"Discord may not like it"}"#);
+      assert_eq!(told.as_deref(), Some("Discord may not like it"));
+   }
+
+   #[test]
    fn only_a_readable_manifest_counts() {
       assert!(Manifest::read(&plugin_with("not json")).is_none());
       assert!(Manifest::read(b"no wasm at all").is_none());
       let old = Manifest::checked("a", &plugin_with(r#"{"min-velacord":"9999.1.1"}"#));
-      assert!(matches!(old, Err(WasmError::TooOld { min, .. }) if min == "9999.1.1"));
+      let old = old.err().map(|err| err.to_string());
+      assert_eq!(
+         old.as_deref(),
+         Some("a: it only runs on Velacord 9999.1.1 and newer")
+      );
       let foreign = plugin_with(r#"{"min-velacord":"9999.1.1","platform":"toaster"}"#);
       assert!(Manifest::checked("a", &foreign).is_ok());
    }
@@ -235,8 +240,8 @@ pub(super) mod tests {
    #[test]
    fn a_plugin_for_the_old_interface_is_known_by_its_imports() {
       let web = importing("velacord:api/web@1.0.0", "{}");
-      assert_eq!(grants_of("a", &web).unwrap().declared(), [Permission::Http]);
-      let old = grants_of("a", &importing("velacord:plugin/http@0.1.0", "{}")).unwrap_err();
+      assert_eq!(rights_in("a", &web).unwrap().declared(), [Permission::Http]);
+      let old = rights_in("a", &importing("velacord:plugin/http@0.1.0", "{}")).unwrap_err();
       assert_eq!(
          old.to_string(),
          "a: made for an older Velacord, it needs a new version"

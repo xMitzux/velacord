@@ -4,7 +4,7 @@ use std::{
 };
 
 use phoenix_runtime::{
-   PluginInfo,
+   PluginFacts,
    PluginSystems,
    repos::{
       self,
@@ -32,7 +32,7 @@ use super::{
       Ui,
    },
    commands,
-   page::search_bar,
+   page::field_above,
    plugins::{
       Search,
       frame,
@@ -41,14 +41,14 @@ use super::{
       shown_of,
    },
    raw::{
-      RawDiv,
+      BareBox,
       gpui_px,
    },
    style::Style,
    view,
    words,
 };
-use crate::modal::PageField;
+use crate::modal::FieldOnPage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Support {
@@ -58,11 +58,11 @@ pub(super) enum Support {
 }
 
 impl Support {
-   const GROUPS: [Option<Self>; 4] = [
-      None,
-      Some(Self::Full),
-      Some(Self::Partial),
-      Some(Self::Missing),
+   const GROUPS: [(Option<Self>, &str); 4] = [
+      (None, "All"),
+      (Some(Self::Full), "Works on desktop"),
+      (Some(Self::Partial), "Partly works on desktop"),
+      (Some(Self::Missing), "Not for desktop"),
    ];
 
    pub(super) fn of(name: &str, platform: &PluginSystems) -> Self {
@@ -76,16 +76,7 @@ impl Support {
       }
    }
 
-   const fn group_name(group: Option<Self>) -> &'static str {
-      match group {
-         None => "All",
-         Some(Self::Full) => "Works on desktop",
-         Some(Self::Partial) => "Partly works on desktop",
-         Some(Self::Missing) => "Not for desktop",
-      }
-   }
-
-   pub(super) fn badge(self, ui: &Ui) -> Option<RawDiv> {
+   pub(super) fn badge(self, ui: &Ui) -> Option<BareBox> {
       const PARTIAL: [Hsla; 2] = [[0.11, 0.92, 0.72, 1.0], [0.10, 0.85, 0.52, 0.14]];
       const MISSING: [Hsla; 2] = [[0.76, 0.86, 0.82, 1.0], [0.76, 0.72, 0.62, 0.18]];
       let (label, [text, background]) = match self {
@@ -97,10 +88,15 @@ impl Support {
    }
 }
 
-pub(super) fn draw(ui: &Ui, root: RawDiv, all: &[PluginInfo], search: Option<PageField>) -> RawDiv {
+pub(super) fn draw(
+   ui: &Ui,
+   root: BareBox,
+   all: &[PluginFacts],
+   search: Option<FieldOnPage>,
+) -> BareBox {
    let group = view::now().group;
    let (bar, query) = tools(ui, search, group);
-   repos::fetch_all(false);
+   repos::load_each(false);
    let added = repos::list();
    let repositories = (!added.is_empty()).then(|| repositories(ui, &added));
    let (official, message) = official(ui);
@@ -121,6 +117,7 @@ pub(super) fn draw(ui: &Ui, root: RawDiv, all: &[PluginInfo], search: Option<Pag
       let wanted = group.is_none_or(|group| Support::of(&item.name, &item.platform) == group);
       wanted && search.finds_plugin(&item.name, Some(&item.description))
    });
+   items.sort_by_key(|item| !search.finds_plugin(&item.name, None));
    let number = group.map_or(0, |group| group as u8 + 1);
    let most = shown_of(format!("catalog|{number}|{}", search.words()));
    let installed = Installed {
@@ -149,18 +146,15 @@ impl Installed<'_> {
    }
 }
 
-fn tools(ui: &Ui, search: Option<PageField>, group: Option<Support>) -> (RawDiv, String) {
+fn tools(ui: &Ui, search: Option<FieldOnPage>, group: Option<Support>) -> (BareBox, String) {
    const WIDE: f32 = 190.0;
    let choice = Choice {
       id:      "velacord-catalog-filter",
       options: Support::GROUPS
          .iter()
-         .map(|&group| {
-            let pick = click(move || view::select_group(group));
-            (Support::group_name(group), pick)
-         })
+         .map(|&(group, name)| (name, click(move || view::select_group(group))))
          .collect(),
-      chosen:  Support::GROUPS.iter().position(|one| *one == group),
+      chosen:  Support::GROUPS.iter().position(|(one, _)| *one == group),
       none:    "",
    };
    let buttons = ui.buttons(ui.row(6.0), [
@@ -182,7 +176,7 @@ fn tools(ui: &Ui, search: Option<PageField>, group: Option<Support>) -> (RawDiv,
    };
    let native = ui.native_choice(&choice, gpui_px(WIDE));
    let (picker, menu) = native.map_or_else(own, |picker| (picker, None));
-   let (bar, query) = search_bar(ui, search);
+   let (bar, query) = field_above(ui, search);
    let row = ui.spread_row(10.0).with(picker).with(buttons);
    (bar.with(row).with_all(menu), query)
 }
@@ -196,22 +190,22 @@ const fn message_card(line: f32) -> Card {
    }
 }
 
-fn official(ui: &Ui) -> (Vec<CatalogPlugin>, Option<RawDiv>) {
+fn official(ui: &Ui) -> (Vec<CatalogPlugin>, Option<BareBox>) {
    let catalog = update::catalog();
    let message = match catalog {
       Catalog::Loaded(items) => return (items, None),
       Catalog::Unasked | Catalog::Loading => {
          if matches!(catalog, Catalog::Unasked) {
-            update::fetch_catalog();
+            update::bring_catalog();
          }
-         ui.card(&message_card(0.18)).with(ui.kit.text_block(
-            "Loading the plugin catalog...",
-            "Loading official plugins from assets.velacord.dev.",
+         ui.card(&message_card(0.18)).with(ui.kit.block_of_text(
+            "Fetching all plugins...",
+            "Everything official lives on assets.velacord.dev.",
          ))
       },
       Catalog::Failed(err) => {
          let reason = words::with_reason(
-            "The catalog did not load",
+            "No catalog came back",
             &err,
             "Check your internet connection and try again.",
          );
@@ -220,8 +214,8 @@ fn official(ui: &Ui) -> (Vec<CatalogPlugin>, Option<RawDiv>) {
             "Try again",
             click(commands::refresh_catalog),
          );
-         ui.card(&message_card(0.22)).with(ui.action_row(
-            "Could not reach the plugin catalog",
+         ui.card(&message_card(0.22)).with(ui.row_with_action(
+            "The plugin catalog can't be reached",
             &reason,
             again.primary(),
          ))
@@ -230,16 +224,16 @@ fn official(ui: &Ui) -> (Vec<CatalogPlugin>, Option<RawDiv>) {
    (Vec::new(), Some(message))
 }
 
-fn repositories(ui: &Ui, added: &[PluginRepo]) -> RawDiv {
+fn repositories(ui: &Ui, added: &[PluginRepo]) -> BareBox {
    let card = ui.card(&Card {
       gap:   10.0,
       pad:   14.0,
       round: 8.0,
       line:  0.22,
    });
-   let about = ui.kit.text_block(
+   let about = ui.kit.block_of_text(
       "Plugin repositories",
-      "Velacord does not review plugins from these. Install only from people you trust.",
+      "Nobody at Velacord checks plugins from here. Only install from people you trust.",
    );
    let rows = added
       .iter()
@@ -248,7 +242,7 @@ fn repositories(ui: &Ui, added: &[PluginRepo]) -> RawDiv {
    card.with(about).with_all(rows)
 }
 
-fn repository(ui: &Ui, number: usize, repo: &PluginRepo) -> RawDiv {
+fn repository(ui: &Ui, number: usize, repo: &PluginRepo) -> BareBox {
    let (status, color) = match &repo.state {
       Fetch::Unasked | Fetch::Loading => ("Loading...".to_owned(), ui.colors.muted),
       Fetch::Loaded(items) => {
@@ -258,7 +252,7 @@ fn repository(ui: &Ui, number: usize, repo: &PluginRepo) -> RawDiv {
          )
       },
       Fetch::Failed(err) => {
-         let lead = "Could not load this repository";
+         let lead = "This repository can't be loaded";
          (
             words::with_reason(lead, err, "Try again later."),
             ui.colors.bad,
@@ -278,27 +272,35 @@ fn repository(ui: &Ui, number: usize, repo: &PluginRepo) -> RawDiv {
    ui.buttons(ui.spread_row(12.0).with(text), [remove.critical()])
 }
 
-fn card(ui: &Ui, item: &CatalogPlugin, installed: bool) -> RawDiv {
+fn card(ui: &Ui, item: &CatalogPlugin, installed: bool) -> BareBox {
+   let notes: Vec<_> = [&item.risk, &item.warning]
+      .into_iter()
+      .flatten()
+      .map(String::as_str)
+      .filter(|note| !note.is_empty())
+      .collect();
    let mut about = item.description.clone();
-   if let Some(note) = item.warning.as_deref().filter(|note| !note.is_empty()) {
-      about.push_str(" · Note: ");
-      about.push_str(note);
+   if !notes.is_empty() {
+      about.extend([" · Note: ", &notes.join(" ")]);
    }
-   let mut badge = Support::of(&item.name, &item.platform).badge(ui);
-   if let Some(repo) = &item.repo {
-      let label = format!("Unofficial repository: {}", repos::label(repo));
+   let mut badges = Vec::new();
+   let unofficial = item
+      .repo
+      .as_ref()
+      .map(|repo| format!("From a list outside Velacord: {}", repos::label(repo)));
+   let risky = item.risk.as_ref().map(|_| words::OWN_RISK.to_owned());
+   for label in [unofficial, risky].into_iter().flatten() {
       match ui.chip(&label, ui.colors.bad, 0.16) {
-         Some(chip) if badge.is_some() => {
-            badge = Some(ui.row(6.0).with(chip).with_all(badge));
-         },
-         Some(chip) => badge = Some(chip),
+         Some(chip) => badges.push(chip),
          None => about = format!("{label} · {about}"),
       }
    }
+   badges.extend(Support::of(&item.name, &item.platform).badge(ui));
+   let badges = (!badges.is_empty()).then(|| ui.wrapping_row(6.0).with_all(badges));
    let name = phoenix_runtime::display::display_name(&item.name);
    let text = ui
       .titled((&name, 15.0), (&about, ui.colors.muted, 13.0), 6.0)
-      .with_all(badge);
+      .with_all(badges);
    let controls = ui.row(8.0);
    if !item.platform.supported() {
       return frame(ui, text, controls);
@@ -307,7 +309,7 @@ fn card(ui: &Ui, item: &CatalogPlugin, installed: bool) -> RawDiv {
    let install = click_apart(move || {
       match &repo {
          Some(repo) => commands::install_from(repo, &name),
-         None => commands::install_listed(&name),
+         None => commands::install_by_name(&name),
       }
    });
    let id = format!("velacord-cat-{}", item.name);

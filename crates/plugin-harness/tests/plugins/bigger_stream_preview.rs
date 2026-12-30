@@ -1,4 +1,4 @@
-use phoenix_runtime::MenuTarget;
+use phoenix_runtime::WhereInMenu;
 use plugin_harness::{
    App,
    Voice,
@@ -24,8 +24,8 @@ fn someone_streaming(app: &App, server: Option<u64>) -> u64 {
 #[test]
 fn shows_its_row_only_on_someone_streaming() {
    with_plugin(|app| {
-      let row = app.row(MenuTarget::User);
-      assert_eq!(row.label(), "View Stream Preview");
+      let row = app.row(WhereInMenu::User);
+      assert_eq!(row.label(), "Look at the Stream's Picture");
       assert!(!row.shows_on(app.world().add_person()));
 
       let person = someone_streaming(app, Some(40));
@@ -46,7 +46,7 @@ fn opens_the_frame_discord_keeps_of_the_stream() {
       let person = someone_streaming(app, Some(40));
       let preview = format!("GET /streams/guild:40:{STAGE}:{person}/preview");
       app.answers(&preview, json!({ "url": FRAME }));
-      app.row(MenuTarget::User).press(person);
+      app.row(WhereInMenu::User).press(person);
 
       let page = app.page();
       assert_eq!(
@@ -61,7 +61,7 @@ fn opens_the_frame_discord_keeps_of_the_stream() {
 fn reads_a_call_without_a_server() {
    with_plugin(|app| {
       let person = someone_streaming(app, None);
-      app.row(MenuTarget::User).press(person);
+      app.row(WhereInMenu::User).press(person);
       assert_eq!(app.requests(), [format!(
          "GET /streams/call:{STAGE}:{person}/preview"
       )]);
@@ -73,7 +73,7 @@ fn says_when_a_stream_has_no_preview_yet() {
    with_plugin(|app| {
       let person = someone_streaming(app, Some(40));
       app.returns("GET /streams/*/preview", 404);
-      app.row(MenuTarget::User).press(person);
-      assert_eq!(app.toasts(), ["This stream has no preview yet"]);
+      app.row(WhereInMenu::User).press(person);
+      assert_eq!(app.toasts(), ["There's no picture of this stream so far"]);
    });
 }

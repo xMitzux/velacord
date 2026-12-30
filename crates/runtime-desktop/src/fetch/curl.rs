@@ -7,7 +7,6 @@ use std::{
       c_long,
       c_void,
    },
-   mem,
    ptr,
    slice,
    sync::LazyLock,
@@ -17,10 +16,11 @@ use phoenix_runtime::fetch::{
    LIMIT,
    Request,
    Response,
-   TIMEOUT_MS,
+   WAIT_LIMIT_MS,
 };
 
 use super::Trouble;
+use crate::library::Library;
 
 const LIBRARY: &CStr = if cfg!(target_os = "macos") {
    c"/usr/lib/libcurl.4.dylib"
@@ -30,6 +30,7 @@ const LIBRARY: &CStr = if cfg!(target_os = "macos") {
 
 type Easy = *mut c_void;
 type Lines = *mut c_void;
+type PrepareCall = unsafe extern "C" fn(c_long) -> c_int;
 type Taker = extern "C" fn(*const u8, usize, usize, *mut Answer) -> usize;
 
 mod option {
@@ -75,35 +76,34 @@ struct Curl {
    forget:  unsafe extern "C" fn(Lines),
 }
 
-static CURL: LazyLock<Option<Curl>> = LazyLock::new(|| unsafe { Curl::load() });
-
-pub unsafe fn sym<T>(library: *mut c_void, name: &CStr) -> Option<T> {
-   const { assert!(size_of::<T>() == size_of::<*mut c_void>()) };
-   let place = unsafe { libc::dlsym(library, name.as_ptr()) };
-   (!place.is_null()).then(|| unsafe { mem::transmute_copy(&place) })
-}
+static CURL: LazyLock<Option<Curl>> = LazyLock::new(Curl::load);
 
 impl Curl {
-   unsafe fn load() -> Option<Self> {
+   fn load() -> Option<Self> {
+      let Some(library) = Library::open(LIBRARY) else {
+         let name = LIBRARY.to_string_lossy();
+         log::warn!("fetch: {name} is missing, nothing can be downloaded");
+         return None;
+      };
       unsafe {
-         let library = libc::dlopen(LIBRARY.as_ptr(), libc::RTLD_NOW);
-         if library.is_null() {
-            let name = LIBRARY.to_string_lossy();
-            log::warn!("fetch: {name} is not installed, HTTP is off");
-            return None;
-         }
-         let prepare: unsafe extern "C" fn(c_long) -> c_int = sym(library, c"curl_global_init")?;
-         let curl = Self {
-            open:    sym(library, c"curl_easy_init")?,
-            set:     sym(library, c"curl_easy_setopt")?,
-            perform: sym(library, c"curl_easy_perform")?,
-            ask:     sym(library, c"curl_easy_getinfo")?,
-            close:   sym(library, c"curl_easy_cleanup")?,
-            explain: sym(library, c"curl_easy_strerror")?,
-            append:  sym(library, c"curl_slist_append")?,
-            forget:  sym(library, c"curl_slist_free_all")?,
-         };
+         let prepare = library.get::<PrepareCall>(c"curl_global_init").ok()?;
+         let curl = Self::of(&library).ok()?;
          (prepare(EVERYTHING) == 0).then_some(curl)
+      }
+   }
+
+   unsafe fn of(library: &Library) -> Result<Self, &'static CStr> {
+      unsafe {
+         Ok(Self {
+            open:    library.get(c"curl_easy_init")?,
+            set:     library.get(c"curl_easy_setopt")?,
+            perform: library.get(c"curl_easy_perform")?,
+            ask:     library.get(c"curl_easy_getinfo")?,
+            close:   library.get(c"curl_easy_cleanup")?,
+            explain: library.get(c"curl_easy_strerror")?,
+            append:  library.get(c"curl_slist_append")?,
+            forget:  library.get(c"curl_slist_free_all")?,
+         })
       }
    }
 
@@ -205,17 +205,15 @@ struct Answer {
 
 impl Answer {
    fn header(&mut self, line: &str) {
-      let line = line.trim_end_matches(['\r', '\n']);
       if line.starts_with("HTTP/") {
-         self.headers.clear();
-      } else if line.starts_with([' ', '\t']) {
-         if let Some((_, value)) = self.headers.last_mut() {
-            value.push(' ');
-            value.push_str(line.trim());
-         }
-      } else if let Some((name, value)) = line.split_once(':') {
-         let header = (name.trim().to_owned(), value.trim().to_owned());
-         self.headers.push(header);
+         return self.headers.clear();
+      }
+      if !line.starts_with([' ', '\t']) {
+         let parts = line.split_once(':');
+         let parts = parts.map(|(name, value)| [name, value].map(|part| part.trim().to_owned()));
+         self.headers.extend(parts.map(Into::into));
+      } else if let Some((_, value)) = self.headers.last_mut() {
+         value.extend([" ", line.trim()]);
       }
    }
 }
@@ -246,10 +244,10 @@ extern "C" fn take_body(start: *const u8, size: usize, count: usize, to: *mut An
 pub(super) fn exchange(request: &Request) -> Result<Response, Trouble> {
    let curl = CURL
       .as_ref()
-      .ok_or_else(|| Trouble::Other(format!("{} is not available", LIBRARY.to_string_lossy())))?;
+      .ok_or_else(|| Trouble::Other(format!("{} can't be used here", LIBRARY.to_string_lossy())))?;
    let url = CString::new(request.url.as_str()).map_err(|_| Trouble::NotHttp)?;
    let method = CString::new(request.method.as_str())
-      .map_err(|_| Trouble::Other("the method has a NUL byte".to_owned()))?;
+      .map_err(|_| Trouble::Other("the method holds a zero byte".to_owned()))?;
    let body = request.body.as_deref().unwrap_or_default();
    let size = c_long::try_from(body.len()).map_err(|_| Trouble::TooLarge)?;
 
@@ -265,9 +263,9 @@ pub(super) fn exchange(request: &Request) -> Result<Response, Trouble> {
       (option::FOLLOWLOCATION, request.redirects.into()),
       (option::MAXREDIRS, MOST_REDIRECTS),
       (option::NOSIGNAL, 1),
-      (option::CONNECTTIMEOUT_MS, TIMEOUT_MS.into()),
+      (option::CONNECTTIMEOUT_MS, WAIT_LIMIT_MS.into()),
       (option::LOW_SPEED_LIMIT, 1),
-      (option::LOW_SPEED_TIME, (TIMEOUT_MS / 1000).into()),
+      (option::LOW_SPEED_TIME, (WAIT_LIMIT_MS / 1000).into()),
    ] {
       call.number(option, value)?;
    }
@@ -310,22 +308,18 @@ mod tests {
    use super::*;
 
    #[test]
-   fn only_the_last_answers_headers_stay() {
+   fn a_redirect_leaves_no_headers_behind() {
+      let sent = "HTTP/2 301\r\nLocation: /next\r\n\r\nHTTP/2 200\r\nETag:\"a:1\" \r\nVary: \
+                  Accept,\r\n\t Origin\r\nno header\r\n\r\n";
       let mut answer = Answer::default();
-      for line in [
-         "HTTP/1.1 302 Found\r\n",
-         "Location: /a\r\n",
-         "\r\n",
-         "HTTP/2 200\r\n",
-         "X-One: a:b \r\n",
-         "\tmore\r\n",
-         "odd\r\n",
-      ] {
-         answer.header(line);
-      }
-      assert_eq!(answer.headers, [(
-         "X-One".to_owned(),
-         "a:b more".to_owned()
-      )]);
+      sent
+         .split_inclusive('\n')
+         .for_each(|line| answer.header(line));
+      let read = answer.headers.iter();
+      let read = read.map(|(name, value)| format!("{name}={value}"));
+      assert_eq!(read.collect::<Vec<_>>(), [
+         "ETag=\"a:1\"",
+         "Vary=Accept, Origin"
+      ]);
    }
 }

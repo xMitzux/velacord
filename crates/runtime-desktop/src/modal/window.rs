@@ -29,8 +29,8 @@ use super::{
       full,
    },
    press::{
+      CAPTURING,
       Hears,
-      PHASE_CAPTURE,
       Press,
       block_mouse,
       listen,
@@ -54,19 +54,19 @@ use super::{
 };
 use crate::{
    gpui::{
-      BtnSize,
+      BareBox,
+      BareButton,
+      ButtonHeight,
       ButtonKind,
       ClosureTable,
       Handler,
-      RawButton,
-      RawDiv,
       RawElement,
       chrome::Ui,
       style::{
-         ALIGN_CENTER,
-         ALIGN_STRETCH,
-         DISPLAY_FLEX,
-         JUSTIFY_END,
+         CENTERED_ITEMS,
+         END_PACKED,
+         FLEX_DISPLAY,
+         STRETCHED_ITEMS,
       },
       toolkit,
    },
@@ -121,8 +121,8 @@ pub struct Dialog<'a> {
    pub title:    &'a str,
    pub subtitle: Option<&'a str>,
    pub size:     Size,
-   pub body:     RawDiv,
-   pub footer:   Vec<RawButton>,
+   pub body:     BareBox,
+   pub footer:   Vec<BareButton>,
 }
 
 static IN_CARD: Flag = Flag::off();
@@ -132,7 +132,7 @@ struct Card;
 
 impl Hears for Scrim {
    fn hear(press: &Press) {
-      if press.phase == PHASE_CAPTURE {
+      if press.phase == CAPTURING {
          IN_CARD.turn(false);
          if let Some(bounds) = press.bounds() {
             list::room_is(bounds);
@@ -158,12 +158,12 @@ impl Canvas {
       label: &str,
       variant: ButtonKind,
       action: Action,
-   ) -> RawButton {
-      let on_click = self.handler(&CLICKED, action);
+   ) -> BareButton {
+      let called_on_click = self.handler(&CLICKED, action);
       self
          .ui
          .kit
-         .button(id, label, (variant, BtnSize::Medium), on_click)
+         .button(id, label, (variant, ButtonHeight::Medium), called_on_click)
    }
 
    fn page<'a>(&self, spec: &'a PageDialogSpec) -> Dialog<'a> {
@@ -175,7 +175,7 @@ impl Canvas {
       };
       let own = spec.footer().enumerate().map(|(at, button)| {
          let id = format!("velacord-page-footer-{at}");
-         self.button(&id, button, BtnSize::Medium)
+         self.button(&id, button, ButtonHeight::Medium)
       });
       let (size, subtitle) = frame.unwrap_or((DialogSize::Large, None));
       Dialog {
@@ -211,7 +211,7 @@ impl Canvas {
                let mut button = button.clone();
                button.primary = at == 0;
                let id = format!("velacord-choice-{at}");
-               footer.push(self.button(&id, &button, BtnSize::Medium));
+               footer.push(self.button(&id, &button, ButtonHeight::Medium));
             }
          }
       }
@@ -228,7 +228,7 @@ impl Canvas {
    fn form<'a>(&self, form: &'a Form) -> Dialog<'a> {
       let colors = &self.ui.colors;
       let missing = || {
-         let text = "Native TextInput could not be resolved on this Discord build.";
+         let text = "This Discord build doesn't show its text field to Velacord.";
          self.words(text, Some(colors.bad), 13.5)
       };
       let status = match &form.status {
@@ -262,7 +262,7 @@ impl Canvas {
       }
    }
 
-   fn form_field(&self, form: &Form) -> Option<RawDiv> {
+   fn form_field(&self, form: &Form) -> Option<BareBox> {
       let entity = unsafe { FORM.entity(self.app, self.window, form.hint) }?;
       if form.is_new {
          unsafe { entity.write(self.app, self.window, "") };
@@ -271,10 +271,10 @@ impl Canvas {
       self.ui.stack(4.0).styled(full).holding(field)
    }
 
-   fn card(&self, window: RawElement, progress: f32) -> Option<RawDiv> {
+   fn card(&self, window: RawElement, progress: f32) -> Option<BareBox> {
       let id = format!("velacord-window-{}", self.number);
       let card = self.windows.identified(self.div(), &id).styled(|s| {
-         s.set(s.at.display, DISPLAY_FLEX);
+         s.set(s.at.display, FLEX_DISPLAY);
          if progress < 1.0 && !scales() {
             s.float(s.at.opacity, progress.max(0.0));
          }
@@ -282,26 +282,26 @@ impl Canvas {
       card.holding(scaled(window, progress, self.number))
    }
 
-   fn scrim(&self, is_side: bool, progress: f32) -> RawDiv {
+   fn scrim(&self, is_side: bool, progress: f32) -> BareBox {
       let alpha = progress.clamp(0.0, 1.0);
       self.div().styled(|s| {
          covering(s);
-         s.set(s.at.display, DISPLAY_FLEX);
+         s.set(s.at.display, FLEX_DISPLAY);
          if is_side {
-            s.set(s.at.flex.align, ALIGN_STRETCH);
-            s.set(s.at.flex.justify, JUSTIFY_END);
+            s.set(s.at.flex.align, STRETCHED_ITEMS);
+            s.set(s.at.flex.justify, END_PACKED);
             s.pad(12.0);
-            s.solid_background(black(0.18 * alpha));
+            s.plain_ground(black(0.18 * alpha));
          } else {
-            s.set(s.at.flex.align, ALIGN_CENTER);
-            s.set(s.at.flex.justify, ALIGN_CENTER);
-            s.solid_background(black(0.68 * alpha));
+            s.set(s.at.flex.align, CENTERED_ITEMS);
+            s.set(s.at.flex.justify, CENTERED_ITEMS);
+            s.plain_ground(black(0.68 * alpha));
          }
       })
    }
 }
 
-pub fn draw(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+pub fn draw(window: *mut c_void, app: *mut c_void) -> Option<BareBox> {
    static SCRIM: ClosureTable = listener::<Scrim>();
    static CARD: ClosureTable = listener::<Card>();
    let (windows, kit) = WINDOWS.get().zip(toolkit())?;
@@ -329,8 +329,8 @@ pub fn draw(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       Content::Form(form) => canvas.form(form),
    };
    let mut scrim = canvas.scrim(dialog.size == Size::Side, progress);
-   let on_close = Handler::new(kit, &raw const CLOSED, 0);
-   let mut card = canvas.card(windows.build(dialog, on_close), progress)?;
+   let runs_on_close = Handler::new(kit, &raw const CLOSED, 0);
+   let mut card = canvas.card(windows.build(dialog, runs_on_close), progress)?;
    if !is_open {
       return Some(scrim.with(card));
    }

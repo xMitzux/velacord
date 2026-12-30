@@ -8,13 +8,13 @@ use std::{
 
 use phoenix_runtime::{
    Align,
-   ButtonStyle,
+   EntryInSelect,
    IconChoice,
-   PageKind,
-   PageNode,
+   KindOfPage,
+   LookOfButton,
+   MarkOnSlider,
+   NodeOnPage,
    PageTouch,
-   SelectEntry,
-   SliderMark,
    TextStyle,
 };
 
@@ -29,11 +29,6 @@ use super::{
    body::Select,
    code::Code,
    fields::Shape,
-   page_fields::{
-      self,
-      FieldSpec,
-      id_in_tree,
-   },
    parts::{
       Canvas,
       NO_WRAP,
@@ -49,36 +44,41 @@ use super::{
    redraw::force_redraw,
    spec::{
       OnEvent,
-      OnPress,
       OnText,
       OnTurn,
+      WhenPressed,
    },
-   work::page_work,
+   typed_values::{
+      self,
+      FieldSpec,
+      id_in_tree,
+   },
+   work::do_for_page,
 };
 use crate::{
    gpui::{
-      BtnSize,
+      BareBox,
+      ButtonHeight,
       ButtonKind,
-      RawDiv,
-      W_FULL,
+      FULL_WIDTH,
+      can_dress_on_hover,
       chrome::{
          Hsla,
          faded,
       },
       gpui_px,
+      ground_on_hover,
       hosted,
-      hover_background,
       intern_str,
       share_done,
       style::{
-         ALIGN_CENTER,
-         ALIGN_START,
-         ALIGN_STRETCH,
-         JUSTIFY_END,
+         CENTERED_ITEMS,
+         END_PACKED,
+         STARTING_ITEMS,
+         STRETCHED_ITEMS,
          WRAP,
       },
-      supports_hover_style,
-      svg_any,
+      svg_as_any,
    },
    icons,
    switches::locked,
@@ -88,7 +88,7 @@ use crate::{
 struct Pressable {
    active:   bool,
    disabled: bool,
-   style:    ButtonStyle,
+   style:    LookOfButton,
 }
 
 pub struct Tree<'a> {
@@ -99,10 +99,10 @@ pub struct Tree<'a> {
 
 const fn aligned(align: Align) -> u8 {
    match align {
-      Align::Center => ALIGN_CENTER,
-      Align::End => JUSTIFY_END,
-      Align::Start => ALIGN_START,
-      Align::Stretch => ALIGN_STRETCH,
+      Align::Center => CENTERED_ITEMS,
+      Align::End => END_PACKED,
+      Align::Start => STARTING_ITEMS,
+      Align::Stretch => STRETCHED_ITEMS,
    }
 }
 
@@ -117,12 +117,12 @@ fn is_clock(text: &str) -> bool {
       })
 }
 
-fn chosen_at(entries: &[SelectEntry], chosen: Option<&str>) -> Option<usize> {
+fn chosen_at(entries: &[EntryInSelect], chosen: Option<&str>) -> Option<usize> {
    let chosen = chosen?;
    entries.iter().position(|entry| entry.value == chosen)
 }
 
-fn names(entries: &[SelectEntry]) -> Vec<&str> {
+fn names(entries: &[EntryInSelect]) -> Vec<&str> {
    entries.iter().map(|entry| entry.label.as_str()).collect()
 }
 
@@ -135,46 +135,46 @@ impl<'a> Tree<'a> {
       }
    }
 
-   pub fn id(&self, node: &PageNode) -> String {
+   pub fn id(&self, node: &NodeOnPage) -> String {
       id_in_tree(self.page, node.key)
    }
 
-   fn pressed(&self, node: &PageNode) -> OnPress {
+   fn pressed(&self, node: &NodeOnPage) -> WhenPressed {
       let (on_event, key) = (Arc::clone(self.on_event), node.key);
       Arc::new(move || on_event(PageTouch::Pressed(key)))
    }
 
-   fn turned(&self, node: &PageNode) -> OnTurn {
+   fn turned(&self, node: &NodeOnPage) -> OnTurn {
       let (on_event, key) = (Arc::clone(self.on_event), node.key);
       Arc::new(move |on| on_event(PageTouch::Toggled(key, on)))
    }
 
-   fn typed(&self, node: &PageNode) -> OnText {
+   fn typed(&self, node: &NodeOnPage) -> OnText {
       let (on_event, key) = (Arc::clone(self.on_event), node.key);
       Arc::new(move |text| on_event(PageTouch::Typed(key, text)))
    }
 
-   fn picked(&self, node: &PageNode, entry: &SelectEntry) -> OnPress {
+   fn picked(&self, node: &NodeOnPage, entry: &EntryInSelect) -> WhenPressed {
       let (typed, value) = (self.typed(node), entry.value.clone());
       Arc::new(move || typed(value.clone()))
    }
 
-   fn picks(&self, node: &PageNode, entries: &[SelectEntry]) -> u64 {
+   fn picks(&self, node: &NodeOnPage, entries: &[EntryInSelect]) -> u64 {
       let runs = entries.iter().map(|entry| self.picked(node, entry));
       Action::Choose(runs.collect()).keep()
    }
 
-   fn all(&self, nodes: &[PageNode]) -> impl Iterator<Item = RawDiv> {
+   fn all(&self, nodes: &[NodeOnPage]) -> impl Iterator<Item = BareBox> {
       nodes.iter().filter_map(|node| self.draw(node))
    }
 
-   pub fn draw(&self, node: &PageNode) -> Option<RawDiv> {
+   pub fn draw(&self, node: &NodeOnPage) -> Option<BareBox> {
       let Self { canvas, .. } = self;
       let ui = &canvas.ui;
       match &node.kind {
-         PageKind::Column { align, gap } => {
+         KindOfPage::Column { align, gap } => {
             let first = node.children.first().map(|first| &first.kind);
-            let is_figure = matches!(first, Some(PageKind::Image { .. }));
+            let is_figure = matches!(first, Some(KindOfPage::Image { .. }));
             let column = ui.stack(gap.px()).styled(|s| {
                s.set(s.at.flex.align, aligned(*align));
                if is_figure {
@@ -185,20 +185,20 @@ impl<'a> Tree<'a> {
             });
             Some(column.with_all(self.all(&node.children)))
          },
-         PageKind::Row { align, gap, wrap } => Some(self.row(node, *align, gap.px(), *wrap)),
-         PageKind::Scroll {
+         KindOfPage::Row { align, gap, wrap } => Some(self.row(node, *align, gap.px(), *wrap)),
+         KindOfPage::Scroll {
             columns,
             max_height,
          } => Some(self.scroll(node, *columns, *max_height)),
-         PageKind::Split { height, side } => Some(self.split(node, *side, *height)),
-         PageKind::Card { accent, title } => {
+         KindOfPage::Split { height, side } => Some(self.split(node, *side, *height)),
+         KindOfPage::Card { accent, title } => {
             let color = accent.map(opaque);
             let title = title.as_deref().map(|title| self.card_title(title, color));
             let card = ui.stack(12.0).styled(|s| {
                full(s);
                s.pad(14.0);
                s.round(14.0);
-               s.solid_background(color.map_or(white(0.035), |color| faded(color, 0.09)));
+               s.plain_ground(color.map_or(white(0.035), |color| faded(color, 0.09)));
             });
             let card = match title {
                Some(title) => card.with(title?),
@@ -206,29 +206,31 @@ impl<'a> Tree<'a> {
             };
             Some(card.with_all(self.all(&node.children)))
          },
-         PageKind::Divider => {
+         KindOfPage::Divider => {
             Some(canvas.div().styled(|s| {
-               s.size([W_FULL, gpui_px(1.0)]);
-               s.solid_background(faded(ui.colors.field, 1.0));
+               s.size([FULL_WIDTH, gpui_px(1.0)]);
+               s.plain_ground(faded(ui.colors.field, 1.0));
             }))
          },
-         PageKind::Text { color, style, text } => self.text(node, text, *style, color.map(opaque)),
-         PageKind::Badge { color, text } => self.badge(text, *color),
-         PageKind::Stat {
+         KindOfPage::Text { color, style, text } => {
+            self.text(node, text, *style, color.map(opaque))
+         },
+         KindOfPage::Badge { color, text } => self.badge(text, *color),
+         KindOfPage::Stat {
             accent,
             hint,
             label,
             value,
          } => self.stat(label, value, hint.as_deref(), accent.map(opaque)),
-         PageKind::Progress { label, value } => {
+         KindOfPage::Progress { label, value } => {
             canvas.wide(hosted::progress(&self.id(node), *value, label)?)
          },
-         PageKind::Icon(IconChoice::Url(address)) => canvas.image(address, [20; 2]),
-         PageKind::Icon(icon @ (IconChoice::Svg(_) | IconChoice::Mana(_))) => {
-            let icon = svg_any(icons::path(icon)?, gpui_px(20.0), ui.colors.muted)?;
+         KindOfPage::Icon(IconChoice::Url(address)) => canvas.image(address, [20; 2]),
+         KindOfPage::Icon(icon @ (IconChoice::Svg(_) | IconChoice::Mana(_))) => {
+            let icon = svg_as_any(icons::path(icon)?, gpui_px(20.0), ui.colors.muted)?;
             canvas.div().holding(icon)
          },
-         PageKind::Image {
+         KindOfPage::Image {
             width,
             height,
             url,
@@ -240,22 +242,22 @@ impl<'a> Tree<'a> {
             }
             Some(image)
          },
-         PageKind::Button { .. }
-         | PageKind::Checkbox { .. }
-         | PageKind::Toggle { .. }
-         | PageKind::Input { .. }
-         | PageKind::Slider { .. }
-         | PageKind::Radio { .. }
-         | PageKind::Segmented { .. }
-         | PageKind::Select { .. }
-         | PageKind::ListItem(_) => self.control(node),
+         KindOfPage::Button { .. }
+         | KindOfPage::Checkbox { .. }
+         | KindOfPage::Toggle { .. }
+         | KindOfPage::Input { .. }
+         | KindOfPage::Slider { .. }
+         | KindOfPage::Radio { .. }
+         | KindOfPage::Segmented { .. }
+         | KindOfPage::Select { .. }
+         | KindOfPage::ListItem(_) => self.control(node),
       }
    }
 
-   fn control(&self, node: &PageNode) -> Option<RawDiv> {
+   fn control(&self, node: &NodeOnPage) -> Option<BareBox> {
       let canvas = self.canvas;
       match &node.kind {
-         PageKind::Button {
+         KindOfPage::Button {
             icon,
             label,
             style,
@@ -269,22 +271,22 @@ impl<'a> Tree<'a> {
             };
             let is_soft = matches!(
                style,
-               ButtonStyle::Ghost | ButtonStyle::Icon | ButtonStyle::Pill
+               LookOfButton::Ghost | LookOfButton::Icon | LookOfButton::Pill
             );
-            let soft = (is_soft && supports_hover_style())
+            let soft = (is_soft && can_dress_on_hover())
                .then(|| self.soft_button(node, label, icon.as_ref(), state));
             let button = || self.button(node, label, state);
             Some(soft.flatten().unwrap_or_else(button))
          },
-         PageKind::Checkbox { checked, label } => {
+         KindOfPage::Checkbox { checked, label } => {
             let number = Action::Turn(self.turned(node)).keep();
             let (id, table) = (self.id(node), &raw const TURNED);
             canvas.beside(hosted::checkbox(&id, label, *checked, table, number)?)
          },
-         PageKind::Toggle { on, label } => {
+         KindOfPage::Toggle { on, label } => {
             Some(canvas.switch(&self.id(node), label, None, *on, self.turned(node)))
          },
-         PageKind::Input {
+         KindOfPage::Input {
             placeholder,
             text,
             multiline,
@@ -300,37 +302,37 @@ impl<'a> Tree<'a> {
                on_change: &self.typed(node),
             })
          },
-         PageKind::Slider {
+         KindOfPage::Slider {
             value,
             min,
             max,
             step,
             marks,
          } => self.slider(node, [*min, *max, *step, *value], marks),
-         PageKind::Radio { selected, entries } => {
+         KindOfPage::Radio { selected, entries } => {
             let chosen = chosen_at(entries, selected.as_deref());
             let key = self.page << 32 | u64::from(node.key);
             let (table, number) = (&raw const CHOSEN, self.picks(node, entries));
             let (group, names) = ("velacord-radio", names(entries));
             canvas.wide(hosted::radio(group, key, &names, chosen, table, number)?)
          },
-         PageKind::Segmented { selected, entries } => {
+         KindOfPage::Segmented { selected, entries } => {
             let chosen = chosen_at(entries, selected.as_deref());
             let (table, number) = (&raw const CHOSEN, self.picks(node, entries));
             let (id, names) = (self.id(node), names(entries));
             canvas.beside(hosted::segmented(&id, &names, chosen, table, number)?)
          },
-         PageKind::Select { selected, entries } => {
+         KindOfPage::Select { selected, entries } => {
             Some(self.select(node, entries, selected.as_deref()))
          },
-         PageKind::ListItem(item) => self.list_item(node, item),
+         KindOfPage::ListItem(item) => self.list_item(node, item),
          _ => None,
       }
    }
 
-   fn row(&self, node: &PageNode, align: Align, gap: f32, wrap: bool) -> RawDiv {
+   fn row(&self, node: &NodeOnPage, align: Align, gap: f32, wrap: bool) -> BareBox {
       let children = &node.children;
-      let is_stat = |child: &PageNode| matches!(child.kind, PageKind::Stat { .. });
+      let is_stat = |child: &NodeOnPage| matches!(child.kind, KindOfPage::Stat { .. });
       let row = self.canvas.ui.row(gap);
       if children.is_empty() || !children.iter().all(is_stat) {
          let row = row.styled(|s| {
@@ -342,7 +344,7 @@ impl<'a> Tree<'a> {
       let share = share_done(1.0 / pixels(u32::try_from(children.len()).unwrap_or(u32::MAX)));
       let row = row.styled(|s| {
          full(s);
-         s.set(s.at.flex.align, ALIGN_STRETCH);
+         s.set(s.at.flex.align, STRETCHED_ITEMS);
          s.set(s.at.flex.wrap, NO_WRAP);
       });
       row.with_all(self.all(children).map(|tile| {
@@ -353,7 +355,7 @@ impl<'a> Tree<'a> {
       }))
    }
 
-   fn scroll(&self, node: &PageNode, columns: u8, max_height: Option<u32>) -> RawDiv {
+   fn scroll(&self, node: &NodeOnPage, columns: u8, max_height: Option<u32>) -> BareBox {
       let ui = &self.canvas.ui;
       let mut scroll = ui.stack(8.0).styled(full);
       if let Some(height) = max_height {
@@ -370,11 +372,11 @@ impl<'a> Tree<'a> {
       scroll.with_all(rows.map(|row| ui.row(8.0).with_all(self.all(row))))
    }
 
-   fn split(&self, node: &PageNode, side: u32, height: Option<u32>) -> RawDiv {
+   fn split(&self, node: &NodeOnPage, side: u32, height: Option<u32>) -> BareBox {
       let canvas = self.canvas;
       let row = canvas.ui.row(14.0).styled(|s| {
          full(s);
-         s.set(s.at.flex.align, ALIGN_STRETCH);
+         s.set(s.at.flex.align, STRETCHED_ITEMS);
          if let Some(height) = height {
             s.length(s.at.size[1], gpui_px(pixels(height)));
          }
@@ -383,7 +385,7 @@ impl<'a> Tree<'a> {
          canvas.div().styled(|s| {
             s.wide(gpui_px(1.0));
             s.shrink(0.0);
-            s.solid_background(faded(canvas.ui.colors.line, 0.5));
+            s.plain_ground(faded(canvas.ui.colors.line, 0.5));
          })
       };
       let children = node.children.iter().enumerate();
@@ -404,7 +406,7 @@ impl<'a> Tree<'a> {
       })
    }
 
-   fn card_title(&self, title: &str, accent: Option<Hsla>) -> Option<RawDiv> {
+   fn card_title(&self, title: &str, accent: Option<Hsla>) -> Option<BareBox> {
       let canvas = self.canvas;
       let dot = accent.map(|color| canvas.div().styled(|s| rounded_box(s, 8.0, 3.0, color)));
       let title = canvas.heavy(title, canvas.ui.colors.text, 14.0, 650.0)?;
@@ -417,14 +419,14 @@ impl<'a> Tree<'a> {
       value: &str,
       hint: Option<&str>,
       accent: Option<Hsla>,
-   ) -> Option<RawDiv> {
+   ) -> Option<BareBox> {
       let canvas = self.canvas;
       let colors = &canvas.ui.colors;
       let tile = canvas.ui.stack(3.0).styled(|s| {
          s.length(s.at.min_size[0], gpui_px(120.0));
-         s.pad_xy(14.0, 12.0);
+         s.inset_both(14.0, 12.0);
          s.round(10.0);
-         s.solid_background(black(0.22));
+         s.plain_ground(black(0.22));
       });
       let label = canvas.heavy(&label.to_uppercase(), colors.muted, 10.5, 700.0)?;
       let value = canvas.heavy(value, accent.unwrap_or(colors.text), 22.0, 750.0)?;
@@ -432,29 +434,29 @@ impl<'a> Tree<'a> {
       Some(tile.with(label).with(value).with_all(hint))
    }
 
-   fn badge(&self, text: &str, color: Option<u32>) -> Option<RawDiv> {
+   fn badge(&self, text: &str, color: Option<u32>) -> Option<BareBox> {
       let canvas = self.canvas;
-      if !supports_hover_style() {
+      if !can_dress_on_hover() {
          let color = color.map(|rgb| rgb << 8 | 0xFF);
          return canvas.beside(hosted::badge(text, color)?);
       }
       let color = color.map_or(canvas.ui.colors.muted, opaque);
       let pill = canvas.ui.row(0.0).styled(|s| {
          s.shrink(0.0);
-         s.pad_xy(6.0, 1.0);
+         s.inset_both(6.0, 1.0);
          s.round(4.0);
-         s.solid_background(faded(color, 0.16));
+         s.plain_ground(faded(color, 0.16));
       });
       Some(pill.with(canvas.heavy(&text.to_uppercase(), color, 10.0, 700.0)?))
    }
 
    fn text(
       &self,
-      node: &PageNode,
+      node: &NodeOnPage,
       text: &str,
       style: TextStyle,
       color: Option<Hsla>,
-   ) -> Option<RawDiv> {
+   ) -> Option<BareBox> {
       let canvas = self.canvas;
       let quiet = color.or(Some(canvas.ui.colors.muted));
       let (size, color) = match style {
@@ -484,13 +486,13 @@ impl<'a> Tree<'a> {
       })
    }
 
-   fn slider(&self, node: &PageNode, set: [f32; 4], marks: &[SliderMark]) -> Option<RawDiv> {
+   fn slider(&self, node: &NodeOnPage, set: [f32; 4], marks: &[MarkOnSlider]) -> Option<BareBox> {
       const ROOM_FOR_THE_BUBBLE: f32 = 6.0;
       let id = self.id(node);
-      let (entity, dragged) = unsafe { page_fields::slider(self.canvas.app, &id, set) }?;
+      let (entity, dragged) = unsafe { typed_values::slider(self.canvas.app, &id, set) }?;
       if let Some(value) = dragged {
          let typed = self.typed(node);
-         page_work(move || typed(value.to_string()));
+         do_for_page(move || typed(value.to_string()));
       }
       let marks: Vec<(f32, Option<&str>)> = marks
          .iter()
@@ -505,7 +507,7 @@ impl<'a> Tree<'a> {
       Some(around.styled(|s| s.length(s.at.padding[0], gpui_px(ROOM_FOR_THE_BUBBLE))))
    }
 
-   fn select(&self, node: &PageNode, entries: &[SelectEntry], chosen: Option<&str>) -> RawDiv {
+   fn select(&self, node: &NodeOnPage, entries: &[EntryInSelect], chosen: Option<&str>) -> BareBox {
       static OPEN: Mutex<BTreeSet<(u64, u32)>> = Mutex::new(BTreeSet::new());
       let place = (self.page, node.key);
       let turn = move |open: bool| {
@@ -519,9 +521,9 @@ impl<'a> Tree<'a> {
          force_redraw();
       };
       let is_open = locked(&OPEN).contains(&place);
-      let toggle: OnPress = Arc::new(move || turn(!is_open));
+      let toggle: WhenPressed = Arc::new(move || turn(!is_open));
       let chosen = chosen_at(entries, chosen);
-      let options: Vec<(String, bool, OnPress)> = entries
+      let options: Vec<(String, bool, WhenPressed)> = entries
          .iter()
          .enumerate()
          .map(|(at, entry)| {
@@ -533,7 +535,7 @@ impl<'a> Tree<'a> {
             (
                entry.label.clone(),
                chosen == Some(at),
-               Arc::new(run) as OnPress,
+               Arc::new(run) as WhenPressed,
             )
          })
          .collect();
@@ -550,36 +552,36 @@ impl<'a> Tree<'a> {
 
    fn button(
       &self,
-      node: &PageNode,
+      node: &NodeOnPage,
       label: &str,
       Pressable {
          active,
          disabled,
          style,
       }: Pressable,
-   ) -> RawDiv {
+   ) -> BareBox {
       let canvas = self.canvas;
       let variant = match style {
-         ButtonStyle::Danger => ButtonKind::Critical,
-         ButtonStyle::Primary => ButtonKind::Primary,
+         LookOfButton::Danger => ButtonKind::Critical,
+         LookOfButton::Primary => ButtonKind::Primary,
          _ if active => ButtonKind::Primary,
          _ => ButtonKind::Secondary,
       };
-      let run: OnPress = if disabled {
+      let run: WhenPressed = if disabled {
          Arc::new(|| {})
       } else {
          self.pressed(node)
       };
-      let on_click = canvas.handler(&CLICKED, Action::Press(run));
-      let (id, look) = (self.id(node), (variant, BtnSize::Small));
+      let called_on_click = canvas.handler(&CLICKED, Action::Press(run));
+      let (id, look) = (self.id(node), (variant, ButtonHeight::Small));
       canvas
          .div()
-         .with_button(canvas.ui.kit.button(&id, label, look, on_click))
+         .with_button(canvas.ui.kit.button(&id, label, look, called_on_click))
    }
 
    fn soft_button(
       &self,
-      node: &PageNode,
+      node: &NodeOnPage,
       label: &str,
       icon: Option<&IconChoice>,
       Pressable {
@@ -587,7 +589,7 @@ impl<'a> Tree<'a> {
          disabled,
          style,
       }: Pressable,
-   ) -> Option<RawDiv> {
+   ) -> Option<BareBox> {
       const GREY: Hsla = [0.0, 0.0, 0.6, 0.45];
       let canvas = self.canvas;
       let colors = &canvas.ui.colors;
@@ -596,7 +598,7 @@ impl<'a> Tree<'a> {
          (false, true) => colors.text,
          (false, false) => colors.muted,
       };
-      let is_pill = style == ButtonStyle::Pill;
+      let is_pill = style == LookOfButton::Pill;
       let fill = match (active, is_pill) {
          (true, true) => Some(faded(colors.accent, 0.28)),
          (true, false) => Some(faded(colors.accent, 0.22)),
@@ -604,8 +606,8 @@ impl<'a> Tree<'a> {
          (false, false) => None,
       };
       let icon = icon.and_then(icons::path);
-      let is_icon_alone = style == ButtonStyle::Icon && icon.is_some();
-      let icon = icon.and_then(|path| svg_any(path, gpui_px(16.0), color));
+      let is_icon_alone = style == LookOfButton::Icon && icon.is_some();
+      let icon = icon.and_then(|path| svg_as_any(path, gpui_px(16.0), color));
       let words = if is_icon_alone {
          None
       } else {
@@ -616,11 +618,11 @@ impl<'a> Tree<'a> {
          if is_icon_alone {
             s.pad(6.0);
          } else {
-            s.pad_xy(10.0, 4.0);
+            s.inset_both(10.0, 4.0);
          }
          s.round(if is_pill { 999.0 } else { 8.0 });
          if let Some(fill) = fill {
-            s.solid_background(fill);
+            s.plain_ground(fill);
          }
       });
       let cell = match icon {
@@ -631,7 +633,7 @@ impl<'a> Tree<'a> {
       if disabled {
          return Some(cell);
       }
-      hover_background(&mut cell, &self.id(node), white(0.09));
+      ground_on_hover(&mut cell, &self.id(node), white(0.09));
       pressable(&mut cell, self.pressed(node)).then_some(cell)
    }
 }
@@ -641,27 +643,26 @@ mod tests {
    use super::*;
 
    #[test]
-   fn a_clock_has_two_or_three_parts() {
-      for clock in ["12:34", "01:23:45"] {
-         assert!(is_clock(clock), "{clock}");
-      }
-      for other in [
-         "",
-         "1:234",
-         "12:3",
-         "12:34:5",
-         "12-34",
-         "12:34:56:78",
-         "ab:cd",
+   fn a_clock_is_pairs_of_digits_with_colons() {
+      for (text, expected) in [
+         ("09:07", true),
+         ("23:59:59", true),
+         ("9:07", false),
+         ("09.07", false),
+         ("0a:07", false),
+         ("09:07:5", false),
+         ("09:07:05:01", false),
+         ("::::::::", false),
+         ("", false),
       ] {
-         assert!(!is_clock(other), "{other}");
+         assert_eq!(is_clock(text), expected, "{text}");
       }
    }
 
    #[test]
    fn the_chosen_entry_is_found_by_its_value() {
       let entry = |label: &str, value: &str| {
-         SelectEntry {
+         EntryInSelect {
             label: label.to_owned(),
             value: value.to_owned(),
          }

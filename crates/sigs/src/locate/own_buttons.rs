@@ -18,7 +18,7 @@ use crate::{
 const CARD_BUTTON: &[u8] = b"activity-button";
 const NOBODY: u32 = 2;
 const MODEL_SLOT: u64 = 0x20;
-const JUMP_LEN: usize = 5;
+const JUMP_BYTES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OwnCheck {
@@ -91,7 +91,7 @@ fn decided(ix: &CodeMap<'_>, card: &Func<'_>) -> Option<(Check, usize, usize)> {
    checks(ix, card).into_iter().find_map(|check| {
       let others = usize::try_from(check.branch.near_branch_target()).ok()?;
       let (_, wrapper) = calls_after(card, others).nth(1)?;
-      let (_, decide) = ix.function(wrapper)?.calls_at().last().copied()?;
+      let (_, decide) = ix.function(wrapper)?.calls_near().last().copied()?;
       button_count(ix, decide).ok()?;
       Some((check, wrapper, decide))
    })
@@ -99,7 +99,7 @@ fn decided(ix: &CodeMap<'_>, card: &Func<'_>) -> Option<(Check, usize, usize)> {
 
 fn calls_after(func: &Func<'_>, from: usize) -> impl Iterator<Item = (usize, usize)> {
    func
-      .calls_at()
+      .calls_near()
       .into_iter()
       .filter(move |&(site, _)| site >= from)
 }
@@ -109,12 +109,12 @@ fn checks(ix: &CodeMap<'_>, func: &Func<'_>) -> Vec<Check> {
    code
       .iter()
       .enumerate()
-      .filter_map(|(at, signed_in)| {
-         let state = signed_in.memory_base();
-         if signed_in.mnemonic() != Mnemonic::Cmp
-            || signed_in.op0_kind() != OpKind::Memory
-            || signed_in.immediate32() != NOBODY
-            || signed_in.memory_displacement64() < 0x1000
+      .filter_map(|(at, has_login)| {
+         let state = has_login.memory_base();
+         if has_login.mnemonic() != Mnemonic::Cmp
+            || has_login.op0_kind() != OpKind::Memory
+            || has_login.immediate32() != NOBODY
+            || has_login.memory_displacement64() < 0x1000
          {
             return None;
          }
@@ -126,8 +126,8 @@ fn checks(ix: &CodeMap<'_>, func: &Func<'_>) -> Vec<Check> {
          }
          let near = |insn: &Instruction| {
             insn.memory_base() == state
-               && insn.memory_displacement64() > signed_in.memory_displacement64()
-               && insn.memory_displacement64() < signed_in.memory_displacement64() + 0x100
+               && insn.memory_displacement64() > has_login.memory_displacement64()
+               && insn.memory_displacement64() < has_login.memory_displacement64() + 0x100
          };
          let (compare, branch) = match rest {
             [compare, branch, _] if compare.mnemonic() == Mnemonic::Cmp && near(compare) => {
@@ -161,7 +161,7 @@ fn own_check(ix: &CodeMap<'_>, func: &Func<'_>, check: &Check, wrapper: usize) -
       .ok_or_else(|| format!("no activity is passed at {call:#x}"))?;
    let branch = check.branch.ip() as usize;
    let after = check.branch.next_ip() as usize;
-   let (site, displaced) = if check.branch.len() >= JUMP_LEN {
+   let (site, displaced) = if check.branch.len() >= JUMP_BYTES {
       (branch, 0)
    } else {
       (check.compare.ip() as usize, check.compare.len())
@@ -173,7 +173,7 @@ fn own_check(ix: &CodeMap<'_>, func: &Func<'_>, check: &Check, wrapper: usize) -
       let target = insn.near_branch_target() as usize;
       target > site && target < after
    });
-   if entered || after - site < JUMP_LEN {
+   if entered || after - site < JUMP_BYTES {
       return Err(format!("no room for a jump at {site:#x}"));
    }
    Ok(OwnCheck {

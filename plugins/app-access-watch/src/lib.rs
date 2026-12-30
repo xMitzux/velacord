@@ -12,30 +12,22 @@ use velacord_sdk::{
 
 const SEEN: &str = "apps:";
 const FIRST_CHECK_MS: u32 = 45_000;
-const NOT_READY_RETRY_MS: u32 = 15_000;
-const SLEEP_SLICE_MS: u32 = 60_000;
-const MIN_INTERVAL_MIN: f64 = 10.0;
-const MAX_INTERVAL_MIN: f64 = 240.0;
-const DEFAULT_INTERVAL_MIN: f64 = 30.0;
+const UNTIL_ACCOUNT_IS_THERE: u32 = 15_000;
+const ONE_NAP: u32 = 60_000;
+const FEWEST_MINUTES: f64 = 10.0;
+const MINUTES_AT_MOST: f64 = 240.0;
+const USUAL_MINUTES: f64 = 30.0;
 const MAX_COOLDOWN_S: f64 = 6.0 * 3_600.0;
 const MAX_APPS: usize = 500;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "interval",
-      title = "Check every (minutes)",
-      about = "How often to look at the apps that can use your account, from 10 to 240",
-      usual = 30.0
-   )]
-   interval:    f64,
-   #[option(
-      key = "moreAccess",
-      title = "Apps that get more access",
-      about = "Also tell you when an app you already allowed gets new permissions",
-      usual = true
-   )]
-   more_access: bool,
+velacord_sdk::options! {
+   interval = number(30.0),
+      "Minutes between two checks",
+      "How often to look at the apps that can use your account, from 10 to 240";
+
+   more_access = switch(on),
+      "Apps that get more access",
+      "Also tell you when an app you already allowed gets new permissions";
 }
 
 #[derive(velacord_sdk::FromJson)]
@@ -51,7 +43,7 @@ struct Application {
 }
 
 #[derive(velacord_sdk::FromJson)]
-struct RateLimit {
+struct AskedTooOften {
    retry_after: f64,
 }
 
@@ -145,9 +137,9 @@ fn next_check_ms(minutes: f64, retry_after: f64) -> u32 {
    let minutes = if minutes.is_finite() {
       minutes
    } else {
-      DEFAULT_INTERVAL_MIN
+      USUAL_MINUTES
    };
-   let planned = minutes.clamp(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN) * 60.0;
+   let planned = minutes.clamp(FEWEST_MINUTES, MINUTES_AT_MOST) * 60.0;
    let asked = if retry_after.is_finite() {
       retry_after.min(MAX_COOLDOWN_S)
    } else {
@@ -158,7 +150,7 @@ fn next_check_ms(minutes: f64, retry_after: f64) -> u32 {
 
 async fn sleep_for(mut remaining: u32) {
    while remaining > 0 {
-      let step = remaining.min(SLEEP_SLICE_MS);
+      let step = remaining.min(ONE_NAP);
       app::sleep(step).await;
       remaining -= step;
    }
@@ -204,7 +196,7 @@ async fn fetch() -> Result<Vec<Grant>, Missed> {
    match response.status {
       200 => Vec::<Grant>::parse(&response.body.text()).ok_or_else(|| failed("unexpected answer")),
       429 => {
-         let limit = response.read::<RateLimit>();
+         let limit = response.read::<AskedTooOften>();
          Err(Missed::RateLimited(
             limit.map_or(0.0, |limit| limit.retry_after),
          ))
@@ -287,7 +279,7 @@ impl Plugin for AppAccessWatch {
       loop {
          let retry_after = match check().await {
             Err(Missed::NotReady) => {
-               app::sleep(NOT_READY_RETRY_MS).await;
+               app::sleep(UNTIL_ACCOUNT_IS_THERE).await;
                continue;
             },
             Err(Missed::RateLimited(seconds)) => seconds,

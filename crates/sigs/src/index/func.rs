@@ -45,7 +45,7 @@ impl<'ix> Func<'ix> {
 
    #[must_use]
    pub fn head(&self, count: usize) -> Vec<Step> {
-      op::decode_head(self.ix.image, self.ix.isa, self.start, self.end, count)
+      op::read_first_op(self.ix.image, self.ix.isa, self.start, self.end, count)
    }
 
    const fn leaves_to(&self, op: Op) -> Option<usize> {
@@ -56,7 +56,7 @@ impl<'ix> Func<'ix> {
    }
 
    #[must_use]
-   pub fn flat_steps(&self) -> Vec<Step> {
+   pub fn plain_steps(&self) -> Vec<Step> {
       let mut flat = Vec::new();
       for step in self.steps() {
          let stub = self.leaves_to(step.op);
@@ -73,12 +73,12 @@ impl<'ix> Func<'ix> {
    }
 
    #[must_use]
-   pub fn calls_at(&self) -> Vec<(usize, usize)> {
+   pub fn calls_near(&self) -> Vec<(usize, usize)> {
       let steps = self.steps().into_iter();
       let calls = steps.filter_map(|step| {
          let target = self.leaves_to(step.op)?;
          let callee = match step.op {
-            Op::Call(_) => self.through_outlined(target)?,
+            Op::Call(_) => self.past_split_parts(target)?,
             _ => target,
          };
          Some((step.at, callee))
@@ -88,7 +88,7 @@ impl<'ix> Func<'ix> {
 
    #[must_use]
    pub fn calls(&self) -> Vec<usize> {
-      let calls = self.calls_at().into_iter();
+      let calls = self.calls_near().into_iter();
       calls.map(|(_, callee)| callee).collect()
    }
 
@@ -99,7 +99,7 @@ impl<'ix> Func<'ix> {
       self.ix.func(callee?)
    }
 
-   pub(crate) fn through_outlined(&self, target: usize) -> Option<usize> {
+   pub(crate) fn past_split_parts(&self, target: usize) -> Option<usize> {
       const SHORT: usize = 6;
       let Some(stub) = self.ix.outlined(target, SHORT) else {
          return Some(target);
@@ -110,48 +110,50 @@ impl<'ix> Func<'ix> {
       }
    }
 
-   #[must_use]
-   pub fn loads(&self) -> Vec<usize> {
+   pub fn loads(&self) -> impl Iterator<Item = usize> + use<> {
       let steps = self.steps().into_iter();
-      steps.filter_map(|step| step.op.names()).collect()
+      steps.filter_map(|step| step.op.names())
    }
 
-   #[must_use]
    pub fn callers(&self) -> FuncList<'ix> {
       self.ix.funcs(self.ix.call_sites(self.start))
    }
 
-   #[must_use]
-   pub fn flat_callers(&self) -> FuncList<'ix> {
-      self.ix.funcs(self.flat_call_sites())
+   pub fn callees(&self) -> FuncList<'ix> {
+      let calls = self.calls().into_iter();
+      FuncList::new(calls.filter_map(|start| self.ix.func(start).ok()).collect())
+   }
+
+   pub fn plain_callers(&self) -> FuncList<'ix> {
+      self.ix.funcs(self.plain_call_places())
    }
 
    #[must_use]
-   pub fn flat_call_sites(&self) -> Vec<usize> {
-      let sites = self.ix.call_sites(self.start).into_iter();
-      let flat = sites.flat_map(|site| {
-         let caller = self.ix.function(site).map(|caller| caller.start);
-         let hops = |caller: &usize| {
-            let stub = self.ix.stub(*caller);
-            let last = stub.and_then(|stub| stub.last().copied());
-            last.is_some_and(|last| last.op == Op::Jump(self.start))
-         };
-         let through = caller.filter(hops).map(|stub| self.ix.call_sites(stub));
-         through.unwrap_or_else(|| vec![site])
-      });
-      flat.collect()
+   pub fn plain_call_places(&self) -> Vec<usize> {
+      let mut flat = Vec::new();
+      for site in self.ix.call_sites(self.start) {
+         match self.ix.function(site) {
+            Some(caller) if caller.is_stub_to(self.start) => {
+               flat.extend(self.ix.call_sites(caller.start));
+            },
+            _ => flat.push(site),
+         }
+      }
+      flat
+   }
+
+   fn is_stub_to(&self, target: usize) -> bool {
+      let stub = self.ix.stub(self.start).unwrap_or_default();
+      stub.last().is_some_and(|last| last.op == Op::Jump(target))
    }
 
    #[must_use]
    pub fn next(&self) -> Option<Self> {
-      let functions = &self.ix.functions;
-      let next = functions.partition_point(|&(start, _)| start < self.end);
-      let &(start, end) = functions.get(next)?;
-      Some(Self {
-         start,
-         end,
-         ..*self
-      })
+      let later = self
+         .ix
+         .functions
+         .partition_point(|&(start, _)| start < self.end);
+      self.ix.listed(later)
    }
 }
 
@@ -169,6 +171,7 @@ fn returns_here(stub: &mut Vec<Step>) {
    }
 }
 
+#[must_use]
 pub struct FuncList<'ix> {
    list: Vec<Func<'ix>>,
 }
@@ -205,21 +208,23 @@ impl<'ix> FuncList<'ix> {
       found.is_ok()
    }
 
-   #[must_use]
    pub fn filter(mut self, keep: impl Fn(&Func<'ix>) -> bool) -> Self {
       self.list.retain(keep);
       self
    }
 
-   #[must_use]
    pub fn and(self, other: &Self) -> Self {
       self.filter(|func| other.starts_with(func.start))
    }
 
-   #[must_use]
    pub fn callers(&self) -> Self {
       let callers = self.iter().flat_map(|func| func.callers().list);
       Self::new(callers.collect())
+   }
+
+   pub fn callees(&self) -> Self {
+      let callees = self.iter().flat_map(|func| func.callees().list);
+      Self::new(callees.collect())
    }
 
    pub fn one(&self, what: &str) -> Found<Func<'ix>> {

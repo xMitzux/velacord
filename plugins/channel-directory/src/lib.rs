@@ -1,27 +1,22 @@
 mod access;
-mod rest;
 mod shared;
-use std::cell::RefCell;
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Tree,
-   Trouble,
    app,
    build,
+   menus,
    menus::{
-      self,
-      Choice,
-      Menu,
       On,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   names,
+   past,
+   rest,
+   screen,
+   screen::Shown,
    travel,
    view::{
       ButtonLook,
@@ -34,28 +29,21 @@ use velacord_sdk::{
 
 use crate::{
    access::{
+      SEES_CHANNEL,
       Server,
-      VIEW_CHANNEL,
       overwrites_of,
       roles_of,
    },
-   rest::fetch,
    shared::{
       BLUE,
       GREY,
       LIST_CAP,
       RED,
-      cell_text,
       created_on,
-      first_row,
       id_list,
       more_line,
-      number,
       plural,
-      server_name,
       shorten,
-      snowflake,
-      word,
    },
 };
 
@@ -141,25 +129,24 @@ struct Page {
    shown:    Vec<(u64, String)>,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<menus::Entry>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 fn entry_of(channel: &Tree, sight: Option<&(Server, Option<u64>, Vec<u64>)>) -> Option<Entry> {
-   let id = snowflake(channel.at("id"))?;
+   let id = channel.id("id")?;
    let hidden = sight.is_some_and(|(server, me, roles)| {
-      server.allowed(*me, roles, &overwrites_of(channel)) & VIEW_CHANNEL == 0
+      server.allowed(*me, roles, &overwrites_of(channel)) & SEES_CHANNEL == 0
    });
    Some(Entry {
       id,
-      name: word(channel, "name").unwrap_or_else(|| "unnamed".to_owned()),
-      kind: number(channel, "type").unwrap_or(TEXT),
-      topic: word(channel, "topic"),
-      slow: number(channel, "rate_limit_per_user").unwrap_or(0),
+      name: channel.word("name").unwrap_or_else(|| "unnamed".to_owned()),
+      kind: channel.id("type").unwrap_or(TEXT),
+      topic: channel.word("topic"),
+      slow: channel.id("rate_limit_per_user").unwrap_or(0),
       nsfw: channel.truth("nsfw").unwrap_or(false),
       hidden,
-      parent: snowflake(channel.at("parent_id")),
+      parent: channel.id("parent_id"),
       position: channel.whole("position").unwrap_or(0),
    })
 }
@@ -382,25 +369,25 @@ fn stats_node(groups: &[Group]) -> Option<Node> {
 }
 
 async fn sight_for(guild: u64) -> Option<(Server, Option<u64>, Vec<u64>)> {
-   let info = match fetch(&format!("/guilds/{guild}"), "this server").await {
+   let info = match rest::load(format!("/guilds/{guild}"), "this server").await {
       Ok(info) => info,
       Err(_) => return None,
    };
    let me = app::me();
    let my_roles = match me {
       Some(me) => {
-         let row = first_row(
+         let row = past::first(
             "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k = ? LIMIT 1",
             vec![format!("{guild:020}:{me:020}")],
          )
          .await;
-         cell_text(row.first())?
+         row.text(0)?
       },
       None => return None,
    };
    let roles = roles_of(&info);
    Some((
-      Server::new(guild, snowflake(info.at("owner_id")), &roles),
+      Server::new(guild, info.id("owner_id"), &roles),
       me,
       id_list(&my_roles),
    ))
@@ -408,8 +395,8 @@ async fn sight_for(guild: u64) -> Option<(Server, Option<u64>, Vec<u64>)> {
 
 async fn open_directory(guild: u64) {
    screen::toast("Loading channels");
-   let channels = match fetch(
-      &format!("/guilds/{guild}/channels"),
+   let channels = match rest::load(
+      format!("/guilds/{guild}/channels"),
       "this server's channels",
    )
    .await
@@ -427,7 +414,7 @@ async fn open_directory(guild: u64) {
       .filter_map(|channel| entry_of(channel, sight.as_ref()))
       .collect::<Vec<_>>();
    let groups = grouped(entries);
-   let name = server_name(guild)
+   let name = names::server(guild)
       .await
       .unwrap_or_else(|| "this server".to_owned());
    PAGE.set(None);
@@ -488,17 +475,8 @@ fn open_row(tag: u32) {
    }
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Channel directory".to_owned(),
-         icon:   Some(Icon::Named("ChannelList".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: false,
-      children:   Vec::new(),
-   }
+fn row_for_menu() -> Row {
+   Row::new("Channel directory", "ChannelList")
 }
 
 struct ChannelDirectory;
@@ -511,18 +489,8 @@ struct ChannelDirectory;
 )]
 impl Plugin for ChannelDirectory {
    async fn start() -> Result<(), String> {
-      let entry = menu_row();
-      let action = match menus::add(MENU, On::Guild, &entry) {
-         Err(Trouble::OtherSystem) => {
-            menus::add(MENU, Menu::Message, &Row {
-               asks_first: true,
-               ..entry
-            })
-         },
-         placed => placed,
-      }
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      let entry = row_for_menu();
+      menus::keep(MENU, On::Guild, entry)?;
       Ok(())
    }
 

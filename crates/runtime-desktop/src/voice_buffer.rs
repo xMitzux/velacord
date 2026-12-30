@@ -34,7 +34,7 @@ use crate::voice_buffer::{
       CHANNELS,
       Follow,
       Ring,
-      frame_at,
+      nth_frame,
       wav,
    },
 };
@@ -88,7 +88,7 @@ fn current() -> MutexGuard<'static, Option<Buffer>> {
 }
 
 fn sending_microphone() -> Option<Microphone> {
-   let files = phoenix_runtime::state()?.files_dir();
+   let files = phoenix_runtime::state()?.folder_for_files();
    phoenix_runtime::store::microphone(&files).filter(|microphone| !microphone.push_to_talk)
 }
 
@@ -104,7 +104,11 @@ fn listen(shared: &Shared, is_microphone: bool) {
       log::warn!("voice buffer: Windows sound isn't available on this thread");
       return;
    };
-   let what = if is_microphone { "microphone" } else { "Discord's sound" };
+   let what = if is_microphone {
+      "microphone"
+   } else {
+      "Discord's sound"
+   };
    let mut told = false;
    let mut left_out = false;
    while !shared.stopped() {
@@ -115,7 +119,9 @@ fn listen(shared: &Shared, is_microphone: bool) {
       let microphone = if is_microphone {
          let Some(found) = sending_microphone() else {
             if !left_out {
-               log::info!("voice buffer: push to talk is on or unknown, leaving the microphone out");
+               log::info!(
+                  "voice buffer: push to talk is on or unknown, leaving the microphone out"
+               );
                left_out = true;
             }
             rest(shared, RETRY);
@@ -147,11 +153,7 @@ fn listen(shared: &Shared, is_microphone: bool) {
    }
 }
 
-fn follow(
-   shared: &Shared,
-   stream: &Stream,
-   microphone: Option<&Microphone>,
-) -> Result<(), String> {
+fn follow(shared: &Shared, stream: &Stream, microphone: Option<&Microphone>) -> Result<(), String> {
    let mut place = Follow::default();
    let mut checked = Instant::now();
    while !shared.stopped() {
@@ -164,7 +166,7 @@ fn follow(
          let frames = (packet.samples.len() / CHANNELS) as u64;
          let stamped = packet
             .ticks
-            .map_or_else(|| frame_at(now_ticks()).saturating_sub(frames), frame_at);
+            .map_or_else(|| nth_frame(now_ticks()).saturating_sub(frames), nth_frame);
          let at = place.place(stamped, frames);
          shared.ring().mix(at, packet.samples);
       })?;
@@ -187,7 +189,7 @@ pub fn start(owner: &str, seconds: u32, microphone: bool) -> Result<(), Recordin
    }
    *held = None;
    let shared = Arc::new(Shared {
-      ring:       Mutex::new(Ring::new(seconds, frame_at(now_ticks()))),
+      ring:       Mutex::new(Ring::new(seconds, nth_frame(now_ticks()))),
       stop:       AtomicBool::new(false),
       microphone: AtomicBool::new(microphone),
    });
@@ -235,7 +237,7 @@ pub fn save(owner: &str) -> Result<String, RecordingRefusal> {
       .ok_or(RecordingRefusal::NothingYet)?;
    let sound = {
       let mut ring = shared.ring();
-      ring.reach(frame_at(now_ticks()));
+      ring.reach(nth_frame(now_ticks()));
       ring.sound()
    };
    if sound.is_empty() {
@@ -252,7 +254,7 @@ pub fn folder() -> String {
 }
 
 pub fn pick_folder() -> Result<String, RecordingRefusal> {
-   let window = crate::system::main_window().ok_or(RecordingRefusal::Failed)?;
+   let window = crate::system::biggest_window().ok_or(RecordingRefusal::Failed)?;
    folder::pick(window).map_err(|err| {
       log::warn!("voice buffer: choosing a folder: {err}");
       RecordingRefusal::Failed
@@ -264,7 +266,11 @@ fn write(file: &[u8]) -> Result<String, String> {
    let folder = folder::target()?;
    let stem = format!("Voice {}", local_time());
    for copy in 1..=MOST_FILES {
-      let name = if copy == 1 { format!("{stem}.wav") } else { format!("{stem} ({copy}).wav") };
+      let name = if copy == 1 {
+         format!("{stem}.wav")
+      } else {
+         format!("{stem} ({copy}).wav")
+      };
       let path = folder.join(name);
       match fs::File::create_new(&path) {
          Ok(mut target) => {

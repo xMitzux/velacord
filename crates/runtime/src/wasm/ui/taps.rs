@@ -23,7 +23,7 @@ use crate::{
          Entry,
          Registry,
          Target,
-         hand_over,
+         pass_along,
       },
       data::Lease,
       next_id,
@@ -39,8 +39,8 @@ static JOINS: Registry<()> = Registry::new();
 
 type Switch = fn(&dyn Platform, bool) -> Result<(), Denied>;
 
-const TAP_EVENTS: Switch = |platform, on| platform.double_taps(on);
-const JOIN_EVENTS: Switch = |platform, on| platform.voice_joins(on);
+const TAP_EVENTS: Switch = |platform, on| platform.watch_double_taps(on);
+const JOIN_EVENTS: Switch = |platform, on| platform.watch_voice_entry(on);
 
 fn add<T>(registry: &Registry<T>, switch: Switch, target: Target, what: T) -> Result<u64, Trouble> {
    let platform = platform()?;
@@ -155,8 +155,7 @@ impl Host for Guest {
 
 impl HostWatch for Guest {
    fn drop(&mut self, watch: Resource<Watch>) -> wasmtime::Result<()> {
-      self.table.delete(watch)?;
-      Ok(())
+      self.release(watch)
    }
 }
 
@@ -165,7 +164,7 @@ fn tapped(target: &Target, message: &Lease) -> Option<chat::Gesture> {
    let gesture = session.blocking(async |accessor, exports| {
       match &exports.tap {
          Some(handler) => {
-            let tree = hand_over(accessor, message.root())?;
+            let tree = pass_along(accessor, message.root())?;
             handler.call_tapped(accessor, tag, tree).await
          },
          None => Ok(None),
@@ -202,7 +201,7 @@ fn twice(wanted: Tap, held: Option<TapKeys>) -> bool {
 }
 
 #[must_use]
-pub fn double_tapped(message: &str, modifiers: Option<TapKeys>) -> Option<Gesture> {
+pub fn gesture_of_two_taps(message: &str, modifiers: Option<TapKeys>) -> Option<Gesture> {
    let targets = TAPS.targets(|tap| twice(*tap, modifiers));
    let message = shown_message(message);
    let gesture = targets.iter().find_map(|target| tapped(target, &message));

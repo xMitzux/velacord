@@ -1,36 +1,29 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
    Spot,
    Tree,
    Trouble,
    app,
    build,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data,
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   options,
+   options::OptionRow,
    pattern::{
       Matcher,
       Mode,
    },
+   proto::Proto,
    rest,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
+   status,
    view::{
       ButtonLook,
       Gap,
@@ -44,7 +37,6 @@ const COMMAND: u32 = 1;
 const DIALOG_ROOT: u32 = 2;
 const CLOSE: u32 = 3;
 const AGAIN: u32 = 4;
-const STATUS_FIELD: u64 = 11;
 const FINE: u32 = 0x57_F287;
 const LOOK: u32 = 0xFE_E75C;
 const SHOWN_CHARS: usize = 40;
@@ -90,13 +82,12 @@ struct Shown {
    _mounted: screen::Shown,
 }
 
-thread_local! {
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static COMMAND_HANDLE: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static BUSY: Cell<bool> = const { Cell::new(false) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   BUSY: Cell<bool>;
 }
 
-fn text_of(json: &Tree, key: &str) -> Option<String> {
+fn its_text(json: &Tree, key: &str) -> Option<String> {
    json
       .field(key)
       .filter(|value| value.sort() == data::Kind::Text)
@@ -104,79 +95,10 @@ fn text_of(json: &Tree, key: &str) -> Option<String> {
       .filter(|text| !text.trim().is_empty())
 }
 
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-   let mut out = Vec::with_capacity(text.len() * 3 / 4);
-   let mut buffer = 0u32;
-   let mut bits = 0;
-   for byte in text.bytes() {
-      if byte == b'=' {
-         break;
-      }
-      let value = match byte {
-         b'A'..=b'Z' => byte - b'A',
-         b'a'..=b'z' => byte - b'a' + 26,
-         b'0'..=b'9' => byte - b'0' + 52,
-         b'+' | b'-' => 62,
-         b'/' | b'_' => 63,
-         b'\n' | b'\r' | b' ' => continue,
-         _ => return None,
-      };
-      buffer = (buffer << 6) | u32::from(value);
-      bits += 6;
-      if bits >= 8 {
-         bits -= 8;
-         out.push(u8::try_from((buffer >> bits) & 0xFF).ok()?);
-      }
-   }
-   Some(out)
-}
-
-fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
-   let mut value = 0u64;
-   for shift in (0..64).step_by(7) {
-      let byte = *bytes.get(*at)?;
-      *at += 1;
-      value |= u64::from(byte & 0x7F) << shift;
-      if byte & 0x80 == 0 {
-         return Some(value);
-      }
-   }
-   None
-}
-
-fn field(bytes: &[u8], wanted: u64) -> Option<Option<&[u8]>> {
-   let mut at = 0;
-   let mut found = None;
-   while at < bytes.len() {
-      let key = varint(bytes, &mut at)?;
-      let (number, wire) = (key >> 3, key & 7);
-      match wire {
-         0 => {
-            varint(bytes, &mut at)?;
-         },
-         1 => at += 8,
-         2 => {
-            let length = usize::try_from(varint(bytes, &mut at)?).ok()?;
-            let end = at.checked_add(length)?;
-            let body = bytes.get(at..end)?;
-            if number == wanted {
-               found = Some(body);
-            }
-            at = end;
-         },
-         5 => at += 4,
-         _ => return None,
-      }
-   }
-   Some(found)
-}
-
-fn custom_status_in(proto: &str) -> Option<String> {
-   let bytes = decode_base64(proto)?;
-   let status = field(&bytes, STATUS_FIELD)??;
-   let custom = field(status, 2)??;
-   let text = field(custom, 1)??;
-   Some(String::from_utf8_lossy(text).into_owned()).filter(|text| !text.trim().is_empty())
+fn custom_status_in(settings: &str) -> Option<String> {
+   let custom = status::custom_of(settings)?;
+   let text = Proto::read(&custom)?.text(1)?;
+   Some(text).filter(|text| !text.trim().is_empty())
 }
 
 enum Failure {
@@ -277,24 +199,24 @@ async fn load_profile() -> Result<Profile, Failure> {
    };
    let account = fetch("/users/@me").await?;
    let mut profile = Profile {
-      username: text_of(&account, "username").unwrap_or_default(),
-      global_name: text_of(&account, "global_name").unwrap_or_default(),
-      bio: text_of(&account, "bio").unwrap_or_default(),
+      username: its_text(&account, "username").unwrap_or_default(),
+      global_name: its_text(&account, "global_name").unwrap_or_default(),
+      bio: its_text(&account, "bio").unwrap_or_default(),
       ..Profile::default()
    };
    match fetch(&format!("/users/{me}/profile")).await {
       Ok(full) => {
          if let Some(details) = full.at("user_profile") {
-            if let Some(bio) = text_of(&details, "bio") {
+            if let Some(bio) = its_text(&details, "bio") {
                profile.bio = bio;
             }
-            if let Some(pronouns) = text_of(&details, "pronouns") {
+            if let Some(pronouns) = its_text(&details, "pronouns") {
                profile.pronouns = pronouns;
             }
          }
          if let Some(user) = full.at("user")
             && profile.bio.is_empty()
-            && let Some(bio) = text_of(&user, "bio")
+            && let Some(bio) = its_text(&user, "bio")
          {
             profile.bio = bio;
          }
@@ -308,8 +230,8 @@ async fn load_profile() -> Result<Profile, Failure> {
          .iter()
          .map(|item| {
             Connection {
-               kind:    text_of(item, "type").unwrap_or_default(),
-               name:    text_of(item, "name").unwrap_or_default(),
+               kind:    its_text(item, "type").unwrap_or_default(),
+               name:    its_text(item, "name").unwrap_or_default(),
                visible: item.whole("visibility") == Some(1),
             }
          })
@@ -618,25 +540,16 @@ struct ProfilePrivacyCheck;
 )]
 impl Plugin for ProfilePrivacyCheck {
    async fn start() -> Result<(), String> {
-      options::show(&[OptionRow {
-         key:         "check".to_owned(),
-         title:       "Check my profile".to_owned(),
-         about: Some(
-            "Looks for personal details in your profile. Only your own profile is read from Discord, nothing is sent anywhere else"
-               .to_owned(),
-         ),
-         control:        Control::Button(None),
-      }]);
-      match commands::add(
-         COMMAND,
+      options::show(&[OptionRow::button([
+         "check",
+         "Check my profile",
+         "Looks for personal details in your profile. Only your own profile is read from Discord, nothing is sent anywhere else",
+      ])]);
+      Slash::new(
          "privacycheck",
          "Checks your profile for personal details others can see",
-         None,
-         &Form::Words,
-      ) {
-         Ok(command) => COMMAND_HANDLE.set(Some(command)),
-         Err(err) => app::note(&format!("profile-privacy-check: no /privacycheck: {err:?}")),
-      }
+      )
+      .offer(COMMAND);
       Ok(())
    }
 

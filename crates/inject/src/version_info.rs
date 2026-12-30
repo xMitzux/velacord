@@ -1,23 +1,20 @@
 #[cfg(windows)]
 pub fn of(program: &std::path::Path) -> Option<Vec<u32>> {
    use std::{
-      ffi::c_void,
       os::windows::ffi::OsStrExt as _,
       ptr,
    };
 
-   #[link(name = "version")]
-   unsafe extern "system" {
-      fn GetFileVersionInfoSizeW(file: *const u16, unused: *mut u32) -> u32;
-      fn GetFileVersionInfoW(file: *const u16, unused: u32, size: u32, block: *mut c_void) -> i32;
-   }
+   use windows_sys::Win32::Storage::FileSystem::{
+      GetFileVersionInfoSizeW,
+      GetFileVersionInfoW,
+   };
 
-   let mut file = program.as_os_str().encode_wide().collect::<Vec<_>>();
-   file.push(0);
+   let file: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
    let size = unsafe { GetFileVersionInfoSizeW(file.as_ptr(), ptr::null_mut()) };
-   let mut block = vec![0_u8; size as usize];
+   let mut block = vec![0; size as usize];
    let read = unsafe { GetFileVersionInfoW(file.as_ptr(), 0, size, block.as_mut_ptr().cast()) };
-   if read == 0 { None } else { parse(&block) }
+   (read != 0).then(|| parse(&block)).flatten()
 }
 
 pub fn display(version: &[u32]) -> String {
@@ -29,19 +26,17 @@ fn parse(block: &[u8]) -> Option<Vec<u32>> {
    let whole = Entries(block)
       .next()
       .filter(|entry| entry.named("VS_VERSION_INFO"))?;
-   let texts = Entries(whole.inside)
-      .filter(|entry| entry.named("StringFileInfo"))
-      .flat_map(|info| Entries(info.inside))
-      .flat_map(|language| Entries(language.inside))
-      .collect::<Vec<_>>();
    let written = |name: &str| {
-      texts
-         .iter()
+      Entries(whole.inside)
+         .filter(|entry| entry.named("StringFileInfo"))
+         .flat_map(|info| Entries(info.inside))
+         .flat_map(|language| Entries(language.inside))
          .filter(|entry| entry.named(name))
          .find_map(|entry| numbers(&entry.text()))
    };
-   written("FileVersion")
-      .or_else(|| written("ProductVersion"))
+   ["FileVersion", "ProductVersion"]
+      .into_iter()
+      .find_map(written)
       .or_else(|| packed(whole.value))
 }
 
@@ -120,8 +115,7 @@ fn from_next_four(bytes: &[u8], at: usize) -> &[u8] {
 mod tests {
    use super::*;
 
-   const NEW: &[u8] = include_bytes!("../testdata/version-2.0.100825.bin");
-   const OLD: &[u8] = include_bytes!("../testdata/version-0.1.0.2498.bin");
+   const DISCORD: &[u8] = include_bytes!("../testdata/version-2.0.102170.bin");
 
    fn entry(name: &str, value: &[u8], text: bool, inside: &[Vec<u8>]) -> Vec<u8> {
       let size = if text { value.len() / 2 } else { value.len() };
@@ -163,10 +157,16 @@ mod tests {
 
    #[test]
    fn the_written_version_counts_because_the_packed_one_overflows() {
-      assert_eq!(parse(NEW), Some(vec![2, 0, 100_825]));
-      assert_eq!(packed(&NEW[40..92]), Some(vec![2, 0, 35_289, 0]));
-      assert_eq!(parse(OLD), Some(vec![0, 1, 0, 2498]));
-      assert_eq!(display(&[2, 0, 100_825]), "2.0.100825");
+      let four_parts = block([0, 1, 0, 2498], &[("FileVersion", "0.1.0.2498")]);
+      for (whole, written, fixed) in [
+         (DISCORD, "2.0.102170", "2.0.36634.0"),
+         (&four_parts, "0.1.0.2498", "0.1.0.2498"),
+      ] {
+         let versions = [parse(whole), packed(&whole[40..92])];
+         assert_eq!(versions.map(|found| display(&found.unwrap())), [
+            written, fixed
+         ]);
+      }
       assert_eq!(display(&[]), "");
    }
 
@@ -207,7 +207,8 @@ mod tests {
 
    #[test]
    fn a_broken_block_never_panics() {
-      for whole in [NEW, OLD] {
+      let short = block([2, 0, 0, 0], &[("FileVersion", "2.0")]);
+      for whole in [DISCORD, &short] {
          for at in 0..whole.len() {
             let _ = parse(&whole[..at]);
             let mut broken = whole.to_vec();

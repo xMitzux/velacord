@@ -1,11 +1,8 @@
 mod fold;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use fold::{
@@ -15,36 +12,28 @@ use fold::{
 use velacord_sdk::{
    Tree,
    app,
-   data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
-   past::{
-      self,
-      Cell,
-      Table,
-   },
+   names,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
+   stay,
 };
 
-const FRIEND: u64 = 1;
 const CHECKED_LIMIT: usize = 20_000;
 const TAG_TEXT: &str = "LOOKALIKE";
 const TAG_COLOR: u32 = 0xFFF2_6B1D;
@@ -74,38 +63,10 @@ struct State {
    queued:    HashSet<u64>,
    asked:     u64,
    decorator: Option<Marker>,
-   hooks:     Vec<Listener>,
-   observer:  Option<rest::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn snowflake(value: &Tree) -> Option<u64> {
-   match value.sort() {
-      Kind::Text => value.as_text()?.trim().parse().ok(),
-      _ => value.as_id(),
-   }
-   .filter(|id| *id != 0)
-}
-
-fn cell_text(rows: &Table, row: usize, column: usize) -> Option<String> {
-   match rows.rows.get(row)?.get(column)? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Number(_) | Cell::Nothing => None,
-   }
-}
-
-fn key_id(key: &str) -> Option<u64> {
-   key.rsplit(':')
-      .next()?
-      .trim()
-      .parse()
-      .ok()
-      .filter(|id| *id != 0)
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn invalidate(user: Option<u64>) {
@@ -117,58 +78,21 @@ fn invalidate(user: Option<u64>) {
 }
 
 async fn load_friends() {
-   let rows = match past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.user_id'), k FROM relationships \
-       WHERE json_extract(CAST(v AS TEXT), '$.type') = CAST(? AS INTEGER)"
-         .to_owned(),
-      vec![FRIEND.to_string()],
-   )
-   .await
-   {
-      Ok(rows) => rows,
-      Err(err) => {
-         app::warn(&format!("could not read friends: {err}"));
-         return;
-      },
+   let Some(friends) = names::friends().await else {
+      return;
    };
-   let friends = (0..rows.rows.len())
-      .filter_map(|row| {
-         cell_text(&rows, row, 0)
-            .and_then(|id| id.parse().ok())
-            .or_else(|| cell_text(&rows, row, 1).and_then(|key| key_id(&key)))
-      })
-      .collect::<HashSet<u64>>();
-   let mut names = HashMap::new();
-   for chunk in friends.iter().copied().collect::<Vec<_>>().chunks(200) {
-      let marks = vec!["?"; chunk.len()].join(",");
-      let users = past::ask(
-         format!(
-            "SELECT k, json_extract(CAST(v AS TEXT), '$.username'), \
-             json_extract(CAST(v AS TEXT), '$.global_name') FROM users WHERE k IN ({marks})"
-         ),
-         chunk.iter().map(|id| format!("{id:020}")).collect(),
-      )
-      .await;
-      let Ok(users) = users else {
+   let mut spellings = HashMap::new();
+   for person in names::people(&friends.iter().copied().collect::<Vec<_>>()).await {
+      let Some(id) = person.id else {
          continue;
       };
-      for row in 0..users.rows.len() {
-         let Some(id) = cell_text(&users, row, 0).and_then(|key| key_id(&key)) else {
-            continue;
-         };
-         for column in [1, 2] {
-            if let Some(name) = cell_text(&users, row, column) {
-               let folded = fold(&name);
-               if usable(&folded) {
-                  names.insert(folded, id);
-               }
-            }
-         }
-      }
+      let folded = [person.username, person.global_name];
+      let folded = folded.into_iter().flatten().map(|name| fold(&name));
+      spellings.extend(folded.filter(|name| usable(name)).map(|name| (name, id)));
    }
    STATE.with_borrow_mut(|state| {
       state.friends = friends;
-      state.names = names;
+      state.names = spellings;
       state.lookalike.clear();
       state.checked.clear();
    });
@@ -208,12 +132,12 @@ fn learn_message(message: &Tree) {
    let Some(author) = message.at("author") else {
       return;
    };
-   let Some(id) = author.at("id").as_ref().and_then(snowflake) else {
+   let Some(id) = author.id("id") else {
       return;
    };
    let mut names = ["username", "global_name"]
       .iter()
-      .filter_map(|key| author.field(key)?.as_text())
+      .filter_map(|key| author.text(key))
       .collect::<Vec<_>>();
    if let Some(nick) = message.text("member/nick") {
       names.push(nick);
@@ -222,21 +146,9 @@ fn learn_message(message: &Tree) {
 }
 
 async fn load_user(user: u64) {
-   let rows = past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.username'), \
-       json_extract(CAST(v AS TEXT), '$.global_name') FROM users WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{user:020}")],
-   )
-   .await;
-   let names = rows
-      .map(|rows| {
-         (0..2)
-            .filter_map(|column| cell_text(&rows, 0, column))
-            .collect::<Vec<_>>()
-      })
-      .unwrap_or_default();
-   judge(user, &names);
+   let person = names::profile(user).await.unwrap_or_default();
+   let spellings = [person.username, person.global_name];
+   judge(user, &spellings.into_iter().flatten().collect::<Vec<_>>());
 }
 
 fn stale(state: &State) -> bool {
@@ -281,23 +193,16 @@ struct ImpostorTags;
 )]
 impl Plugin for ImpostorTags {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Messages, Event::MessageCreate),
          (Hook::RelationshipAdd, Event::RelationshipAdd),
          (Hook::RelationshipUpdate, Event::RelationshipUpdate),
          (Hook::RelationshipRemove, Event::RelationshipRemove),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{} is not tracked: {}", event.name(), err.name())),
-         }
-      }
-      let observer = rest::follow(
+      ]);
+      stay(rest::follow(
          Hook::MessagesGet,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      );
+      ));
       let decorator = match marks::add(Hook::Author, Place::AuthorName, 0) {
          Ok(decorator) => Some(decorator),
          Err(err) => {
@@ -307,8 +212,6 @@ impl Plugin for ImpostorTags {
       };
       STATE.with_borrow_mut(|state| {
          state.me = app::me();
-         state.hooks = hooks;
-         state.observer = Some(observer);
          state.decorator = decorator;
       });
       app::later(Hook::Friends, 0);
@@ -334,16 +237,7 @@ impl Plugin for ImpostorTags {
          }
          false
       });
-      shown.then(|| {
-         Drawing {
-            pieces: vec![Piece {
-               text:    TAG_TEXT.to_owned(),
-               color:   Some(TAG_COLOR),
-               symbols: Vec::new(),
-            }],
-            wash:   None,
-         }
-      })
+      shown.then(|| Drawing::words(TAG_TEXT, TAG_COLOR))
    }
 
    async fn later(tag: Hook, _id: u64) {

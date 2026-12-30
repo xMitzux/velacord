@@ -1,6 +1,7 @@
 use std::collections::{
    HashMap,
    HashSet,
+   VecDeque,
 };
 
 use phoenix_hook::{
@@ -113,6 +114,17 @@ impl Op {
    }
 
    #[must_use]
+   pub const fn reads_global(self) -> Option<usize> {
+      match self {
+         Self::Global {
+            target,
+            store: false,
+         } => Some(target),
+         _ => None,
+      }
+   }
+
+   #[must_use]
    pub const fn constant(self) -> Option<(Reg, u64)> {
       if let Self::Imm { reg, value } = self {
          Some((reg, value))
@@ -132,6 +144,28 @@ impl Op {
          } => Some((reg, Place { base, disp, size })),
          _ => None,
       }
+   }
+
+   #[must_use]
+   pub const fn moves(self) -> Option<(Reg, Reg)> {
+      match self {
+         Self::Move { dst, src } => Some((dst, src)),
+         _ => None,
+      }
+   }
+
+   #[must_use]
+   pub const fn offset(self) -> Option<(Reg, Place)> {
+      match self {
+         Self::Offset { reg, base, disp } => Some((reg, Place::word(base, disp))),
+         _ => None,
+      }
+   }
+
+   #[must_use]
+   pub fn pointer(self) -> Option<(Reg, Place)> {
+      let copied = |(dst, src)| (dst, Place::word(src, 0));
+      self.offset().or_else(|| self.moves().map(copied))
    }
 
    #[must_use]
@@ -332,7 +366,7 @@ impl Isa {
    pub fn takes(self, index: usize) -> Found<Reg> {
       self
          .arg(index)
-         .ok_or_else(|| format!("no register for argument {index}"))
+         .ok_or_else(|| format!("argument {index} isn't passed in a register"))
    }
 
    pub fn takes_after_slot(self, index: usize) -> Found<Reg> {
@@ -385,7 +419,7 @@ impl Isa {
    pub fn returns_through(self) -> Found<Reg> {
       self
          .slot()
-         .ok_or_else(|| "no return slot register".to_owned())
+         .ok_or_else(|| "results aren't handed back in a register".to_owned())
    }
 }
 
@@ -468,7 +502,7 @@ impl RegSet {
 }
 
 #[must_use]
-pub fn last_write(steps: &[Step], reg: Reg) -> Option<usize> {
+pub fn newest_write(steps: &[Step], reg: Reg) -> Option<usize> {
    steps.iter().rposition(|step| step.sets(reg))
 }
 
@@ -479,6 +513,12 @@ pub fn compared<'s>(next: impl IntoIterator<Item = &'s Step>, reg: Reg) -> Optio
          _ => None,
       }
    })
+}
+
+#[must_use]
+pub fn passes(isa: Isa, steps: &[Step], from: Reg, callee: usize, into: Reg) -> bool {
+   let mut held = steps.iter().zip(RegSet::along(isa, steps, from));
+   held.any(|(step, held)| step.op == Op::Call(callee) && held.has(into))
 }
 
 pub struct Body {
@@ -550,6 +590,11 @@ impl Body {
       self
          .lines()
          .filter_map(|line| Some((line, line.op().callee()?)))
+   }
+
+   pub fn calls_to(&self, callee: usize) -> impl Iterator<Item = Line<'_>> {
+      let calls = self.calls();
+      calls.filter_map(move |(line, target)| (target == callee).then_some(line))
    }
 
    #[must_use]
@@ -702,7 +747,7 @@ impl Line<'_> {
          let other = step
             .op
             .goes_to()
-            .is_some_and(|callee| named && !ix.is_block_copy(callee));
+            .is_some_and(|callee| named && !ix.copies_a_block(callee));
          if !leaves || other {
             return None;
          }
@@ -769,7 +814,7 @@ impl Line<'_> {
    }
 
    #[must_use]
-   pub fn off_stack(&self, base: Reg) -> bool {
+   pub fn away_from_stack(&self, base: Reg) -> bool {
       base != self.isa.sp() && !matches!(self.reg(base), Val::Stack(_))
    }
 
@@ -797,12 +842,12 @@ impl<'ix> Func<'ix> {
 
    #[must_use]
    pub fn flat_body(&self) -> Body {
-      Body::new(self.ix, self.flat_steps())
+      Body::new(self.ix, self.plain_steps())
    }
 
    #[must_use]
    pub fn until_ret(&self) -> Option<Vec<Step>> {
-      let mut steps = self.flat_steps();
+      let mut steps = self.plain_steps();
       let end = steps.iter().position(|step| step.op == Op::Ret)?;
       steps.truncate(end);
       Some(steps)
@@ -840,7 +885,7 @@ pub struct Vtable {
 impl CodeMap<'_> {
    #[must_use]
    pub fn vtable(&self, at: usize) -> Option<Vtable> {
-      let word = |disp: usize| self.image.read_usize(at.checked_add(disp)?);
+      let word = |disp: usize| self.image.one_word_from(at.checked_add(disp)?);
       let [drop, size, align] = [0, 8, 16].map(word);
       let table = Vtable {
          drop:  drop?,
@@ -854,8 +899,8 @@ impl CodeMap<'_> {
    pub fn code_at(&self, slot: usize) -> Option<usize> {
       self
          .image
-         .read_usize(slot)
-         .filter(|&target| self.image.is_code(target))
+         .one_word_from(slot)
+         .filter(|&target| self.image.is_made_of_code(target))
    }
 
    #[must_use]
@@ -913,20 +958,28 @@ impl CodeMap<'_> {
       }
    }
 
-   #[must_use]
-   pub fn reached(&self, from: usize, largest: usize, depth: usize) -> Vec<Func<'_>> {
-      let mut seen = HashSet::from([from]);
-      let mut reached = Vec::new();
-      let mut level = vec![from];
-      for _ in 0..depth {
-         let funcs = level.iter().filter_map(|&at| self.function(at));
-         let funcs = funcs.filter(|func| func.size() <= largest);
-         let funcs = funcs.collect::<Vec<_>>();
-         let callees = funcs.iter().flat_map(Func::calls);
-         level = callees.filter(|&callee| seen.insert(callee)).collect();
-         reached.extend(funcs);
-      }
-      reached
+   pub fn reached(
+      &self,
+      from: impl IntoIterator<Item = usize>,
+      largest: usize,
+      depth: usize,
+   ) -> impl Iterator<Item = Func<'_>> {
+      let mut waiting = from.into_iter().map(|at| (at, 1)).collect::<VecDeque<_>>();
+      let mut seen = HashSet::new();
+      std::iter::from_fn(move || {
+         while let Some((at, level)) = waiting.pop_front() {
+            let func = self.function(at).filter(|func| func.size() <= largest);
+            if let Some(func) = func
+               && seen.insert(at)
+            {
+               if level < depth {
+                  waiting.extend(func.calls().into_iter().map(|callee| (callee, level + 1)));
+               }
+               return Some(func);
+            }
+         }
+         None
+      })
    }
 
    pub fn uses(&self, address: usize) -> impl Iterator<Item = usize> + '_ {
@@ -937,7 +990,6 @@ impl CodeMap<'_> {
       self.text(text).into_iter().flat_map(|at| self.uses(at))
    }
 
-   #[must_use]
    pub fn text_users(&self, text: &[u8]) -> FuncList<'_> {
       self.funcs(self.text_uses(text))
    }

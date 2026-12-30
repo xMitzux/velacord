@@ -26,11 +26,12 @@ use crate::{
    detour::Original,
    host::{
       WORD,
-      word_at,
+      nth_word,
    },
    located::{
       self,
       LazyMap,
+      OrWarn,
    },
    redraw,
    switches::locked,
@@ -44,9 +45,9 @@ pub enum List {
    Channels,
 }
 
-type DrawRow = unsafe extern "C" fn(usize, *const u8, usize, usize) -> usize;
+type PaintRow = unsafe extern "C" fn(usize, *const u8, usize, usize) -> usize;
 
-static DRAW_ROW: Original<DrawRow> = Original::new();
+static PAINT_ROW: Original<PaintRow> = Original::new();
 
 thread_local! {
    static DRAWING: Cell<Option<table::List>> = const { Cell::new(None) };
@@ -54,26 +55,22 @@ thread_local! {
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let draw_row = match located::get("rows::list_row", || rows::list_row(ix)) {
-      Ok(draw_row) => draw_row,
-      Err(err) => {
-         log::warn!(
-            "desktop members: list rows not found, member list updates on scroll only: {err}"
-         );
-         return;
-      },
+   let place = located::get("rows::line_in_list", || rows::line_in_list(ix));
+   let missing = "desktop members: list rows not found, member list updates on scroll only";
+   let Some(paint_row) = place.or_warn(missing, "") else {
+      return;
    };
-   let what = "desktop members: list row hook failed";
-   unsafe { DRAW_ROW.at_entry(image, draw_row, on_row, what) };
+   let what = "member list: can't follow rows";
+   unsafe { PAINT_ROW.at_entry(image, paint_row, on_row, what) };
 }
 
 unsafe extern "C" fn on_row(a0: usize, drawn: *const u8, a2: usize, a3: usize) -> usize {
    const LIST: usize = 12 * WORD;
 
-   let list = (!drawn.is_null()).then(|| unsafe { word_at(drawn, LIST) });
+   let list = (!drawn.is_null()).then(|| unsafe { nth_word(drawn, LIST) });
    let list = list.filter(|&list| list != 0);
    let outer = DRAWING.replace(list.map(table::List::at));
-   let out = unsafe { DRAW_ROW.function()(a0, drawn, a2, a3) };
+   let out = unsafe { PAINT_ROW.function()(a0, drawn, a2, a3) };
    DRAWING.set(outer);
    out
 }
@@ -169,7 +166,7 @@ fn keep(kept: &mut Vec<(table::List, List)>, drawing: table::List, list: List) {
       && same.count() >= MOST
    {
       let (gone, _) = kept.remove(oldest);
-      unsafe { gone.let_go() };
+      unsafe { gone.release_hold() };
    }
 }
 

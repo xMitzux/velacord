@@ -2,7 +2,7 @@ use std::mem::discriminant;
 
 use super::icons::picture;
 use crate::{
-   PageControl,
+   PageCommand,
    wasm::bindings::velacord::api::view::{
       Front,
       Lettering,
@@ -12,18 +12,18 @@ use crate::{
 };
 
 impl Part {
-   pub(super) const fn control(&self) -> Option<PageControl> {
+   pub(super) const fn control(&self) -> Option<PageCommand> {
       Some(match self {
-         Self::Segments(_) => PageControl::Segmented,
-         Self::Radio(_) => PageControl::Radio,
-         Self::Checkbox(_) => PageControl::Checkbox,
-         Self::Slider(_) => PageControl::Slider,
-         Self::Progress(_) => PageControl::Progress,
-         Self::Badge(_) => PageControl::Badge,
-         Self::Card(_) => PageControl::Card,
-         Self::Stat(_) => PageControl::Stat,
-         Self::Split(_) => PageControl::Split,
-         Self::Item(_) => PageControl::ListItem,
+         Self::Segments(_) => PageCommand::Segmented,
+         Self::Radio(_) => PageCommand::Radio,
+         Self::Checkbox(_) => PageCommand::Checkbox,
+         Self::Slider(_) => PageCommand::Slider,
+         Self::Progress(_) => PageCommand::Progress,
+         Self::Badge(_) => PageCommand::Badge,
+         Self::Card(_) => PageCommand::Card,
+         Self::Stat(_) => PageCommand::Stat,
+         Self::Split(_) => PageCommand::Split,
+         Self::Item(_) => PageCommand::ListItem,
          Self::Row(_)
          | Self::Column(_)
          | Self::Scroll(_)

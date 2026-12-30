@@ -2,9 +2,8 @@ mod account;
 mod detect;
 mod label;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
@@ -23,45 +22,28 @@ use crate::detect::{
 const SEND: u32 = 1;
 const RESTORE: u32 = 2;
 const GRACE_MS: u64 = 15_000;
-const SETTLE_MS: u32 = 150;
+const CALM_DOWN: u32 = 150;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "discord",
-      title = "Discord tokens and webhooks",
-      about = "Hold back account tokens and webhook links, which let anyone post or log in as you",
-      usual = true
-   )]
-   discord:      bool,
-   #[option(
-      key = "developer",
-      title = "Tokens and keys",
-      about = "Hold back keys for services like GitHub, Google, AWS, Stripe, OpenAI or Telegram, login tokens, and lines like token: … or api key=…",
-      usual = true
-   )]
-   developer:    bool,
-   #[option(
-      key = "privateKeys",
-      title = "Private keys",
-      about = "Hold back private key blocks such as SSH or certificate keys",
-      usual = true
-   )]
-   private_keys: bool,
-   #[option(
-      key = "passwords",
-      title = "Passwords",
-      about = "Hold back lines like password=…, pw: …, pin: … or backup codes",
-      usual = true
-   )]
-   passwords:    bool,
-   #[option(
-      key = "contact",
-      title = "Email addresses and PayPal",
-      about = "Hold back any email address, and lines like email: …, PP: … or PayPal links",
-      usual = true
-   )]
-   contact:      bool,
+velacord_sdk::options! {
+   discord = switch(on),
+      "Discord tokens and webhooks",
+      "Hold back account tokens and webhook links, which let anyone post or log in as you";
+
+   developer = switch(on),
+      "Tokens and keys",
+      "Hold back keys for services like GitHub, Google, AWS, Stripe, OpenAI or Telegram, login tokens, and lines like token: … or api key=…";
+
+   private_keys = switch(on),
+      "Private keys",
+      "Hold back private key blocks such as SSH or certificate keys";
+
+   passwords = switch(on),
+      "Passwords",
+      "Hold back lines like password=…, pw: …, pin: … or backup codes";
+
+   contact = switch(on),
+      "Email addresses and PayPal",
+      "Hold back any email address, and lines like email: …, PP: … or PayPal links";
 }
 
 impl Options {
@@ -86,11 +68,10 @@ struct State {
    families: Option<Families>,
    held:     Option<Held>,
    restore:  Option<String>,
-   hook:     Option<typing::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn fingerprint(text: &str, place: &Spot) -> u64 {
@@ -122,10 +103,9 @@ struct SecretLeakGuard;
 )]
 impl Plugin for SecretLeakGuard {
    async fn start() -> Result<(), String> {
-      let hook = typing::follow(SEND, Moment::Send)?;
+      typing::follow(SEND, Moment::Send).hold()?;
       STATE.with_borrow_mut(|state| {
          state.families = Some(Options::load().families());
-         state.hook = Some(hook);
       });
       Ok(())
    }
@@ -169,7 +149,7 @@ impl Plugin for SecretLeakGuard {
       if tag != RESTORE {
          return;
       }
-      app::sleep(SETTLE_MS).await;
+      app::sleep(CALM_DOWN).await;
       let Some(text) = STATE.with_borrow_mut(|state| state.restore.take()) else {
          return;
       };

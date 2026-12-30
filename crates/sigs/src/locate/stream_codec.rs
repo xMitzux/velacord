@@ -12,6 +12,7 @@ use crate::{
          Val,
       },
    },
+   pick::Pick,
 };
 
 const KEYS: [&[u8]; 7] = [
@@ -23,7 +24,7 @@ const KEYS: [&[u8]; 7] = [
    b"encode",
    b"decode",
 ];
-const MOST_SIZE: usize = 0x100;
+const SIZE_LIMIT: usize = 0x100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodecWriter {
@@ -36,14 +37,11 @@ pub struct CodecWriter {
 }
 
 pub fn codec_writer(ix: &CodeMap<'_>) -> Found<CodecWriter> {
-   let writers = ix
-      .literal(b"rtx_payload_type")
-      .and(&ix.literal(b"payload_type"))
-      .and(&ix.literal(b"priority"))
-      .iter()
-      .filter_map(|func| layout(ix, func))
-      .collect::<Vec<_>>();
-   crate::one("voice codec writer", &writers)
+   let named = |key: &[u8]| ix.literal(key);
+   let writers = named(b"priority").and(&named(b"payload_type"));
+   let writers = writers.and(&named(b"rtx_payload_type"));
+   let layouts = writers.iter().filter_map(|func| layout(ix, func));
+   layouts.single("voice codec writer")
 }
 
 fn layout(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<CodecWriter> {
@@ -65,7 +63,7 @@ fn layout(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<CodecWriter> {
       .max()?;
    let [name, kind, priority, _, _, encode, _] = offsets;
    let size = (last + size_of::<u32>()).next_multiple_of(size_of::<usize>());
-   (size <= MOST_SIZE && priority? % align_of::<u32>() == 0).then_some(CodecWriter {
+   (size <= SIZE_LIMIT && priority? % align_of::<u32>() == 0).then_some(CodecWriter {
       write: func.start,
       name: name?,
       kind: kind?,

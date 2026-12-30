@@ -1,32 +1,26 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Tree,
    Verdict,
    app,
+   options,
    options::{
-      self,
-      Choice,
-      Control,
       OptionRow,
-      Switch,
       Value,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
+      Fixed,
+      Fixture,
       Keys,
       Shown,
       Slot,
    },
+   view,
    view::{
-      self,
       Align,
       Badge,
       Button,
@@ -37,8 +31,8 @@ use velacord_sdk::{
       Part,
       Stack,
    },
+   wire,
    wire::{
-      self,
       Op,
       State,
    },
@@ -47,9 +41,9 @@ use velacord_sdk::{
 const MODE: &str = "mode";
 const FAKE_CAMERA: &str = "fakeCamera";
 const SHORTCUT: &str = "shortcut";
-const SHOW_BUTTON: &str = "showButton";
+const PLACE_BUTTON: &str = "showButton";
 const SHOW_TOAST: &str = "showToastOnToggle";
-const OPEN_MENU: &str = "openMenu";
+const BRING_MENU: &str = "openMenu";
 const TOGGLE_NOW: &str = "toggleNow";
 const DEFAULT_SHORTCUT: &str = "Ctrl+F9";
 const GREEN: u32 = 0x23_A55A;
@@ -73,11 +67,6 @@ enum Mode {
    DeafOnly,
 }
 
-struct PanelButton {
-   node:     Node,
-   _mounted: Shown,
-}
-
 struct Menu {
    _mounted: Shown,
    deaf:     Node,
@@ -85,90 +74,69 @@ struct Menu {
    confirm:  Node,
 }
 
-thread_local! {
-   static ACTIVE: Cell<bool> = const { Cell::new(false) };
-   static HOOK: RefCell<Option<wire::Watch>> = const { RefCell::new(None) };
-   static BUTTON: RefCell<Option<PanelButton>> = const { RefCell::new(None) };
-   static KEYS: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static IN_VOICE: Cell<Option<bool>> = const { Cell::new(None) };
-   static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
-   static CAMERA: Cell<bool> = const { Cell::new(false) };
+velacord_sdk::memory! {
+   ACTIVE: Cell<bool>;
+   static BUTTON: Fixture = Fixture::new(Slot::AccountActions, Hook::Button as u32);
+   KEYS: Option<Shown>;
+   IN_VOICE: Cell<Option<bool>>;
+   MENU: Option<Menu>;
+   CAMERA: Cell<bool>;
 }
 
-fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Switch(Switch {
-         on:    default,
-         holds: None,
-      }),
-   }
-}
-
-fn option(value: &str, label: &str) -> options::Offer {
-   options::Offer {
-      value: value.to_owned(),
-      label: label.to_owned(),
-   }
-}
-
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key: MODE.to_owned(),
-         title: "Mode".to_owned(),
-         about: Some("What others see while fake is active".to_owned()),
-         control: Control::Choice(Choice {
-            offers: vec![
-               option("both", "Deafened (headphones + mic crossed out)"),
-               option("mute", "Muted only (mic crossed out)"),
-               option("deaf", "Deafened only (headphones crossed)"),
-            ],
-            usual: "both".to_owned(),
-         }),
-      },
-      switch(
-         FAKE_CAMERA,
-         "Fake camera on",
-         "Also pretend your camera is on (rarely useful, purely cosmetic)",
+      OptionRow::one_of(
+         [MODE, "Mode", "What others see while fake is active"],
+         "both",
+         &[
+            ["both", "Deafened (headphones + mic crossed out)"],
+            ["mute", "Muted only (mic crossed out)"],
+            ["deaf", "Deafened only (headphones crossed)"],
+         ],
+      ),
+      OptionRow::switch(
+         [
+            FAKE_CAMERA,
+            "Fake camera on",
+            "Also pretend your camera is on (rarely useful, purely cosmetic)",
+         ],
          false,
       ),
-      OptionRow {
-         key: SHORTCUT.to_owned(),
-         title: "Toggle hotkey".to_owned(),
-         about: Some(
+      OptionRow::line(
+         [
+            SHORTCUT,
+            "Toggle hotkey",
             "Press this key combination anywhere in Discord to fake-deafen on or off, like Ctrl+F9. \
-             It needs Ctrl or Alt. Leave empty to turn it off."
-               .to_owned(),
-         ),
-         control: Control::Line(DEFAULT_SHORTCUT.to_owned()),
-      },
-      switch(
-         SHOW_BUTTON,
-         "Show indicator",
-         "Show a fake deafen button next to your mic that lights up while active",
+             It needs Ctrl or Alt. Leave empty to turn it off.",
+         ],
+         DEFAULT_SHORTCUT,
+      ),
+      OptionRow::switch(
+         [
+            PLACE_BUTTON,
+            "Show indicator",
+            "Show a fake deafen button next to your mic that lights up while active",
+         ],
          true,
       ),
-      switch(
-         SHOW_TOAST,
-         "Show toast on toggle",
-         "Show a toast notification when toggled on/off",
+      OptionRow::switch(
+         [
+            SHOW_TOAST,
+            "Show toast on toggle",
+            "Show a toast notification when toggled on/off",
+         ],
          true,
       ),
-      OptionRow {
-         key: OPEN_MENU.to_owned(),
-         title: "Open Fake Deafen menu".to_owned(),
-         about: Some("Open the quick menu with the fake camera switch".to_owned()),
-         control: Control::Button(None),
-      },
-      OptionRow {
-         key: TOGGLE_NOW.to_owned(),
-         title: "Toggle Fake Deafen (skip menu)".to_owned(),
-         about: Some("Turn fake deafen on or off right away".to_owned()),
-         control: Control::Button(None),
-      },
+      OptionRow::button([
+         BRING_MENU,
+         "Open Fake Deafen menu",
+         "Open the quick menu with the fake camera switch",
+      ]),
+      OptionRow::button([
+         TOGGLE_NOW,
+         "Toggle Fake Deafen (skip menu)",
+         "Turn fake deafen on or off right away",
+      ]),
    ]);
 }
 
@@ -194,56 +162,17 @@ fn shortcut_text() -> String {
    }
 }
 
-fn parse_shortcut(text: &str) -> Option<Keys> {
-   let mut shortcut = Keys {
-      key:   String::new(),
-      ctrl:  false,
-      shift: false,
-      alt:   false,
-   };
-   for part in text
-      .split('+')
-      .map(str::trim)
-      .filter(|part| !part.is_empty())
-   {
-      match part.to_ascii_lowercase().as_str() {
-         "ctrl" | "control" => shortcut.ctrl = true,
-         "shift" => shortcut.shift = true,
-         "alt" => shortcut.alt = true,
-         key if shortcut.key.is_empty() => shortcut.key = key.to_owned(),
-         _ => return None,
-      }
-   }
-   (!shortcut.key.is_empty() && (shortcut.ctrl || shortcut.alt)).then_some(shortcut)
-}
-
 fn bind_shortcut(announce: bool) {
-   KEYS.set(None);
    let text = shortcut_text();
-   if text.trim().is_empty() {
-      if announce {
-         screen::toast("Fake deafen shortcut is off");
-      }
-      return;
-   }
-   let Some(shortcut) = parse_shortcut(&text) else {
-      screen::toast(
-         "That fake deafen shortcut does not work. Use Ctrl or Alt plus a key, like Ctrl+F9",
-      );
-      return;
-   };
-   match screen::shortcut(Hook::Shortcut, &shortcut) {
-      Ok(held) => {
-         KEYS.set(Some(held));
-         if announce {
-            screen::toast(&format!("Fake deafen shortcut is now {}", text.trim()));
-         }
-      },
-      Err(err) => {
-         app::note(&format!("no shortcut: {}", err.name()));
-         screen::toast("Could not set the fake deafen shortcut. Try another key");
-      },
-   }
+   screen::bind(&KEYS, &text, Keys::needs_two_hands, |keys| {
+      screen::shortcut(Hook::Shortcut, keys)
+   })
+   .tell(
+      "fake deafen shortcut",
+      &text,
+      "Use Ctrl or Alt plus a key, like Ctrl+F9",
+      announce,
+   );
 }
 
 const HEADPHONES: &str = "M12 3a9 9 0 0 0-9 9v6a3 3 0 0 0 3 3h2v-8H5v-1a7 7 0 0 1 14 0v1h-3v8h2a3 3 0 0 0 3-3v-6a9 9 0 0 0-9-9Z";
@@ -261,54 +190,30 @@ fn headphones_icon(on: bool) -> String {
 }
 
 fn look(on: bool) -> Part {
-   Part::Button(Button {
-      label:    if on {
-         "Fake deafen: on".to_owned()
-      } else {
-         "Fake deafen: off".to_owned()
-      },
-      icon:     Some(Icon::Drawn(headphones_icon(on))),
-      look:     ButtonLook::Symbol,
-      active:   on,
-      disabled: false,
-   })
-}
-
-fn show_button(on: bool) {
-   if !on {
-      BUTTON.set(None);
-      return;
-   }
-   if BUTTON.with_borrow(Option::is_some) {
-      return;
-   }
-   let made = Node::new(Hook::Button.into(), &look(ACTIVE.get()))
-      .and_then(|node| Ok((screen::place(Slot::AccountActions, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         BUTTON.set(Some(PanelButton {
-            node,
-            _mounted: mounted,
-         }));
-      },
-      Err(err) => app::note(&format!("no account button: {}", err.name())),
-   }
+   Part::from(
+      Button::new(
+         if on {
+            "Fake deafen: on".to_owned()
+         } else {
+            "Fake deafen: off".to_owned()
+         },
+         ButtonLook::Symbol,
+      )
+      .drawn(headphones_icon(on))
+      .lit(on),
+   )
 }
 
 fn toggle() {
    let on = !ACTIVE.get();
    if on && IN_VOICE.get() == Some(false) {
       if flag(SHOW_TOAST, true) {
-         screen::toast("FakeDeafen: join a voice channel first");
+         screen::toast("FakeDeafen needs you in a voice channel");
       }
       return;
    }
    ACTIVE.set(on);
-   BUTTON.with_borrow(|button| {
-      if let Some(button) = button {
-         let _ = button.node.change(&look(on));
-      }
-   });
+   BUTTON.draw(|| look(on));
    refresh_menu();
    let sent = resend();
    if !flag(SHOW_TOAST, true) {
@@ -360,22 +265,19 @@ fn camera_look(on: bool) -> Part {
 }
 
 fn confirm_look(active: bool) -> Part {
-   Part::Button(Button {
-      label:    if active {
+   Part::from(Button::new(
+      if active {
          "Deactivate Deaf"
       } else {
          "Activate Deaf"
       }
       .to_owned(),
-      icon:     None,
-      look:     if active {
+      if active {
          ButtonLook::Danger
       } else {
          ButtonLook::Main
       },
-      active:   false,
-      disabled: false,
-   })
+   ))
 }
 
 fn refresh_menu() {
@@ -398,15 +300,14 @@ fn refresh_menu() {
 }
 
 fn stack(vertical: bool) -> Option<Node> {
-   let stack = Stack {
-      gap:   Gap::Small,
-      align: if vertical {
+   let stack = Stack::new(
+      Gap::Small,
+      if vertical {
          Align::Stretch
       } else {
          Align::Middle
       },
-      wraps: false,
-   };
+   );
    Node::new(
       0,
       &if vertical {
@@ -418,16 +319,12 @@ fn stack(vertical: bool) -> Option<Node> {
    .ok()
 }
 
-fn open_menu() {
+fn bring_menu() {
    MENU.set(None);
    let opened = (|| {
       let root = Node::new(
          Hook::MenuRoot.into(),
-         &Part::Column(Stack {
-            gap:   Gap::Medium,
-            align: Align::Stretch,
-            wraps: false,
-         }),
+         &Part::Column(Stack::new(Gap::Medium, Align::Stretch)),
       )
       .ok()?;
       let pills = stack(false)?;
@@ -445,13 +342,7 @@ fn open_menu() {
       let footer = stack(false)?;
       if let Ok(close) = Node::new(
          Hook::MenuClose.into(),
-         &Part::Button(Button {
-            label:    "Close".to_owned(),
-            icon:     None,
-            look:     ButtonLook::Second,
-            active:   false,
-            disabled: false,
-         }),
+         &Part::from(Button::new("Close", ButtonLook::Second)),
       ) {
          footer.put(&close, None);
       }
@@ -484,7 +375,7 @@ fn shortcut_pressed() {
    if ACTIVE.get() {
       toggle();
    } else {
-      open_menu();
+      bring_menu();
    }
 }
 
@@ -492,10 +383,10 @@ fn rewrite(d: &str) -> Verdict {
    let Some(state) = Tree::parse(d) else {
       return Verdict::Keep;
    };
-   let in_voice = state
+   let is_on_a_call = state
       .at("channel_id")
       .is_some_and(|channel| channel.as_id().is_some());
-   IN_VOICE.set(Some(in_voice));
+   IN_VOICE.set(Some(is_on_a_call));
    let fake_camera = CAMERA.get();
    if !ACTIVE.get() && !fake_camera {
       return Verdict::Keep;
@@ -510,7 +401,7 @@ fn rewrite(d: &str) -> Verdict {
          changed |= state.change("self_deaf", "true");
       }
    }
-   if fake_camera && in_voice {
+   if fake_camera && is_on_a_call {
       changed |= state.change("self_video", "true");
    }
    if changed {
@@ -550,11 +441,10 @@ struct FakeDeafen;
 )]
 impl Plugin for FakeDeafen {
    async fn start() -> Result<(), String> {
-      define_settings();
-      let hook = wire::follow(Hook::VoiceSend, Op::Voice)?;
-      HOOK.set(Some(hook));
+      set_up_settings();
+      wire::follow(Hook::VoiceSend, Op::Voice).hold()?;
       CAMERA.set(flag(FAKE_CAMERA, false));
-      show_button(flag(SHOW_BUTTON, true));
+      BUTTON.show(flag(PLACE_BUTTON, true), || look(ACTIVE.get()));
       bind_shortcut(false);
       Ok(())
    }
@@ -583,7 +473,7 @@ impl Plugin for FakeDeafen {
 
    async fn pressed(key: String) {
       match key.as_str() {
-         OPEN_MENU => open_menu(),
+         BRING_MENU => bring_menu(),
          TOGGLE_NOW => toggle(),
          _ => {},
       }
@@ -591,7 +481,7 @@ impl Plugin for FakeDeafen {
 
    async fn changed(key: String, _value: Value) {
       match key.as_str() {
-         SHOW_BUTTON => show_button(flag(SHOW_BUTTON, true)),
+         PLACE_BUTTON => BUTTON.show(flag(PLACE_BUTTON, true), || look(ACTIVE.get())),
          SHORTCUT => bind_shortcut(true),
          MODE => {
             if ACTIVE.get() {

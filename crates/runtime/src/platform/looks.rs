@@ -16,12 +16,12 @@ pub enum Look {
 #[derive(Clone, Copy, Debug)]
 pub enum Face {
    Discord,
-   ReadTheme,
+   LoadTheme,
    System,
 }
 
 #[derive(Clone, Debug)]
-pub struct ThemeInfo {
+pub struct ThemeFacts {
    pub name:        String,
    pub author:      Option<String>,
    pub description: Option<String>,

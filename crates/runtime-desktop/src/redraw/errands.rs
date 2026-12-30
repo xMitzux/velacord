@@ -5,7 +5,7 @@ use super::{
       Places,
       Turn,
    },
-   queue::EntityId,
+   queue::EntityNumber,
    wake::Wake,
 };
 #[cfg(target_os = "linux")] use crate::clipboard;
@@ -16,32 +16,32 @@ use crate::{
 };
 
 struct Errand {
-   is_waiting: fn() -> bool,
-   run:        fn(&Borrowed),
-   give_up:    fn(),
+   is_waiting:  fn() -> bool,
+   run:         fn(&Borrowed),
+   stop_trying: fn(),
 }
 
 const ERRANDS: &[Errand] = &[
    #[cfg(target_os = "linux")]
    Errand {
-      is_waiting: clipboard::waiting,
-      run:        |discord| unsafe { clipboard::flush(discord.app()) },
-      give_up:    clipboard::give_up,
+      is_waiting:  clipboard::waiting,
+      run:         |discord| unsafe { clipboard::flush(discord.app()) },
+      stop_trying: clipboard::stop_trying,
    },
    Errand {
-      is_waiting: picture_cache::waiting,
-      run:        |discord| {
+      is_waiting:  picture_cache::waiting,
+      run:         |discord| {
          discord.update(picture_cache::free);
       },
-      give_up:    || {},
+      stop_trying: || {},
    },
    #[cfg(windows)]
    Errand {
-      is_waiting: voice_request::waiting,
-      run:        |discord| {
+      is_waiting:  voice_request::waiting,
+      run:         |discord| {
          discord.update(|app| unsafe { voice_request::run(app) });
       },
-      give_up:    voice_request::give_up,
+      stop_trying: voice_request::stop_trying,
    },
 ];
 
@@ -50,12 +50,12 @@ pub fn run(places: &'static Places, app: &App, wake: &Wake) {
       match app.borrow(places) {
          Turn::Ours(discord) => (errand.run)(&discord),
          Turn::Busy if wake.later() => {},
-         Turn::Busy | Turn::Closed => (errand.give_up)(),
+         Turn::Busy | Turn::Closed => (errand.stop_trying)(),
       }
    }
 }
 
-pub fn changed_rows() -> impl Iterator<Item = EntityId> {
+pub fn changed_rows() -> impl Iterator<Item = EntityNumber> {
    let rows = rows_cache::flush().into_iter();
-   rows.map(|(generation, idx)| EntityId::new(generation, idx))
+   rows.map(|(generation, idx)| EntityNumber::new(generation, idx))
 }

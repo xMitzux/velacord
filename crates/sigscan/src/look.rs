@@ -41,15 +41,15 @@ impl Look<'_> {
    fn function(&self, addr: usize) -> String {
       self
          .image
-         .function_bounds(addr)
+         .ends_of_function(addr)
          .map_or_else(String::new, |(start, _)| {
-            format!("   in fn {} +{:#x}", self.place(start), addr - start)
+            format!("   {} at +{:#x}", self.place(start), addr - start)
          })
    }
 
    fn loads(&self, targets: Range<usize>) {
       let lines: Vec<String> = if self.arm64 {
-         arm64::code_refs(self.image, slice::from_ref(&targets))
+         arm64::references_in_code(self.image, slice::from_ref(&targets))
             .into_iter()
             .map(|(at, to)| {
                format!(
@@ -61,7 +61,7 @@ impl Look<'_> {
             })
             .collect()
       } else {
-         x86::code_refs(self.image, targets)
+         x86::references_in_code(self.image, targets)
             .iter()
             .map(|load| self.load(load))
             .collect()
@@ -73,7 +73,7 @@ impl Look<'_> {
          .for_each(|line| println!("   {line}"));
    }
 
-   fn load(&self, load: &x86::CodeRef) -> String {
+   fn load(&self, load: &x86::ReferenceInCode) -> String {
       format!(
          "{}  {}{}",
          self.place(load.line.addr),
@@ -85,7 +85,7 @@ impl Look<'_> {
    pub fn strings(&self, text: &str) -> misstep::Result<()> {
       let found = self.image.find_bytes(text.as_bytes());
       if found.is_empty() {
-         return Err(Report::msg(format!("{text:?} is not in the file")));
+         return Err(Report::msg(format!("the file never says {text:?}")));
       }
       for at in found.into_iter().take(PLACES) {
          println!("{text:?} at {}", self.place(at));
@@ -93,11 +93,11 @@ impl Look<'_> {
             self.loads(at.saturating_sub(LINES)..at + 1);
             continue;
          }
-         let loads = x86::literal_loads(self.image, at);
+         let loads = x86::loads_of_literals(self.image, at);
          match loads.first().and_then(|load| load.line.target) {
-            None => println!("   no code loads it"),
+            None => println!("   nothing reads it"),
             Some(start) if start < at => {
-               println!("   its literal starts {} bytes earlier", at - start)
+               println!("   {} bytes of its literal come first", at - start)
             },
             Some(_) => {},
          }
@@ -124,7 +124,7 @@ impl Look<'_> {
    pub fn refs(&self, target: usize, end: Option<usize>) {
       println!("{}:", self.place(target));
       self.loads(target..end.unwrap_or(target + 1));
-      let pointers = self.image.pointers_to(target);
+      let pointers = self.image.words_leading_to(target);
       println!("   {} pointers", pointers.len());
       pointers
          .into_iter()
@@ -139,18 +139,14 @@ impl Look<'_> {
          .step_by(LONGEST)
          .find_map(|len| self.image.read(addr, len))
       else {
-         println!("{} is not mapped", self.place(addr));
+         println!("{} is outside the file", self.place(addr));
          return;
       };
       let end = self
          .image
-         .function_bounds(addr)
+         .ends_of_function(addr)
          .map_or(usize::MAX, |(start, end)| {
-            println!(
-               "fn {} .. {end:#x}, {} bytes",
-               self.place(start),
-               end - start
-            );
+            println!("{} to {end:#x}, {} bytes", self.place(start), end - start);
             end
          });
       let lines: Vec<(usize, String)> = if self.arm64 {
@@ -158,28 +154,27 @@ impl Look<'_> {
       } else {
          x86::disasm(code, addr, count)
             .into_iter()
-            .map(|line| (line.addr, self.through(&line, &code[line.addr - addr..])))
+            .map(|line| (line.addr, self.through(line, code, addr)))
             .collect()
       };
       for (at, text) in &lines {
          if *at >= end {
-            println!("   -- end of function --");
+            println!("   -- the function ends here --");
             break;
          }
          println!("   {}  {text}", self.place(*at));
       }
    }
 
-   fn through(&self, line: &x86::Line, code: &[u8]) -> String {
-      let to = match code {
-         [0xFF, 0x15, ..] => x86::call_target(self.image, code, line.addr).map(|(_, to)| to),
-         [0xFF, 0x25, ..] => x86::jump_target(self.image, code, line.addr),
-         _ => None,
-      };
-      to.map_or_else(
-         || line.text.clone(),
-         |to| format!("{}   -> {to:#x}", line.text),
-      )
+   fn through(&self, line: x86::Line, code: &[u8], start: usize) -> String {
+      let code = &code[line.addr - start..];
+      let points_somewhere = code.starts_with(&[0xFF]);
+      let call = || x86::where_call_leads(self.image, code, line.addr).map(|(_, to)| to);
+      let jump = || x86::jump_target(self.image, code, line.addr);
+      match points_somewhere.then(|| call().or_else(jump)).flatten() {
+         Some(to) => format!("{}   -> {to:#x}", line.text),
+         None => line.text,
+      }
    }
 }
 
@@ -190,7 +185,7 @@ pub fn ops(ix: &CodeMap<'_>, at: usize, count: usize) {
    }
 }
 
-fn text_at(image: &Image<'_>, at: usize) -> String {
+fn words_at(image: &Image<'_>, at: usize) -> String {
    const SHOWN: usize = 48;
    let bytes = image.read(at, SHOWN).unwrap_or_default();
    bytes
@@ -208,11 +203,11 @@ pub fn flat(ix: &CodeMap<'_>, from: usize, end: Option<usize>) -> misstep::Resul
    let shown = from..end.unwrap_or(from + USUAL);
    let start = ix
       .image
-      .function_containing(from)
+      .function_around(from)
       .context("no function is there")?;
    let func = ix.func(start).map_err(Report::msg)?;
    let mut site = func.start;
-   for step in func.flat_steps() {
+   for step in func.plain_steps() {
       let own = (func.start..func.end).contains(&step.at);
       if own {
          site = step.at;
@@ -221,7 +216,7 @@ pub fn flat(ix: &CodeMap<'_>, from: usize, end: Option<usize>) -> misstep::Resul
          (_, Native::Arm64(arm64::Insn::Adrp { .. })) => continue,
          (Op::Call(target), _) => format!("call {target:#x}"),
          (Op::Addr { reg, target }, _) => {
-            format!("x{reg} = {target:#x} {:?}", text_at(ix.image, target))
+            format!("x{reg} = {target:#x} {:?}", words_at(ix.image, target))
          },
          (_, Native::Arm64(insn)) => format!("{insn:x?}"),
          (op, _) => format!("{op:x?}"),
@@ -242,13 +237,13 @@ pub fn explain(ix: &CodeMap<'_>, addr: usize) -> misstep::Result<()> {
       .map(|place| {
          (
             place.file.slot,
-            format!("source {}:{}", ix.str_of(place.file), place.line),
+            format!("source {}:{}", ix.words_behind(place.file), place.line),
          )
       })
       .collect();
    let (callers, calls) = (func.callers(), func.calls());
    println!(
-      "{:#x} (+{:#x}), {} bytes, {} callers, {} calls",
+      "{:#x} (+{:#x}): {} bytes, {} places call it, it calls {}",
       func.start,
       func.start - ix.image.base(),
       func.size(),
@@ -256,15 +251,15 @@ pub fn explain(ix: &CodeMap<'_>, addr: usize) -> misstep::Result<()> {
       calls.len(),
    );
    for caller in callers.iter().take(CALLERS) {
-      println!("  caller {:#x}, {} bytes", caller.start, caller.size());
+      println!("  called from {:#x}, {} bytes", caller.start, caller.size());
    }
    for target in func.loads() {
-      let text = text_at(ix.image, target);
+      let text = words_at(ix.image, target);
       let what = sources.get(&target).cloned().unwrap_or_else(|| {
          if text.len() >= SHORTEST {
             format!("text {text:?}")
          } else {
-            if ix.image.is_code(target) {
+            if ix.image.is_made_of_code(target) {
                "code"
             } else {
                "data"
@@ -276,7 +271,7 @@ pub fn explain(ix: &CodeMap<'_>, addr: usize) -> misstep::Result<()> {
    }
    for callee in calls {
       println!(
-         "  calls {callee:#x}, {} bytes",
+         "  goes to {callee:#x}, {} bytes",
          ix.function(callee).map_or(0, |callee| callee.size())
       );
    }
@@ -291,7 +286,7 @@ pub fn source(ix: &CodeMap<'_>, ending: &str) {
          .map(|callee| format!("{callee:#x}"))
          .collect();
       println!(
-         "{func:?} {} bytes, {} callers, calls {}",
+         "{func:?}: {} bytes, {} places call it, it calls {}",
          func.size(),
          func.callers().len(),
          calls.join(" ")

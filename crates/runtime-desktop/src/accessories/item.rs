@@ -14,7 +14,7 @@ use crate::{
    icons,
    markup::{
       self,
-      ReadyText,
+      ReadyWords,
    },
 };
 
@@ -32,7 +32,7 @@ pub struct Part<'a> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RenderedAccessory {
+pub struct DrawnExtra {
    pub side:       Side,
    pub priority:   i32,
    pub header:     bool,
@@ -41,12 +41,12 @@ pub struct RenderedAccessory {
    pub text:       String,
    pub color:      Option<u32>,
    pub pieces:     Vec<gpui::Piece>,
-   pub markup:     Option<Arc<ReadyText>>,
+   pub markup:     Option<Arc<ReadyWords>>,
    pub tint:       Option<u32>,
    pub text_color: Option<u32>,
 }
 
-impl RenderedAccessory {
+impl DrawnExtra {
    pub fn from_wasm(rendered: &Rendered, side: Side) -> Self {
       const MOST_PIECES: usize = 64;
 
@@ -59,7 +59,7 @@ impl RenderedAccessory {
          icons: icons_of(rendered.icons()),
          text: rendered.text(),
          color: rendered.color(),
-         pieces: pieces.map(Self::piece_of).collect(),
+         pieces: pieces.map(Self::part_for).collect(),
          tint: rendered.tint,
          ..Self::default()
       }
@@ -77,14 +77,14 @@ impl RenderedAccessory {
       let has_markup = above || place == Decoration::MessageContentMarkup;
       let markup = has_markup.then(|| markup::prepare(&rendered.text(), message));
       Self {
-         header: place == Decoration::MessageHeader,
+         header: place == Decoration::HeaderOfMessage,
          above,
          markup: markup.flatten(),
          ..Self::from_wasm(rendered, Side::Start)
       }
    }
 
-   pub fn piece_of(piece: &Piece) -> gpui::Piece {
+   pub fn part_for(piece: &Piece) -> gpui::Piece {
       let icons = icons_of(&piece.icons);
       drawn_piece(&piece.text, piece.color, icons)
    }
@@ -131,12 +131,12 @@ pub fn mark_piece(mark: &ListMark) -> gpui::Piece {
    mark_item(mark).piece()
 }
 
-pub fn mark_item(mark: &ListMark) -> RenderedAccessory {
-   RenderedAccessory {
+pub fn mark_item(mark: &ListMark) -> DrawnExtra {
+   DrawnExtra {
       priority: i32::MAX,
       text: mark.text.clone(),
       color: mark.color,
-      ..RenderedAccessory::default()
+      ..DrawnExtra::default()
    }
 }
 
@@ -152,10 +152,10 @@ fn icons_of<'a>(glyphs: impl IntoIterator<Item = &'a Glyph>) -> Vec<gpui::Icon> 
    const MOST_ICONS: usize = 8;
 
    let glyphs = glyphs.into_iter().take(MOST_ICONS);
-   glyphs.filter_map(icon_of).collect()
+   glyphs.filter_map(picture_to_show).collect()
 }
 
-fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
+fn picture_to_show(glyph: &Glyph) -> Option<gpui::Icon> {
    const MOST_FRAMES: usize = 60;
 
    let frames = glyph.frames.iter().take(MOST_FRAMES);
@@ -202,7 +202,7 @@ pub enum NameInk {
 }
 
 impl NameInk {
-   pub fn of(items: &[RenderedAccessory]) -> Option<Self> {
+   pub fn of(items: &[DrawnExtra]) -> Option<Self> {
       let tint = last(items, |item| item.tint).map(Self::Tint);
       tint.or_else(|| last(items, |item| item.text_color).map(Self::Mix))
    }
@@ -219,10 +219,7 @@ impl NameInk {
    }
 }
 
-pub fn last(
-   items: &[RenderedAccessory],
-   color: fn(&RenderedAccessory) -> Option<u32>,
-) -> Option<u32> {
+pub fn last(items: &[DrawnExtra], color: fn(&DrawnExtra) -> Option<u32>) -> Option<u32> {
    items.iter().rev().find_map(color)
 }
 
@@ -230,11 +227,11 @@ pub fn last(
 mod tests {
    use super::*;
 
-   fn colored(tint: Option<u32>, text_color: Option<u32>) -> RenderedAccessory {
-      RenderedAccessory {
+   fn colored(tint: Option<u32>, text_color: Option<u32>) -> DrawnExtra {
+      DrawnExtra {
          tint,
          text_color,
-         ..RenderedAccessory::default()
+         ..DrawnExtra::default()
       }
    }
 
@@ -301,7 +298,7 @@ mod tests {
             priority: 0,
             tint: None,
          };
-         RenderedAccessory::from_wasm(&rendered, Side::Start).pieces
+         DrawnExtra::from_wasm(&rendered, Side::Start).pieces
       };
       let mixed = vec![piece("a", vec![glyph()]), piece("b", Vec::new())];
       assert_eq!(pieces_of(mixed.clone()).len(), 2);
@@ -318,14 +315,14 @@ mod tests {
          priority: 3,
          tint:     Some(5),
       };
-      let of = |place| RenderedAccessory::of_message(place, &rendered, 1);
+      let of = |place| DrawnExtra::of_message(place, &rendered, 1);
       let text = of(Decoration::MessageText);
-      assert_eq!(text, RenderedAccessory {
+      assert_eq!(text, DrawnExtra {
          priority: 3,
          ..colored(None, Some(5))
       });
       assert!(!text.has_line());
-      let header = of(Decoration::MessageHeader);
+      let header = of(Decoration::HeaderOfMessage);
       assert!(header.header && !header.above && header.has_line());
       assert_eq!((header.text.as_str(), header.tint), ("text", Some(5)));
       assert!(of(Decoration::MessageContentAbove).above);

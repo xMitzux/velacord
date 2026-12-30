@@ -1,31 +1,25 @@
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
+   Hold,
    Spot,
    Tree,
    Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   screen,
    screen::{
-      self,
       Shown,
       Slot,
    },
+   view,
    view::{
-      self,
       Button,
       ButtonLook,
       Node,
@@ -41,30 +35,19 @@ const PRESENCE: u32 = 5;
 const RELATIONSHIP: u32 = 6;
 const RECOUNT: u32 = 7;
 
-const PRESENCE_UPDATE: &str = "PRESENCE_UPDATE";
+const PRESENCE_CHANGED: &str = "PRESENCE_UPDATE";
 const FRIEND: i64 = 1;
 const RECOUNT_MS: u32 = 30_000;
 const SAVING_MS: u32 = 3_000;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Mode {
-   #[offer(value = "friends", label = "Online friends")]
-   Friends,
-   #[offer(value = "servers", label = "Servers")]
-   Servers,
-   #[offer(value = "both", label = "Online friends and servers")]
-   Both,
-}
-
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "mode",
-      title = "Show in server list",
-      about = "The number under Home: friends who are online, servers you are in, or both. A click on a number counts again",
-      usual = Mode::Friends
-   )]
-   mode: Mode,
+velacord_sdk::options! {
+   mode = one_of Mode {
+      *Friends "Online friends",
+      Servers "Servers",
+      Both "Friends online and your servers",
+   },
+      "Above the servers",
+      "The number under Home: friends who are online, servers you are in, or both. A click on a number counts again";
 }
 
 struct Counter {
@@ -110,11 +93,10 @@ struct State {
    friend_counter:  Option<Counter>,
    server_counter:  Option<Counter>,
    round:           u64,
-   listeners:       Vec<Listener>,
 }
 
 impl State {
-   fn friends_label(&self) -> String {
+   fn words_for_friends(&self) -> String {
       if self.presences_known {
          format!("{} on", self.friends.intersection(&self.online).count())
       } else {
@@ -129,7 +111,7 @@ impl State {
    }
 
    fn relabel(&mut self) {
-      let (friends, servers) = (self.friends_label(), self.servers_label());
+      let (friends, servers) = (self.words_for_friends(), self.servers_label());
       if let Some(counter) = &mut self.friend_counter {
          counter.relabel(friends);
       }
@@ -149,18 +131,12 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn face(label: &str) -> Part {
-   Part::Button(Button {
-      label:    label.to_owned(),
-      icon:     None,
-      look:     ButtonLook::Bare,
-      active:   false,
-      disabled: false,
-   })
+   Part::from(Button::new(label, ButtonLook::Bare))
 }
 
 fn place_counters(mode: Mode) -> Result<(), Trouble> {
@@ -168,7 +144,7 @@ fn place_counters(mode: Mode) -> Result<(), Trouble> {
       state.friend_counter = None;
       state.server_counter = None;
       if mode != Mode::Servers {
-         state.friend_counter = Some(Counter::show(FRIENDS, state.friends_label())?);
+         state.friend_counter = Some(Counter::show(FRIENDS, state.words_for_friends())?);
       }
       if mode != Mode::Friends {
          state.server_counter = Some(Counter::show(SERVERS, state.servers_label())?);
@@ -179,15 +155,6 @@ fn place_counters(mode: Mode) -> Result<(), Trouble> {
    })
 }
 
-fn number_in(cell: &Cell) -> Option<u64> {
-   match cell {
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      Cell::Text(text) => text.parse().ok(),
-      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.parse().ok(),
-      Cell::Nothing | Cell::Number(_) => None,
-   }
-}
-
 async fn first_column(query: &str) -> Option<Vec<u64>> {
    match past::ask(query.to_owned(), Vec::new()).await {
       Ok(found) => {
@@ -195,7 +162,7 @@ async fn first_column(query: &str) -> Option<Vec<u64>> {
             found
                .rows
                .iter()
-               .filter_map(|row| number_in(row.first()?))
+               .filter_map(|row| row.first()?.id())
                .collect(),
          )
       },
@@ -218,7 +185,7 @@ async fn count_friends() {
    }
 }
 
-async fn count_servers() {
+async fn servers_counted() {
    let servers = first_column("SELECT k FROM guilds").await;
    if let Some(servers) = servers {
       STATE.with_borrow_mut(|state| {
@@ -246,7 +213,7 @@ fn is_friend(relationship: &Tree) -> bool {
    relationship.whole("type") == Some(FRIEND)
 }
 
-fn logged_in(ready: &Tree) {
+fn take_account(ready: &Tree) {
    let account = ready.at("user").as_ref().and_then(person_in);
    let front = app::me();
    let foreign = front.is_some() && account != front;
@@ -323,15 +290,12 @@ impl Plugin for ServerListIndicators {
          )
       })?;
       let everywhere = Only::ALL;
-      let listeners = vec![
-         events::listen(READY, Event::Ready, everywhere)?,
-         events::listen(PRESENCES, Event::ReadySupplemental, everywhere)?,
-         events::listen(PRESENCE, PRESENCE_UPDATE, everywhere)?,
-         events::listen(RELATIONSHIP, Event::RelationshipAdd, everywhere)?,
-         events::listen(RELATIONSHIP, Event::RelationshipUpdate, everywhere)?,
-         events::listen(RELATIONSHIP, Event::RelationshipRemove, everywhere)?,
-      ];
-      STATE.with_borrow_mut(|state| state.listeners = listeners);
+      events::listen(READY, Event::Ready, everywhere).hold()?;
+      events::listen(PRESENCES, Event::ReadySupplemental, everywhere).hold()?;
+      events::listen(PRESENCE, PRESENCE_CHANGED, everywhere).hold()?;
+      events::listen(RELATIONSHIP, Event::RelationshipAdd, everywhere).hold()?;
+      events::listen(RELATIONSHIP, Event::RelationshipUpdate, everywhere).hold()?;
+      events::listen(RELATIONSHIP, Event::RelationshipRemove, everywhere).hold()?;
       Ok(())
    }
 
@@ -342,13 +306,13 @@ impl Plugin for ServerListIndicators {
       if tag == FRIENDS {
          count_friends().await;
       } else {
-         count_servers().await;
+         servers_counted().await;
       }
    }
 
    async fn heard(tag: u32, payload: &Heard) {
       match tag {
-         READY => logged_in(payload),
+         READY => take_account(payload),
          PRESENCES => presences_arrived(payload),
          PRESENCE if payload.guild().is_none() => presence_changed(payload),
          RELATIONSHIP => {
@@ -361,14 +325,14 @@ impl Plugin for ServerListIndicators {
 
    async fn later(_tag: u32, round: u64) {
       while STATE.with_borrow(|state| state.round == round && state.server_counter.is_some()) {
-         count_servers().await;
+         servers_counted().await;
          app::sleep(RECOUNT_MS).await;
       }
    }
 
    async fn account(_user: u64) {
       count_friends().await;
-      count_servers().await;
+      servers_counted().await;
    }
 
    async fn changed(_key: OptionsKey, options: Options) {

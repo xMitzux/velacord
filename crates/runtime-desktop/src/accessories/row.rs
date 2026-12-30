@@ -11,11 +11,11 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::gateway;
-use phoenix_sigs::locate::message::MessageRow;
+use phoenix_sigs::locate::message::RowOfMessage;
 
 use super::{
    item::{
-      RenderedAccessory,
+      DrawnExtra,
       last,
    },
    known,
@@ -36,14 +36,14 @@ use crate::{
    switches::locked,
 };
 
-static ROW: OnceLock<MessageRow> = OnceLock::new();
+static ROW: OnceLock<RowOfMessage> = OnceLock::new();
 static BLURRED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 thread_local! {
    static RENDERING: Cell<u64> = const { Cell::new(0) };
 }
 
-pub fn current_rendering_message_id() -> u64 {
+pub fn message_being_drawn() -> u64 {
    RENDERING.get()
 }
 
@@ -60,11 +60,11 @@ pub fn set_blurred(message: u64, blurred: bool) {
    }
 }
 
-pub fn install(image: &Image<'static>, row: MessageRow) -> bool {
+pub fn install(image: &Image<'static>, row: RowOfMessage) -> bool {
    if !row.makes_element {
       log::warn!(
-         "desktop accessories: this build's row render returns no AnyElement, so rows get no \
-          accessories or double clicks"
+         "rows: a drawn message isn't handed back here, so nothing is added below messages and \
+          double clicks stay Discord's"
       );
    }
    let row = ROW.get_or_init(|| row);
@@ -81,20 +81,20 @@ fn while_rendering<T>(message: u64, render: impl FnOnce() -> T) -> T {
    rendered
 }
 
-unsafe fn seen_app(row: &MessageRow, arguments: &[usize]) -> *mut c_void {
+unsafe fn seen_app(row: &RowOfMessage, arguments: &[usize]) -> *mut c_void {
    let argument = |at: usize| arguments.get(at).copied().unwrap_or(0);
    let app = row.args.and_then(|places| places.app).map_or(0, argument);
    let app = ptr::with_exposed_provenance_mut(app);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe {
       let window = row.args.map_or(0, |places| argument(places.window));
-      drawing::observe_app(app);
+      drawing::watch_app(app);
       drawing::capture(Target::Messages, ptr::with_exposed_provenance_mut(window));
    }
    app
 }
 
-fn decorate(row: &MessageRow, drawn: *mut RawElement, message: u64, app: *mut c_void) {
+fn decorate(row: &RowOfMessage, drawn: *mut RawElement, message: u64, app: *mut c_void) {
    if message == 0 || !row.makes_element {
       return;
    }
@@ -102,7 +102,7 @@ fn decorate(row: &MessageRow, drawn: *mut RawElement, message: u64, app: *mut c_
       leave_out(drawn);
       return;
    }
-   double_click::wrap_row(drawn, message);
+   double_click::enclose_row(drawn, message);
    if locked(&BLURRED).contains(&message) {
       blur(drawn);
    }
@@ -119,33 +119,30 @@ fn add_items(drawn: *mut RawElement, message: u64, app: *mut c_void) {
    #[cfg(not(x86_desktop))]
    let above_is_drawn = false;
    let (header, lines) = items.into_iter().partition::<Vec<_>, _>(|item| item.header);
-   let header = header.iter().map(RenderedAccessory::piece);
+   let header = header.iter().map(DrawnExtra::piece);
    let header = header.collect::<Vec<_>>();
    let lines = lines
       .into_iter()
       .filter(|item| item.has_line() && !(item.above && above_is_drawn));
-   let lines = lines.map(RenderedAccessory::line).collect::<Vec<_>>();
+   let lines = lines.map(DrawnExtra::line).collect::<Vec<_>>();
    if tint.is_some() || !header.is_empty() || !lines.is_empty() {
       guarded(|| {
-         gpui::with_app(app, || {
-            gpui::wrap_with_accessories(drawn, message, (&header, &lines), tint)
+         gpui::inside_app(app, || {
+            gpui::enclose_with_extras(drawn, message, (&header, &lines), tint)
          })
       });
    }
 }
 
 fn leave_out(drawn: *mut RawElement) {
-   const DISPLAY_NONE: u8 = 3;
+   const HIDDEN_DISPLAY: u8 = 3;
 
-   let Some(mut unseen) = gpui::raw_div() else {
-      return;
-   };
-   gpui::style_div(&mut unseen, |s| s.set(s.at.display, DISPLAY_NONE));
-   let mut row = unsafe { drawn.read() };
-   if gpui::push_any(&mut unseen, &mut row) {
-      gpui::write_any(unseen, drawn);
-   } else {
-      unsafe { drawn.write(row) };
+   let unseen = gpui::bare_box().and_then(|mut unseen| {
+      gpui::dress_box(&mut unseen, |s| s.set(s.at.display, HIDDEN_DISPLAY));
+      unsafe { gpui::moved_into(unseen, drawn) }
+   });
+   if let Some(unseen) = unseen {
+      gpui::store_any(unseen, drawn);
    }
 }
 
@@ -165,7 +162,7 @@ const fn blur(_: *mut RawElement) {}
 #[cfg(not(arm64_desktop))]
 mod x86 {
    use phoenix_hook::image::Image;
-   use phoenix_sigs::locate::message::MessageRow;
+   use phoenix_sigs::locate::message::RowOfMessage;
 
    use super::{
       ROW,
@@ -177,36 +174,36 @@ mod x86 {
       detour::Original,
       double_click::pane,
       gpui::RawElement,
-      host::word_at,
+      host::nth_word,
       rows,
    };
 
    type Render = unsafe extern "C" fn(
-      out: *mut RawElement,
-      row: *const u8,
-      a2: usize,
-      a3: usize,
-      s0: usize,
-      s1: usize,
-      s2: usize,
-      s3: usize,
-      s4: usize,
-      s5: usize,
-      s6: usize,
-      #[cfg(not(windows))] f0: f32,
+      *mut RawElement,
+      *const u8,
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+      #[cfg(not(windows))] f32,
    ) -> *mut RawElement;
 
    static RENDER: Original<Render> = Original::new();
 
-   pub fn install(image: &Image<'static>, row: &MessageRow) -> bool {
-      const WHAT: &str = "desktop accessories: MessageRow hook failed";
+   pub fn install(image: &Image<'static>, row: &RowOfMessage) -> bool {
+      const WHAT: &str = "rows: can't follow how messages are drawn";
 
       let is_hooked = unsafe { RENDER.at_entry(image, row.draw, render, WHAT) };
       if is_hooked {
          #[cfg(any(x86_desktop, target_os = "macos"))]
          crate::redraw::watch(crate::redraw::Target::Messages);
          log::info!(
-            "desktop accessories: hooked MessageRow render @ {:#x} (msg_id +{:#x})",
+            "rows: following drawn messages at {:#x} (message id +{:#x})",
             row.draw,
             row.id
          );
@@ -214,13 +211,13 @@ mod x86 {
       is_hooked
    }
 
-   unsafe fn message_in(at: &MessageRow, row: *const u8, a2: usize) -> u64 {
+   unsafe fn message_in(at: &RowOfMessage, row: *const u8, a2: usize) -> u64 {
       if row.is_null() {
          return 0;
       }
-      let id = unsafe { word_at(row, at.id) } as u64;
+      let id = unsafe { nth_word(row, at.id) } as u64;
       pane::note(id, &[a2]);
-      let counted = unsafe { word_at(row, at.message.at) };
+      let counted = unsafe { nth_word(row, at.message.at) };
       if counted != 0 {
          let message = std::ptr::with_exposed_provenance(counted + at.message.start);
          unsafe { rows::rendering(message, id) };
@@ -275,7 +272,7 @@ mod arm64 {
    use std::ops::Range;
 
    use phoenix_hook::image::Image;
-   use phoenix_sigs::locate::message::MessageRow;
+   use phoenix_sigs::locate::message::RowOfMessage;
 
    use super::{
       ROW,
@@ -287,8 +284,8 @@ mod arm64 {
       detour::Original,
       double_click::pane,
       gpui::RawElement,
-      headers::arm64::clear_last_name_node,
-      host::word_at,
+      headers::arm64::forget_name_node,
+      host::nth_word,
       rows,
    };
 
@@ -315,26 +312,26 @@ mod arm64 {
 
    static RENDER: Original<Render> = Original::new();
 
-   pub fn install(image: &Image<'static>, row: &MessageRow) -> bool {
-      const WHAT: &str = "desktop accessories: MessageRow hook failed";
+   pub fn install(image: &Image<'static>, row: &RowOfMessage) -> bool {
+      const WHAT: &str = "rows: can't follow how messages are drawn";
 
       let is_hooked = unsafe { RENDER.at_entry(image, row.draw, render, WHAT) };
       if is_hooked {
-         log::info!("desktop accessories: hooked MessageRow render {row:x?}");
+         log::info!("rows: following drawn messages, {row:x?}");
       }
       is_hooked
    }
 
-   unsafe fn message_in(at: &MessageRow, row: *const u8, arguments: &[usize]) -> Option<u64> {
+   unsafe fn message_in(at: &RowOfMessage, row: *const u8, arguments: &[usize]) -> Option<u64> {
       if row.is_null() {
          return None;
       }
-      let counted = unsafe { word_at(row, at.message.at) };
+      let counted = unsafe { nth_word(row, at.message.at) };
       if counted == 0 {
          return None;
       }
       let message = std::ptr::with_exposed_provenance::<u8>(counted + at.message.start);
-      let id = unsafe { word_at(message, at.message.id) } as u64;
+      let id = unsafe { nth_word(message, at.message.id) } as u64;
       IDS.contains(&id).then(|| {
          unsafe { rows::rendering(message, id) };
          pane::note(id, arguments);
@@ -364,13 +361,13 @@ mod arm64 {
       let arguments = [row.addr(), a1, a2, a3, a4, a5, a6, a7, s0, s1, s2, s3];
       let app = unsafe { seen_app(at, &arguments) };
       let message = unsafe { message_in(at, row, &[a1, a2, a3]) }.unwrap_or(0);
-      clear_last_name_node();
+      forget_name_node();
       let mut drawn = while_rendering(message, || unsafe {
          RENDER.function()(
             row, a1, a2, a3, a4, a5, a6, a7, f0, f1, f2, f3, s0, s1, s2, s3,
          )
       });
-      clear_last_name_node();
+      forget_name_node();
       decorate(at, &raw mut drawn, message, app);
       drawn
    }

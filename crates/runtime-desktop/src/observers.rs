@@ -21,7 +21,7 @@ use phoenix_runtime::gateway::{
 };
 use phoenix_sigs::locate::gateway::{
    self,
-   ON_DISPATCH_SLOT,
+   DISPATCH_SLOT,
 };
 
 use crate::{
@@ -33,12 +33,13 @@ use crate::{
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
    switches::Flag,
 };
 
-type RegisterFn = unsafe extern "C" fn(*const c_void, *const u8, *const usize);
-type DispatchFn = unsafe extern "C" fn(
+type RegisterCall = unsafe extern "C" fn(*const c_void, *const u8, *const usize);
+type DispatchEntry = unsafe extern "C" fn(
    *const u8,
    *const u8,
    usize,
@@ -51,7 +52,7 @@ type DispatchFn = unsafe extern "C" fn(
 
 const METHODS: usize = 16;
 const ALIGNMENT: usize = 2;
-const DISPATCH: usize = ON_DISPATCH_SLOT / size_of::<usize>();
+const DISPATCH: usize = DISPATCH_SLOT / size_of::<usize>();
 const COUNTERS: usize = 2 * size_of::<usize>();
 
 type Table = [usize; METHODS];
@@ -59,20 +60,20 @@ type Table = [usize; METHODS];
 #[derive(Default)]
 struct Watched {
    tables:    HashMap<usize, &'static Table>,
-   observers: HashMap<usize, DispatchFn>,
+   observers: HashMap<usize, DispatchEntry>,
 }
 
-static REGISTER: Original<RegisterFn> = Original::new();
+static REGISTER: Original<RegisterCall> = Original::new();
 static MAPPED: OnceLock<Vec<std::ops::Range<usize>>> = OnceLock::new();
 static WATCHED: LazyLock<RwLock<Watched>> = LazyLock::new(RwLock::default);
 static STRANGER: Flag = Flag::off();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = match located::get("gateway::dispatch_observers", || {
+   let Some(found) = located::get("gateway::dispatch_observers", || {
       gateway::dispatch_watch(ix)
-   }) {
-      Ok(found) => found,
-      Err(err) => return log::warn!("dispatch observers: {err}"),
+   })
+   .or_warn("dispatch observers", "") else {
+      return;
    };
    MAPPED.get_or_init(|| {
       let ends = |start: usize, len: usize| start..start + len;
@@ -92,7 +93,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
 
 unsafe extern "C" fn register(client: *const c_void, observer: *const u8, methods: *const usize) {
    let own = panic::catch_unwind(AssertUnwindSafe(|| {
-      let table = unsafe { read_table(methods) }?;
+      let table = unsafe { load_table(methods) }?;
       Some(watch(observer as usize, methods as usize, table))
    }))
    .unwrap_or_else(|_| {
@@ -102,7 +103,7 @@ unsafe extern "C" fn register(client: *const c_void, observer: *const u8, method
    unsafe { REGISTER.function()(client, observer, own.map_or(methods, |own| own.as_ptr())) }
 }
 
-unsafe fn read_table(methods: *const usize) -> Option<Table> {
+unsafe fn load_table(methods: *const usize) -> Option<Table> {
    let start = methods as usize;
    let part = MAPPED.get()?.iter().find(|part| part.contains(&start))?;
    let readable = ((part.end - start) / size_of::<usize>()).min(METHODS);
@@ -120,12 +121,12 @@ fn watch(observer: usize, from: usize, mut table: Table) -> &'static Table {
    let mut watched = WATCHED.write().unwrap_or_else(PoisonError::into_inner);
    watched.observers.insert(value, dispatch);
    watched.tables.entry(from).or_insert_with(|| {
-      table[DISPATCH] = address_of(dispatched as DispatchFn);
+      table[DISPATCH] = address_of(dispatched as DispatchEntry);
       Box::leak(Box::new(table))
    })
 }
 
-fn dispatch_of(observer: *const u8) -> Option<DispatchFn> {
+fn dispatch_of(observer: *const u8) -> Option<DispatchEntry> {
    let watched = WATCHED.read().unwrap_or_else(PoisonError::into_inner);
    watched.observers.get(&(observer as usize)).copied()
 }
@@ -193,7 +194,7 @@ mod tests {
    fn table(alignment: usize) -> Table {
       let mut table = [1; METHODS];
       table[ALIGNMENT] = alignment;
-      table[DISPATCH] = address_of(nothing as DispatchFn);
+      table[DISPATCH] = address_of(nothing as DispatchEntry);
       table
    }
 
@@ -210,7 +211,7 @@ mod tests {
          let found = dispatch_of((at + behind) as *const u8).map(address_of);
          assert_eq!(
             found,
-            Some(address_of(nothing as DispatchFn)),
+            Some(address_of(nothing as DispatchEntry)),
             "alignment {alignment}"
          );
       }
@@ -224,7 +225,7 @@ mod tests {
       let expected = table(8);
       for (at, (own, before)) in first.iter().zip(expected).enumerate() {
          let wanted = if at == DISPATCH {
-            address_of(dispatched as DispatchFn)
+            address_of(dispatched as DispatchEntry)
          } else {
             before
          };

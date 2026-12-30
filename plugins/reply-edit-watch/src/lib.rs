@@ -1,18 +1,16 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    ToJson as _,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   screen,
    screen::{
-      self,
       Note,
       PictureShape,
    },
@@ -28,15 +26,10 @@ const CREATED: u32 = 1;
 const UPDATED: u32 = 2;
 const SAVE: u32 = 3;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "smallFixes",
-      title = "Ignore small fixes",
-      about = "Stay quiet when only a few letters changed, like a fixed typo, and no link was added",
-      usual = true
-   )]
-   small_fixes: bool,
+velacord_sdk::options! {
+   small_fixes = switch(on),
+      "Ignore small fixes",
+      "Stay quiet when only a few letters changed, like a fixed typo, and no link was added";
 }
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -55,28 +48,17 @@ struct State {
    small_fixes: Option<bool>,
    watched:     Vec<Watched>,
    saving:      bool,
-   hooks:       Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn text_of(value: Option<Tree>) -> Option<String> {
-   value
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.is_empty())
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   value.and_then(|value| value.as_id())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load() -> Vec<Watched> {
    store::load::<Vec<Watched>>(WATCH_KEY).unwrap_or_default()
 }
 
-fn save_soon() {
+fn write_shortly() {
    let start = STATE.with_borrow_mut(|state| !std::mem::replace(&mut state.saving, true));
    if start {
       app::later(SAVE, 0);
@@ -165,7 +147,12 @@ fn on_created(json: &Tree) {
    let Some(me) = app::me() else {
       return;
    };
-   if id_of(json.at("author").and_then(|author| author.at("id"))) != Some(me) {
+   if json
+      .at("author")
+      .and_then(|author| author.at("id"))
+      .and_then(|value| value.id(""))
+      != Some(me)
+   {
       return;
    }
    let Some(original) = json.at("referenced_message") else {
@@ -174,16 +161,16 @@ fn on_created(json: &Tree) {
    let Some(author) = original.at("author") else {
       return;
    };
-   let Some(person) = id_of(author.at("id")) else {
+   let Some(person) = author.id("id") else {
       return;
    };
    if person == me {
       return;
    }
    let (Some(message), Some(channel), Some(text)) = (
-      id_of(original.at("id")),
-      id_of(original.at("channel_id")).or_else(|| id_of(json.at("channel_id"))),
-      text_of(original.at("content")),
+      original.id("id"),
+      original.channel().or_else(|| json.channel()),
+      original.word("content"),
    ) else {
       return;
    };
@@ -191,10 +178,12 @@ fn on_created(json: &Tree) {
       message: message.to_string(),
       channel: channel.to_string(),
       author: person.to_string(),
-      name: text_of(author.at("global_name"))
-         .or_else(|| text_of(author.at("username")))
+      name: author
+         .word("global_name")
+         .or_else(|| author.word("username"))
          .unwrap_or_else(|| "Someone".to_owned()),
-      avatar: text_of(author.at("avatar"))
+      avatar: author
+         .word("avatar")
          .map(|hash| format!("https://cdn.discordapp.com/avatars/{person}/{hash}.png?size=128")),
       text,
       at: app::clock(),
@@ -210,11 +199,11 @@ fn on_created(json: &Tree) {
          state.watched.drain(..extra);
       }
    });
-   save_soon();
+   write_shortly();
 }
 
 fn on_updated(json: &Tree) {
-   let Some(message) = id_of(json.at("id")) else {
+   let Some(message) = json.id("id") else {
       return;
    };
    let Some(after) = json.text("content") else {
@@ -238,7 +227,7 @@ fn on_updated(json: &Tree) {
    let Some((entry, before)) = found else {
       return;
    };
-   save_soon();
+   write_shortly();
    let title = format!("{} changed a message you replied to", entry.name);
    let now_text = if after.trim().is_empty() {
       "now it's empty".to_owned()
@@ -265,13 +254,10 @@ struct ReplyEditWatch;
 impl Plugin for ReplyEditWatch {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hooks = vec![
-         events::listen(CREATED, Event::MessageCreate, all)?,
-         events::listen(UPDATED, Event::MessageUpdate, all)?,
-      ];
+      events::listen(CREATED, Event::MessageCreate, all).hold()?;
+      events::listen(UPDATED, Event::MessageUpdate, all).hold()?;
       let watched = load();
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.watched = watched;
       });
       Ok(())

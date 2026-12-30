@@ -3,18 +3,17 @@ use std::collections::{
    HashSet,
 };
 
-use velacord_sdk::options::{
-   self,
-   Choice,
-   Control,
-   Offer,
-   OptionRow,
-   Switch,
-   Value,
+use velacord_sdk::{
+   clock::Moment,
+   options,
+   options::{
+      Control,
+      OptionRow,
+      Value,
+   },
 };
 
 use crate::{
-   clock::in_utc,
    history::Match,
    keywords::Keywords,
 };
@@ -38,7 +37,7 @@ pub struct Choices {
    picked:             HashSet<u64>,
 }
 
-fn text_of(key: &str) -> String {
+fn its_text(key: &str) -> String {
    match options::read(key) {
       Value::Text(text) => text,
       _ => String::new(),
@@ -52,13 +51,13 @@ fn is_on(key: &str) -> bool {
 impl Choices {
    pub fn read(servers: &HashMap<u64, String>) -> Self {
       Self {
-         keywords:       Keywords::read(&text_of(KEYWORDS)),
+         keywords:       Keywords::read(&its_text(KEYWORDS)),
          whole_words:    is_on(WHOLE_WORDS),
-         catch_up_after: text_of(CATCH_UP)
+         catch_up_after: its_text(CATCH_UP)
             .parse()
             .ok()
             .filter(|minutes| *minutes > 0),
-         everywhere:     text_of(SCOPE) == EVERYWHERE,
+         everywhere:     its_text(SCOPE) == EVERYWHERE,
          picked:         servers
             .keys()
             .copied()
@@ -76,37 +75,6 @@ pub fn match_in(key: &str) -> Option<usize> {
    key.strip_prefix(MATCH)?.parse().ok()
 }
 
-fn spec(key: &str, title: &str, description: Option<&str>, kind: Control) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   description.map(str::to_owned),
-      control: kind,
-   }
-}
-
-fn select(options: &[(&str, &str)], default: &str) -> Control {
-   Control::Choice(Choice {
-      offers: options
-         .iter()
-         .map(|&(value, label)| {
-            Offer {
-               value: value.to_owned(),
-               label: label.to_owned(),
-            }
-         })
-         .collect(),
-      usual:  default.to_owned(),
-   })
-}
-
-const fn switch(default: bool) -> Control {
-   Control::Switch(Switch {
-      on:    default,
-      holds: None,
-   })
-}
-
 fn keyword_help(broken: &[String]) -> String {
    let help = "One word or phrase per line, big and small letters don't matter. A line between slashes, like /cats?/i, is a regex. Lines that start with # are skipped";
    if broken.is_empty() {
@@ -118,44 +86,40 @@ fn keyword_help(broken: &[String]) -> String {
 
 fn first_rows(broken: &[String]) -> Vec<OptionRow> {
    vec![
-      spec(
-         KEYWORDS,
-         "Keywords",
-         Some(&keyword_help(broken)),
+      OptionRow::of(
+         [KEYWORDS, "Keywords", &keyword_help(broken)],
          Control::Lines(String::new()),
       ),
-      spec(
-         WHOLE_WORDS,
-         "Whole words only",
-         Some("cat is then not found in category. Regexes are used exactly as you wrote them"),
-         switch(true),
+      OptionRow::of(
+         [
+            WHOLE_WORDS,
+            "Only if it's the whole word",
+            "cat is then not found in category. Regexes are used exactly as you wrote them",
+         ],
+         options::switch(true),
       ),
-      spec(
-         CATCH_UP,
-         "Catch up on missed messages",
-         Some(
+      OptionRow::of(
+         [
+            CATCH_UP,
+            "Look through what you missed",
             "Searches the watched servers by itself with your account for what came in since the last check. Discord doesn't allow automated use of an account and can punish it",
-         ),
-         select(
-            &[
-               (NEVER, "Never, live messages only"),
-               ("20", "Every 20 minutes"),
-               ("60", "Every hour"),
-            ],
-            NEVER,
-         ),
+         ],
+         options::one_of(NEVER, &[
+            [NEVER, "No, only what comes in live"],
+            ["20", "Every 20 minutes"],
+            ["60", "Every hour"],
+         ]),
       ),
-      spec(
-         SCOPE,
-         "Servers",
-         Some("Where your keywords are looked for. Direct messages never count"),
-         select(
-            &[
-               (PICKED, "Only the servers picked below"),
-               (EVERYWHERE, "Every server"),
-            ],
-            PICKED,
-         ),
+      OptionRow::of(
+         [
+            SCOPE,
+            "Servers",
+            "Where your keywords are looked for. Direct messages never count",
+         ],
+         options::one_of(PICKED, &[[PICKED, "Just the servers you pick here"], [
+            EVERYWHERE,
+            "Every server",
+         ]]),
       ),
    ]
 }
@@ -168,8 +132,15 @@ fn server_rows(servers: &HashMap<u64, String>) -> Vec<OptionRow> {
    sorted.sort_unstable();
    sorted
       .into_iter()
-      .map(|(_, id, name)| spec(&format!("{SERVER}{id}"), name, None, switch(false)))
+      .map(|(_, id, name)| {
+         OptionRow::of([&format!("{SERVER}{id}"), name, ""], options::switch(false))
+      })
       .collect()
+}
+
+fn written(at: u64) -> String {
+   let moment = Moment::utc(at);
+   format!("{} {} UTC", moment.date().iso(), moment.time())
 }
 
 fn match_rows(matches: &[Match]) -> Vec<OptionRow> {
@@ -181,20 +152,25 @@ fn match_rows(matches: &[Match]) -> Vec<OptionRow> {
    } else {
       (
          format!("Matches ({})", matches.len()),
-         "The latest matches, newest first. Click one to open the message, or press here to clear them all",
+         "What was found last comes first. A click opens the message, a press here empties the list",
       )
    };
-   let mut rows = vec![spec(HISTORY, &title, Some(help), Control::Button(None))];
+   let mut rows = vec![OptionRow::of(
+      [HISTORY, &title, help],
+      Control::Button(None),
+   )];
    rows.extend(matches.iter().enumerate().map(|(index, found)| {
-      spec(
-         &format!("{MATCH}{index}"),
-         &format!("\u{201c}{}\u{201d} in {}", found.text, found.place),
-         Some(&format!(
-            "{}: {} ({})",
-            found.author,
-            found.snippet,
-            in_utc(found.at)
-         )),
+      OptionRow::of(
+         [
+            &format!("{MATCH}{index}"),
+            &format!("\u{201c}{}\u{201d} in {}", found.text, found.place),
+            &format!(
+               "{}: {} ({})",
+               found.author,
+               found.snippet,
+               written(found.at)
+            ),
+         ],
          Control::Button(None),
       )
    }));
@@ -205,9 +181,9 @@ pub fn show(servers: &HashMap<u64, String>, matches: &[Match]) {
    if matches!(options::read(KEYWORDS), Value::Nothing) {
       options::show(&first_rows(&[]));
    }
-   let broken = Keywords::read(&text_of(KEYWORDS)).broken;
+   let broken = Keywords::read(&its_text(KEYWORDS)).broken;
    let mut rows = first_rows(&broken);
-   if text_of(SCOPE) != EVERYWHERE {
+   if its_text(SCOPE) != EVERYWHERE {
       rows.extend(server_rows(servers));
    }
    rows.extend(match_rows(matches));

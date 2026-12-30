@@ -1,25 +1,19 @@
-mod clock;
-mod names;
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Spot,
    Tree,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   past,
+   screen,
+   screen::Shown,
    travel,
    view::{
       ButtonLook,
@@ -43,7 +37,7 @@ const AMBER: u32 = 0xFFF0_B232;
 const RED: u32 = 0xFFED_4245;
 const GREY: u32 = 0xFF94_9BA4;
 const NEW_ACCOUNT_DAYS: u64 = 30;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const MOST_ROWS: usize = 200;
 
 struct Stranger {
@@ -57,71 +51,58 @@ struct Stranger {
    relation: Option<i64>,
 }
 
-thread_local! {
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<(Shown, Node, Vec<u64>)>> = const { RefCell::new(None) };
-}
-
-fn id_of(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
+velacord_sdk::memory! {
+   PAGE: Option<(Shown, Node, Vec<u64>)>;
 }
 
 async fn relations() -> HashMap<u64, i64> {
-   names::rows(
-      PLUGIN,
-      "SELECT json_extract(CAST(v AS TEXT), '$.user_id'), json_extract(CAST(v AS TEXT), '$.type'), k FROM relationships",
-      Vec::new(),
-   )
+   past::rows("SELECT json_extract(CAST(v AS TEXT), '$.user_id'), json_extract(CAST(v AS TEXT), '$.type'), k FROM relationships", Vec::new())
    .await
    .iter()
    .filter_map(|row| {
-      let user = names::cell_text(row.first())
-         .or_else(|| names::cell_text(row.get(2)))?
+      let user = row.text(0)
+         .or_else(|| row.text(2))?
          .parse()
          .ok()?;
-      let kind = names::cell_text(row.get(1))?.parse().ok()?;
+      let kind = row.number(1)?;
       Some((user, kind))
    })
    .collect()
 }
 
 async fn shared_servers(user: u64) -> usize {
-   names::rows(PLUGIN, "SELECT COUNT(*) FROM members WHERE k LIKE ?", vec![
+   past::rows("SELECT COUNT(*) FROM members WHERE k LIKE ?", vec![
       format!("%:{user:020}"),
    ])
    .await
    .first()
-   .and_then(|row| names::cell_text(row.first()))
+   .and_then(|row| row.text(0))
    .and_then(|count| count.parse().ok())
    .unwrap_or(0)
 }
 
 async fn strangers(me: u64) -> Vec<Stranger> {
    let relations = relations().await;
-   let rows = names::rows(
-      PLUGIN,
+   let rows = past::rows(
       "SELECT CAST(v AS TEXT) FROM channels WHERE json_extract(CAST(v AS TEXT), '$.type') = 1",
       Vec::new(),
    )
    .await;
    let mut found = Vec::new();
    for row in &rows {
-      let Some(channel) = names::cell_text(row.first()).and_then(|text| Tree::parse(&text)) else {
+      let Some(channel) = row.tree(0) else {
          continue;
       };
-      let Some(id) = channel.at("id").and_then(|id| id_of(&id)) else {
+      let Some(id) = channel.id("id") else {
          continue;
       };
       let user = channel
          .at("recipient_ids")
-         .and_then(|ids| ids.items().iter().find_map(id_of))
+         .and_then(|ids| ids.items().iter().find_map(Tree::as_id))
          .or_else(|| {
-            channel.at("recipients").and_then(|list| {
-               list
-                  .items()
-                  .iter()
-                  .find_map(|user| user.at("id").and_then(|id| id_of(&id)))
-            })
+            channel
+               .at("recipients")
+               .and_then(|list| list.items().iter().find_map(|user| user.id("id")))
          });
       let Some(user) = user.filter(|user| *user != me) else {
          continue;
@@ -130,38 +111,27 @@ async fn strangers(me: u64) -> Vec<Stranger> {
       if relation == Some(FRIEND) {
          continue;
       }
-      let last = channel
-         .at("last_message_id")
-         .and_then(|id| id_of(&id))
-         .map(clock::snowflake_ms);
+      let last = channel.id("last_message_id").map(clock::made);
       found.push((id, user, relation, last));
    }
    found.sort_by(|left, right| right.3.cmp(&left.3));
    found.truncate(MOST_ROWS);
    let mut out = Vec::new();
    for (channel, user, relation, last) in found {
-      let profile = names::rows(
-         PLUGIN,
-         "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username'), \
-          json_extract(CAST(v AS TEXT), '$.bot') FROM users WHERE k = ? LIMIT 1",
-         vec![format!("{user:020}")],
-      )
+      let profile = past::rows("SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username'), \
+          json_extract(CAST(v AS TEXT), '$.bot') FROM users WHERE k = ? LIMIT 1", vec![format!("{user:020}")])
       .await;
       let row = profile.first();
-      let username = row
-         .and_then(|row| names::cell_text(row.get(1)))
-         .unwrap_or_default();
-      let name = row
-         .and_then(|row| names::cell_text(row.first()))
-         .unwrap_or_else(|| {
-            if username.is_empty() {
-               "Unknown user".to_owned()
-            } else {
-               username.clone()
-            }
-         });
+      let username = row.and_then(|row| row.text(1)).unwrap_or_default();
+      let name = row.and_then(|row| row.text(0)).unwrap_or_else(|| {
+         if username.is_empty() {
+            "Unknown user".to_owned()
+         } else {
+            username.clone()
+         }
+      });
       let bot = row
-         .and_then(|row| names::cell_text(row.get(2)))
+         .and_then(|row| row.text(2))
          .is_some_and(|bot| bot == "1" || bot == "true");
       out.push(Stranger {
          channel,
@@ -184,7 +154,7 @@ fn build(list: &[Stranger]) -> Option<Node> {
    let fresh = list
       .iter()
       .filter(|stranger| {
-         app::clock().saturating_sub(clock::snowflake_ms(stranger.user)) < NEW_ACCOUNT_DAYS * DAY_MS
+         app::clock().saturating_sub(clock::made(stranger.user)) < NEW_ACCOUNT_DAYS * ONE_DAY
       })
       .count();
    let no_shared = list
@@ -234,14 +204,14 @@ fn build(list: &[Stranger]) -> Option<Node> {
       build::add(&words, build::text(&title, Lettering::Normal));
       let mut details = vec![format!(
          "account {}",
-         clock::ago(clock::snowflake_ms(stranger.user)).replace(" ago", " old")
+         ago(clock::made(stranger.user)).replace(" ago", " old")
       )];
       details.push(match stranger.shared {
          0 => "no shared servers".to_owned(),
          count => wording::count(count, "shared server", "shared servers"),
       });
       if let Some(last) = stranger.last {
-         details.push(format!("last message {}", clock::ago(last)));
+         details.push(format!("last message {}", ago(last)));
       }
       build::add(&words, build::text(&details.join(" · "), Lettering::Quiet));
       row.put(&words, None);
@@ -306,15 +276,11 @@ struct StrangerDms;
 )]
 impl Plugin for StrangerDms {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
+      Slash::new(
          "strangerdms",
          "List your chats with people who aren't your friends",
-         None,
-         &Form::Words,
       )
-      .map_err(|err| format!("no /strangerdms command: {}", err.name()))?;
-      SLASH.set(Some(command));
+      .needed(COMMAND)?;
       Ok(())
    }
 
@@ -346,4 +312,12 @@ impl Plugin for StrangerDms {
          _ => {},
       }
    }
+}
+
+fn ago(at: u64) -> String {
+   let current = app::clock();
+   if at >= current {
+      return "just now".to_owned();
+   }
+   format!("{} ago", clock::words(current - at))
 }

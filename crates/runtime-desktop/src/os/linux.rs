@@ -4,7 +4,7 @@ use phoenix_hook::image::Image;
 
 pub use self::frames::force_redraw;
 use crate::located::LazyMap;
-pub use crate::shortcuts::linux::tap_modifiers;
+pub use crate::shortcuts::linux::modifiers_held;
 
 mod display;
 mod frames;
@@ -16,7 +16,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    frames::install(image, ix);
 }
 
-fn name_of(release: &str) -> Option<&str> {
+fn label_for(release: &str) -> Option<&str> {
    let name = release
       .lines()
       .find_map(|line| line.strip_prefix("PRETTY_NAME="))?;
@@ -26,6 +26,6 @@ fn name_of(release: &str) -> Option<&str> {
 pub fn system() -> String {
    let release = fs::read_to_string("/etc/os-release").unwrap_or_default();
    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-   let name = name_of(&release).unwrap_or("Linux");
+   let name = label_for(&release).unwrap_or("Linux");
    format!("{name}, kernel {}", kernel.trim())
 }

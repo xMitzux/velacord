@@ -20,7 +20,7 @@ pub fn halfway(target: usize, jump: [u8; JUMP]) -> Vec<(usize, usize)> {
 
 pub fn moved(image: Option<&Image<'_>>, target: usize, detour: usize) -> Result<Moved, String> {
    if let Some(image) = image
-      && let Some((_, end)) = image.function_bounds(target)
+      && let Some((_, end)) = image.ends_of_function(target)
    {
       if end < target + JUMP {
          return Err(format!("it has only {} bytes", end - target));
@@ -29,7 +29,7 @@ pub fn moved(image: Option<&Image<'_>>, target: usize, detour: usize) -> Result<
          return Err(format!("{from:#x} jumps back into its first instructions"));
       }
    }
-   let words = process::read_memory(target, JUMP).and_then(|bytes| arm64::first_words(&bytes));
+   let words = process::copy_from_process(target, JUMP).and_then(|bytes| arm64::first_words(&bytes));
    let words = words.filter(|_| target.is_multiple_of(4)).ok_or("there are no instructions")?;
    let (code, starts) = arm64::rewritten(words, target)?;
    let original = exec::store(&code).ok_or("there is no memory for its first instructions")?;

@@ -271,7 +271,7 @@ fn cloned_by_call(
       .and_then(|call| {
          if call.is_ip_rel_memory_operand() {
             ix.image
-               .read_usize(usize::try_from(call.ip_rel_memory_address()).ok()?)
+               .one_word_from(usize::try_from(call.ip_rel_memory_address()).ok()?)
          } else {
             usize::try_from(call.near_branch_target()).ok()
          }

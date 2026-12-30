@@ -1,32 +1,24 @@
-mod cache;
 mod opts;
-mod presence;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    app,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   friends,
+   names,
    options,
-   screen::{
-      self,
-      Note,
-   },
+   options::OptionRow,
+   screen,
+   screen::Note,
 };
 
 const HOOK_PRESENCE: u32 = 1;
-const COOLDOWN_MS: u64 = 3 * 3_600_000;
+const REST_BETWEEN: u64 = 3 * 3_600_000;
 
 #[derive(Clone, Default)]
 struct Options {
@@ -36,14 +28,13 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
    options: Option<Options>,
    alerted: HashMap<String, u64>,
    armed:   HashSet<String>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_options() -> Options {
@@ -63,8 +54,8 @@ fn options() -> Options {
 
 fn players() -> HashMap<String, Vec<u64>> {
    let mut games: HashMap<String, Vec<u64>> = HashMap::new();
-   for (user, presence) in presence::everyone() {
-      if !presence::is_friend(user) {
+   for (user, presence) in friends::everyone() {
+      if !friends::is_friend(user) {
          continue;
       }
       if let Some(game) = presence.game() {
@@ -99,7 +90,7 @@ async fn check(quiet: bool) {
          if state
             .alerted
             .get(game)
-            .is_some_and(|last| at.saturating_sub(*last) < COOLDOWN_MS)
+            .is_some_and(|last| at.saturating_sub(*last) < REST_BETWEEN)
          {
             continue;
          }
@@ -110,7 +101,7 @@ async fn check(quiet: bool) {
    for (game, list) in due {
       let mut names = Vec::new();
       for user in list.iter().take(4) {
-         names.push(cache::user_name(*user).await);
+         names.push(names::person(*user).await);
       }
       let more = list.len().saturating_sub(4);
       let who = if more > 0 {
@@ -139,50 +130,45 @@ struct PlayTogetherAlert;
 impl Plugin for PlayTogetherAlert {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::picker(
-            "threshold",
-            "Tell me when this many play",
-            "How many friends need to play the same game at once",
-            &[
-               ("2", "2 friends"),
-               ("3", "3 friends"),
-               ("4", "4 friends"),
-               ("5", "5 friends"),
+         OptionRow::one_of(
+            [
+               "threshold",
+               "Tell me when this many play",
+               "How many friends need to play the same game at once",
             ],
             "3",
+            &[
+               ["2", "2 friends"],
+               ["3", "3 friends"],
+               ["4", "4 friends"],
+               ["5", "5 friends"],
+            ],
          ),
-         opts::text(
-            "ignored",
-            "Ignore these games",
-            "Game names separated by commas",
+         OptionRow::line(
+            [
+               "ignored",
+               "Ignore these games",
+               "Game names separated by commas",
+            ],
             "",
          ),
       ]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in presence::EVENTS {
-         match events::listen(HOOK_PRESENCE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(friends::EVENTS.map(|event| (HOOK_PRESENCE, event))) {
          return Err("This Discord version doesn't share what friends are doing".to_owned());
       }
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.options = Some(load_options());
       });
-      presence::load_friends().await;
+      friends::load().await;
       Ok(())
    }
 
    async fn heard(_tag: u32, payload: &Heard) {
-      let seen = presence::handle(&payload.name.clone(), payload);
+      let seen = friends::handle(&payload.name, payload);
       if seen.is_empty() {
          return;
       }
-      let quiet = !presence::seeded()
+      let quiet = !friends::seeded()
          || seen.iter().all(|seen| seen.seeding)
          || seen
             .iter()

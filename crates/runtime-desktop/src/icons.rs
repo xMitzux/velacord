@@ -10,20 +10,21 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::IconChoice;
-use phoenix_sigs::locate::svg::asset_load;
+use phoenix_sigs::locate::svg::loads_asset;
 
 use crate::{
-   context_menu::mana_name,
+   context_menu::discords_name_for,
    detour::Original,
    emoji_style,
    gpui,
    host::{
       Parts,
-      text_at,
+      words_at,
    },
    located::{
       self,
       LazyMap,
+      OrWarn,
    },
 };
 
@@ -33,25 +34,22 @@ static LOAD: Original<Load> = Original::new();
 static OWN: LazyLock<RwLock<Icons>> = LazyLock::new(RwLock::default);
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   if !gpui::svg_ready() {
+   if !gpui::can_draw_svg() {
       return;
    }
-   gpui::locate_img(ix);
-   let target = match located::get("svg::asset_load", || asset_load(ix)) {
-      Ok(target) => target,
-      Err(err) => {
-         log::warn!("desktop icons: {err}, icons fall back to text");
-         return;
-      },
+   gpui::find_img_parts(ix);
+   let target = located::get("svg::loads_asset", || loads_asset(ix));
+   let Some(target) = target.or_warn("desktop icons", "icons show as text") else {
+      return;
    };
-   let what = "desktop icons: asset loader hook failed";
+   let what = "icons: can't follow how files are loaded";
    if unsafe { LOAD.at_builder(image, target, load, what) } {
-      log::info!("desktop icons: hooked the asset loader @ {target:#x}");
+      log::info!("icons: following how files are loaded at {target:#x}");
    }
 }
 
 pub fn ready() -> bool {
-   LOAD.is_hooked() && gpui::svg_ready()
+   LOAD.is_hooked() && gpui::can_draw_svg()
 }
 
 pub fn path(icon: &IconChoice) -> Option<&'static str> {
@@ -59,7 +57,7 @@ pub fn path(icon: &IconChoice) -> Option<&'static str> {
       IconChoice::Url(_) => None,
       IconChoice::Svg(svg) => register(svg),
       IconChoice::Mana(name) => {
-         let name = mana_name(name).filter(|_| ready())?;
+         let name = discords_name_for(name).filter(|_| ready())?;
          Some(gpui::intern_str(&format!("icons/{name}.svg")))
       },
    }
@@ -70,7 +68,7 @@ pub fn register(svg: &str) -> Option<&'static str> {
       return None;
    }
    let mut own = OWN.write().unwrap_or_else(PoisonError::into_inner);
-   own.path_of(svg)
+   own.path_behind(svg)
 }
 
 #[derive(Default)]
@@ -84,7 +82,7 @@ impl Icons {
    const LONGEST: usize = 64 * 1024;
    const MOST: usize = 1024;
 
-   fn path_of(&mut self, svg: &str) -> Option<&'static str> {
+   fn path_behind(&mut self, svg: &str) -> Option<&'static str> {
       if let Some(&known) = self.paths.get(svg) {
          return Some(known);
       }
@@ -109,29 +107,19 @@ impl Icons {
 
 fn picture(path: &str) -> Option<Parts> {
    if path.starts_with("emoji/") {
-      return copy(&emoji_style::picture(path)?);
+      return gpui::host_copy(&emoji_style::picture(path)?);
    }
    let own = OWN.read().unwrap_or_else(PoisonError::into_inner);
    let svg = own.at(path)?;
    drop(own);
-   copy(svg.as_bytes())
-}
-
-fn copy(picture: &[u8]) -> Option<Parts> {
-   let place = gpui::host_alloc(picture.len().max(1), 1)?;
-   unsafe { place.copy_from_nonoverlapping(picture.as_ptr(), picture.len()) };
-   Some(Parts {
-      cap: picture.len(),
-      ptr: place.expose_provenance(),
-      len: picture.len(),
-   })
+   gpui::host_copy(svg.as_bytes())
 }
 
 unsafe extern "C" fn load(out: *mut Parts, path: *const u8, len: usize) -> *mut Parts {
    const LONGEST: usize = 127;
 
    let own = (len <= LONGEST && !out.is_null())
-      .then(|| unsafe { text_at(path, len) })
+      .then(|| unsafe { words_at(path, len) })
       .flatten()
       .and_then(picture);
    let Some(own) = own else {
@@ -148,10 +136,10 @@ mod tests {
    #[test]
    fn the_same_picture_keeps_its_path() {
       let mut icons = Icons::default();
-      let first = icons.path_of("<svg>1</svg>").unwrap();
-      let second = icons.path_of("<svg>2</svg>").unwrap();
+      let first = icons.path_behind("<svg>1</svg>").unwrap();
+      let second = icons.path_behind("<svg>2</svg>").unwrap();
       assert_ne!(first, second);
-      assert_eq!(icons.path_of("<svg>1</svg>"), Some(first));
+      assert_eq!(icons.path_behind("<svg>1</svg>"), Some(first));
       assert_eq!(icons.at(first).as_deref(), Some("<svg>1</svg>"));
       assert_eq!(icons.at(second).as_deref(), Some("<svg>2</svg>"));
       for other in [
@@ -167,16 +155,16 @@ mod tests {
    #[test]
    fn only_so_many_real_pictures_are_kept() {
       let mut icons = Icons::default();
-      assert_eq!(icons.path_of(""), None);
-      assert_eq!(icons.path_of("<b>text</b>"), None);
+      assert_eq!(icons.path_behind(""), None);
+      assert_eq!(icons.path_behind("<b>text</b>"), None);
       assert_eq!(
-         icons.path_of(&format!("<svg>{}</svg>", "x".repeat(Icons::LONGEST))),
+         icons.path_behind(&format!("<svg>{}</svg>", "x".repeat(Icons::LONGEST))),
          None
       );
       for index in 0..Icons::MOST {
-         assert!(icons.path_of(&format!("<svg>{index}</svg>")).is_some());
+         assert!(icons.path_behind(&format!("<svg>{index}</svg>")).is_some());
       }
-      assert_eq!(icons.path_of("<svg>more</svg>"), None);
-      assert!(icons.path_of("<svg>7</svg>").is_some());
+      assert_eq!(icons.path_behind("<svg>more</svg>"), None);
+      assert!(icons.path_behind("<svg>7</svg>").is_some());
    }
 }

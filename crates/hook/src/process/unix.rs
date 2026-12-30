@@ -6,7 +6,7 @@ use crate::image::Image;
 
 pub fn image_at(addr: usize) -> Option<Image<'static>> {
    let images = unsafe { Image::loaded() };
-   images.into_iter().find(|image| image.is_code(addr))
+   images.into_iter().find(|image| image.is_made_of_code(addr))
 }
 
 pub fn page_size() -> usize {
@@ -27,6 +27,6 @@ pub fn runnable(near: Option<usize>, len: usize) -> Option<usize> {
 }
 
 #[cfg(x86_desktop)]
-pub fn give_back(block: usize, len: usize) {
+pub fn return_it(block: usize, len: usize) {
    unsafe { libc::munmap(block as *mut c_void, len) };
 }

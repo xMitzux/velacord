@@ -10,7 +10,7 @@ pub fn reflects(image: &Image<'_>, fields: &[(&[u8], u32)]) -> bool {
          .read_u32(at)
          .and_then(|word| usize::try_from(word).ok())
    };
-   let modules = image.find_data(&WRAPPER).into_iter().filter_map(|at| {
+   let modules = image.search_data(&WRAPPER).into_iter().filter_map(|at| {
       let (disp, size) = (word(at + 8)?, word(at + 12)?);
       let bitcode = image.read(at + disp, Some(size).filter(|&size| size <= LARGEST)?)?;
       Module::read(bitcode.strip_prefix(b"BC\xC0\xDE")?)
@@ -58,10 +58,7 @@ impl Module {
    }
 
    fn enter(&mut self, bits: &mut Bits<'_>) -> Option<()> {
-      let id = bits.varying(8)?;
-      let width = u32::try_from(bits.varying(4)?).ok()?;
-      bits.align();
-      let words = usize::try_from(bits.take(32)?).ok()?;
+      let Header { id, width, end } = bits.header()?;
       if ![
          block::INFO,
          block::MODULE,
@@ -70,7 +67,7 @@ impl Module {
       ]
       .contains(&id)
       {
-         bits.at += words * 32;
+         bits.at = end;
          return Some(());
       }
       let mut shapes = self.shapes.get(&id).cloned().unwrap_or_default();
@@ -217,7 +214,6 @@ enum Part {
    Exact(u32),
    Varying(u32),
    List,
-   Letter,
    Blob,
 }
 
@@ -226,6 +222,7 @@ struct Shape(Vec<Part>);
 
 impl Shape {
    fn read(bits: &mut Bits<'_>) -> Option<Self> {
+      const LETTER: u32 = 6;
       let count = bits.varying(5)?;
       let parts = (0..count).map(|_| {
          if bits.take(1)? == 1 {
@@ -237,7 +234,7 @@ impl Shape {
             1 => Part::Exact(width()?),
             2 => Part::Varying(width()?),
             3 => Part::List,
-            4 => Part::Letter,
+            4 => Part::Exact(LETTER),
             5 => Part::Blob,
             _ => return None,
          })
@@ -270,12 +267,28 @@ impl Shape {
    }
 }
 
+struct Header {
+   id:    u64,
+   width: u32,
+   end:   usize,
+}
+
 struct Bits<'a> {
    bytes: &'a [u8],
    at:    usize,
 }
 
 impl<'a> Bits<'a> {
+   fn header(&mut self) -> Option<Header> {
+      let (id, width) = (self.varying(8)?, self.varying(4)?);
+      self.align();
+      let words = usize::try_from(self.take(32)?).ok()?;
+      Some(Header {
+         id,
+         width: u32::try_from(width).ok()?,
+         end: self.at + words * 32,
+      })
+   }
    fn take(&mut self, width: u32) -> Option<u64> {
       let end = self.at + usize::try_from(width).ok().filter(|&width| width <= 64)?;
       let held = self.bytes.get(self.at / 8..end.div_ceil(8))?;
@@ -289,26 +302,28 @@ impl<'a> Bits<'a> {
    }
 
    fn varying(&mut self, width: u32) -> Option<u64> {
-      let more = 1 << (2..=32).contains(&width).then(|| width - 1)?;
-      let mut value = 0;
-      for shift in (0..64).step_by(width as usize - 1) {
+      let low = (2..=32).contains(&width).then(|| width - 1)?;
+      let (mut value, mut shift) = (0, 0);
+      while shift < u64::BITS {
          let piece = self.take(width)?;
-         value |= (piece & (more - 1)) << shift;
-         if piece & more == 0 {
+         let more = piece >> low;
+         value |= (piece ^ more << low) << shift;
+         if more == 0 {
             return Some(value);
          }
+         shift += low;
       }
       None
    }
 
    fn scalar(&mut self, part: Part) -> Option<u64> {
-      match part {
-         Part::Constant(value) => Some(value),
-         Part::Exact(width) => self.take(width),
-         Part::Varying(width) => self.varying(width),
-         Part::Letter => self.take(6),
-         Part::List | Part::Blob => None,
-      }
+      let width = match part {
+         Part::List | Part::Blob => return None,
+         Part::Constant(value) => return Some(value),
+         Part::Varying(width) => return self.varying(width),
+         Part::Exact(width) => width,
+      };
+      self.take(width)
    }
 
    fn blob(&mut self, len: usize) -> Option<&'a [u8]> {
@@ -322,5 +337,31 @@ impl<'a> Bits<'a> {
 
    const fn align(&mut self) {
       self.at = self.at.next_multiple_of(32);
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::Bits;
+
+   #[test]
+   fn a_number_goes_on_while_its_top_bit_is_set() {
+      let numbers: [(&[u8], u32, Option<u64>); 5] = [
+         (&[0x1B], 6, Some(27)),
+         (&[0xE4, 0], 6, Some(100)),
+         (&[0xFF], 6, None),
+         (&[0xFF], 1, None),
+         (&[0xFF; 8], 33, None),
+      ];
+      for (bytes, width, number) in numbers {
+         assert_eq!(Bits { bytes, at: 0 }.varying(width), number, "{bytes:x?}");
+      }
+   }
+
+   #[test]
+   fn a_block_ends_behind_its_words() {
+      let bytes = &[8, 4, 0, 0, 2, 0, 0, 0];
+      let header = Bits { bytes, at: 0 }.header().unwrap();
+      assert_eq!((header.id, header.width, header.end), (8, 4, 128));
    }
 }

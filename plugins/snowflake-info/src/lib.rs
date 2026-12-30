@@ -1,49 +1,22 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   app::{
-      self,
-      Level,
-   },
+   app,
+   clock,
+   clock::Moment,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Takes,
+      Slash,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
    rest,
    screen,
 };
 
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const NEW_ACCOUNT_DAYS: u64 = 30;
-const MONTHS: [&str; 12] = [
-   "January",
-   "February",
-   "March",
-   "April",
-   "May",
-   "June",
-   "July",
-   "August",
-   "September",
-   "October",
-   "November",
-   "December",
-];
-
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
-
 struct Parsed {
    id:      u64,
    guild:   Option<u64>,
@@ -111,47 +84,9 @@ fn parse(input: &str) -> Option<Parsed> {
    })
 }
 
-fn created(id: u64) -> u64 {
-   (id >> 22) + DISCORD_EPOCH_MS
-}
-
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn civil(days: i64) -> (i64, usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
-}
-
 fn local_stamp(at: u64) -> String {
-   let local = i64::try_from(at).unwrap_or(0) + i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   let day_ms = i64::try_from(DAY_MS).unwrap_or(1);
-   let (year, month, day) = civil(local.div_euclid(day_ms));
-   let in_day = local.rem_euclid(day_ms);
-   format!(
-      "{day} {} {year}, {:02}:{:02}:{:02}",
-      MONTHS[month],
-      in_day / 3_600_000,
-      in_day / 60_000 % 60,
-      in_day / 1000 % 60
-   )
+   let moment = Moment::here(at);
+   format!("{}, {}", moment.date().long(), moment.seconds())
 }
 
 fn plural(count: u64, word: &str) -> String {
@@ -167,7 +102,7 @@ fn age(at: u64) -> String {
    if at > current {
       return "in the future, so this isn't a real ID yet".to_owned();
    }
-   let days = (current - at) / DAY_MS;
+   let days = (current - at) / ONE_DAY;
    match days {
       0 => {
          let hours = (current - at) / 3_600_000;
@@ -195,41 +130,20 @@ fn age(at: u64) -> String {
    }
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Number(number) => Some(number.to_string()),
-      Cell::Nothing => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-async fn first_row(query: &str, args: Vec<String>) -> Option<Vec<Cell>> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(found) => found.rows.into_iter().next(),
-      Err(err) => {
-         app::log(Level::Debug, &format!("snowflake-info: cache: {err}"));
-         None
-      },
-   }
-}
-
 fn padded(id: u64) -> String {
    format!("{id:020}")
 }
 
 async fn cached_user(id: u64) -> Option<(String, bool)> {
-   let row = first_row(
+   let row = past::find(
       "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username'), \
        json_extract(CAST(v AS TEXT), '$.bot') FROM users WHERE k = ? LIMIT 1",
       vec![padded(id)],
    )
    .await?;
-   let shown = cell_text(row.first());
-   let username = cell_text(row.get(1));
-   let bot = matches!(cell_text(row.get(2)).as_deref(), Some("1" | "true"));
+   let shown = row.text(0);
+   let username = row.text(1);
+   let bot = matches!(row.text(2).as_deref(), Some("1" | "true"));
    let name = match (shown, username) {
       (Some(shown), Some(username)) if shown != username => format!("{shown} (@{username})"),
       (_, Some(username)) => format!("@{username}"),
@@ -255,55 +169,36 @@ async fn fetched_user(id: u64) -> Option<(String, bool)> {
    Some((name, bot))
 }
 
-async fn server_name(id: u64) -> Option<String> {
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name') \
-       FROM guilds WHERE k = ? LIMIT 1",
-      vec![padded(id)],
-   )
-   .await?;
-   cell_text(row.first()).or_else(|| cell_text(row.get(1)))
-}
-
-async fn channel_name(id: u64) -> Option<(String, Option<u64>)> {
-   let row = first_row(
+async fn name_of_channel(id: u64) -> Option<(String, Option<u64>)> {
+   let row = past::find(
       "SELECT json_extract(CAST(v AS TEXT), '$.name'), substr(k, 1, 20) FROM channels WHERE k LIKE ? LIMIT 1",
       vec![format!("%:{}", padded(id))],
    )
    .await?;
-   let guild = cell_text(row.get(1))
-      .and_then(|key| key.parse::<u64>().ok())
-      .filter(|guild| *guild != 0);
-   let name = cell_text(row.first())
+   let guild = row.number::<u64>(1).filter(|guild| *guild != 0);
+   let name = row
+      .text(0)
       .map_or_else(|| "a direct message".to_owned(), |name| format!("#{name}"));
    Some((name, guild))
 }
 
 async fn cached_message(id: u64) -> Option<(Option<u64>, String)> {
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.author.id'), json_extract(CAST(v AS TEXT), '$.content') \
-       FROM messages WHERE k LIKE ? LIMIT 1",
-      vec![format!("%{}", padded(id))],
-   )
-   .await?;
-   let author = cell_text(row.first()).and_then(|author| author.parse().ok());
-   let content: String = cell_text(row.get(1))
-      .unwrap_or_default()
-      .chars()
-      .take(120)
-      .collect();
-   Some((author, content))
+   let query = "SELECT CAST(v AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1";
+   let found = past::first(query, vec![format!("%{}", padded(id))]).await;
+   let message = found.tree(0)?;
+   let written = message.text("content").unwrap_or_default();
+   Some((message.id("author/id"), written.chars().take(120).collect()))
 }
 
 async fn cached_emoji(id: u64) -> Option<String> {
-   let row = first_row(
+   let row = past::find(
       "SELECT k FROM guild_emojis WHERE instr(CAST(v AS TEXT), ?) > 0 LIMIT 1",
       vec![id.to_string()],
    )
    .await?;
-   let guild = cell_text(row.first())?.parse::<u64>().ok()?;
+   let guild = row.number::<u64>(0)?;
    Some(
-      server_name(guild)
+      names::server(guild)
          .await
          .unwrap_or_else(|| "a server you are in".to_owned()),
    )
@@ -314,7 +209,7 @@ fn user_line(name: &str, bot: bool, made: u64) -> Vec<String> {
       "It is {}: **{name}**",
       if bot { "a bot" } else { "an account" }
    )];
-   if !bot && app::clock().saturating_sub(made) < NEW_ACCOUNT_DAYS * DAY_MS {
+   if !bot && app::clock().saturating_sub(made) < NEW_ACCOUNT_DAYS * ONE_DAY {
       lines.push("Careful: this account is less than a month old.".to_owned());
    }
    lines
@@ -322,16 +217,16 @@ fn user_line(name: &str, bot: bool, made: u64) -> Vec<String> {
 
 async fn describe(parsed: &Parsed) -> Vec<String> {
    let id = parsed.id;
-   let made = created(id);
+   let made = clock::made(id);
    if parsed.hint == Some("message") {
       let mut lines = vec!["It is a message.".to_owned()];
       if let Some(channel) = parsed.channel
-         && let Some((name, _)) = channel_name(channel).await
+         && let Some((name, _)) = name_of_channel(channel).await
       {
          lines.push(format!("Channel: {name}"));
       }
       if let Some(guild) = parsed.guild {
-         match server_name(guild).await {
+         match names::server(guild).await {
             Some(name) => lines.push(format!("Server: {name}")),
             None => lines.push("Server: one you are not in".to_owned()),
          }
@@ -352,13 +247,13 @@ async fn describe(parsed: &Parsed) -> Vec<String> {
       if let Some((name, bot)) = cached_user(id).await {
          return user_line(&name, bot, made);
       }
-      if let Some(name) = server_name(id).await {
+      if let Some(name) = names::server(id).await {
          return vec![format!("It is a server you are in: **{name}**")];
       }
-      if let Some((name, guild)) = channel_name(id).await {
+      if let Some((name, guild)) = name_of_channel(id).await {
          let mut line = format!("It is a channel: **{name}**");
          if let Some(guild) = guild
-            && let Some(server) = server_name(guild).await
+            && let Some(server) = names::server(guild).await
          {
             line.push_str(&format!(" in {server}"));
          }
@@ -406,15 +301,12 @@ fn option_text(invocation: &Call, name: &str) -> Option<String> {
    })
 }
 
-fn shape() -> Form {
-   Form::Fields(vec![Field {
-      name: "id".to_owned(),
-      about: "An ID, a mention or a message link".to_owned(),
-      takes: Takes::Text,
-      needed: true,
-      longest: Some(200),
-      ..Default::default()
-   }])
+fn shape() -> Vec<Field> {
+   vec![
+      Field::text("id", "An ID, a mention or a message link")
+         .needed()
+         .up_to(200),
+   ]
 }
 
 struct SnowflakeInfo;
@@ -426,15 +318,9 @@ struct SnowflakeInfo;
 )]
 impl Plugin for SnowflakeInfo {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
-         "snowflake",
-         "Look up when an ID was created and what it is",
-         None,
-         &shape(),
-      )
-      .map_err(|err| format!("no /snowflake: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("snowflake", "Look up when an ID was created and what it is")
+         .asks(shape())
+         .needed(0u32)?;
       Ok(())
    }
 
@@ -448,7 +334,7 @@ impl Plugin for SnowflakeInfo {
          screen::toast("That number is too small to be a Discord ID");
          return commands::Answer::Nothing;
       }
-      let made = created(parsed.id);
+      let made = clock::made(parsed.id);
       let mut lines = vec![
          format!("**ID {}**", parsed.id),
          format!("Created {} ({})", local_stamp(made), age(made)),

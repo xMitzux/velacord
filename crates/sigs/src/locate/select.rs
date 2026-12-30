@@ -9,7 +9,7 @@ use crate::{
    },
    locate::{
       gpui::Landmark,
-      gpui_layout::handler_store,
+      gpui_layout::where_handler_goes,
       parts::{
          Choice,
          Element,
@@ -20,7 +20,7 @@ use crate::{
 };
 
 const OPTIONS: usize = 3;
-const OPTION_LEAST: usize = 0x40;
+const OPTION_MINIMUM: usize = 0x40;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Select {
@@ -37,11 +37,11 @@ pub fn select(ix: &CodeMap<'_>) -> Found<Select> {
    let id = Landmark::of(ix, b"devtools-krisp-model-override")?;
    let (page, text) = (&id.func, id.text);
    let steps = page.steps();
-   let calls = page.calls_at();
+   let calls = page.calls_near();
    let (before, after) = calls.split_at(calls.partition_point(|&(site, _)| site < id.site));
    let (new, setters) = after
       .split_first()
-      .ok_or("the Krisp model picker makes no calls")?;
+      .ok_or("picking a Krisp model calls nothing")?;
 
    let (mut previous, mut built, mut into_any) = (new.0, Vec::new(), None);
    for &(site, callee) in setters {
@@ -49,7 +49,7 @@ pub fn select(ix: &CodeMap<'_>) -> Found<Select> {
          .iter()
          .filter(|step| (previous..site).contains(&step.at));
       let mut loads = between.filter_map(|step| Some(step.op.address()?.1));
-      if loads.clone().any(|at| ix.location_at(at).is_some()) {
+      if loads.clone().any(|at| ix.source_place(at).is_some()) {
          into_any = Some(callee);
          break;
       }
@@ -58,9 +58,13 @@ pub fn select(ix: &CodeMap<'_>) -> Found<Select> {
       }
       previous = site;
    }
-   let into_any = into_any.ok_or("Select::into_any_element not found")?;
-   let mut handlers = built.iter().filter_map(|&callee| handler_store(ix, callee));
-   let (_, bytes) = handlers.next().ok_or("Select::on_change not found")?;
+   let into_any = into_any.ok_or("nothing turns a Select into an element")?;
+   let mut handlers = built
+      .iter()
+      .filter_map(|&callee| where_handler_goes(ix, callee));
+   let (_, bytes) = handlers
+      .next()
+      .ok_or("nothing looks like Select::on_change")?;
 
    let page = page.flat_body();
    let copies = page.copies(ix).collect::<Vec<_>>();
@@ -71,10 +75,10 @@ pub fn select(ix: &CodeMap<'_>) -> Found<Select> {
    let (change, changed) = built
       .iter()
       .enumerate()
-      .find_map(|(at, &callee)| Some((at, handler_store(ix, callee)?.0)))
-      .ok_or("Select::on_change not found")?;
+      .find_map(|(at, &callee)| Some((at, where_handler_goes(ix, callee)?.0)))
+      .ok_or("nothing looks like Select::on_change")?;
    let &[label, fill, ..] = &built[..] else {
-      return Err("Select's label and options setters not found".to_owned());
+      return Err("what sets a Select's label and options is missing".to_owned());
    };
    let moves_select = |setter: &usize| {
       let body = ix.func(*setter).map(|func| func.flat_body());
@@ -82,7 +86,7 @@ pub fn select(ix: &CodeMap<'_>) -> Found<Select> {
    };
    if ![label, fill].iter().all(moves_select) {
       return Err(format!(
-         "a Select setter doesn't move a {bytes:#x}-byte Select"
+         "a setter doesn't move all {bytes:#x} bytes of its Select"
       ));
    }
    let mut values = built[..change].iter().rev();
@@ -104,7 +108,7 @@ pub fn select(ix: &CodeMap<'_>) -> Found<Select> {
       option,
       push,
       fill,
-      choose: *choose.ok_or("Select::value not found")?,
+      choose: *choose.ok_or("nothing looks like Select::value")?,
       changed,
    })
 }
@@ -128,7 +132,7 @@ fn pushed(
       ));
    }
    let copy = body.copies(ix).lone()?;
-   (copy.len >= OPTION_LEAST).then_some((Push::Call(push), copy.len))
+   (copy.len >= OPTION_MINIMUM).then_some((Push::Call(push), copy.len))
 }
 
 fn pushed_inline(page: &Body, copies: &[BlockCopy], grow: usize) -> Option<usize> {
@@ -144,7 +148,7 @@ fn pushed_inline(page: &Body, copies: &[BlockCopy], grow: usize) -> Option<usize
          .all(|step| step.op.callee().is_none());
       let mut next = steps[copy.at + 1..].iter().take(REACH);
       let counted = next.any(|step| step.op.store().is_some_and(|(_, place)| place.size == 8));
-      (straight && counted && copy.len >= OPTION_LEAST).then_some(copy.len)
+      (straight && counted && copy.len >= OPTION_MINIMUM).then_some(copy.len)
    });
    let sizes = sizes.collect::<Option<Vec<_>>>()?;
    Some(sizes)

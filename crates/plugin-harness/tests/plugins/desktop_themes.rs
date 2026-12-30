@@ -8,7 +8,7 @@ fn css(app: &App) -> Option<String> {
    match &app.looks()[..] {
       [] => None,
       [Look::ThemeCss(css)] => Some(css.clone()),
-      looks => panic!("more than one theme is on: {looks:?}"),
+      looks => panic!("only one theme can be on, not {looks:?}"),
    }
 }
 
@@ -18,7 +18,7 @@ fn puts_a_preset_on_and_takes_it_off() {
       assert_eq!(css(app), None);
 
       app.set("theme", "Midnight");
-      let midnight = css(app).expect("a theme is on");
+      let midnight = css(app).expect("some theme is on");
       assert!(midnight.contains("--"), "{midnight}");
 
       app.set("theme", "off");

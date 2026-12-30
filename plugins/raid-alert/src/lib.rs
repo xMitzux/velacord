@@ -1,42 +1,32 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
+   Hold,
    Spot,
+   ToJson as _,
    Tree,
    app,
+   build,
+   clock,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   names,
+   options,
    options::{
-      self,
       Control,
       IdKind,
       IdRow,
       OptionRow,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   screen,
    screen::{
-      self,
       Note,
       Shown,
    },
@@ -53,12 +43,11 @@ use velacord_sdk::{
 const WAVES_KEY: &str = "waves";
 const WAVE_LIMIT: usize = 20;
 const NAME_LIMIT: usize = 12;
-const COOLDOWN_MS: u64 = 15 * 60_000;
+const REST_BETWEEN: u64 = 15 * 60_000;
 const YOUNG_MS: u64 = 7 * 86_400_000;
 const LIVE_MS: u64 = 120_000;
 const OWNER_REFRESH_MS: u64 = 600_000;
 const SAVE_DELAY_MS: u32 = 3000;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const RED: u32 = 0xED_4245;
 const ORANGE: u32 = 0xF0_B232;
 
@@ -111,14 +100,13 @@ struct Page {
    content:  Option<Node>,
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static WAVES: RefCell<Option<Vec<Wave>>> = const { RefCell::new(None) };
-   static WATCH: RefCell<Watch> = RefCell::default();
-   static OWNED: RefCell<Option<Owned>> = const { RefCell::new(None) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   WAVES: Option<Vec<Wave>>;
+   WATCH: Watch;
+   OWNED: Option<Owned>;
+   SAVING: Cell<bool>;
+   PAGE: Option<Page>;
 }
 
 fn ids_in(text: &str) -> HashSet<u64> {
@@ -154,70 +142,35 @@ fn options() -> Options {
    OPTIONS.with_borrow_mut(|options| options.get_or_insert_with(load_options).clone())
 }
 
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:     "threshold".to_owned(),
-         title:   "Joins that count as a raid".to_owned(),
-         about:   Some(
-            "How many people have to join within the time below before you get an alert".to_owned(),
-         ),
-         control: Control::Number(10.0),
-      },
-      OptionRow {
-         key:     "window".to_owned(),
-         title:   "Within".to_owned(),
-         about:   Some("The time those joins have to happen in".to_owned()),
-         control: Control::Choice(options::Choice {
-            offers: [("1", "1 minute"), ("2", "2 minutes"), ("5", "5 minutes")]
-               .iter()
-               .map(|&(value, label)| {
-                  options::Offer {
-                     value: value.to_owned(),
-                     label: label.to_owned(),
-                  }
-               })
-               .collect(),
-            usual:  "2".to_owned(),
-         }),
-      },
-      OptionRow {
-         key:     "servers".to_owned(),
-         title:   "Also watch these servers".to_owned(),
-         about:   Some(
-            "Servers you own are always watched. Add servers you moderate here".to_owned(),
-         ),
-         control: Control::Line(String::new()),
-      },
-      OptionRow {
-         key:     "openLog".to_owned(),
-         title:   "Open raid log".to_owned(),
-         about:   None,
-         control: Control::Button(None),
-      },
+      OptionRow::of(
+         [
+            "threshold",
+            "Joins that count as a raid",
+            "How many people have to join within the time below before you get an alert",
+         ],
+         Control::Number(10.0),
+      ),
+      OptionRow::one_of(
+         ["window", "Within", "The time those joins have to happen in"],
+         "2",
+         &[["1", "1 minute"], ["2", "2 minutes"], ["5", "5 minutes"]],
+      ),
+      OptionRow::line(
+         [
+            "servers",
+            "Also watch these servers",
+            "Servers you own are always watched. Add servers you moderate here",
+         ],
+         "",
+      ),
+      OptionRow::button(["openLog", "Open raid log", ""]),
    ]);
    options::show_ids(&[IdRow {
       key:  "servers".to_owned(),
       kind: IdKind::Servers,
    }]);
-}
-
-fn created_at(id: u64) -> u64 {
-   (id >> 22) + DISCORD_EPOCH
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   cell_text(cell)?.trim().parse().ok()
 }
 
 async fn owned_guilds() -> HashSet<u64> {
@@ -249,8 +202,8 @@ async fn owned_guilds() -> HashSet<u64> {
    };
    let guilds = rows
       .iter()
-      .filter(|row| cell_id(row.get(1)).or_else(|| cell_id(row.get(2))) == Some(me))
-      .filter_map(|row| cell_id(row.first()))
+      .filter(|row| row.id(1).or_else(|| row.id(2)) == Some(me))
+      .filter_map(|row| row.id(0))
       .collect::<HashSet<_>>();
    OWNED.set(Some(Owned {
       at:     app::clock(),
@@ -261,22 +214,6 @@ async fn owned_guilds() -> HashSet<u64> {
 
 async fn in_scope(guild: u64) -> bool {
    options().servers.contains(&guild) || owned_guilds().await.contains(&guild)
-}
-
-async fn server_name(guild: u64) -> String {
-   let row = past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
-       json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{guild:020}")],
-   )
-   .await
-   .ok()
-   .and_then(|rows| rows.rows.into_iter().next())
-   .unwrap_or_default();
-   cell_text(row.first())
-      .or_else(|| cell_text(row.get(1)))
-      .unwrap_or_else(|| "your server".to_owned())
 }
 
 fn shown_name(user: &Tree) -> String {
@@ -299,7 +236,7 @@ fn with_waves<R>(work: impl FnOnce(&mut Vec<Wave>) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -344,11 +281,11 @@ async fn on_join(guild: u64, user: u64, name: String) {
    }
    let options = options();
    let at = app::clock();
-   let young = at.saturating_sub(created_at(user)) < YOUNG_MS;
+   let young = at.saturating_sub(clock::made(user)) < YOUNG_MS;
    let outcome = WATCH.with_borrow_mut(|watch| {
       watch
          .seen
-         .retain(|_, seen_at| at.saturating_sub(*seen_at) < COOLDOWN_MS);
+         .retain(|_, seen_at| at.saturating_sub(*seen_at) < REST_BETWEEN);
       if watch.seen.insert((guild, user), at).is_some() {
          return None;
       }
@@ -366,7 +303,7 @@ async fn on_join(guild: u64, user: u64, name: String) {
       if recent.len() < options.threshold {
          return Some(Outcome::Nothing);
       }
-      watch.cooldown.insert(guild, at + COOLDOWN_MS);
+      watch.cooldown.insert(guild, at + REST_BETWEEN);
       let joins = recent.len() as u64;
       let young = recent.iter().filter(|join| join.young).count() as u64;
       let names = recent
@@ -391,7 +328,7 @@ async fn on_join(guild: u64, user: u64, name: String) {
          with_waves(|waves| {
             if let Some(wave) = waves
                .iter_mut()
-               .find(|wave| wave.guild == guild && at.saturating_sub(wave.at) < COOLDOWN_MS)
+               .find(|wave| wave.guild == guild && at.saturating_sub(wave.at) < REST_BETWEEN)
             {
                wave.joins += 1;
                wave.last_at = at;
@@ -403,11 +340,13 @@ async fn on_join(guild: u64, user: u64, name: String) {
                }
             }
          });
-         save_soon();
+         write_shortly();
          refresh_page();
       },
       Some(Outcome::Raid(mut wave)) => {
-         wave.server = server_name(guild).await;
+         wave.server = names::server(guild)
+            .await
+            .unwrap_or_else(|| "your server".to_owned());
          let body = format!(
             "{} joined in the last {}. {} of them {} accounts younger than 7 days.",
             people(wave.joins),
@@ -421,7 +360,7 @@ async fn on_join(guild: u64, user: u64, name: String) {
          );
          screen::notify(&Note::new(&format!("Possible raid on {}", wave.server), &body).stay());
          with_waves(|waves| waves.insert(0, wave));
-         save_soon();
+         write_shortly();
          refresh_page();
       },
       _ => {},
@@ -432,13 +371,13 @@ async fn on_message(json: &Tree) {
    if json.whole("type") != Some(7) {
       return;
    }
-   let Some(guild) = json.id("guild_id") else {
+   let Some(guild) = json.guild() else {
       return;
    };
    let Some(id) = json.id("id") else {
       return;
    };
-   if app::clock().saturating_sub(created_at(id)) > LIVE_MS {
+   if app::clock().saturating_sub(clock::made(id)) > LIVE_MS {
       return;
    }
    let Some(author) = json.at("author") else {
@@ -451,16 +390,10 @@ async fn on_message(json: &Tree) {
 }
 
 async fn on_member(json: &Tree) {
-   let Some(guild) = json.id("guild_id") else {
-      return;
-   };
-   let Some(user) = json.at("user") else {
-      return;
-   };
-   let Some(id) = user.id("id") else {
-      return;
-   };
-   on_join(guild, id, shown_name(&user)).await;
+   if let (Some(guild), Some(user), Some(id)) = (json.guild(), json.at("user"), json.id("user/id"))
+   {
+      on_join(guild, id, shown_name(&user)).await;
+   }
 }
 
 fn wave_card(wave: &Wave) -> Option<Node> {
@@ -470,7 +403,10 @@ fn wave_card(wave: &Wave) -> Option<Node> {
       ORANGE
    };
    let card = build::card(Some(&wave.server), Some(accent))?;
-   build::add(&card, build::text(&clock::stamp(wave.at), Lettering::Label));
+   build::add(
+      &card,
+      build::text(&clock::short_recent(wave.at), Lettering::Label),
+   );
    build::add(
       &card,
       build::text(
@@ -575,7 +511,7 @@ async fn clear_log() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    with_waves(Vec::clear);
@@ -595,23 +531,12 @@ struct RaidAlert;
 )]
 impl Plugin for RaidAlert {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       OPTIONS.set(Some(load_options()));
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(
-         HOOK_MESSAGE,
-         events::Event::MessageCreate,
-         all,
-      )?];
-      match events::listen(HOOK_MEMBER, "GUILD_MEMBER_ADD", all) {
-         Ok(hook) => hooks.push(hook),
-         Err(err) => {
-            app::note(&format!(
-               "raid-alert: GUILD_MEMBER_ADD is not followed: {err:?}"
-            ))
-         },
-      }
-      HOOKS.set(hooks);
+      events::listen(HOOK_MESSAGE, events::Event::MessageCreate, all).hold()?;
+      events::listen(HOOK_MEMBER, "GUILD_MEMBER_ADD", all)
+         .offer("GUILD_MEMBER_ADD is not followed");
       Ok(())
    }
 

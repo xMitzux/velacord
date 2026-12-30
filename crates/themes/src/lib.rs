@@ -16,9 +16,9 @@ pub use params::{
 };
 pub use spec::{
    FinalPalette,
+   LightOrDark,
    ThemeAbout,
-   ThemeMode,
-   ThemeSpec,
+   ThemePlan,
 };
 pub use store::{
    ThemeChoice,
@@ -27,6 +27,6 @@ pub use store::{
    installed_themes,
    is_theme_file,
    load_choice,
-   read_theme,
+   load_theme,
    save_choice,
 };

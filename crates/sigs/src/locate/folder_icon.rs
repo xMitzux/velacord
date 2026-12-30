@@ -11,14 +11,14 @@ use crate::{
       flow::Val,
    },
    locate::{
-      entry_hookable,
+      arguments_on_stack,
+      check_entry_for_hook,
       parts::{
          ElementId,
          Tag,
       },
       rail,
-      scale_fade::ScaleFadeLayout,
-      stack_arity,
+      scale_fade::FadeShape,
       terms::{
          Term,
          evaluate,
@@ -27,11 +27,11 @@ use crate::{
    pick::Pick,
 };
 
-pub const MEDIA_BADGE: &[u8] = b"guild-folder-media-badge";
+pub const MEDIA_MARK: &[u8] = b"guild-folder-media-badge";
 pub const FOLDER: &[u8] = b"folder";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct FolderGrid {
+pub struct GridOfFolder {
    pub draw:       usize,
    pub arity:      Option<usize>,
    pub takes_name: bool,
@@ -39,14 +39,10 @@ pub struct FolderGrid {
    pub id:         Option<ElementId>,
 }
 
-pub const ID_BYTES: usize = 0x80;
+pub const BYTES_PER_ID: usize = 0x80;
 
-impl FolderGrid {
-   pub fn check(
-      &self,
-      isa: Isa,
-      fade: impl FnOnce() -> Found<ScaleFadeLayout>,
-   ) -> Found<ElementId> {
+impl GridOfFolder {
+   pub fn check(&self, isa: Isa, fade: impl FnOnce() -> Found<FadeShape>) -> Found<ElementId> {
       let unnamed = match isa {
          Isa::X86_64 { win64: true } => Some(10),
          Isa::X86_64 { win64: false } => Some(9),
@@ -55,7 +51,7 @@ impl FolderGrid {
       let args = unnamed.map(|args| args + if self.takes_name { 2 } else { 0 });
       if self.arity != args {
          return Err(format!(
-            "the folder grid reads {:?} arguments, not {args:?}",
+            "the folder grid takes {:?} arguments instead of {args:?}",
             self.arity
          ));
       }
@@ -63,17 +59,19 @@ impl FolderGrid {
          Some(id) => id,
          None => fade()?.named.id,
       };
-      if id.kind.at >= ID_BYTES || id.key > ID_BYTES - 8 {
-         return Err(format!("the ElementId {id:#x?} is past {ID_BYTES:#x}"));
+      if id.kind.at >= BYTES_PER_ID || id.key > BYTES_PER_ID - 8 {
+         return Err(format!(
+            "an ElementId of {id:#x?} goes beyond {BYTES_PER_ID:#x}"
+         ));
       }
       Ok(id)
    }
 }
 
-pub fn folder_grid(ix: &CodeMap<'_>) -> Found<FolderGrid> {
+pub fn grid_of_folder(ix: &CodeMap<'_>) -> Found<GridOfFolder> {
    let folders = ix.func(rail::loader(ix, rail::FOLDER)?)?;
    let (grid, takes_name) = grid(ix, &folders)?;
-   entry_hookable(ix, grid.start)?;
+   check_entry_for_hook(ix, grid.start)?;
    let (folder_id, id) = match id_constructor(ix, &folders, grid.start) {
       Ok(ctor) => {
          let id = (ix.isa != Isa::Aarch64).then(|| built_id(ix, ctor));
@@ -85,9 +83,9 @@ pub fn folder_grid(ix: &CodeMap<'_>) -> Found<FolderGrid> {
          (None, Some(id))
       },
    };
-   Ok(FolderGrid {
+   Ok(GridOfFolder {
       draw: grid.start,
-      arity: stack_arity(ix, &grid),
+      arity: arguments_on_stack(ix, &grid),
       takes_name,
       make_id: folder_id,
       id,
@@ -96,9 +94,9 @@ pub fn folder_grid(ix: &CodeMap<'_>) -> Found<FolderGrid> {
 
 fn grid<'ix>(ix: &'ix CodeMap<'ix>, folders: &Func<'_>) -> Found<(Func<'ix>, bool)> {
    const STUB: usize = 12;
-   const NAME_REACH: usize = 0x80;
+   const NAME_SPAN: usize = 0x80;
    const PLACES: usize = 2;
-   let badges = ix.text_uses(MEDIA_BADGE).flat_map(|site| {
+   let badges = ix.text_uses(MEDIA_MARK).flat_map(|site| {
       let stub = ix
          .function(site)
          .filter(|func| ix.outlined(func.start, STUB).is_some());
@@ -106,14 +104,14 @@ fn grid<'ix>(ix: &'ix CodeMap<'ix>, folders: &Func<'_>) -> Found<(Func<'ix>, boo
    });
    let badges = badges.collect::<Vec<_>>();
    let drawn_by_folders = |func: &Func<'_>| {
-      let sites = func.flat_call_sites();
+      let sites = func.plain_call_places();
       sites.len() == PLACES && sites.iter().all(|&site| folders.holds(site))
    };
-   let calls = folders.calls_at();
+   let calls = folders.calls_near();
    let given_name = |&badge: &usize| {
       let next = calls.iter().find(|&&(site, _)| site > badge);
       next
-         .filter(|&&(site, _)| site - badge <= NAME_REACH)
+         .filter(|&&(site, _)| site - badge <= NAME_SPAN)
          .map(|&(_, callee)| callee)
    };
    let inside = badges.iter().filter(|&&badge| folders.holds(badge));
@@ -144,30 +142,30 @@ const fn stacked(value: Val) -> Option<isize> {
    }
 }
 
-fn is_folder(ix: &CodeMap<'_>, text: Val, len: Val) -> bool {
+fn asks_if_folder(ix: &CodeMap<'_>, text: Val, len: Val) -> bool {
    let named = |at: usize| ix.image.read(at, FOLDER.len()) == Some(FOLDER);
    len == Val::Imm(FOLDER.len() as u64) && matches!(text, Val::Addr(at) if named(at))
 }
 
 fn id_constructor(ix: &CodeMap<'_>, folders: &Func<'_>, grid: usize) -> Found<usize> {
    let body = folders.flat_body();
-   let ids = body.calls().filter(|&(_, callee)| callee == grid);
+   let ids = body.calls_to(grid);
    let ids = ids
-      .filter_map(|(line, _)| stacked(line.after_slot(0)))
+      .filter_map(|line| stacked(line.after_slot(0)))
       .collect::<Vec<_>>();
    let ctors = body.calls().filter(|(line, _)| {
       stacked(line.slot()).is_some_and(|slot| ids.contains(&slot))
-         && is_folder(ix, line.after_slot(0), line.after_slot(1))
+         && asks_if_folder(ix, line.after_slot(0), line.after_slot(1))
    });
    ctors
       .map(|(_, callee)| callee)
-      .agreed("the folder id the grid is named with")
+      .agreed("which folder the grid belongs to")
 }
 
 fn built_id(ix: &CodeMap<'_>, ctor: usize) -> Found<ElementId> {
    let out = Term::Arg(ix.isa.returns_through()?);
    let (mut tags, mut hashes) = (Vec::new(), Vec::new());
-   evaluate(ix, &ix.func(ctor)?.flat_steps(), |now| {
+   evaluate(ix, &ix.func(ctor)?.plain_steps(), |now| {
       let Some((value, place)) = now.step.op.store() else {
          return;
       };
@@ -182,15 +180,16 @@ fn built_id(ix: &CodeMap<'_>, ctor: usize) -> Found<ElementId> {
    });
    let (at, tag) = tags
       .into_iter()
-      .single(&format!("ElementId tag {ctor:#x} writes"))?;
+      .single(&format!("{ctor:#x} writing the tag of an ElementId"))?;
    let key = hashes
       .into_iter()
-      .single(&format!("ElementId hash {ctor:#x} writes"))?;
-   let field =
-      |at: isize| usize::try_from(at).map_err(|_| format!("{ctor:#x} writes before its slot"));
+      .single(&format!("{ctor:#x} writing the hash of an ElementId"))?;
+   let field = |at: isize| {
+      usize::try_from(at).map_err(|_| format!("{ctor:#x} starts writing ahead of its slot"))
+   };
    let kind = Tag {
       at:    field(at)?,
-      value: u8::try_from(tag).map_err(|_| format!("{ctor:#x} writes tag {tag:#x}"))?,
+      value: u8::try_from(tag).map_err(|_| format!("{ctor:#x} sets the tag {tag:#x}"))?,
    };
    Ok(ElementId {
       kind,
@@ -217,8 +216,8 @@ struct InlinedId {
 impl InlinedId {
    fn find(ix: &CodeMap<'_>, folders: &Func<'_>, grid: usize) -> Found<ElementId> {
       let body = folders.flat_body();
-      let grids = body.calls().filter(|&(_, callee)| callee == grid);
-      let ids = grids.filter_map(|(line, _)| Some((stacked(line.after_slot(0))?, line.at)));
+      let grids = body.calls_to(grid);
+      let ids = grids.filter_map(|line| Some((stacked(line.after_slot(0))?, line.at)));
       let ids = ids.collect::<Vec<_>>();
       let id = ids
          .iter()
@@ -266,19 +265,19 @@ impl InlinedId {
    }
 
    fn layout(&self, ix: &CodeMap<'_>) -> Found<ElementId> {
-      const LAST: isize = (ID_BYTES - 16).cast_signed();
+      const LAST: isize = (BYTES_PER_ID - 16).cast_signed();
       let mut texts = (8..=LAST).step_by(8);
       let is_name = |&at: &isize| {
          let (text, len) = (self.field(at, 8), self.field(at + 8, 8));
          text
             .zip(len)
-            .is_some_and(|(text, len)| is_folder(ix, text, len))
+            .is_some_and(|(text, len)| asks_if_folder(ix, text, len))
       };
       let name = texts
          .find(is_name)
          .ok_or("the inlined folder id holds no name")?;
       let Some(Val::Imm(tag)) = self.field(0, 1) else {
-         return Err("the inlined folder id has no tag".to_owned());
+         return Err("the folder's id has no tag here".to_owned());
       };
       let keys = (8..name).step_by(8).filter(|&at| self.is_hash(ix, at));
       let key = keys.single("folder id kept in the inlined ElementId")?;
@@ -323,9 +322,7 @@ impl InlinedId {
 
 fn keeps_one_word(ix: &CodeMap<'_>, write: usize, state: isize) -> bool {
    const SMALL: usize = 0x100;
-   let (Some(this), Some(word)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
-      return false;
-   };
+   let [this, word] = ix.isa.first_args();
    let Some(func) = ix.func(write).ok().filter(|func| func.size() <= SMALL) else {
       return false;
    };

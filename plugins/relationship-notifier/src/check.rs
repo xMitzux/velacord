@@ -46,7 +46,7 @@ fn ids(list: &Tree, only: Option<i64>) -> BTreeSet<u64> {
 }
 
 async fn still_there(kind: Kind, me: u64) -> Option<BTreeSet<u64>> {
-   if ask("/users/@me").await?.at("id")?.as_id() != Some(me) {
+   if ask("/users/@me").await?.id("id") != Some(me) {
       return None;
    }
    let (path, only) = match kind {

@@ -1,16 +1,11 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::VecDeque,
-};
+use std::collections::VecDeque;
 
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+use velacord_sdk::clock;
+
 const KEPT: usize = 200;
 const ENOUGH: usize = 5;
 const ASLEEP_MS: u64 = 60_000;
-const SETTLE_MS: u64 = 60_000;
+const CALM_DOWN: u64 = 60_000;
 
 #[derive(Clone, Copy)]
 struct Arrival {
@@ -18,16 +13,16 @@ struct Arrival {
    took: i64,
 }
 
-thread_local! {
-   static ARRIVALS: RefCell<VecDeque<Arrival>> = RefCell::default();
-   static AWAKE: Cell<u64> = const { Cell::new(0) };
-   static IGNORE_UNTIL: Cell<u64> = const { Cell::new(0) };
+velacord_sdk::memory! {
+   ARRIVALS: VecDeque<Arrival>;
+   AWAKE: Cell<u64>;
+   IGNORE_UNTIL: Cell<u64>;
 }
 
 pub fn awake(at: u64) {
    let last = AWAKE.replace(at);
    if last != 0 && at.saturating_sub(last) > ASLEEP_MS {
-      IGNORE_UNTIL.set(at + SETTLE_MS);
+      IGNORE_UNTIL.set(at + CALM_DOWN);
    }
 }
 
@@ -40,7 +35,7 @@ pub fn arrived(message: u64, at: u64) {
    if at < IGNORE_UNTIL.get() {
       return;
    }
-   let sent = (message >> 22) + DISCORD_EPOCH;
+   let sent = clock::made(message);
    ARRIVALS.with_borrow_mut(|arrivals| {
       if arrivals.len() >= KEPT {
          arrivals.pop_front();

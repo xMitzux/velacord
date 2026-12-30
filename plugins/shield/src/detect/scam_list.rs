@@ -1,7 +1,7 @@
 use super::links::is_official;
 
 pub const LIST_URL: &str = "https://phish.sinking.yachts/v2/all";
-pub const IDENTITY: &str = "Velacord Shield plugin";
+pub const IDENTITY: &str = "Shield, a plugin of Velacord";
 pub const MAX_AGE_MS: u64 = 12 * 60 * 60 * 1000;
 pub const CHECK_EVERY_MS: u32 = 60 * 60 * 1000;
 pub const MIN_PLAUSIBLE: usize = 1000;

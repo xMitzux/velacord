@@ -65,7 +65,7 @@ struct Bucket {
 }
 
 #[repr(C)]
-pub struct HeaderMap {
+pub struct HeaderTable {
    danger:  [u64; 3],
    buckets: List<Bucket>,
    extra:   List<usize>,
@@ -74,7 +74,7 @@ pub struct HeaderMap {
    mask:    u64,
 }
 
-const _: () = assert!(size_of::<Bucket>() == 0x68 && size_of::<HeaderMap>() == HEADERS_SIZE);
+const _: () = assert!(size_of::<Bucket>() == 0x68 && size_of::<HeaderTable>() == HEADERS_SIZE);
 
 impl Bucket {
    unsafe fn name(&self) -> Option<String> {
@@ -89,7 +89,7 @@ fn text(bytes: &[u8]) -> Option<String> {
    str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
-impl HeaderMap {
+impl HeaderTable {
    unsafe fn held(&self) -> impl Iterator<Item = &Bucket> {
       let List { start, len, .. } = self.buckets;
       let buckets = if start.is_null() || len > MOST {
@@ -162,13 +162,13 @@ pub struct Header {
 impl Header {
    pub fn new(name: &str, value: &str, sensitive: bool) -> Result<Self, String> {
       if name.is_empty() || !name.bytes().all(allowed) {
-         return Err(format!("{name:?} is not a header name"));
+         return Err(format!("no header can be called {name:?}"));
       }
       if value
          .bytes()
          .any(|byte| byte.is_ascii_control() && byte != b'\t')
       {
-         return Err(format!("{name}'s value holds a control character"));
+         return Err(format!("the value of {name} has a control character in it"));
       }
       let known = KNOWN.iter().position(|&known| known == name);
       let known = known.and_then(|at| u8::try_from(at).ok());
@@ -284,7 +284,7 @@ mod tests {
    }
 
    #[test]
-   fn hashes_match_discords_own_maps() {
+   fn hashes_are_the_ones_discord_makes() {
       for (name, hash) in [
          ("cookie", 0x433B),
          ("user-agent", 0x47E3),
@@ -336,7 +336,7 @@ mod tests {
       ];
       let buckets = headers
          .map(|(name, value, sensitive)| Header::new(name, value, sensitive).unwrap().bucket());
-      let mut map = HeaderMap::build(&[], &mut Blocks::default()).unwrap();
+      let mut map = HeaderTable::build(&[], &mut Blocks::default()).unwrap();
       assert_eq!(unsafe { map.read() }, []);
       map.buckets = List {
          cap:   buckets.len(),

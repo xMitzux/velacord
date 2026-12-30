@@ -1,36 +1,20 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
    app,
+   clock,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
 };
 
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const TICK_MS: u32 = 60_000;
 const ORANGE: u32 = 0xFFF0_8A3C;
 const RED: u32 = 0xFFF2_3F43;
 const TAG: u32 = 1;
 const CLOCK: u32 = 2;
-
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Young {
-   #[offer(value = "7", label = "7 days")]
-   Week,
-   #[offer(value = "30", label = "30 days")]
-   Month,
-   #[offer(value = "90", label = "90 days")]
-   Quarter,
-}
 
 impl Young {
    const fn days(self) -> u64 {
@@ -42,22 +26,21 @@ impl Young {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "young",
-      title = "Tag accounts younger than",
-      about = "People whose Discord account is younger than this get a tag next to their name",
-      usual = Young::Week
-   )]
-   young: Young,
+velacord_sdk::options! {
+   young = one_of Young {
+      *Week as "7" "7 days",
+      Month as "30" "30 days",
+      Quarter as "90" "90 days",
+   },
+      "Tag accounts younger than",
+      "People whose Discord account is younger than this get a tag next to their name";
 }
 
-thread_local! {
-   static NOW: Cell<u64> = const { Cell::new(0) };
-   static ME: Cell<u64> = const { Cell::new(0) };
-   static LIMIT_DAYS: Cell<u64> = const { Cell::new(7) };
-   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   NOW: Cell<u64>;
+   ME: Cell<u64>;
+   LIMIT_DAYS: Cell<u64> = 7;
+   DECORATOR: Option<Marker>;
 }
 
 fn label(age_days: u64) -> String {
@@ -69,11 +52,11 @@ fn label(age_days: u64) -> String {
 }
 
 fn tag_for(user: u64, at: u64, limit_days: u64) -> Option<(String, u32)> {
-   let created = (user >> 22) + DISCORD_EPOCH;
-   if user == 0 || created > at.saturating_add(DAY_MS) {
+   let created = clock::made(user);
+   if user == 0 || created > at.saturating_add(ONE_DAY) {
       return None;
    }
-   let age_days = at.saturating_sub(created) / DAY_MS;
+   let age_days = at.saturating_sub(created) / ONE_DAY;
    (age_days < limit_days).then(|| (label(age_days), if age_days < 2 { RED } else { ORANGE }))
 }
 
@@ -102,14 +85,7 @@ impl Plugin for NewAccountTags {
          return None;
       }
       let (text, color) = tag_for(id, NOW.get(), LIMIT_DAYS.get())?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: Some(color),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(text, color))
    }
 
    async fn later(tag: u32, _id: u64) {
@@ -142,8 +118,8 @@ mod tests {
    #[test]
    fn tags_only_young_accounts() {
       let at = 1_765_000_000_000;
-      let young = (at - 3 * DAY_MS - DISCORD_EPOCH) << 22;
-      let old = (at - 400 * DAY_MS - DISCORD_EPOCH) << 22;
+      let young = clock::first_id(at - 3 * ONE_DAY);
+      let old = clock::first_id(at - 400 * ONE_DAY);
       assert_eq!(
          tag_for(young, at, 7).map(|(text, _)| text),
          Some("New account · 3 days".to_owned())

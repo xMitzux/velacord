@@ -1,11 +1,5 @@
-mod clock;
-mod history;
 mod media;
-mod names;
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use media::Sort;
 use velacord_sdk::{
@@ -13,12 +7,14 @@ use velacord_sdk::{
    Tree,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   history,
+   names,
    screen,
    view::{
       Gap,
@@ -66,10 +62,9 @@ struct Shown {
    _root:    Node,
 }
 
-thread_local! {
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   BUSY: bool;
 }
 
 const fn sort_key(sort: Sort) -> u8 {
@@ -91,8 +86,8 @@ fn tally(messages: &[Tree]) -> Tally {
    };
    for message in messages {
       let items = media::items_in(message);
-      if let Some(id) = history::message_id(message) {
-         let at = clock::snowflake_ms(id);
+      if let Some(id) = message.id("id") {
+         let at = clock::made(id);
          tally.oldest = tally.oldest.min(at);
          tally.newest = tally.newest.max(at);
       }
@@ -165,8 +160,8 @@ fn build(title: &str, tally: &Tally) -> Option<(Node, screen::Shown)> {
          build::text(
             &format!(
                "From {} to {}.",
-               clock::date(tally.oldest),
-               clock::date(tally.newest)
+               clock::long_date(tally.oldest),
+               clock::long_date(tally.newest)
             ),
             Lettering::Quiet,
          ),
@@ -238,7 +233,7 @@ fn build(title: &str, tally: &Tally) -> Option<(Node, screen::Shown)> {
 
 async fn show(place: Spot) {
    let Some(channel) = place.channel else {
-      screen::toast("Open a channel or chat first");
+      screen::toast("Go to a channel or chat before you do this");
       return;
    };
    if BUSY.replace(true) {
@@ -246,7 +241,7 @@ async fn show(place: Spot) {
       return;
    }
    screen::toast("Counting media…");
-   let result = history::recent(PLUGIN, channel, SCANNED).await;
+   let result = history::recent(channel, SCANNED).await;
    BUSY.set(false);
    let messages = match result {
       Ok(messages) => messages,
@@ -264,7 +259,7 @@ async fn show(place: Spot) {
       screen::toast("No pictures, videos or files in the recent messages here");
       return;
    }
-   let title = names::place_title(PLUGIN, channel, "Media").await;
+   let title = names::titled(channel, "Media").await;
    SHOWN.set(None);
    match build(&title, &tally) {
       Some((root, mounted)) => {
@@ -286,15 +281,7 @@ struct MediaStats;
 )]
 impl Plugin for MediaStats {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
-         "mediastats",
-         "Count the media shared in this chat",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /mediastats command: {}", err.name()))?;
-      SLASH.set(Some(command));
+      Slash::new("mediastats", "Count the media shared in this chat").needed(COMMAND)?;
       Ok(())
    }
 

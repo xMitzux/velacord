@@ -12,14 +12,7 @@ use velacord_sdk::{
 };
 
 pub fn row(gap: Gap) -> Option<Node> {
-   build::node(
-      0,
-      &Part::Row(Stack {
-         gap,
-         align: Align::Middle,
-         wraps: false,
-      }),
-   )
+   build::node(0, &Part::Row(Stack::new(gap, Align::Middle)))
 }
 
 pub fn scroll(height: u32) -> Option<Node> {

@@ -1,14 +1,7 @@
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "messageFade",
-      tweak = NoAnimationMessageFade,
-      usual = true,
-      title = "Message fade",
-      about = "Messages appear and disappear at once, without fading"
-   )]
-   #[expect(dead_code, reason = "the switch itself holds the change")]
-   message_fade: bool,
+velacord_sdk::options! {
+   message_fade = switch(on, tweak NoAnimationMessageFade),
+      "Message fade",
+      "Messages appear and disappear at once, without fading";
 }
 
 struct NoAnimations;

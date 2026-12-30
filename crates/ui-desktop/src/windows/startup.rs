@@ -10,12 +10,12 @@ use std::{
 use windows_sys::Win32::Graphics::Gdi::AddFontResourceW;
 
 use super::{
-   last_error,
    registry::{
       self,
       Key,
    },
    wide,
+   windows_error,
 };
 use crate::{
    Autostart,
@@ -48,7 +48,7 @@ pub fn launcher() -> Option<PathBuf> {
 }
 
 fn installed() -> Result<PathBuf, Error> {
-   launcher().ok_or_else(|| Error::new("the Velacord launcher is not installed"))
+   launcher().ok_or_else(|| Error::new("there's no Velacord launcher here"))
 }
 
 fn command(launcher: &Path, args: &str) -> OsString {
@@ -59,7 +59,7 @@ fn command(launcher: &Path, args: &str) -> OsString {
    command
 }
 
-pub fn set_autostart(mode: Autostart) -> Result<(), Error> {
+pub fn open_with_system(mode: Autostart) -> Result<(), Error> {
    let args = match mode {
       Autostart::Disabled => return registry::remove(RUN, OURS),
       Autostart::Normal => "",
@@ -68,7 +68,7 @@ pub fn set_autostart(mode: Autostart) -> Result<(), Error> {
    registry::write(RUN, OURS, command(&installed()?, args))
 }
 
-pub fn claim_links() -> Result<(), Error> {
+pub fn own_links() -> Result<(), Error> {
    let ours = format!("\"{}\" -- --url -- \"%1\"", installed()?.display());
    let discord = this_program()?;
    watch("discord links", LINKS, move || {
@@ -79,7 +79,7 @@ pub fn claim_links() -> Result<(), Error> {
    })
 }
 
-pub fn claim_startup() -> Result<(), Error> {
+pub fn own_startup() -> Result<(), Error> {
    let launcher = installed()?;
    let own = launcher.display().to_string();
    let discord = this_program()?;
@@ -117,7 +117,7 @@ fn watch(
 fn this_program() -> Result<String, Error> {
    env::current_exe()
       .map(|exe| exe.display().to_string())
-      .map_err(|err| Error::new(format!("current exe: {err}")))
+      .map_err(|err| Error::new(format!("trouble with the path of this program: {err}")))
 }
 
 fn updater_of(discord: &Path) -> Option<String> {
@@ -165,7 +165,7 @@ pub fn add_user_font(name: &str, path: &Path) -> Result<(), Error> {
    registry::write(FONTS, &format!("{name} (TrueType)"), path)?;
    let file = wide(path);
    if unsafe { AddFontResourceW(file.as_ptr()) } == 0 {
-      return Err(last_error("AddFontResourceW"));
+      return Err(windows_error("AddFontResourceW"));
    }
    Ok(())
 }

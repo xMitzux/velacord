@@ -8,7 +8,7 @@ const SILENT: u64 = 1 << 12;
 
 fn post(app: &App, text: &str) -> (String, bool) {
    let sent = app.post(json!({ "content": text, "flags": 0, "attachments": [] }));
-   let sent = sent.expect("the message is sent");
+   let sent = sent.expect("the message goes out");
    let flags = sent.at("/flags").as_u64().expect("the flags are a number");
    (
       sent.at("/content").as_str().unwrap_or_default().to_owned(),

@@ -9,21 +9,21 @@ use std::{
 use phoenix_runtime::update::Channel;
 
 #[cfg(any(windows, target_os = "linux"))]
-use crate::discord_update::{
+use crate::own_discord::{
    self,
    DiscordRelease,
 };
 use crate::{
-   channel_gate,
-   discord_pins::{
-      self,
-      PinnedBuild,
-      parts,
-   },
+   build_guard,
    notices::{
       self,
       Notice,
       NoticeButton,
+   },
+   tested_builds::{
+      self,
+      PinnedBuild,
+      parts,
    },
 };
 
@@ -34,22 +34,22 @@ const HIDDEN: &str = "discord-build-notice.dismissed";
 pub fn check() {
    #[cfg(target_os = "linux")]
    appimage::remember();
-   if channel_gate::on_prerelease() {
-      channel_gate::check_on_start();
+   if build_guard::runs_prerelease() {
+      build_guard::look_at_start();
       return;
    }
    #[cfg(any(windows, target_os = "linux"))]
-   if discord_update::offer_on_start() {
+   if own_discord::propose_at_start() {
       return;
    }
    let Some(installed) = installed() else {
-      log::info!("discord version: cannot read this Discord's version");
+      log::info!("Discord's version can't be read");
       return;
    };
    match Untested::find(installed) {
       Ok(Some(untested)) => untested.tell(),
       Ok(None) => {},
-      Err(err) => log::info!("discord version check: {err}"),
+      Err(err) => log::info!("looking at Discord's version: {err}"),
    }
 }
 
@@ -63,18 +63,18 @@ struct Untested {
 
 impl Untested {
    fn find(installed: String) -> Result<Option<Self>, String> {
-      let pins = discord_pins::last().map_or_else(discord_pins::fetch, Ok)?;
-      if pins.is_tested(&installed) {
+      let pins = tested_builds::last().map_or_else(tested_builds::fetch, Ok)?;
+      if pins.was_tested(&installed) {
          return Ok(None);
       }
       let Some(supported) = pins.tested().first().map(ToString::to_string) else {
          return Ok(None);
       };
       let order = compare(&installed, &supported);
-      let on_prerelease = || discord_pins::fetch_for(Channel::Prerelease);
+      let runs_prerelease = || tested_builds::load_pins_for(Channel::Prerelease);
       Ok(Some(Self {
          prerelease: order == Some(Ordering::Greater)
-            && on_prerelease().is_ok_and(|pins| pins.is_tested(&installed)),
+            && runs_prerelease().is_ok_and(|pins| pins.was_tested(&installed)),
          pin: pins.pin.filter(|_| installable(order)),
          installed,
          supported,
@@ -85,11 +85,11 @@ impl Untested {
    const fn title(&self) -> &'static str {
       match self.order {
          Some(Ordering::Greater) if self.prerelease => {
-            "Discord is newer than Velacord Stable supports"
+            "Velacord Stable doesn't know this new Discord yet"
          },
-         Some(Ordering::Greater) => "Discord is newer than Velacord supports",
-         Some(Ordering::Less) => "Discord is older than Velacord supports",
-         Some(Ordering::Equal) | None => "Discord is not a build Velacord supports",
+         Some(Ordering::Greater) => "Velacord doesn't know this new Discord yet",
+         Some(Ordering::Less) => "This Discord is too old for Velacord",
+         Some(Ordering::Equal) | None => "Velacord doesn't know this Discord",
       }
    }
 
@@ -98,38 +98,37 @@ impl Untested {
       match (self.order, pin) {
          (Some(Ordering::Greater), Some(tested)) if self.prerelease => {
             format!(
-               "Velacord Prerelease is tested with this build. Switch to it, or install Discord \
-                {tested} to stay on Stable."
+               "Velacord Prerelease was tried with it. Go there, or stay on Stable with Discord \
+                {tested}."
             )
          },
          (Some(Ordering::Greater), None) if self.prerelease => {
-            "Velacord Prerelease is tested with this build. Switch to it to keep every feature on."
-               .to_owned()
+            "Velacord Prerelease was tried with it. Go there and every feature stays on.".to_owned()
          },
          (Some(Ordering::Greater), Some(tested)) => {
             format!(
-               "Some features may not work on this build. Install Discord {tested} to go back to \
-                the tested one."
+               "A few features might not work. Discord {tested} is the build Velacord was tried \
+                with."
             )
          },
-         (Some(Ordering::Greater), None) => "Some features may not work on this build.".to_owned(),
-         (Some(Ordering::Less), Some(tested)) => format!("Install Discord {tested} to update it."),
+         (Some(Ordering::Greater), None) => "A few features might not work here.".to_owned(),
+         (Some(Ordering::Less), Some(tested)) => format!("Discord {tested} is the one to install."),
          (Some(Ordering::Less), None) => "Update Discord.".to_owned(),
-         (Some(Ordering::Equal) | None, _) => "Some features may not work.".to_owned(),
+         (Some(Ordering::Equal) | None, _) => "A few features might not work.".to_owned(),
       }
    }
 
    fn body(&self) -> String {
       let (installed, supported) = (&self.installed, &self.supported);
       let advice = self.advice();
-      format!("Running {installed}, Velacord is tested with {supported}. {advice}")
+      format!("You have {installed}, Velacord was tried with {supported}. {advice}")
    }
 
    fn buttons(self) -> Vec<NoticeButton> {
       let mut buttons = Vec::new();
       if self.prerelease {
-         let switch = channel_gate::switch_to_prerelease;
-         buttons.push(NoticeButton::new("Switch to Prerelease", true, switch));
+         let switch = build_guard::go_to_prerelease;
+         buttons.push(NoticeButton::new("Use Prerelease", true, switch));
       }
       #[cfg(any(windows, target_os = "linux"))]
       if let Some(pin) = self.pin {
@@ -144,7 +143,7 @@ impl Untested {
 
    fn tell(self) {
       let (installed, supported) = (&self.installed, &self.supported);
-      log::warn!("discord version: running {installed}, supported {supported}");
+      log::warn!("discord version: {installed} here, {supported} tried");
       if is_hidden(supported) {
          return;
       }
@@ -155,7 +154,7 @@ impl Untested {
          actions: self.buttons(),
          ..Notice::plain("Velacord", title, Some(&body))
       };
-      if notices::show_when_ready(notice, WINDOW_TIME).is_none() {
+      if notices::show_once_possible(notice, WINDOW_TIME).is_none() {
          phoenix_ui_desktop::notify(title, Some(&body));
       }
    }
@@ -168,13 +167,13 @@ fn compare(installed: &str, supported: &str) -> Option<Ordering> {
 #[cfg(windows)]
 fn installable(order: Option<Ordering>) -> bool {
    order == Some(Ordering::Less)
-      && discord_update::can_download()
-      && (discord_update::channel_install() || discord_update::replaceable())
+      && own_discord::is_loadable()
+      && (own_discord::install_for_channel() || own_discord::replaceable())
 }
 
 #[cfg(target_os = "linux")]
 fn installable(_: Option<Ordering>) -> bool {
-   discord_update::can_download()
+   own_discord::is_loadable()
 }
 
 #[cfg(target_os = "macos")]
@@ -184,13 +183,13 @@ const fn installable(_: Option<Ordering>) -> bool {
 
 #[cfg(any(windows, target_os = "linux"))]
 fn install(pin: PinnedBuild) {
-   crate::discord_prompt::follow();
+   crate::restart_question::follow();
    #[cfg(windows)]
    let new_discord = DiscordRelease::pinned(pin, None);
    #[cfg(target_os = "linux")]
    let new_discord = DiscordRelease::replacing(pin);
-   if !discord_update::download_release(new_discord) {
-      phoenix_ui_desktop::toast("A Discord download is already running.");
+   if !own_discord::download_release(new_discord) {
+      phoenix_ui_desktop::toast("Discord is already being downloaded.");
    }
 }
 
@@ -205,7 +204,7 @@ fn is_hidden(supported: &str) -> bool {
 
 fn hide(supported: &str) {
    if let Some(Err(err)) = hidden().map(|file| fs::write(file, supported)) {
-      log::info!("discord version: {HIDDEN}: {err}");
+      log::info!("trouble with the Discord version, {HIDDEN}: {err}");
    }
 }
 
@@ -219,7 +218,7 @@ pub fn installed() -> Option<String> {
 pub fn installed() -> Option<String> {
    let told = || env::var("VELACORD_DISCORD_VERSION").ok();
    appimage::version()
-      .or_else(discord_update::managed_version)
+      .or_else(own_discord::version_in_place)
       .or_else(|| told().filter(|version| !version.is_empty()))
 }
 
@@ -288,7 +287,10 @@ mod appimage {
          return;
       }
       if let Err(err) = fs::write(&record, line) {
-         log::info!("discord version: {}: {err}", record.display());
+         log::info!(
+            "trouble with the Discord version, {}: {err}",
+            record.display()
+         );
       }
    }
 
@@ -354,52 +356,52 @@ mod tests {
             newer,
             true,
             true,
-            "Discord is newer than Velacord Stable supports",
-            "Velacord Prerelease is tested with this build. Switch to it, or install Discord \
-             2.0.100825 to stay on Stable.",
+            "Velacord Stable doesn't know this new Discord yet",
+            "Velacord Prerelease was tried with it. Go there, or stay on Stable with Discord \
+             2.0.100825.",
          ),
          (
             newer,
             true,
             false,
-            "Discord is newer than Velacord Stable supports",
-            "Velacord Prerelease is tested with this build. Switch to it to keep every feature on.",
+            "Velacord Stable doesn't know this new Discord yet",
+            "Velacord Prerelease was tried with it. Go there and every feature stays on.",
          ),
          (
             newer,
             false,
             true,
-            "Discord is newer than Velacord supports",
-            "Some features may not work on this build. Install Discord 2.0.100825 to go back to \
-             the tested one.",
+            "Velacord doesn't know this new Discord yet",
+            "A few features might not work. Discord 2.0.100825 is the build Velacord was tried \
+             with.",
          ),
          (
             newer,
             false,
             false,
-            "Discord is newer than Velacord supports",
-            "Some features may not work on this build.",
+            "Velacord doesn't know this new Discord yet",
+            "A few features might not work here.",
          ),
          (
             older,
             false,
             true,
-            "Discord is older than Velacord supports",
-            "Install Discord 2.0.100825 to update it.",
+            "This Discord is too old for Velacord",
+            "Discord 2.0.100825 is the one to install.",
          ),
          (
             older,
             false,
             false,
-            "Discord is older than Velacord supports",
+            "This Discord is too old for Velacord",
             "Update Discord.",
          ),
          (
             "dev",
             false,
             true,
-            "Discord is not a build Velacord supports",
-            "Some features may not work.",
+            "Velacord doesn't know this Discord",
+            "A few features might not work.",
          ),
       ] {
          let untested = untested(installed, prerelease, installable);
@@ -407,7 +409,7 @@ mod tests {
             (untested.title(), untested.advice().as_str()),
             (title, advice)
          );
-         let start = format!("Running {installed}, Velacord is tested with {TESTED}. ");
+         let start = format!("You have {installed}, Velacord was tried with {TESTED}. ");
          assert_eq!(untested.body(), start + advice);
       }
    }
@@ -421,12 +423,12 @@ mod tests {
       let hide = "Don't show again";
       assert_eq!(labels(untested("3.0", false, false)), [hide]);
       assert_eq!(labels(untested("3.0", true, false)), [
-         "Switch to Prerelease",
+         "Use Prerelease",
          hide
       ]);
       #[cfg(any(windows, target_os = "linux"))]
       assert_eq!(labels(untested("3.0", true, true)), [
-         "Switch to Prerelease",
+         "Use Prerelease",
          "Install 2.0.100825",
          hide
       ]);

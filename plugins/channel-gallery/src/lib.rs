@@ -1,8 +1,4 @@
-mod clock;
-mod history;
 mod media;
-mod names;
-use std::cell::RefCell;
 
 use media::{
    Item,
@@ -12,12 +8,14 @@ use velacord_sdk::{
    Spot,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   history,
+   names,
    screen,
    travel,
    view::{
@@ -40,16 +38,6 @@ const COPY_BASE: u32 = 30_000;
 const TILE_WIDTH: u32 = 220;
 const TILE_HEIGHT: u32 = 160;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Depth {
-   #[offer(value = "300", label = "Last 300 messages")]
-   Short,
-   #[offer(value = "1000", label = "Last 1,000 messages")]
-   Medium,
-   #[offer(value = "2000", label = "Last 2,000 messages")]
-   Long,
-}
-
 impl Depth {
    const fn messages(self) -> usize {
       match self {
@@ -60,36 +48,26 @@ impl Depth {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "depth",
-      title = "How far back to look",
-      about = "More messages find older pictures but take a little longer to load",
-      usual = Depth::Medium
-   )]
-   depth:    Depth,
-   #[option(
-      key = "gifs",
-      title = "Include GIFs",
-      about = "Show GIFs next to pictures",
-      usual = true
-   )]
-   gifs:     bool,
-   #[option(
-      key = "spoilers",
-      title = "Include spoiler pictures",
-      about = "Pictures marked as spoilers show in the gallery without the blur",
-      usual = false
-   )]
-   spoilers: bool,
-   #[option(
-      key = "most",
-      title = "Most pictures shown",
-      about = "Keeps the gallery quick. Between 24 and 300",
-      usual = 120.0
-   )]
-   most:     f64,
+velacord_sdk::options! {
+   depth = one_of Depth {
+      Short as "300" "Last 300 messages",
+      *Medium as "1000" "Last 1,000 messages",
+      Long as "2000" "Last 2,000 messages",
+   },
+      "How far back to look",
+      "More messages find older pictures but take a little longer to load";
+
+   gifs = switch(on),
+      "Include GIFs",
+      "Show GIFs next to pictures";
+
+   spoilers = switch(off),
+      "Include spoiler pictures",
+      "Pictures marked as spoilers show in the gallery without the blur";
+
+   most = number(120.0),
+      "Most pictures shown",
+      "Keeps the gallery quick. Between 24 and 300";
 }
 
 struct Shown {
@@ -100,10 +78,9 @@ struct Shown {
    guild:    Option<u64>,
 }
 
-thread_local! {
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   BUSY: bool;
 }
 
 fn tile(index: usize, item: &Item) -> Option<Node> {
@@ -117,7 +94,7 @@ fn tile(index: usize, item: &Item) -> Option<Node> {
    build::add(
       &cell,
       build::text(
-         &format!("{} · {}", item.author, clock::short(item.at)),
+         &format!("{} · {}", item.author, clock::long_recent(item.at)),
          Lettering::Quiet,
       ),
    );
@@ -183,7 +160,7 @@ fn build(
 
 async fn show(place: Spot) {
    let Some(channel) = place.channel else {
-      screen::toast("Open a channel or chat first");
+      screen::toast("Go to a channel or chat before you do this");
       return;
    };
    if BUSY.replace(true) {
@@ -192,7 +169,7 @@ async fn show(place: Spot) {
    }
    screen::toast("Collecting pictures…");
    let options = Options::load();
-   let result = history::recent(PLUGIN, channel, options.depth.messages()).await;
+   let result = history::recent(channel, options.depth.messages()).await;
    BUSY.set(false);
    let messages = match result {
       Ok(messages) => messages,
@@ -223,7 +200,7 @@ async fn show(place: Spot) {
       screen::toast("No pictures found in the recent messages here");
       return;
    }
-   let title = names::place_title(PLUGIN, channel, "Pictures").await;
+   let title = names::titled(channel, "Pictures").await;
    SHOWN.set(None);
    match build(&title, &items, messages.len(), videos) {
       Some((root, mounted)) => {
@@ -258,15 +235,7 @@ struct ChannelGallery;
 )]
 impl Plugin for ChannelGallery {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
-         "gallery",
-         "Show the pictures shared in this chat",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /gallery command: {}", err.name()))?;
-      SLASH.set(Some(command));
+      Slash::new("gallery", "Show the pictures shared in this chat").needed(COMMAND)?;
       Ok(())
    }
 

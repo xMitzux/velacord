@@ -1,42 +1,29 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
+   Hold,
    Icon,
    Spot,
+   ToJson as _,
    Tree,
    app,
+   build,
+   clock,
+   clock::Moment,
    data,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   options,
+   options::OptionRow,
+   screen,
    screen::{
-      self,
       Shown,
       Tab,
    },
@@ -59,7 +46,7 @@ const HOURS: usize = 24;
 const WINDOW: usize = 3;
 const TICK_MS: u32 = 60_000;
 const STALE_MS: u64 = 180_000;
-const MINUTE_MS: u64 = 60_000;
+const ONE_MINUTE: u64 = 60_000;
 const HOUR_MS: u64 = 3_600_000;
 const SAVE_DELAY_MS: u32 = 30_000;
 const FRIEND: i64 = 1;
@@ -103,29 +90,25 @@ struct State {
    friends: HashSet<u64>,
    open:    HashMap<u64, u64>,
    pending: HashMap<(u64, i64, usize), u64>,
-   hooks:   Vec<Listener>,
    tab:     Option<Tab>,
 }
 
-thread_local! {
-   static SAVED: RefCell<Option<Saved>> = const { RefCell::new(None) };
-   static STATE: RefCell<State> = RefCell::default();
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static TAB_VIEW: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SAVED: Option<Saved>;
+   STATE: State;
+   SAVING: Cell<bool>;
+   TAB_VIEW: Option<Shown>;
 }
 
-fn define_settings() {
-   options::show(&[OptionRow {
-      key:     "wipe".to_owned(),
-      title:   "Delete all online times".to_owned(),
-      about:   Some(
-         "Deletes everything this plugin recorded about when your friends are online".to_owned(),
-      ),
-      control: Control::Button(None),
-   }]);
+fn set_up_settings() {
+   options::show(&[OptionRow::button([
+      "wipe",
+      "Delete all online times",
+      "Deletes everything this plugin recorded about when your friends are online",
+   ])]);
 }
 
-fn with_saved<R>(work: impl FnOnce(&mut Saved) -> R) -> R {
+fn on_saved<R>(work: impl FnOnce(&mut Saved) -> R) -> R {
    SAVED.with_borrow_mut(|saved| {
       let saved = saved.get_or_insert_with(|| store::load::<Saved>(SAVED_KEY).unwrap_or_default());
       if saved.since == 0 {
@@ -135,7 +118,7 @@ fn with_saved<R>(work: impl FnOnce(&mut Saved) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -152,7 +135,7 @@ fn last_day(friend: &Friend) -> i64 {
 }
 
 fn save_now() {
-   let json = with_saved(|saved| {
+   let json = on_saved(|saved| {
       let oldest = clock::day(app::clock()) - KEEP_DAYS;
       saved.observed.retain(|day| *day > oldest);
       for friend in &mut saved.friends {
@@ -202,11 +185,12 @@ fn add_span(user: u64, from: u64, to: u64) {
    STATE.with_borrow_mut(|state| {
       let mut cursor = from;
       while cursor < to {
-         let end = to.min(cursor + HOUR_MS - clock::into_hour(cursor));
+         let moment = Moment::here(cursor);
+         let end = to.min(cursor + HOUR_MS - moment.into_day() % HOUR_MS);
          let end = if end <= cursor { to } else { end };
          *state
             .pending
-            .entry((user, clock::day(cursor), clock::hour(cursor)))
+            .entry((user, moment.day(), moment.hour()))
             .or_insert(0) += end - cursor;
          cursor = end;
       }
@@ -218,9 +202,9 @@ fn commit() {
    let ready = STATE.with_borrow_mut(|state| {
       let mut ready = Vec::new();
       for ((user, day, hour), ms) in &mut state.pending {
-         if *ms >= MINUTE_MS {
-            ready.push((*user, *day, *hour, *ms / MINUTE_MS));
-            *ms %= MINUTE_MS;
+         if *ms >= ONE_MINUTE {
+            ready.push((*user, *day, *hour, *ms / ONE_MINUTE));
+            *ms %= ONE_MINUTE;
          }
       }
       state
@@ -228,7 +212,7 @@ fn commit() {
          .retain(|(_, day, _), ms| *ms > 0 && *day >= today - 1);
       ready
    });
-   let changed = with_saved(|saved| {
+   let changed = on_saved(|saved| {
       let new_day = !saved.observed.contains(&today);
       if new_day {
          saved.observed.push(today);
@@ -264,7 +248,7 @@ fn commit() {
       new_day || counted
    });
    if changed {
-      save_soon();
+      write_shortly();
    }
 }
 
@@ -307,12 +291,12 @@ fn set_online(user: u64, online: bool) {
    }
 }
 
-fn user_of(presence: &Tree) -> Option<u64> {
+fn person_of(presence: &Tree) -> Option<u64> {
    presence.id("user_id").or_else(|| presence.id("user/id"))
 }
 
-fn read_presence(presence: &Tree) {
-   let Some(user) = user_of(presence) else {
+fn presence_from(presence: &Tree) {
+   let Some(user) = person_of(presence) else {
       return;
    };
    if Some(user) == app::me() || !STATE.with_borrow(|state| state.friends.contains(&user)) {
@@ -325,20 +309,12 @@ fn read_presence(presence: &Tree) {
 }
 
 fn read_presences(json: &Tree) {
-   if json.sort() == data::Kind::List {
-      for presence in json.items() {
-         read_presence(&presence);
-      }
-      return;
-   }
-   if let Some(friends) = json
-      .at("merged_presences")
-      .and_then(|merged| merged.at("friends"))
-   {
-      for presence in friends.items() {
-         read_presence(&presence);
-      }
-   }
+   let presences = if json.sort() == data::Kind::List {
+      json.items()
+   } else {
+      json.list("merged_presences/friends")
+   };
+   presences.iter().for_each(presence_from);
 }
 
 fn read_friends(list: &Tree) {
@@ -351,35 +327,12 @@ fn read_friends(list: &Tree) {
    STATE.with_borrow_mut(|state| state.friends = friends);
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
 async fn load_friends() {
-   let rows = match past::ask(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships".to_owned(),
-      Vec::new(),
-   )
-   .await
-   {
-      Ok(rows) => rows,
-      Err(err) => {
-         app::note(&format!("reading friends: {err}"));
-         return;
-      },
-   };
-   let friends = rows
-      .rows
-      .iter()
-      .filter(|row| cell_text(row.get(1)).and_then(|kind| kind.parse::<i64>().ok()) == Some(FRIEND))
-      .filter_map(|row| cell_text(row.first())?.parse::<u64>().ok())
-      .collect::<Vec<_>>();
-   STATE.with_borrow_mut(|state| state.friends.extend(friends));
+   if let Some(friends) = names::friends().await {
+      STATE.with_borrow_mut(|state| {
+         state.friends.extend(friends);
+      });
+   }
 }
 
 fn hour_label(hour: usize) -> String {
@@ -387,8 +340,8 @@ fn hour_label(hour: usize) -> String {
 }
 
 fn per_day(minutes: u64, days: u64) -> String {
-   let average = minutes * MINUTE_MS / days.max(1);
-   if average < MINUTE_MS {
+   let average = minutes * ONE_MINUTE / days.max(1);
+   if average < ONE_MINUTE {
       "under 1 min".to_owned()
    } else {
       clock::span(average)
@@ -398,7 +351,7 @@ fn per_day(minutes: u64, days: u64) -> String {
 fn tab_content(user: u64) -> Option<Node> {
    let root = build::column(0, Gap::Medium)?;
    let is_friend = STATE.with_borrow(|state| state.friends.contains(&user));
-   let (since, observed, friend) = with_saved(|saved| {
+   let (since, observed, friend) = on_saved(|saved| {
       (
          saved.since,
          saved.observed.clone(),
@@ -484,7 +437,7 @@ fn tab_content(user: u64) -> Option<Node> {
          &if week == 0 {
             "\u{2014}".to_owned()
          } else {
-            clock::span(week * MINUTE_MS)
+            clock::span(week * ONE_MINUTE)
          },
          Some(&format!(
             "online on {week_days} {}",
@@ -517,7 +470,7 @@ fn tab_content(user: u64) -> Option<Node> {
          &format!(
             "Counts only while your Discord is open, so a quiet hour can also mean you were offline. \
              Your local time, last 28 days, counting since {}.",
-            clock::date(since)
+            clock::short_date(since)
          ),
          Lettering::Quiet,
       ),
@@ -525,7 +478,7 @@ fn tab_content(user: u64) -> Option<Node> {
    Some(root)
 }
 
-fn show_tab(user: u64) {
+fn bring_tab(user: u64) {
    tick();
    let view = (|| {
       let root = tab_content(user)?;
@@ -544,7 +497,7 @@ async fn wipe_all() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    let at = app::clock();
@@ -573,25 +526,25 @@ struct OnlinePatterns;
 )]
 impl Plugin for OnlinePatterns {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       let all = Only::ALL;
-      let presence = events::listen(HOOK_PRESENCE, "PRESENCE_UPDATE", all)
-         .map_err(|_| "This Discord version doesn't share when friends come online".to_owned())?;
-      let mut hooks = vec![presence];
-      for (hook, event) in [
+      events::listen(HOOK_PRESENCE, "PRESENCE_UPDATE", all)
+         .needed("This Discord version doesn't share when friends come online")?;
+
+      events::watch([
          (HOOK_READY, events::Event::Ready.name()),
          (HOOK_SUPPLEMENTAL, events::Event::ReadySupplemental.name()),
          (HOOK_PRESENCES, "PRESENCES_REPLACE"),
          (HOOK_FRIEND_ADD, events::Event::RelationshipAdd.name()),
          (HOOK_FRIEND_REMOVE, events::Event::RelationshipRemove.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
+      ]);
       let tab = screen::add_tab(TAB, "Online times", 0)
-         .inspect_err(|err| app::note(&format!("no profile tab: {}", err.name())))
+         .inspect_err(|err| {
+            app::note(&format!(
+               "the profile stays without its tab: {}",
+               err.name()
+            ))
+         })
          .ok();
       if let Some(Err(err)) = tab
          .as_ref()
@@ -600,7 +553,6 @@ impl Plugin for OnlinePatterns {
          app::note(&format!("no icon for the Online times row: {}", err.name()));
       }
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.tab = tab;
       });
       load_friends().await;
@@ -618,7 +570,7 @@ impl Plugin for OnlinePatterns {
             }
          },
          HOOK_SUPPLEMENTAL | HOOK_PRESENCES => read_presences(&json),
-         HOOK_PRESENCE => read_presence(&json),
+         HOOK_PRESENCE => presence_from(&json),
          HOOK_FRIEND_ADD => {
             if json.whole("type") == Some(FRIEND)
                && let Some(id) = json.id("id")
@@ -657,7 +609,7 @@ impl Plugin for OnlinePatterns {
 
    async fn touched(tag: u32, event: Touch, _place: Spot) {
       if let (TAB, Touch::Opened(user)) = (tag, event) {
-         show_tab(user);
+         bring_tab(user);
       }
    }
 }

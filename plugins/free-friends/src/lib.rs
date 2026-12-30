@@ -1,28 +1,19 @@
-mod cache;
-mod clock;
-mod opts;
-mod page;
-mod presence;
-mod voice;
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Spot,
-   app,
    build,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   friends,
+   names,
    options,
+   options::OptionRow,
+   page,
+   past,
    screen,
    travel,
    view::{
@@ -32,6 +23,7 @@ use velacord_sdk::{
       Node,
       Touch,
    },
+   voice,
 };
 
 const HOOK_EVENTS: u32 = 1;
@@ -44,16 +36,14 @@ const AMBER: u32 = 0xF0_B232;
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
-   shown:   Vec<u64>,
+   shown: Vec<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
-fn busy_reason(user: u64, presence: &presence::Presence) -> Option<String> {
+fn busy_reason(user: u64, presence: &friends::Presence) -> Option<String> {
    if presence.status == "dnd" {
       return Some("do not disturb".to_owned());
    }
@@ -63,7 +53,7 @@ fn busy_reason(user: u64, presence: &presence::Presence) -> Option<String> {
    if presence
       .acts
       .iter()
-      .any(|act| act.kind == presence::STREAMING)
+      .any(|act| act.kind == friends::STREAMING)
    {
       return Some("streaming".to_owned());
    }
@@ -80,11 +70,11 @@ async fn build() -> Option<Node> {
    let column = build::column(0, Gap::Medium)?;
    let mut free = Vec::new();
    let mut busy = Vec::new();
-   for (user, presence) in presence::everyone() {
-      if !presence::is_friend(user) || !presence.online() {
+   for (user, presence) in friends::everyone() {
+      if !friends::is_friend(user) || !presence.online() {
          continue;
       }
-      let name = cache::user_name(user).await;
+      let name = names::person(user).await;
       match busy_reason(user, &presence) {
          None => free.push((name, user, presence)),
          Some(reason) => busy.push((name, reason)),
@@ -113,7 +103,7 @@ async fn build() -> Option<Node> {
       build::add(
          &card,
          build::text(
-            if presence::seeded() {
+            if friends::seeded() {
                "Nobody looks free right now."
             } else {
                "Still learning who is online. This fills in a few seconds after Discord connects."
@@ -169,14 +159,14 @@ async fn refresh() {
 }
 
 async fn open() {
-   presence::load_friends().await;
+   friends::load().await;
    if page::open("Who is free", PAGE_ROOT) {
       refresh().await;
    }
 }
 
 async fn message(user: u64) {
-   let row = cache::first_row(
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.id') FROM channels \
        WHERE json_extract(CAST(v AS TEXT), '$.type') = 1 \
        AND (json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') = ? \
@@ -184,7 +174,7 @@ async fn message(user: u64) {
       vec![user.to_string(), user.to_string()],
    )
    .await;
-   let Some(channel) = cache::cell_text(row.first()).and_then(|id| id.parse::<u64>().ok()) else {
+   let Some(channel) = row.number::<u64>(0) else {
       screen::toast("You have no chat with them yet. Open their profile to write to them");
       return;
    };
@@ -203,50 +193,30 @@ struct FreeFriends;
 )]
 impl Plugin for FreeFriends {
    async fn start() -> Result<(), String> {
-      options::show(&[opts::button(
+      options::show(&[OptionRow::button([
          "open",
          "See who is free",
          "Lists friends who are online and probably free to talk",
-      )]);
-      let all = Only::ALL;
-      let mut events = presence::EVENTS.to_vec();
+      ])]);
+      let mut events = friends::EVENTS.to_vec();
       for event in voice::EVENTS {
          if !events.contains(&event) {
             events.push(event);
          }
       }
-      let mut hooks = Vec::new();
-      for event in events {
-         match events::listen(HOOK_EVENTS, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(events.into_iter().map(|event| (HOOK_EVENTS, event))) {
          return Err("This Discord version doesn't share who is online with plugins".to_owned());
       }
-      let command = commands::add(
-         COMMAND,
-         "free",
-         "See which friends are free to talk",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /free: {err:?}")))
-      .ok();
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
-      });
-      presence::load_friends().await;
+      Slash::new("free", "See which friends are free to talk").offer(COMMAND);
+      friends::load().await;
       Ok(())
    }
 
    async fn heard(_tag: u32, payload: &Heard) {
       let event = payload.name.clone();
       let json = payload;
-      if presence::EVENTS.contains(&event.as_str()) {
-         presence::handle(&event, &json);
+      if friends::EVENTS.contains(&event.as_str()) {
+         friends::handle(&event, &json);
       }
       if voice::EVENTS.contains(&event.as_str()) {
          voice::handle(&event, &json);

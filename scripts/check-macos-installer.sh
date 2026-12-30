@@ -68,8 +68,18 @@ start_and_expect() {
 }
 
 mkdir -p "$site/plugins" "$apps/Discord.app/Contents/MacOS" "$apps/Discord.app/Contents/Resources"
-printf '#include <unistd.h>\nint main(void) { sleep(20); return 0; }\n' >"$work/discord.c"
-cc -arch "$arch" -o "$apps/Discord.app/Contents/MacOS/Discord" "$work/discord.c"
+stand_in() {
+   printf '#include <unistd.h>\nint main(void) { sleep(%s); return 0; }\n' "$1" >"$work/discord.c"
+   cc -arch "$arch" -o "$apps/Discord.app/Contents/MacOS/Discord" "$work/discord.c"
+}
+
+sign_stand_in() { codesign --force --sign - "$apps/Discord.app" 2>/dev/null; }
+
+requirement_of() { codesign -d -r- "$1" 2>/dev/null | sed -n 's/^#* *designated => //p'; }
+
+hash_of() { codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
+
+stand_in 20
 cat >"$apps/Discord.app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -81,8 +91,7 @@ cat >"$apps/Discord.app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleVersion</key><string>102170</string>
 </dict></plist>
 PLIST
-codesign --force --sign - "$apps/Discord.app" 2>/dev/null
-before=$(crc_of "$apps/Discord.app/Contents/MacOS/Discord")
+sign_stand_in
 
 cp "$here/velacord-macos.sh" "$site/plugins/"
 publish 1.0-first
@@ -106,6 +115,18 @@ passed "Velacord starts Discord's copy with itself in it"
 publish 1.1-second
 start_and_expect 1.1-second
 passed "Velacord updates itself at the next start"
+
+granted=$(requirement_of "$home/Velacord.app")
+first=$(hash_of "$home/Velacord.app")
+[ -n "$granted" ] && [ -n "$first" ] || fail "the copy says nothing about its signature"
+sleep 1
+stand_in 21
+sign_stand_in
+start_and_expect 1.1-second
+[ "$(hash_of "$home/Velacord.app")" != "$first" ] || fail "the copy wasn't made anew after Discord changed"
+codesign --verify -R="$granted" "$home/Velacord.app" || fail "macOS would ask for every permission again, it knows the copy as: $granted"
+passed "what macOS allowed the copy also holds after Discord changed"
+before=$(crc_of "$apps/Discord.app/Contents/MacOS/Discord")
 
 curl -fsSL "$VELACORD_SITE/plugins/velacord-macos.sh" | sh -s -- --uninstall
 [ ! -e "$apps/Velacord.app" ] && [ ! -e "$home" ] || fail "something of Velacord is left"

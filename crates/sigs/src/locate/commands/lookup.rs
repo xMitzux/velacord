@@ -44,13 +44,13 @@ pub fn command_lookup(
       getter.is_some_and(|getter| getter.size() <= LARGEST_GETTER && getter.calls().is_empty())
    };
    let names = |func: &Func<'_>| {
-      let entries = func.loads().into_iter().filter(|&at| is_entry(at));
+      let entries = func.loads().filter(|&at| is_entry(at));
       func.size() <= LARGEST
          && func.calls().into_iter().all(gets)
          && entries.settled().len() >= FEWEST_ENTRIES
    };
    let resolver = ix.func(run.execute.at)?.callers();
-   let resolver = resolver.one("resolver of built-in commands")?;
+   let resolver = resolver.one("finding out which command was meant")?;
    let name = ix.funcs(resolver.calls()).filter(names);
    let name = name.one("lookup of a built-in command's name")?;
    at_most(ix, name.start, 1, "name lookup")?;
@@ -59,7 +59,7 @@ pub fn command_lookup(
    let both = name.callers().and(&resolver.callers());
    let analytics = both
       .filter(|func| !composes.contains(&func.start))
-      .one("analytics of built-in commands")?;
+      .one("how many commands Discord brings")?;
    at_most(ix, analytics.start, 5, "analytics")?;
    Ok(CommandLookup {
       name:      name.start,
@@ -76,7 +76,7 @@ pub fn command_analytics(ix: &CodeMap<'_>, lookup: &CommandLookup) -> Found<Call
    let event = ix.text(b"application_command_used").into_iter();
    let event = event.collect::<HashSet<_>>();
 
-   let steps = ix.func(lookup.analytics)?.flat_steps();
+   let steps = ix.func(lookup.analytics)?.plain_steps();
    let passes = steps.iter().enumerate().filter(|(_, step)| {
       let address = step.op.address();
       address.is_some_and(|(_, target)| place.contains(&target))
@@ -85,7 +85,7 @@ pub fn command_analytics(ix: &CodeMap<'_>, lookup: &CommandLookup) -> Found<Call
    let tracker = trackers.agreed("tracker of used built-in commands")?;
 
    let names_event = |method: usize| {
-      let head = op::decode_head(ix.image, ix.isa, method, method + NAMER, 4);
+      let head = op::read_first_op(ix.image, ix.isa, method, method + NAMER, 4);
       let mut addresses = head.iter().filter_map(|step| step.op.address());
       addresses.any(|(_, target)| event.contains(&target))
    };
@@ -93,11 +93,8 @@ pub fn command_analytics(ix: &CodeMap<'_>, lookup: &CommandLookup) -> Found<Call
       let mut methods = METHODS.filter_map(|slot| ix.code_at(at + slot * WORD));
       event.contains(&at) || methods.any(names_event)
    };
-   let reached = ix.reached(tracker, LARGEST, DEPTH);
-   if !reached
-      .iter()
-      .any(|func| func.loads().into_iter().any(is_event))
-   {
+   let mut reached = ix.reached([tracker], LARGEST, DEPTH);
+   if !reached.any(|func| func.loads().any(is_event)) {
       return Err(format!(
          "{tracker:#x} never reports a used application command"
       ));

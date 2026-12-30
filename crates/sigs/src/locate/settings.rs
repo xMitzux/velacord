@@ -19,7 +19,7 @@ use crate::{
       Reg,
       RegSet,
       Step,
-      last_write,
+      newest_write,
    },
    locate::terms::gpr,
    pick::Pick,
@@ -31,28 +31,28 @@ mod sidebar;
 
 pub use delete::{
    DeleteShape,
-   OptimisticDelete,
-   optimistic_delete,
-   optimistic_delete_of,
+   EarlyDelete,
+   early_delete,
+   early_delete_in,
 };
 pub use sidebar::{
    Category,
+   ClickOnRow,
+   GroupInSidebar,
    Push,
-   RowClick,
+   RowsOfSidebar,
    SelectedPage,
-   SidebarGroup,
    SidebarRow,
-   SidebarRows,
-   settings_sidebar_group,
-   settings_sidebar_rows,
+   group_in_settings_sidebar,
+   rows_in_sidebar,
 };
 
-const FIRST_GATED: u8 = 9;
+const FIRST_BEHIND_GATE: u8 = 9;
 
 #[derive(
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
-pub struct SettingsLabel {
+pub struct LabelInSettings {
    pub name:   usize,
    pub id:     LabelId,
    pub loader: usize,
@@ -66,24 +66,24 @@ pub struct LabelId {
    pub brand: usize,
 }
 
-pub fn settings_label(ix: &CodeMap<'_>) -> Found<SettingsLabel> {
+pub fn label_in_settings(ix: &CodeMap<'_>) -> Found<LabelInSettings> {
    const NAME: &[u8] = b"Phoenix";
    const NAME_DEV: &[u8] = b"Phoenix Dev";
    const PREFIX: &[u8] = b"DESKTOP_";
    const ID: &[u8] = b"PHOENIX";
-   const ID_DEV: &[u8] = b"PHOENIX_DEV";
+   const DEV_ID: &[u8] = b"PHOENIX_DEV";
    const SIBLING: &[u8] = b"LANGUAGE_AND_TIME";
    let says = |at: usize, text: &[u8]| ix.image.read(at, text.len()) == Some(text);
    let ends = |at: usize| {
       let goes_on = |byte: &[u8]| byte[0] == b' ' || byte[0].is_ascii_lowercase();
       !ix.image.read(at, 1).is_some_and(goes_on)
    };
-   let is_dev = |label: &SettingsLabel| says(label.name, NAME_DEV);
-   let names_page = |label: &SettingsLabel| {
+   let is_dev = |label: &LabelInSettings| says(label.name, NAME_DEV);
+   let names_page = |label: &LabelInSettings| {
       let name = if is_dev(label) { NAME_DEV } else { NAME };
       says(label.name, name)
          && ends(label.name + name.len())
-         && is_dev(label) == says(label.id.brand, ID_DEV)
+         && is_dev(label) == says(label.id.brand, DEV_ID)
    };
    let mut labels = Vec::new();
    for brand in ix.text(ID) {
@@ -93,12 +93,12 @@ pub fn settings_label(ix: &CodeMap<'_>) -> Found<SettingsLabel> {
       for whole in whole.into_iter().chain([brand]) {
          let id = LabelId { whole, brand };
          for func in ix.loaders(whole..whole + 1) {
-            let texts = func.loads();
+            let texts = func.loads().collect::<Vec<_>>();
             if !texts.iter().any(|&text| says(text, SIBLING)) {
                continue;
             }
             let named = texts.into_iter().map(|name| {
-               SettingsLabel {
+               LabelInSettings {
                   name,
                   id,
                   loader: func.start,
@@ -111,18 +111,18 @@ pub fn settings_label(ix: &CodeMap<'_>) -> Found<SettingsLabel> {
    if labels.iter().any(is_dev) {
       labels.retain(is_dev);
    }
-   labels.into_iter().agreed("settings label loader")
+   labels.into_iter().agreed("reading a settings label")
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct VisibilityGuard {
+pub struct GuardOfSight {
    pub cmp:   usize,
    pub len:   u8,
    pub span:  u8,
    pub first: u8,
 }
 
-impl VisibilityGuard {
+impl GuardOfSight {
    #[must_use]
    pub const fn page(&self) -> u8 {
       self.first + self.span
@@ -135,9 +135,9 @@ impl VisibilityGuard {
 
    #[must_use]
    pub const fn lowered(&self, cmp: u32) -> u32 {
-      const NO_PAGE: u32 = 0xFFF;
+      const WITHOUT_PAGE: u32 = 0xFFF;
       let span = if self.first == 0 {
-         NO_PAGE
+         WITHOUT_PAGE
       } else {
          self.span as u32 - 1
       };
@@ -145,7 +145,7 @@ impl VisibilityGuard {
    }
 }
 
-pub fn settings_visibility(ix: &CodeMap<'_>) -> Found<Vec<VisibilityGuard>> {
+pub fn sight_in_settings(ix: &CodeMap<'_>) -> Found<Vec<GuardOfSight>> {
    const FRAME: usize = 2;
    const HEAD: usize = 32;
    const PAGES: std::ops::RangeInclusive<u64> = 21..=33;
@@ -190,7 +190,7 @@ fn page_span(step: &Step) -> Option<(Reg, u8)> {
    Some((reg, span.filter(|span| SPANS.contains(span))?))
 }
 
-fn gated_guard(ix: &CodeMap<'_>, head: &[Step]) -> Option<VisibilityGuard> {
+fn gated_guard(ix: &CodeMap<'_>, head: &[Step]) -> Option<GuardOfSight> {
    const TABLE: usize = 8;
    const BEFORE: usize = 2;
    let mut compares = head.iter().enumerate().take(GATE_REACH).skip(1);
@@ -200,16 +200,16 @@ fn gated_guard(ix: &CodeMap<'_>, head: &[Step]) -> Option<VisibilityGuard> {
       let mut next = next.iter().take(TABLE);
       let before = &head[at.saturating_sub(BEFORE)..at];
       let from_first = (0..before.len()).any(|from| {
-         subtracted(ix, &before[from]) == Some((page, u64::from(FIRST_GATED)))
-            && last_write(&before[from + 1..], page).is_none()
+         subtracted(ix, &before[from]) == Some((page, u64::from(FIRST_BEHIND_GATE)))
+            && newest_write(&before[from + 1..], page).is_none()
       });
       let is_guard =
          branch.op.is_branch() && from_first && next.any(|step| step.op.address().is_some());
-      is_guard.then_some(VisibilityGuard {
+      is_guard.then_some(GuardOfSight {
          cmp: compare.at,
          len: compare.len,
          span,
-         first: FIRST_GATED,
+         first: FIRST_BEHIND_GATE,
       })
    })
 }
@@ -230,7 +230,7 @@ fn compared_page(steps: &[Step]) -> Option<Reg> {
    })?
 }
 
-fn compared_guard(steps: &[Step]) -> Option<VisibilityGuard> {
+fn compared_guard(steps: &[Step]) -> Option<GuardOfSight> {
    const NE: u8 = 1;
    const FLAGS: u32 = 1;
 
@@ -247,7 +247,7 @@ fn compared_guard(steps: &[Step]) -> Option<VisibilityGuard> {
    let last = steps.iter().filter_map(compared).max()?;
    if !steps
       .iter()
-      .any(|step| compared(step) == Some(u64::from(FIRST_GATED)))
+      .any(|step| compared(step) == Some(u64::from(FIRST_BEHIND_GATE)))
    {
       return None;
    }
@@ -275,7 +275,7 @@ fn compared_guard(steps: &[Step]) -> Option<VisibilityGuard> {
    let [guard] = guards[..] else {
       return None;
    };
-   Some(VisibilityGuard {
+   Some(GuardOfSight {
       cmp:   guard[0].at,
       len:   guard[0].len,
       span:  u8::try_from(last).ok()?,
@@ -304,11 +304,11 @@ fn subtracted(ix: &CodeMap<'_>, step: &Step) -> Option<(Reg, u64)> {
 pub struct Section {
    pub draw:    usize,
    pub page_at: usize,
-   pub args:    SectionArgs,
+   pub args:    ArgsOfSection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum SectionArgs {
+pub enum ArgsOfSection {
    Direct,
    Captured,
 }
@@ -319,8 +319,8 @@ fn active_page(ix: &CodeMap<'_>, steps: &[Step], this: Reg) -> Option<usize> {
    steps.iter().zip(held).find_map(|(step, held)| {
       let loaded = step.op.load().map(|(_, from)| from);
       let page = loaded.or_else(|| Some(step.op.compares()?.0))?;
-      let is_page = page.size == 1 && held.has(page.base) && PAGES.contains(&page.disp);
-      page.field().filter(|_| is_page)
+      let shows_page = page.size == 1 && held.has(page.base) && PAGES.contains(&page.disp);
+      page.field().filter(|_| shows_page)
    })
 }
 
@@ -366,7 +366,7 @@ fn captured_page(ix: &CodeMap<'_>, steps: &[Step]) -> Option<usize> {
       .then(|| active_page(ix, &steps[state..], this))?
 }
 
-pub fn settings_section(ix: &CodeMap<'_>) -> Found<Section> {
+pub fn section_in_settings(ix: &CodeMap<'_>) -> Found<Section> {
    const HEAD: usize = 96;
    const IDS: [&[u8]; 8] = [
       b"privacy-loading",
@@ -389,16 +389,16 @@ pub fn settings_section(ix: &CodeMap<'_>) -> Found<Section> {
       .filter(|&(ids, _)| ids >= ENOUGH);
    let page = pages
       .map(|(_, page)| page)
-      .single("settings page loading ids load")?;
+      .single("which ids a settings page loads")?;
    let func = ix.func(page)?;
    let this = ix.isa.takes_after_slot(0)?;
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    let head = &steps[..steps.len().min(HEAD)];
-   let direct = active_page(ix, head, this).map(|page| (page, SectionArgs::Direct));
-   let captured = || Some((captured_page(ix, head)?, SectionArgs::Captured));
+   let direct = active_page(ix, head, this).map(|page| (page, ArgsOfSection::Direct));
+   let captured = || Some((captured_page(ix, head)?, ArgsOfSection::Captured));
    let (page_at, args) = direct
       .or_else(captured)
-      .ok_or("settings section active page load not found")?;
+      .ok_or("a section never reads which page is open")?;
    Ok(Section {
       draw: func.start,
       page_at,
@@ -407,7 +407,7 @@ pub fn settings_section(ix: &CodeMap<'_>) -> Found<Section> {
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct SettingsTitle {
+pub struct TitleInSettings {
    pub name:   PageName,
    pub header: TitleHeader,
 }
@@ -427,8 +427,8 @@ pub struct TitleHeader {
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PageArg {
-   pub argument: usize,
-   pub is_page:  bool,
+   pub argument:   usize,
+   pub shows_page: bool,
 }
 
 fn page_base(step: &Step, page_offset: usize) -> Option<Reg> {
@@ -436,13 +436,13 @@ fn page_base(step: &Step, page_offset: usize) -> Option<Reg> {
    (from.size == 1 && from.field() == Some(page_offset)).then_some(from.base)
 }
 
-pub fn settings_title(ix: &CodeMap<'_>, page_offset: usize) -> Found<SettingsTitle> {
+pub fn title_in_settings(ix: &CodeMap<'_>, page_offset: usize) -> Found<TitleInSettings> {
    const HEAD: usize = 40;
    const WINDOWS_ARM_HEAD: usize = 64;
-   let name = ix.func(settings_label(ix)?.loader)?;
+   let name = ix.func(label_in_settings(ix)?.loader)?;
    let translate = translate_call(ix, &name)?;
    let sidebar = sidebar::Sidebar::find(ix)?.func.start;
-   let pointers = ix.image.pointers_to(name.start).into_iter();
+   let pointers = ix.image.words_leading_to(name.start).into_iter();
    let sites = pointers.flat_map(|slot| ix.uses(slot));
    let callers = ix.funcs(sites.chain(ix.call_sites(name.start)));
    let callers = callers.filter(|func| func.start != sidebar);
@@ -458,9 +458,9 @@ pub fn settings_title(ix: &CodeMap<'_>, page_offset: usize) -> Found<SettingsTit
          .iter()
          .any(|step| page_base(step, page_offset).is_some())
    };
-   let is_page = !callers.iter().any(reads_page);
-   let (header, argument) = if is_page {
-      title_helper(ix, name.start, callers)?
+   let shows_page = !callers.iter().any(reads_page);
+   let (header, argument) = if shows_page {
+      helps_title(ix, name.start, callers)?
    } else {
       let header = callers.filter(reads_page).one("settings header")?;
       (header, state_arg(ix, &header, page_offset)?)
@@ -469,8 +469,8 @@ pub fn settings_title(ix: &CodeMap<'_>, page_offset: usize) -> Found<SettingsTit
    let mut calls = steps.iter().rev();
    let call = calls
       .find(|step| step.op == Op::Call(name.start))
-      .ok_or("the settings header never names its page")?;
-   Ok(SettingsTitle {
+      .ok_or("the header of the settings mentions no page")?;
+   Ok(TitleInSettings {
       name:   PageName {
          func: name.start,
          call: call.at,
@@ -478,7 +478,10 @@ pub fn settings_title(ix: &CodeMap<'_>, page_offset: usize) -> Found<SettingsTit
       },
       header: TitleHeader {
          draw: header.start,
-         page: PageArg { argument, is_page },
+         page: PageArg {
+            argument,
+            shows_page,
+         },
       },
    })
 }
@@ -487,28 +490,26 @@ fn translate_call(ix: &CodeMap<'_>, name: &Func<'_>) -> Found<usize> {
    const SETUP: usize = 8;
    const STUB: usize = 12;
    let hash = ix.isa.takes_after_slot(2)?;
-   let steps = name.flat_steps();
+   let steps = name.plain_steps();
    let sets_hash = |step: &Step| step.op.constant().is_some_and(|(reg, _)| reg == hash);
    let mut calls = (0..steps.len()).rev().filter_map(|at| {
       let callee = steps[at].op.callee()?;
       let mut setup = steps[at.saturating_sub(SETUP)..at].iter();
       setup.any(sets_hash).then_some(callee)
    });
-   let translate = calls
-      .next()
-      .ok_or("the page-name function translates nothing")?;
+   let translate = calls.next().ok_or("naming a page never translates")?;
    if ix.outlined(translate, STUB).is_none() {
       return Ok(translate);
    }
    Err(format!(
-      "the page-name function's translate {translate:#x} is a stub"
+      "naming a page translates with {translate:#x}, which does nothing"
    ))
 }
 
 fn state_arg(ix: &CodeMap<'_>, header: &Func<'_>, page_offset: usize) -> Found<usize> {
    const HEAD: usize = 64;
    const ARGS: usize = 4;
-   let mut steps = header.flat_steps();
+   let mut steps = header.plain_steps();
    steps.truncate(HEAD);
    let reads_page = |&index: &usize| {
       ix.isa.arg(index).is_some_and(|state| {
@@ -517,10 +518,10 @@ fn state_arg(ix: &CodeMap<'_>, header: &Func<'_>, page_offset: usize) -> Found<u
       })
    };
    let state = (0..ARGS).find(reads_page);
-   state.ok_or_else(|| "the settings header reads the page from no argument".to_owned())
+   state.ok_or_else(|| "the header of the settings gets its page from somewhere else".to_owned())
 }
 
-fn title_helper<'ix>(
+fn helps_title<'ix>(
    ix: &CodeMap<'ix>,
    name: usize,
    callers: FuncList<'ix>,
@@ -538,8 +539,11 @@ fn title_helper<'ix>(
    };
    let helper = callers
       .filter(names_own_and_given)
-      .one("settings title helper")?;
-   Ok((helper, position.ok_or("the page register is no argument")?))
+      .one("helper for the title in the settings")?;
+   Ok((
+      helper,
+      position.ok_or("the page isn't passed in this register")?,
+   ))
 }
 
 pub fn page_switched(ix: &CodeMap<'_>, page_offset: usize) -> Found<usize> {
@@ -555,7 +559,7 @@ pub fn page_switched(ix: &CodeMap<'_>, page_offset: usize) -> Found<usize> {
       let head = handler.head(HEAD);
       let callers = handler.callers().filter(|caller| {
          let steps = caller.steps();
-         let sites = caller.calls_at().into_iter();
+         let sites = caller.calls_near().into_iter();
          let mut told = sites.filter(|&(_, callee)| callee == handler.start);
          told.any(|(site, _)| {
             let call = steps.partition_point(|step| step.at < site);
@@ -571,7 +575,7 @@ pub fn page_switched(ix: &CodeMap<'_>, page_offset: usize) -> Found<usize> {
    let handler = ix
       .source("settings/user/host/load.rs")
       .filter(is_told_page)
-      .one("settings page-changed handler")?;
+      .one("what handles a new settings page")?;
    Ok(handler.start)
 }
 
@@ -589,16 +593,16 @@ fn is_page_setter(ix: &CodeMap<'_>, callee: usize, page_offset: usize) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct PageSelect {
+pub struct SelectOnPage {
    pub set_page:  usize,
    pub click_row: usize,
 }
 
-pub fn page_select(ix: &CodeMap<'_>, page_offset: usize, changed: usize) -> Found<PageSelect> {
+pub fn select_on_page(ix: &CodeMap<'_>, page_offset: usize, changed: usize) -> Found<SelectOnPage> {
    const HEAD: usize = 16;
    let (state, page) = (ix.isa.takes(0)?, ix.isa.takes(1)?);
    let sets_given_page = |func: &Func<'_>| {
-      let mut head = func.flat_steps();
+      let mut head = func.plain_steps();
       head.truncate(HEAD);
       let sets_page = |step: &Step| {
          let stored = step.op.store();
@@ -610,31 +614,31 @@ pub fn page_select(ix: &CodeMap<'_>, page_offset: usize, changed: usize) -> Foun
          .iter()
          .enumerate()
          .find_map(|(at, step)| Some((at, step.op.callee()?)));
-      let passes_on = first.is_some_and(|(call, callee)| {
+      let lets_through = first.is_some_and(|(call, callee)| {
          let setup = &head[..call];
-         [state, page].map(|reg| last_write(setup, reg)) == [None; 2]
+         [state, page].map(|reg| newest_write(setup, reg)) == [None; 2]
             && is_page_setter(ix, callee, page_offset)
       });
-      head.iter().any(sets_page) || passes_on
+      head.iter().any(sets_page) || lets_through
    };
    let setters = ix.func(changed)?.callers().filter(sets_given_page);
    let gated = setters.iter().filter_map(|setter| {
-      let selects = page_selects(setter);
+      let selects = selects_on_page(setter);
       (!selects.is_empty()).then_some((setter.start, selects))
    });
-   let (set_page, selects) = gated.single("settings page setter")?;
-   let click_row = selects.into_iter().agreed("settings page select")?;
-   Ok(PageSelect {
+   let (set_page, selects) = gated.single("changing the settings page")?;
+   let click_row = selects.into_iter().agreed("choosing a settings page")?;
+   Ok(SelectOnPage {
       set_page,
       click_row,
    })
 }
 
-fn page_selects(setter: &Func<'_>) -> Vec<usize> {
+fn selects_on_page(setter: &Func<'_>) -> Vec<usize> {
    const REACH: usize = 12;
    let mut selects = Vec::new();
    for caller in setter.callers().iter() {
-      let steps = caller.flat_steps();
+      let steps = caller.plain_steps();
       let calls = (0..steps.len()).filter(|&at| steps[at].op == Op::Call(setter.start));
       for at in calls {
          let mut before = steps[at.saturating_sub(REACH)..at].iter().rev();
@@ -645,18 +649,14 @@ fn page_selects(setter: &Func<'_>) -> Vec<usize> {
             step.op.callee()
          });
          let select = asked.filter(|_| compares && branches);
-         selects.extend(select.and_then(|callee| caller.through_outlined(callee)));
+         selects.extend(select.and_then(|callee| caller.past_split_parts(callee)));
       }
    }
    selects
 }
 
-pub fn settings_layer(ix: &CodeMap<'_>) -> Found<usize> {
-   const LAYER: &[u8] = b"settings-layer";
-   let names_layer = |func: &Func<'_>| {
-      let mut texts = func.loads().into_iter();
-      texts.any(|text| ix.image.read(text, LAYER.len()) == Some(LAYER))
-   };
-   let layers = ix.literal(b"layer-trap-").filter(names_layer);
-   Ok(layers.one("settings layer render")?.start)
+pub fn layer_of_settings(ix: &CodeMap<'_>) -> Found<usize> {
+   let traps = ix.literal(b"layer-trap-");
+   let traps = traps.and(&ix.text_users(b"settings-layer"));
+   Ok(traps.one("drawing the layer of the settings")?.start)
 }

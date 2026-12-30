@@ -5,7 +5,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::MenuTarget;
+use phoenix_runtime::WhereInMenu;
 use phoenix_sigs::locate::{
    folder_menu::FolderMenu,
    role_menu::role_menu,
@@ -18,13 +18,13 @@ use phoenix_sigs::locate::{
 use super::{
    entries::{
       Target,
+      entries_for,
       is_used,
-      shown_on,
-      submenu_rows,
+      rows_below,
    },
    native::{
       Menu,
-      add_rows,
+      append_rows,
       items,
       menu,
       push_separator,
@@ -45,70 +45,70 @@ use crate::{
    host::{
       Parts,
       WORD,
-      text_at,
+      words_at,
    },
    located::{
       FOLDER_MENU,
       LazyMap,
+      OrWarn as _,
       STREAM_MENUS,
       get,
    },
    stream,
 };
 
-type QualityFn = unsafe extern "C" fn(*mut Parts, *mut c_void) -> *mut Parts;
-type WatchedFn = unsafe extern "C" fn(*mut Parts, usize, usize, usize) -> *mut Parts;
-type StartFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-type BoxFn = unsafe extern "C" fn(*mut Parts) -> *mut c_void;
-type FolderFn = unsafe extern "C" fn(*mut Parts, usize, usize, usize, usize, usize) -> *mut Parts;
-type OpenFn = unsafe extern "C" fn(*mut Parts, usize, usize, *const u8, usize) -> *mut Parts;
-type RoleFn = unsafe extern "C" fn(usize, usize, f32, f32, *mut Parts, usize) -> usize;
+type QualityCall = unsafe extern "C" fn(*mut Parts, *mut c_void) -> *mut Parts;
+type WatchedCall = unsafe extern "C" fn(*mut Parts, usize, usize, usize) -> *mut Parts;
+type StartCall = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+type BoxCall = unsafe extern "C" fn(*mut Parts) -> *mut c_void;
+type FolderCall = unsafe extern "C" fn(*mut Parts, usize, usize, usize, usize, usize) -> *mut Parts;
+type OpenCall = unsafe extern "C" fn(*mut Parts, usize, usize, *const u8, usize) -> *mut Parts;
+type RoleCall = unsafe extern "C" fn(usize, usize, f32, f32, *mut Parts, usize) -> usize;
 
-static QUALITY: Original<QualityFn> = Original::new();
+static QUALITY: Original<QualityCall> = Original::new();
 static CHECKED: OnceLock<usize> = OnceLock::new();
-static WATCHED: Original<WatchedFn> = Original::new();
-static START: Original<StartFn> = Original::new();
-static BOXED: Original<BoxFn> = Original::new();
-static FOLDER: Original<FolderFn> = Original::new();
-static FOLDER_OPEN: Original<OpenFn> = Original::new();
-static FOLDERS_AT: OnceLock<FolderMenu> = OnceLock::new();
-static ROLE: Original<RoleFn> = Original::new();
+static WATCHED: Original<WatchedCall> = Original::new();
+static START: Original<StartCall> = Original::new();
+static BOXED: Original<BoxCall> = Original::new();
+static FOLDER: Original<FolderCall> = Original::new();
+static FOLDER_MENU_UP: Original<OpenCall> = Original::new();
+static FOLDERS_AT: OnceLock<(FolderMenu, Plain)> = OnceLock::new();
+static ROLE: Original<RoleCall> = Original::new();
 
 thread_local! {
    static STARTING: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(super) fn is_hooked(place: MenuTarget) -> bool {
+pub(super) fn is_hooked(place: WhereInMenu) -> bool {
    match place {
-      MenuTarget::StreamQuality => QUALITY.is_hooked() || START.is_hooked(),
-      MenuTarget::WatchedStream => WATCHED.is_hooked(),
-      MenuTarget::Folder => FOLDER.is_hooked(),
-      MenuTarget::Role => ROLE.is_hooked(),
+      WhereInMenu::StreamQuality => QUALITY.is_hooked() || START.is_hooked(),
+      WhereInMenu::WatchedStream => WATCHED.is_hooked(),
+      WhereInMenu::Folder => FOLDER.is_hooked(),
+      WhereInMenu::Role => ROLE.is_hooked(),
       _ => false,
    }
 }
 
 fn hooked(what: &str, at: usize) {
-   log::info!("desktop context menu: hooked {what} @ {at:#x}");
+   log::info!("menus: following {what} at {at:#x}");
 }
 
 pub(super) fn install_streams(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let menus = match STREAM_MENUS.get(ix) {
-      Ok(menus) => menus,
-      Err(err) => return log::warn!("desktop context menu: {err}, no rows on streams"),
+   let Some(menus) = STREAM_MENUS.get(ix).or_warn("menus", "no rows on streams") else {
+      return;
    };
    match &menus.quality {
       Ok(menu) => install_quality(image, menu),
-      Err(err) => log::warn!("desktop context menu: no rows on the stream quality menu: {err}"),
+      Err(err) => log::warn!("menus: nothing on stream quality: {err}"),
    }
    match menus.watched {
       Ok(at) => {
-         let what = "desktop context menu: watched stream hook failed";
+         let what = "menus: can't follow watched streams";
          if unsafe { WATCHED.at_builder(image, at, watched_built, what) } {
             hooked("the menu of watched streams", at);
          }
       },
-      Err(err) => log::warn!("desktop context menu: no rows on watched streams: {err}"),
+      Err(err) => log::warn!("menus: nothing on watched streams: {err}"),
    }
    match &menus.start {
       Ok(menu) => install_start(image, menu),
@@ -116,13 +116,13 @@ pub(super) fn install_streams(image: &Image<'static>, ix: &LazyMap<'_>) {
    }
    match &menus.camera {
       Ok(menu) => targets::install_camera(image, menu),
-      Err(err) => log::warn!("desktop context menu: no rows on the camera menu: {err}"),
+      Err(err) => log::warn!("menus: nothing on the camera: {err}"),
    }
 }
 
 fn install_quality(image: &Image<'static>, menu: &QualityMenu) {
    CHECKED.get_or_init(|| menu.checked);
-   let what = "desktop context menu: stream quality hook failed";
+   let what = "menus: can't follow stream quality";
    if unsafe { QUALITY.at_builder(image, menu.rows, quality_built, what) } {
       stream::found_pick(menu.pick);
       hooked("the stream quality menu", menu.rows);
@@ -139,7 +139,7 @@ unsafe extern "C" fn quality_built(out: *mut Parts, app: *mut c_void) -> *mut Pa
             stream::showed(kind, value);
          }
       });
-      unsafe { add_rows(out, Target::place(MenuTarget::StreamQuality)) };
+      unsafe { append_rows(out, Target::place(WhereInMenu::StreamQuality)) };
    }
    made
 }
@@ -160,14 +160,14 @@ unsafe fn picked_quality(menu: &Menu, list: *const Parts, checked: usize) -> Opt
 unsafe extern "C" fn watched_built(out: *mut Parts, a1: usize, a2: usize, a3: usize) -> *mut Parts {
    let made = unsafe { WATCHED.function()(out, a1, a2, a3) };
    if !out.is_null() && unsafe { (*out).len } > 0 {
-      unsafe { add_rows(out, Target::place(MenuTarget::WatchedStream)) };
+      unsafe { append_rows(out, Target::place(WhereInMenu::WatchedStream)) };
    }
    made
 }
 
 fn install_start(image: &Image<'static>, menu: &StartMenu) {
-   let rows = "desktop context menu: stream options rows hook failed";
-   let build = "desktop context menu: stream options hook failed";
+   let rows = "menus: can't follow the rows of stream options";
+   let build = "menus: can't follow stream options";
    if unsafe {
       BOXED.at_entry(image, menu.boxed, boxed, rows)
          && START.at_builder(image, menu.build, start_built, build)
@@ -177,7 +177,7 @@ fn install_start(image: &Image<'static>, menu: &StartMenu) {
 }
 
 unsafe extern "C" fn start_built(out: *mut c_void, app: *mut c_void) -> *mut c_void {
-   let before = STARTING.replace(is_used(MenuTarget::StreamQuality));
+   let before = STARTING.replace(is_used(WhereInMenu::StreamQuality));
    let made = unsafe { START.function()(out, app) };
    STARTING.set(before);
    made
@@ -185,25 +185,29 @@ unsafe extern "C" fn start_built(out: *mut c_void, app: *mut c_void) -> *mut c_v
 
 unsafe extern "C" fn boxed(list: *mut Parts) -> *mut c_void {
    if !list.is_null() && STARTING.replace(false) {
-      unsafe { add_rows(list, Target::place(MenuTarget::StreamQuality)) };
+      unsafe { append_rows(list, Target::place(WhereInMenu::StreamQuality)) };
    }
    unsafe { BOXED.function()(list) }
 }
 
 pub(super) fn install_folders(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let menu = match FOLDER_MENU.get(ix) {
-      Ok(menu) => FOLDERS_AT.get_or_init(|| menu),
-      Err(err) => return log::warn!("desktop context menu: {err}, no rows on folders"),
+   let found = FOLDER_MENU.get(ix).and_then(|menu| {
+      let plain = Plain::new(&menu.items)?;
+      Ok((menu, plain))
+   });
+   let menu = match found {
+      Ok(found) => &FOLDERS_AT.get_or_init(|| found).0,
+      Err(err) => return log::warn!("menus: {err}, nothing on folders"),
    };
-   let open = "desktop context menu: folder submenu hook failed";
-   let rows = "desktop context menu: folder menu hook failed";
+   let open = "menus: can't follow the submenu of folders";
+   let rows = "menus: can't follow folders";
    if answer_picks::<FOLDERS>(image, menu.select, menu.action_tag)
       && unsafe {
-         FOLDER_OPEN.at_builder(image, menu.open, folder_opened, open)
+         FOLDER_MENU_UP.at_builder(image, menu.open, folder_opened, open)
             && FOLDER.at_builder(image, menu.build, folder_built, rows)
       }
    {
-      hooked("the folder menu", menu.build);
+      hooked("the menu on folders", menu.build);
    }
 }
 
@@ -216,23 +220,22 @@ unsafe extern "C" fn folder_built(
    a5: usize,
 ) -> *mut Parts {
    let made = unsafe { FOLDER.function()(out, a1, a2, a3, a4, a5) };
-   if let Some(menu) = FOLDERS_AT.get()
+   if let Some((menu, plain)) = FOLDERS_AT.get()
       && !out.is_null()
-      && is_used(MenuTarget::Folder)
+      && is_used(WhereInMenu::Folder)
    {
-      guarded(|| unsafe { add_folder_rows(menu, out) });
+      guarded(|| unsafe { add_folder_rows(menu, plain, out) });
    }
    made
 }
 
-unsafe fn add_folder_rows(menu: &FolderMenu, list: *mut Parts) {
-   let target = Target::place(MenuTarget::Folder);
-   let shown = shown_on(target);
+unsafe fn add_folder_rows(menu: &FolderMenu, plain: &Plain, list: *mut Parts) {
+   let target = Target::place(WhereInMenu::Folder);
+   let shown = entries_for(target);
    if shown.is_empty() {
       return;
    }
-   let plain = Plain::new(&menu.items);
-   unsafe { push_separator(plain.push, list, menu.separator) };
+   unsafe { push_separator(plain.rows, list, menu.separator) };
    for shown in shown {
       unsafe {
          if shown.children.is_empty() {
@@ -252,14 +255,13 @@ unsafe extern "C" fn folder_opened(
    len: usize,
 ) -> *mut Parts {
    let parent = unsafe { opened_submenu(id, len) }.filter(|_| !out.is_null());
-   let (Some(parent), Some(menu)) = (parent, FOLDERS_AT.get()) else {
-      return unsafe { FOLDER_OPEN.function()(out, a1, a2, id, len) };
+   let (Some(parent), Some((menu, plain))) = (parent, FOLDERS_AT.get()) else {
+      return unsafe { FOLDER_MENU_UP.function()(out, a1, a2, id, len) };
    };
    unsafe { out.write(Parts::empty(WORD)) };
    guarded(|| {
-      let target = Target::place(MenuTarget::Folder);
-      let plain = Plain::new(&menu.items);
-      for entry in submenu_rows(parent, target) {
+      let target = Target::place(WhereInMenu::Folder);
+      for entry in rows_below(parent, target) {
          unsafe { plain.push_action(out, &entry, target, Some(menu.mark)) };
       }
    });
@@ -269,9 +271,9 @@ unsafe extern "C" fn folder_opened(
 pub(super) fn install_roles(image: &Image<'static>, ix: &LazyMap<'_>) {
    let at = match get("menu::role_menu", || role_menu(ix)) {
       Ok(found) => found.opened,
-      Err(err) => return log::warn!("desktop context menu: {err}, no rows on roles"),
+      Err(err) => return log::warn!("menus: {err}, nothing on roles"),
    };
-   let what = "desktop context menu: role menu hook failed";
+   let what = "menus: can't follow roles";
    if unsafe { ROLE.at_call(image, at, role_opened, what) } {
       hooked("the role menu", at);
    }
@@ -287,11 +289,11 @@ unsafe extern "C" fn role_opened(
 ) -> usize {
    if let Some(menu) = menu()
       && !list.is_null()
-      && is_used(MenuTarget::Role)
+      && is_used(WhereInMenu::Role)
    {
       let role = guarded(|| unsafe { role_of(menu, list) });
       if let Some(role) = role.flatten() {
-         unsafe { add_rows(list, Target::new(MenuTarget::Role, role)) };
+         unsafe { append_rows(list, Target::new(WhereInMenu::Role, role)) };
       }
    }
    unsafe { ROLE.function()(window, opened, x, y, list, extra) }
@@ -302,7 +304,7 @@ unsafe fn role_of(menu: &Menu, list: *const Parts) -> Option<u64> {
    let held = menu.held(first)?;
    let words: [usize; 3] = unsafe { held.captured() };
    let (start, len) = text_in(words)?;
-   unsafe { text_at(std::ptr::with_exposed_provenance(start), len) }?
+   unsafe { words_at(std::ptr::with_exposed_provenance(start), len) }?
       .parse()
       .ok()
 }

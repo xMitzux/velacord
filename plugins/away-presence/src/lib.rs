@@ -1,55 +1,38 @@
-use std::cell::{
-   Cell as Counter,
-   RefCell,
-};
-
 use velacord_sdk::{
    Trouble,
    app,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
+      Slash,
       Takes,
    },
+   presence,
    presence::{
-      self,
       Activity,
       Doing,
    },
    screen,
 };
 
-const MINUTE_MS: u64 = 60_000;
-const DAY_MS: i64 = 86_400_000;
+const ONE_MINUTE: u64 = 60_000;
 const MOST_MINUTES: i64 = 24 * 60;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "application",
-      title = "Application ID",
-      about = "From discord.com/developers/applications. Name the application Away for the nicest look. Only one activity of your own shows at a time",
-      usual = ""
-   )]
-   application: String,
-   #[option(
-      key = "minutes",
-      title = "Default time away (minutes)",
-      about = "Used when /away is given no time, from 1 to 1440",
-      usual = 30.0
-   )]
-   minutes:     f64,
-   #[option(
-      key = "reason",
-      title = "Default reason",
-      about = "Shown when /away is given no reason",
-      usual = "Away from the keyboard"
-   )]
-   reason:      String,
+velacord_sdk::options! {
+   application = line,
+      "Application ID",
+      "From discord.com/developers/applications. Name the application Away for the nicest look. Only one activity of your own shows at a time";
+
+   minutes = number(30.0),
+      "Default time away (minutes)",
+      "Used when /away is given no time, from 1 to 1440";
+
+   reason = line("Away from the keyboard"),
+      "Default reason",
+      "Shown when /away is given no reason";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -59,10 +42,9 @@ enum Hook {
    End,
 }
 
-thread_local! {
-   static COMMANDS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
-   static ROUND: Counter<u64> = const { Counter::new(0) };
-   static UNTIL: Counter<u64> = const { Counter::new(0) };
+velacord_sdk::memory! {
+   ROUND: Cell<u64>;
+   UNTIL: Cell<u64>;
 }
 
 fn application(options: &Options) -> Option<u64> {
@@ -74,20 +56,16 @@ fn application(options: &Options) -> Option<u64> {
       .filter(|&id| id != 0)
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "clamped to 1..=1440 first")]
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "it stays between 1 and 1440"
+)]
 fn default_minutes(options: &Options) -> i64 {
    if options.minutes.is_finite() {
       options.minutes.clamp(1.0, 1440.0).round() as i64
    } else {
       30
    }
-}
-
-fn clock(at: u64) -> String {
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0));
-   let local = i64::try_from(at).unwrap_or(0) + offset * 1000;
-   let minutes = local.rem_euclid(DAY_MS) / 60_000;
-   format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 fn problem(err: Trouble) -> &'static str {
@@ -140,8 +118,8 @@ async fn go_away(minutes: Option<i64>, reason: Option<String>) {
       })
       .unwrap_or_else(|| "Away".to_owned());
    let started = app::clock();
-   let until = started + u64::try_from(minutes).unwrap_or(30) * MINUTE_MS;
-   let back = clock(until);
+   let until = started + u64::try_from(minutes).unwrap_or(30) * ONE_MINUTE;
+   let back = clock::time(until);
    let activity = Activity {
       doing:   Doing::Playing,
       details: Some(reason),
@@ -198,46 +176,18 @@ struct AwayPresence;
 )]
 impl Plugin for AwayPresence {
    async fn start() -> Result<(), String> {
-      let mut commands = Vec::new();
-      match commands::add(
-         Hook::Away,
-         "away",
-         "Show friends that you are away for a while",
-         None,
-         &Form::Fields(vec![
-            Field {
-               name: "minutes".to_owned(),
-               about: "How long you will be away".to_owned(),
-               takes: Takes::Whole,
-               needed: false,
-               ..Field::default()
-            },
-            Field {
-               name: "reason".to_owned(),
-               about: "Like Lunch or Walking the dog".to_owned(),
-               takes: Takes::Text,
-               needed: false,
-               ..Field::default()
-            },
-         ]),
-      ) {
-         Ok(command) => commands.push(command),
-         Err(err) => app::note(&format!("away-presence: no /away: {err:?}")),
+      let away = Slash::new("away", "Show friends that you are away for a while")
+         .asks([
+            Field::new(Takes::Whole, "minutes", "How long you will be away"),
+            Field::text("reason", "Like Lunch or Walking the dog"),
+         ])
+         .offer(Hook::Away);
+      let back = Slash::new("back", "Clear your away activity")
+         .asks([])
+         .offer(Hook::Back);
+      if !away && !back {
+         return Err("You can't use commands here".to_owned());
       }
-      match commands::add(
-         Hook::Back,
-         "back",
-         "Clear your away activity",
-         None,
-         &Form::Fields(vec![]),
-      ) {
-         Ok(command) => commands.push(command),
-         Err(err) => app::note(&format!("away-presence: no /back: {err:?}")),
-      }
-      if commands.is_empty() {
-         return Err("Commands are not available here".to_owned());
-      }
-      COMMANDS.set(commands);
       Ok(())
    }
 

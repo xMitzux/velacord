@@ -32,14 +32,14 @@ const STAND_IN: &str = if cfg!(windows) {
 
 pub const CLIENTS: &[&str] = &PROGRAMS;
 pub const LIBRARIES: &[&str] = &[PROGRAMS[0], PROGRAMS[1], STAND_IN];
-pub const MACOS_MALLOC: &str = "MallocNanoZone";
-pub const MACOS_REEXEC: &str = "DISCORD_DESKTOP_MALLOC_REEXEC";
-pub const PLUGIN_BUNDLE: &str = "libplm.plugins.so";
-pub const WASM_SUFFIX: &str = ".wasm";
+pub const MAC_MALLOC: &str = "MallocNanoZone";
+pub const MAC_RESTART: &str = "DISCORD_DESKTOP_MALLOC_REEXEC";
+pub const PLUGIN_KIND: &str = "libplm.plugins.so";
+pub const WASM_ENDING: &str = ".wasm";
 
-pub const GATEWAY_HANDLER_FIELD: usize = size_of::<RawText>();
-pub const RESULT_WORDS: usize = 12;
-pub const REST_WORDS: usize = 4;
+pub const HANDLER_PLACE: usize = size_of::<RawText>();
+pub const ANSWER_WORDS: usize = 12;
+pub const REST_SPACE: usize = 4;
 
 #[derive(
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -61,20 +61,20 @@ pub struct RawText {
 pub struct RawEvent {
    pub name: RawText,
    pub data: RawText,
-   pub rest: [u64; REST_WORDS],
+   pub rest: [u64; REST_SPACE],
 }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct HandlerResult(pub [usize; RESULT_WORDS]);
+pub struct HandlerAnswer(pub [usize; ANSWER_WORDS]);
 
-pub type GatewayHandler =
-   unsafe extern "C" fn(*mut c_void, *const RawEvent, *mut c_void) -> HandlerResult;
+pub type EventHandler =
+   unsafe extern "C" fn(*mut c_void, *const RawEvent, *mut c_void) -> HandlerAnswer;
 
-impl HandlerResult {
+impl HandlerAnswer {
    #[must_use]
    pub const fn ok(word: usize) -> Self {
-      let mut result = Self([0; RESULT_WORDS]);
+      let mut result = Self([0; ANSWER_WORDS]);
       result.0[0] = word;
       result
    }
@@ -105,13 +105,13 @@ mod tests {
 
    #[test]
    fn a_result_is_as_large_as_discords() {
-      assert_eq!(size_of::<HandlerResult>(), 96);
+      assert_eq!(size_of::<HandlerAnswer>(), 96);
    }
 
    #[test]
    fn a_result_starts_with_its_word() {
-      let result = HandlerResult::ok(7);
+      let result = HandlerAnswer::ok(7);
       assert!(result.is(7) && !result.is(0));
-      assert_eq!(result.0[1..], [0; RESULT_WORDS - 1]);
+      assert_eq!(result.0[1..], [0; ANSWER_WORDS - 1]);
    }
 }

@@ -87,12 +87,11 @@ impl People {
    }
 
    pub fn removed(&mut self, relationship: &Tree) {
-      let Some(user) = person_in(relationship) else {
-         return;
-      };
-      self.blocked.remove(&user);
-      let still_ignored = marked_ignored(relationship).unwrap_or(false);
-      put(&mut self.ignored, user, still_ignored);
+      if let Some(user) = person_in(relationship) {
+         let ignored = marked_ignored(relationship) == Some(true);
+         put(&mut self.ignored, user, ignored);
+         self.blocked.remove(&user);
+      }
    }
 
    pub fn hidden(&self, with_ignored: bool) -> BTreeSet<u64> {

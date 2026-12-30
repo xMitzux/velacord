@@ -1,13 +1,8 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::VecDeque,
-};
+use std::collections::VecDeque;
 
 use velacord_sdk::{
    FromJson as _,
+   Hold,
    Spot,
    ToJson as _,
    Verdict,
@@ -26,47 +21,25 @@ use velacord_sdk::{
 const MAX_TRIES: u32 = 4;
 const MAX_WAIT_MS: f64 = 60_000.0;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Limit {
-   #[offer(value = "2000", label = "2,000 characters")]
-   Regular,
-   #[offer(value = "4000", label = "4,000 characters (Nitro)")]
-   Nitro,
-}
+velacord_sdk::options! {
+   limit = one_of Limit {
+      *Regular as "2000" "2,000 characters",
+      Nitro as "4000" "4,000 characters (Nitro)",
+   },
+      "Message size",
+      "The longest message you can send";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Boundary {
-   #[offer(value = "newlines", label = "At line breaks")]
-   Lines,
-   #[offer(value = "spaces", label = "Between words")]
-   Words,
-   #[offer(value = "characters", label = "Exactly at the limit")]
-   Exact,
-}
+   boundary as "split_mode" = one_of Boundary {
+      *Lines as "newlines" "Where a line ends",
+      Words as "spaces" "Between words",
+      Exact as "characters" "Exactly at the limit",
+   },
+      "Where to split",
+      "Where a long message gets cut into parts";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "limit",
-      title = "Message size",
-      about = "The longest message you can send",
-      usual = Limit::Regular
-   )]
-   limit:    Limit,
-   #[option(
-      key = "split_mode",
-      title = "Where to split",
-      about = "Where a long message gets cut into parts",
-      usual = Boundary::Lines
-   )]
-   boundary: Boundary,
-   #[option(
-      key = "send_delay",
-      title = "Pause between parts (seconds)",
-      about = "How long to wait before sending the next part, from 0.5 to 10",
-      usual = 1.0
-   )]
-   delay:    f64,
+   delay as "send_delay" = number(1.0),
+      "Pause between parts (seconds)",
+      "How long to wait before sending the next part, from 0.5 to 10";
 }
 
 #[derive(velacord_sdk::ToJson)]
@@ -75,7 +48,7 @@ struct Outgoing {
 }
 
 #[derive(velacord_sdk::FromJson)]
-struct RateLimit {
+struct AskedTooOften {
    retry_after: f64,
 }
 
@@ -84,10 +57,9 @@ struct Job {
    parts:   Vec<String>,
 }
 
-thread_local! {
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static QUEUE: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
-   static RUNNING: Cell<bool> = const { Cell::new(false) };
+velacord_sdk::memory! {
+   QUEUE: VecDeque<Job>;
+   RUNNING: Cell<bool>;
 }
 
 const fn limit_of(limit: Limit) -> usize {
@@ -145,7 +117,7 @@ fn split(text: &str, limit: usize, boundary: Boundary) -> Vec<String> {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0.5 to 10 seconds"
+   reason = "it stays between 0.5 and 10 seconds"
 )]
 fn pause_ms(seconds: f64) -> u32 {
    let seconds = if seconds.is_finite() {
@@ -161,8 +133,8 @@ fn pause_ms(seconds: f64) -> u32 {
    clippy::cast_sign_loss,
    reason = "clamped to at most one minute"
 )]
-fn retry_ms(body: &str) -> u32 {
-   let seconds = RateLimit::parse(body).map_or(1.0, |limit| limit.retry_after);
+fn next_try(body: &str) -> u32 {
+   let seconds = AskedTooOften::parse(body).map_or(1.0, |limit| limit.retry_after);
    let seconds = if seconds.is_finite() && seconds > 0.0 {
       seconds
    } else {
@@ -186,7 +158,7 @@ async fn post(channel: u64, part: &str) -> bool {
       match sent {
          Ok(response) if (200..300).contains(&response.status) => return true,
          Ok(response) if response.status == 429 => {
-            app::sleep(retry_ms(&response.body.text())).await
+            app::sleep(next_try(&response.body.text())).await
          },
          _ => return false,
       }
@@ -229,7 +201,7 @@ struct SplitLargeMessages;
 )]
 impl Plugin for SplitLargeMessages {
    async fn start() -> Result<(), String> {
-      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
+      typing::follow(0u32, Moment::Send).hold()?;
       Ok(())
    }
 

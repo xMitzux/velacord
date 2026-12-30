@@ -4,12 +4,12 @@ use std::{
    time::Duration,
 };
 
-use crate::RowLook;
+use crate::LookOfRow;
 
 const DECLINED: &str = "missing-plugins-declined.json";
 
 const SETTLE: Duration = Duration::from_secs(20);
-const LOOK_AGAIN: Duration = Duration::from_secs(1);
+const TRY_AGAIN_AFTER: Duration = Duration::from_secs(1);
 const LONGEST_UPDATE: u32 = 180;
 
 pub fn offer() {
@@ -19,7 +19,7 @@ pub fn offer() {
          if !crate::update::busy() {
             break;
          }
-         std::thread::sleep(LOOK_AGAIN);
+         std::thread::sleep(TRY_AGAIN_AFTER);
       }
       for look in [ask_for_outdated, ask] {
          if let Err(err) = look() {
@@ -35,7 +35,7 @@ fn ask_for_outdated() -> Result<(), String> {
    if outdated.is_empty() || crate::update::test_build() {
       return Ok(());
    }
-   let update = crate::update::check_blocking().inspect_err(|_| {
+   let update = crate::update::look_and_wait().inspect_err(|_| {
       crate::toast(
          "Your plugins need their new version, but the update server can't be reached. Check your \
           connection.",
@@ -53,8 +53,8 @@ fn ask_for_outdated() -> Result<(), String> {
          in_words(&ready)
       );
       let answers = [
-         RowLook::new("Get them now", false),
-         RowLook::new("Later", false),
+         LookOfRow::new("Get them now", false),
+         LookOfRow::new("Later", false),
       ];
       let picked = platform
          .choose(
@@ -67,7 +67,7 @@ fn ask_for_outdated() -> Result<(), String> {
          crate::update::apply();
       }
    }
-   if !unknown.is_empty() && crate::first_time("outdated-plugins", &unknown.join("\n")) {
+   if !unknown.is_empty() && crate::never_ran("outdated-plugins", &unknown.join("\n")) {
       log::info!(
          "outdated plugins: {} have no new version",
          unknown.join(", ")
@@ -77,7 +77,7 @@ fn ask_for_outdated() -> Result<(), String> {
           person who made them can build a new version. Your settings are still there.",
          in_words(&unknown)
       );
-      let answers = [RowLook::new("OK", false)];
+      let answers = [LookOfRow::new("OK", false)];
       platform
          .choose(Some("Some plugins are too old"), Some(&message), &answers)
          .map_err(|err| format!("couldn't tell: {err:?}"))?;
@@ -100,14 +100,14 @@ fn in_words(names: &[String]) -> String {
 }
 
 fn ask() -> Result<(), String> {
-   let state = crate::state().ok_or("Velacord has not started")?;
+   let state = crate::state().ok_or("Velacord isn't running yet")?;
    let loaded: BTreeSet<String> = crate::plugins()
       .into_iter()
       .map(|plugin| plugin.name)
       .chain(crate::outdated().into_keys())
       .collect();
    let declined = names(&state.home.join(DECLINED), None);
-   let candidates = names(&state.choices_path(), Some("enabled"));
+   let candidates = names(&state.file_of_choices(), Some("enabled"));
    let missing = gone(&candidates, &loaded, &declined);
    if missing.is_empty() {
       return Ok(());
@@ -135,8 +135,8 @@ fn ask() -> Result<(), String> {
              there."
          )),
          &[
-            RowLook::new("Install them again", false),
-            RowLook::new("Leave them out", false),
+            LookOfRow::new("Install them again", false),
+            LookOfRow::new("Leave them out", false),
          ],
       )
       .map_err(|err| format!("couldn't ask: {err:?}"))?;
@@ -158,7 +158,7 @@ fn gone(candidates: &[String], loaded: &BTreeSet<String>, declined: &[String]) -
 fn install(missing: &[String]) -> Result<(), String> {
    let mut failed = Vec::new();
    for name in missing {
-      if let Err(err) = crate::update::install_listed(name) {
+      if let Err(err) = crate::update::install_by_name(name) {
          log::warn!("missing plugins: {name}: {err}");
          failed.push(crate::display::display_name(name));
       }

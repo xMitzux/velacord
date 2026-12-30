@@ -4,16 +4,17 @@ use std::sync::OnceLock;
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::message::{
    self,
-   MessageBody,
+   BodyOfMessage,
 };
 
 use super::known;
 use crate::{
    detour::Original,
-   host::word_at,
+   host::nth_word,
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
 };
 
@@ -24,34 +25,25 @@ type Built = *mut c_void;
 #[repr(C)]
 struct Built(usize, usize);
 
-type Build = unsafe extern "C" fn(
-   message: *const u8,
-   config: *mut u8,
-   a2: usize,
-   a3: usize,
-   a4: usize,
-   a5: usize,
-   a6: usize,
-   a7: usize,
-) -> Built;
+type Build =
+   unsafe extern "C" fn(*const u8, *mut u8, usize, usize, usize, usize, usize, usize) -> Built;
 
 static BUILD: Original<Build> = Original::new();
-static BODY: OnceLock<MessageBody> = OnceLock::new();
+static BODY: OnceLock<BodyOfMessage> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>, row: usize) {
-   const WHAT: &str = "desktop accessories: message body tint hook failed";
+   const WHAT: &str = "rows: can't follow how message text is drawn";
 
-   let found = located::get("message::message_body", || message::message_body(ix, row));
-   let body = match found {
-      Ok(body) => BODY.get_or_init(|| body),
-      Err(err) => {
-         log::warn!("desktop accessories: {err}, skipping body tint");
-         return;
-      },
+   let found = located::get("message::body_of_message", || {
+      message::body_of_message(ix, row)
+   });
+   let Some(body) = found.or_warn("desktop accessories", "message text keeps its color") else {
+      return;
    };
+   let body = BODY.get_or_init(|| body);
    if unsafe { BUILD.at_entry(image, body.build, build, WHAT) } {
       log::info!(
-         "desktop accessories: hooked message body tint @ {:#x} (msg_id +{:#x}, row_colors +{:#x})",
+         "rows: following message text at {:#x} (message id +{:#x}, colors +{:#x})",
          body.build,
          body.id,
          body.colors
@@ -74,8 +66,8 @@ unsafe extern "C" fn build(
       return original();
    }
    let body = BODY.wait();
-   let id = unsafe { word_at(message, body.id) } as u64;
-   let built = match known::body_color(id) {
+   let id = unsafe { nth_word(message, body.id) } as u64;
+   let built = match known::text_tint(id) {
       Some(color) if !config.is_null() => {
          let place = unsafe { config.add(body.colors) };
          unsafe { with_word(place, |theme| color.over(theme), original) }

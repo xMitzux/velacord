@@ -4,8 +4,6 @@ use std::{
    sync::{
       Arc,
       Mutex,
-      OnceLock,
-      PoisonError,
    },
 };
 
@@ -15,43 +13,41 @@ use image::{
 };
 use phoenix_hook::image::Image;
 
-use crate::picture;
+use crate::{
+   detour::Original,
+   located::{
+      self,
+      LazyMap,
+      OrWarn as _,
+   },
+   picture,
+   switches::locked,
+};
 
-type DecodeFn =
+type DecodeCall =
    unsafe extern "C" fn(*mut [usize; 3], *const u8, usize, u32, u32) -> *mut [usize; 3];
 
 const WIDE: u32 = 1280;
 const TALL: u32 = 720;
 const UNREADABLE: usize = usize::MAX;
 
-static ORIGINAL: OnceLock<DecodeFn> = OnceLock::new();
+static ORIGINAL: Original<DecodeCall> = Original::new();
 static PICTURE: Mutex<Option<Arc<[u8]>>> = Mutex::new(None);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let target = match crate::located::CAMERA_PICTURE.get(ix) {
-      Ok(target) => target,
-      Err(err) => return log::warn!("camera background: {err}"),
-   };
-   let hooked = unsafe {
-      crate::hook_sret::<DecodeFn>(
-         image,
-         target,
-         decode as *const () as usize,
-         "camera background",
-      )
-   };
-   if let Some(original) = hooked {
-      let _ = ORIGINAL.set(original);
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   const WHAT: &str = "camera background";
+   if let Some(target) = located::CAMERA_PICTURE.get(ix).or_warn(WHAT, "") {
+      unsafe { ORIGINAL.at_builder(image, target, decode, WHAT) };
    }
 }
 
 pub fn ready() -> bool {
-   ORIGINAL.get().is_some()
+   ORIGINAL.is_hooked()
 }
 
 pub fn show(file: Option<&Path>) -> Result<(), String> {
    let next = file.map(prepared).transpose()?;
-   *PICTURE.lock().unwrap_or_else(PoisonError::into_inner) = next;
+   *locked(&PICTURE) = next;
    Ok(())
 }
 
@@ -72,11 +68,8 @@ extern "C" fn decode(
    wide: u32,
    tall: u32,
 ) -> *mut [usize; 3] {
-   let original = ORIGINAL.wait();
-   let own = PICTURE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
+   let original = ORIGINAL.function();
+   let own = locked(&PICTURE).clone();
    if let Some(own) = own {
       let done = unsafe { original(out, own.as_ptr(), own.len(), wide, tall) };
       if unsafe { (*out)[0] } != UNREADABLE {

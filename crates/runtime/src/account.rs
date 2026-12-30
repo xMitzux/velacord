@@ -25,7 +25,7 @@ const LOOKS: u32 = 10;
 const BETWEEN_LOOKS: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrontAccount {
+pub enum AccountInFront {
    NotReady,
    Untracked,
    User(u64),
@@ -37,8 +37,8 @@ static FRONT: Front = Front(AtomicU64::new(0));
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 
 impl Front {
-   fn another(&self, seen: FrontAccount) -> Option<u64> {
-      let FrontAccount::User(user) = seen else {
+   fn another(&self, seen: AccountInFront) -> Option<u64> {
+      let AccountInFront::User(user) = seen else {
          return None;
       };
       let first = self
@@ -47,7 +47,7 @@ impl Front {
       first.err().filter(|&front| front != user).map(|_| user)
    }
 
-   fn follow(&self, look: impl Fn() -> FrontAccount, wait: impl Fn(), mut tell: impl FnMut(u64)) {
+   fn follow(&self, look: impl Fn() -> AccountInFront, wait: impl Fn(), mut tell: impl FnMut(u64)) {
       while let Some(user) = self.another(look()) {
          let stays = |_| {
             wait();
@@ -61,21 +61,21 @@ impl Front {
    }
 }
 
-fn on_screen() -> FrontAccount {
-   crate::platform().map_or(FrontAccount::NotReady, Platform::front_account)
+fn on_screen() -> AccountInFront {
+   crate::platform().map_or(AccountInFront::NotReady, Platform::account_in_front)
 }
 
 #[must_use]
-pub fn current_user() -> Option<u64> {
+pub fn person_signed_in() -> Option<u64> {
    let seen = on_screen();
-   if let FrontAccount::User(user) = seen {
+   if let AccountInFront::User(user) = seen {
       if FRONT.another(seen).is_some() {
-         nudge_now();
+         wake_up_now();
       }
       return Some(user);
    }
-   let files = crate::state()?.files_dir();
-   crate::store::current_user(&files)
+   let files = crate::state()?.folder_for_files();
+   crate::store::person_signed_in(&files)
 }
 
 pub fn nudge() {
@@ -86,11 +86,11 @@ pub fn nudge() {
    if last.is_none_or(|last| last.elapsed() >= BETWEEN_NUDGES) {
       *last = Some(Instant::now());
       drop(last);
-      nudge_now();
+      wake_up_now();
    }
 }
 
-pub fn nudge_now() {
+pub fn wake_up_now() {
    if ASKED.fetch_add(1, Ordering::AcqRel) == 0 {
       crate::wasm::session::detach(answer);
    }
@@ -111,11 +111,11 @@ fn answer() {
 }
 
 fn tell(user: u64) {
-   log::info!("account: another signed-in account came to the front");
+   log::info!("you switched to another account");
    let Some(host) = crate::wasm::host() else {
       return;
    };
-   host.account_switched(user);
+   host.other_account(user);
 }
 
 #[cfg(test)]
@@ -124,7 +124,7 @@ mod tests {
 
    use super::*;
 
-   fn told(seen: &[(FrontAccount, u32)]) -> Vec<u64> {
+   fn told(seen: &[(AccountInFront, u32)]) -> Vec<u64> {
       let front = Front(AtomicU64::new(0));
       let mut told = Vec::new();
       let time = Cell::new(0);
@@ -146,7 +146,7 @@ mod tests {
 
    const NOBODY: [u64; 0] = [];
 
-   use FrontAccount::{
+   use AccountInFront::{
       NotReady,
       Untracked,
       User,

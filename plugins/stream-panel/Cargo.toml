@@ -1,8 +1,9 @@
 lib.crate-type = ["cdylib"]
+dependencies.image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "stream-panel"
-version = "1.0.0"
+version = "1.1.0"
 publish.workspace = true
 edition.workspace = true

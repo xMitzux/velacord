@@ -19,7 +19,7 @@ pub fn stamp(path: &str) -> Option<String> {
 }
 
 pub fn save(path: &Path, places: &impl Serialize) -> io::Result<()> {
-   crate::atomic_file::replace(path, &serde_json::to_vec(places)?)
+   crate::whole_file::replace(path, &serde_json::to_vec(places)?)
 }
 
 #[must_use]

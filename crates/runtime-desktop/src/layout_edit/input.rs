@@ -76,7 +76,7 @@ mod windows {
    const FRAME_DOWN: u32 = 0x00A1;
    const FRAME_DOUBLE: u32 = 0x00A3;
    const FRAME_LAST: u32 = 0x00A9;
-   const KEY_DOWN: u32 = 0x0100;
+   const KEY_PRESSED: u32 = 0x0100;
    const SYSTEM_KEY_DOWN: u32 = 0x0104;
    const LAST_KEY: u32 = 0x0109;
    const F4: usize = 0x73;
@@ -110,7 +110,11 @@ mod windows {
       }
       let mut found = (0isize, 0i64);
       unsafe {
-         EnumThreadWindows(GetCurrentThreadId(), biggest, (&raw mut found).addr().cast_signed());
+         EnumThreadWindows(
+            GetCurrentThreadId(),
+            biggest,
+            (&raw mut found).addr().cast_signed(),
+         );
       }
       if found.0 == 0 {
          return false;
@@ -135,8 +139,11 @@ mod windows {
       }
    }
 
-   #[expect(clippy::cast_precision_loss, reason = "screen sizes stay far below 2^24")]
-   pub fn window_size() -> Option<[f32; 2]> {
+   #[expect(
+      clippy::cast_precision_loss,
+      reason = "screen sizes stay far below 2^24"
+   )]
+   pub fn size_of_window() -> Option<[f32; 2]> {
       let hwnd = WINDOW.load(Ordering::Acquire);
       let mut area = Area::default();
       if hwnd == 0 || unsafe { GetClientRect(hwnd, &raw mut area) } == 0 {
@@ -146,7 +153,10 @@ mod windows {
       Some([area.right as f32 / scale, area.bottom as f32 / scale])
    }
 
-   #[expect(clippy::cast_possible_truncation, reason = "both coordinates are 16 bit words")]
+   #[expect(
+      clippy::cast_possible_truncation,
+      reason = "both coordinates are 16 bit words"
+   )]
    const fn packed(lparam: isize) -> Spot {
       Spot {
          x: (lparam & 0xFFFF) as u16 as i16 as i32,
@@ -154,7 +164,10 @@ mod windows {
       }
    }
 
-   #[expect(clippy::cast_precision_loss, reason = "screen coordinates stay far below 2^24")]
+   #[expect(
+      clippy::cast_precision_loss,
+      reason = "screen coordinates stay far below 2^24"
+   )]
    fn point(hwnd: isize, lparam: isize, screen: bool) -> Point {
       let mut spot = packed(lparam);
       if screen {
@@ -178,7 +191,9 @@ mod windows {
          ..
       } = *message;
       match message {
-         MOVE => layout_edit::pointer_moved(point(hwnd, lparam, false), wparam & 1 != 0, pressed(ALT)),
+         MOVE => {
+            layout_edit::pointer_moved(point(hwnd, lparam, false), wparam & 1 != 0, pressed(ALT))
+         },
          DOWN | DOUBLE => {
             unsafe { SetCapture(hwnd) };
             layout_edit::pointer_down(point(hwnd, lparam, false));
@@ -205,11 +220,11 @@ mod windows {
             true
          },
          SYSTEM_KEY_DOWN if wparam == F4 => false,
-         KEY_DOWN | SYSTEM_KEY_DOWN => {
+         KEY_PRESSED | SYSTEM_KEY_DOWN => {
             key(wparam);
             true
          },
-         KEY_DOWN..=LAST_KEY => true,
+         KEY_PRESSED..=LAST_KEY => true,
          _ => false,
       }
    }
@@ -249,9 +264,9 @@ mod windows {
 
 #[cfg(windows)]
 pub use windows::{
+   size_of_window,
    start,
    stop,
-   window_size,
 };
 
 #[cfg(not(windows))]
@@ -263,6 +278,6 @@ pub const fn start() -> bool {
 pub const fn stop() {}
 
 #[cfg(not(windows))]
-pub const fn window_size() -> Option<Point> {
+pub const fn size_of_window() -> Option<Point> {
    None
 }

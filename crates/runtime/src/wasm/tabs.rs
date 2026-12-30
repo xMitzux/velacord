@@ -33,7 +33,7 @@ impl Drop for Tab {
       if TABS.remove(self.0.id).is_some()
          && let Some(platform) = crate::platform()
       {
-         platform.tab_removed(&self.0);
+         platform.plugin_tab_left(&self.0);
       }
    }
 }
@@ -54,7 +54,7 @@ impl Guest {
          priority,
       };
       TABS.add(tab.id, self.target(tag), ());
-      if let Err(refused) = platform.tab_added(&tab) {
+      if let Err(refused) = platform.plugin_tab_came(&tab) {
          TABS.remove(tab.id);
          return Err(refused.into());
       }
@@ -78,14 +78,13 @@ impl HostTab for Guest {
       self.may_show(picture(&icon))?;
       let Tab(tab) = self.table.get_mut(&tab).map_err(|_| Trouble::Failed)?;
       tab.icon = Some(icon.into());
-      platform.tab_removed(tab);
-      platform.tab_added(tab)?;
+      platform.plugin_tab_left(tab);
+      platform.plugin_tab_came(tab)?;
       Ok(())
    }
 
    fn drop(&mut self, tab: Resource<Tab>) -> wasmtime::Result<()> {
-      self.table.delete(tab)?;
-      Ok(())
+      self.release(tab)
    }
 }
 

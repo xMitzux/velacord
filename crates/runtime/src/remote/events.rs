@@ -11,9 +11,9 @@ use serde_json::value::{
 
 use super::{
    Reply,
+   answer_json,
    enabled,
-   ok_json,
-   query_param,
+   value_in_query,
 };
 use crate::shared::held;
 
@@ -44,7 +44,7 @@ pub fn record(event: &impl Serialize) {
    }
    match to_raw_value(event) {
       Ok(event) => add(&mut held(&EVENTS), event),
-      Err(error) => log::warn!("remote: a debug entry did not serialize: {error}"),
+      Err(error) => log::warn!("debug shell: an entry can't be written as JSON: {error}"),
    }
 }
 
@@ -53,16 +53,16 @@ fn add(events: &mut Events, event: Box<RawValue>) {
    events.push_front(event);
 }
 
-pub fn clear_events() {
+pub fn empty_events() {
    held(&EVENTS).clear();
 }
 
 pub(super) fn recent(query: &str) -> Reply {
-   let wanted = query_param(query, "match").unwrap_or_default();
-   let limit = query_param(query, "limit").and_then(|limit| limit.parse().ok());
+   let wanted = value_in_query(query, "match").unwrap_or_default();
+   let limit = value_in_query(query, "limit").and_then(|limit| limit.parse().ok());
    let events = held(&EVENTS);
    let found = events.iter().filter(|event| event.get().contains(&wanted));
-   ok_json(&found.take(limit.unwrap_or(SHOWN)).collect::<Vec<_>>())
+   answer_json(&found.take(limit.unwrap_or(SHOWN)).collect::<Vec<_>>())
 }
 
 #[cfg(test)]

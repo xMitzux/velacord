@@ -32,10 +32,11 @@ use phoenix_runtime::{
 };
 
 use super::proc;
+use crate::library::Library;
 
 const FRESH: Duration = Duration::from_millis(500);
 const STALE: Duration = Duration::from_secs(30);
-const ANSWER_WAIT: Duration = Duration::from_secs(1);
+const ANSWER_LIMIT: Duration = Duration::from_secs(1);
 const FAILURES_MOST: u32 = 3;
 
 fn processes() -> impl Iterator<Item = u32> {
@@ -199,7 +200,7 @@ fn mutter_idle() -> Option<u64> {
    let done = loop {
       match child.try_wait() {
          Ok(Some(status)) => break status.success(),
-         Ok(None) if started.elapsed() < ANSWER_WAIT => thread::sleep(Duration::from_millis(10)),
+         Ok(None) if started.elapsed() < ANSWER_LIMIT => thread::sleep(Duration::from_millis(10)),
          _ => break false,
       }
    };
@@ -234,55 +235,47 @@ struct Screen {
 
 impl Screen {
    fn open() -> Option<Self> {
+      let x11 = Library::open(c"libX11.so.6");
+      let Some((x11, saver)) = x11.zip(Library::open(c"libXss.so.1")) else {
+         log::info!("idle time: libX11 or libXss is missing");
+         return None;
+      };
+      unsafe { Self::through(&x11, &saver) }
+   }
+
+   unsafe fn through(x11: &Library, saver: &Library) -> Option<Self> {
+      type Open = unsafe extern "C" fn(*const c_char) -> Display;
+      type RootOf = unsafe extern "C" fn(Display) -> c_ulong;
+      type Close = unsafe extern "C" fn(Display) -> c_int;
+      type Present = unsafe extern "C" fn(Display, *mut c_int, *mut c_int) -> c_int;
+      type MakeInfo = unsafe extern "C" fn() -> *mut SaverInfo;
+
       unsafe {
-         let x11 = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_NOW);
-         let saver = libc::dlopen(c"libXss.so.1".as_ptr(), libc::RTLD_NOW);
-         if x11.is_null() || saver.is_null() {
-            log::info!("idle time: libX11 or libXss is missing");
-            return None;
-         }
-         let open = libc::dlsym(x11, c"XOpenDisplay".as_ptr());
-         let root = libc::dlsym(x11, c"XDefaultRootWindow".as_ptr());
-         let close = libc::dlsym(x11, c"XCloseDisplay".as_ptr());
-         let present = libc::dlsym(saver, c"XScreenSaverQueryExtension".as_ptr());
-         let alloc = libc::dlsym(saver, c"XScreenSaverAllocInfo".as_ptr());
-         let query = libc::dlsym(saver, c"XScreenSaverQueryInfo".as_ptr());
-         if [open, root, close, present, alloc, query]
-            .iter()
-            .any(|found| found.is_null())
-         {
-            return None;
-         }
-         let open: unsafe extern "C" fn(*const c_char) -> Display = std::mem::transmute(open);
-         let root: unsafe extern "C" fn(Display) -> c_ulong = std::mem::transmute(root);
-         let close: unsafe extern "C" fn(Display) -> c_int = std::mem::transmute(close);
-         let present: unsafe extern "C" fn(Display, *mut c_int, *mut c_int) -> c_int =
-            std::mem::transmute(present);
-         let alloc: unsafe extern "C" fn() -> *mut SaverInfo = std::mem::transmute(alloc);
-         let query = std::mem::transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(Display, c_ulong, *mut SaverInfo) -> c_int,
-         >(query);
+         let open: Open = x11.get(c"XOpenDisplay").ok()?;
+         let root_of: RootOf = x11.get(c"XDefaultRootWindow").ok()?;
+         let close: Close = x11.get(c"XCloseDisplay").ok()?;
+         let present: Present = saver.get(c"XScreenSaverQueryExtension").ok()?;
+         let make_info: MakeInfo = saver.get(c"XScreenSaverAllocInfo").ok()?;
+         let query = saver.get(c"XScreenSaverQueryInfo").ok()?;
+
          let display = open(ptr::null());
          if display.is_null() {
             return None;
          }
          let (mut event, mut error) = (0, 0);
-         let info = if present(display, &raw mut event, &raw mut error) == 0 {
-            ptr::null_mut()
-         } else {
-            alloc()
-         };
-         if info.is_null() {
-            close(display);
-            return None;
+         if present(display, &raw mut event, &raw mut error) != 0 {
+            let info = make_info();
+            if !info.is_null() {
+               return Some(Self {
+                  display,
+                  root: root_of(display),
+                  info,
+                  query,
+               });
+            }
          }
-         Some(Self {
-            display,
-            root: root(display),
-            info,
-            query,
-         })
+         close(display);
+         None
       }
    }
 

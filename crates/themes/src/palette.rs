@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::{
    Color,
-   ThemeMode,
+   LightOrDark,
    spec::RADIUS_SCALE,
    variables::Values,
 };
@@ -46,12 +46,12 @@ impl Theme<'_> {
             .into_iter()
             .collect();
       };
-      let lower = lower.unwrap_or_else(|| main.shift_lightness(-0.03));
-      let lowest = lowest.unwrap_or_else(|| lower.shift_lightness(-0.03));
-      let raised = raised.unwrap_or_else(|| main.shift_lightness(0.05 * self.up));
-      let higher = raised.shift_lightness(0.04 * self.up);
-      let hovered = main.shift_lightness(0.04 * self.up);
-      let pressed = main.shift_lightness(0.07 * self.up);
+      let lower = lower.unwrap_or_else(|| main.move_lightness(-0.03));
+      let lowest = lowest.unwrap_or_else(|| lower.move_lightness(-0.03));
+      let raised = raised.unwrap_or_else(|| main.move_lightness(0.05 * self.up));
+      let higher = raised.move_lightness(0.04 * self.up);
+      let hovered = main.move_lightness(0.04 * self.up);
+      let pressed = main.move_lightness(0.07 * self.up);
       vec![
          (lowest, &[
             "background-base-lowest",
@@ -90,7 +90,7 @@ impl Theme<'_> {
             "bg-surface-raised",
          ]),
          (higher, &["background-surface-higher"]),
-         (higher.shift_lightness(0.03 * self.up), &[
+         (higher.move_lightness(0.03 * self.up), &[
             "background-surface-highest",
          ]),
          (main.mix(raised, 0.55).with_alpha(128), &[
@@ -114,7 +114,11 @@ impl Theme<'_> {
       else {
          return Vec::new();
       };
-      let away = if accent.to_hsla().l > 0.55 { -1.0 } else { 1.0 };
+      let away = if accent.into_hsla().l > 0.55 {
+         -1.0
+      } else {
+         1.0
+      };
       vec![
          (accent, &[
             "background-brand",
@@ -129,16 +133,16 @@ impl Theme<'_> {
             "control-primary-background-default",
          ]),
          (accent.with_alpha(52), &["mention-background"]),
-         (accent.readable_foreground(), &[
+         (accent.text_that_reads_on(), &[
             "button-filled-brand-text",
             "control-primary-text-default",
          ]),
-         (accent.shift_lightness(0.06 * away), &[
+         (accent.move_lightness(0.06 * away), &[
             "brand-560",
             "button-filled-brand-background-hover",
             "control-primary-background-hover",
          ]),
-         (accent.shift_lightness(0.11 * away), &[
+         (accent.move_lightness(0.11 * away), &[
             "brand-600",
             "button-filled-brand-background-active",
             "control-primary-background-active",
@@ -149,7 +153,7 @@ impl Theme<'_> {
    fn texts(&self) -> Vec<Paint> {
       let mut paints: Vec<Paint> = Vec::new();
       if let Some(text) = self.first("--text-normal --text-primary --text-1 --text-2") {
-         let strong = text.shift_lightness(0.06 * self.up);
+         let strong = text.move_lightness(0.06 * self.up);
          paints.extend::<[Paint; 2]>([
             (text, &[
                "icon-default",
@@ -164,7 +168,7 @@ impl Theme<'_> {
                "text-strong",
             ]),
          ]);
-         if self.up < 0.0 || text.to_hsla().l < 0.5 {
+         if self.up < 0.0 || text.into_hsla().l < 0.5 {
             paints.extend::<[Paint; 4]>([
                (text, &[
                   "badge-common-text",
@@ -205,7 +209,7 @@ impl Theme<'_> {
                "input-placeholder-text-default",
                "interactive-text-muted",
             ]),
-            (quiet.shift_lightness(-0.05 * self.up), &[
+            (quiet.move_lightness(-0.05 * self.up), &[
                "icon-subtle",
                "text-subtle",
             ]),
@@ -227,15 +231,15 @@ impl Theme<'_> {
          ]),
          (line, &["border-normal", "border-subtle"]),
          (line.with_alpha(line.a / 2), &["border-faint"]),
-         (line.shift_lightness(0.08 * self.up), &["border-strong"]),
+         (line.move_lightness(0.08 * self.up), &["border-strong"]),
       ]
    }
 }
 
-pub fn tokens(values: &Values, mode: ThemeMode) -> BTreeMap<String, Color> {
+pub fn tokens(values: &Values, mode: LightOrDark) -> BTreeMap<String, Color> {
    let theme = Theme {
       values,
-      up: if mode == ThemeMode::Dark { 1.0 } else { -1.0 },
+      up: if mode == LightOrDark::Dark { 1.0 } else { -1.0 },
    };
    let derived = [
       theme.surfaces(),
@@ -260,7 +264,7 @@ pub fn tokens(values: &Values, mode: ThemeMode) -> BTreeMap<String, Color> {
 mod tests {
    use super::*;
 
-   fn painted(values: &[(&str, &str)], mode: ThemeMode) -> BTreeMap<String, Color> {
+   fn painted(values: &[(&str, &str)], mode: LightOrDark) -> BTreeMap<String, Color> {
       tokens(
          &values
             .iter()
@@ -273,7 +277,7 @@ mod tests {
    #[test]
    fn one_background_gives_a_whole_set_of_layers() {
       let light = |tokens: &BTreeMap<String, Color>, name: &str| {
-         tokens[&format!("background-{name}")].to_hsla().l
+         tokens[&format!("background-{name}")].into_hsla().l
       };
       let layers = |tokens| {
          [
@@ -286,19 +290,23 @@ mod tests {
          ]
          .map(|name| light(&tokens, name))
       };
-      let dark = layers(painted(&[("--bg-primary", "#8090a0")], ThemeMode::Dark));
+      let dark = layers(painted(&[("--bg-primary", "#8090a0")], LightOrDark::Dark));
       assert!(dark.is_sorted_by(|a, b| a < b), "{dark:?}");
       let [lowest, lower, low, high, higher, highest] =
-         layers(painted(&[("--bg-3", "#8090a0")], ThemeMode::Light));
+         layers(painted(&[("--bg-3", "#8090a0")], LightOrDark::Light));
       assert!(lowest < lower && lower < low && highest < higher && higher < high && high < low);
       for name in ["--background-secondary", "--bg-1", "--background-floating"] {
          assert_eq!(
-            painted(&[(name, "#8090a0")], ThemeMode::Dark)["background-base-low"],
+            painted(&[(name, "#8090a0")], LightOrDark::Dark)["background-base-low"],
             Color::rgb(0x80, 0x90, 0xA0)
          );
       }
       assert_eq!(
-         painted(&[("--channeltextarea-background", "red")], ThemeMode::Dark).len(),
+         painted(
+            &[("--channeltextarea-background", "red")],
+            LightOrDark::Dark
+         )
+         .len(),
          2
       );
    }
@@ -306,8 +314,8 @@ mod tests {
    #[test]
    fn an_accent_moves_away_from_its_own_side() {
       for (accent, brighter) in [("#202080", true), ("#c0c0ff", false)] {
-         let tokens = painted(&[("--accent", accent)], ThemeMode::Dark);
-         let light = |name: &str| tokens[name].to_hsla().l;
+         let tokens = painted(&[("--accent", accent)], LightOrDark::Dark);
+         let light = |name: &str| tokens[name].into_hsla().l;
          assert_eq!(light("brand-560") > light("brand-500"), brighter);
          assert_eq!(light("brand-600") > light("brand-560"), brighter);
          assert_eq!(
@@ -322,9 +330,9 @@ mod tests {
       let has_buttons = |text: &str, mode| {
          painted(&[("--text-normal", text)], mode).contains_key("badge-common-text")
       };
-      assert!(!has_buttons("#eeeeee", ThemeMode::Dark));
-      assert!(has_buttons("#222222", ThemeMode::Dark));
-      assert!(has_buttons("#eeeeee", ThemeMode::Light));
+      assert!(!has_buttons("#eeeeee", LightOrDark::Dark));
+      assert!(has_buttons("#222222", LightOrDark::Dark));
+      assert!(has_buttons("#eeeeee", LightOrDark::Light));
    }
 
    #[test]
@@ -338,7 +346,7 @@ mod tests {
          ("--radius-scale", "1.5"),
          ("--own-token", "gold"),
       ];
-      let tokens = painted(&values, ThemeMode::Dark);
+      let tokens = painted(&values, LightOrDark::Dark);
       assert_eq!(tokens["background-base-low"], Color::rgb(0x12, 0x34, 0x56));
       assert_eq!(tokens["background-primary"], Color::rgb(0x10, 0x10, 0x10));
       assert_eq!(tokens["border-faint"], Color::rgba(255, 255, 255, 64));

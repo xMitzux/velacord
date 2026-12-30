@@ -1,31 +1,28 @@
-mod cache;
 mod notice;
 mod opts;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
+   Hold,
    app,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   names,
+   options,
    options::{
-      self,
       IdKind,
+      OptionRow,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
+   wording,
 };
 
 const MESSAGES: u32 = 1;
@@ -41,20 +38,19 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
    options: Options,
    seen:    VecDeque<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_options() -> Options {
    Options {
       bots:    opts::flag("bots", false),
       open:    opts::flag("open", false),
-      ignored: cache::id_list(&opts::words("ignoredServers", "")),
+      ignored: wording::ids(&opts::words("ignoredServers", "")),
    }
 }
 
@@ -74,7 +70,7 @@ async fn on_message(payload: &Heard) {
    if !notice::replies_to_me(&json, me) || notice::mentions_me(&json, me) {
       return;
    }
-   let guild = notice::guild_of(&json);
+   let guild = json.guild();
    let Some(guild) = guild else {
       return;
    };
@@ -98,8 +94,8 @@ async fn on_message(payload: &Heard) {
    if !fresh {
       return;
    }
-   let name = notice::author_name(&json);
-   let place = cache::place_label(channel, Some(guild)).await;
+   let name = names::speaker(&json);
+   let place = names::place(channel, Some(guild)).await;
    screen::notify(&Note::new(
       &format!("{name} replied to you without a ping"),
       &format!("In {place}: {}", notice::preview(&json, PREVIEW)),
@@ -117,31 +113,36 @@ struct SilentReplyAlert;
 impl Plugin for SilentReplyAlert {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::switch(
-            "bots",
-            "Also replies from bots",
-            "Tell me when a bot replies to me without a ping",
+         OptionRow::switch(
+            [
+               "bots",
+               "Also replies from bots",
+               "Tell me when a bot replies to me without a ping",
+            ],
             false,
          ),
-         opts::switch(
-            "open",
-            "Also in the chat I have open",
-            "Tell me even when I am looking at that channel already",
+         OptionRow::switch(
+            [
+               "open",
+               "Also in the chat I have open",
+               "Tell me even when I am looking at that channel already",
+            ],
             false,
          ),
-         opts::text(
-            "ignoredServers",
-            "Ignored servers",
-            "No alerts for replies in these servers",
+         OptionRow::line(
+            [
+               "ignoredServers",
+               "Ignored servers",
+               "No alerts for replies in these servers",
+            ],
             "",
          ),
       ]);
       opts::id_lists(&[("ignoredServers", IdKind::Servers)]);
       let all = Only::ALL;
-      let hook = events::listen(MESSAGES, "MESSAGE_CREATE", all)
-         .map_err(|_| "This Discord version doesn't share new messages with plugins".to_owned())?;
+      events::listen(MESSAGES, "MESSAGE_CREATE", all)
+         .needed("This Discord version doesn't share new messages with plugins")?;
       STATE.with_borrow_mut(|state| {
-         state.hooks = vec![hook];
          state.options = load_options();
       });
       Ok(())

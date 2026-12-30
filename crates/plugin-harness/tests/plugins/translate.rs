@@ -6,7 +6,7 @@ use log::{
 };
 use phoenix_runtime::{
    Decoration,
-   MenuTarget,
+   WhereInMenu,
    console::{
       self,
       Twofold,
@@ -37,7 +37,7 @@ fn google_reads(app: &App, language: &str) {
 }
 
 fn translate(app: &App, text: &str) -> Vec<String> {
-   app.row(MenuTarget::Message)
+   app.row(WhereInMenu::Message)
       .press(&Message::new(900).text(text));
    app.drawn(Decoration::MessageContent, 900)
 }
@@ -45,7 +45,7 @@ fn translate(app: &App, text: &str) -> Vec<String> {
 #[test]
 fn shows_only_on_a_message_with_text() {
    with_plugin(|app| {
-      let row = app.row(MenuTarget::Message);
+      let row = app.row(WhereInMenu::Message);
       assert!(row.shows_on(&Message::new(900).text("hola")));
       assert!(!row.shows_on(&Message::new(901)));
    });
@@ -63,7 +63,7 @@ fn draws_the_translation_under_the_message() {
 fn says_when_the_message_is_in_the_target_language() {
    with_plugin(|app| {
       google_reads(app, "en");
-      assert_eq!(translate(app, "hello"), ["Already in English"]);
+      assert_eq!(translate(app, "hello"), ["This is English already"]);
    });
 }
 

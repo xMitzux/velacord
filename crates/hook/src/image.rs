@@ -15,10 +15,10 @@ pub use crate::{
       Pdata,
       Unwind,
    },
-   memory::swap_words,
+   memory::exchange_words,
    patch::{
-      sret_callee,
-      sret_caller,
+      answers_by_place,
+      calls_by_place,
    },
 };
 use crate::search::Remembered;
@@ -40,7 +40,7 @@ impl BuildId {
    }
 
    #[must_use]
-   pub fn from_notes(notes: &[u8]) -> Option<Self> {
+   pub fn out_of_notes(notes: &[u8]) -> Option<Self> {
       const BUILD_ID: u32 = 3;
       const OWNER: &[u8] = b"GNU\0";
 
@@ -149,7 +149,7 @@ impl Image<'_> {
    }
 
    #[must_use]
-   pub fn is_code(&self, addr: usize) -> bool {
+   pub fn is_made_of_code(&self, addr: usize) -> bool {
       self.code().any(|segment| segment.contains(addr))
    }
 
@@ -170,7 +170,7 @@ impl Image<'_> {
    }
 
    #[must_use]
-   pub fn read_usize(&self, addr: usize) -> Option<usize> {
+   pub fn one_word_from(&self, addr: usize) -> Option<usize> {
       let bytes = self.read(addr, WORD)?.first_chunk()?;
       Some(usize::from_le_bytes(*bytes))
    }
@@ -197,9 +197,9 @@ mod tests {
       let mut notes = note(b"stapsdt\0", 3, &[9; 7]);
       notes.extend(note(b"GNU\0", 1, &[1; 16]));
       notes.extend(note(b"GNU\0", 3, &[0xAB, 1, 2]));
-      assert_eq!(BuildId::from_notes(&notes).unwrap().to_string(), "ab0102");
-      assert_eq!(BuildId::from_notes(&notes[..notes.len() - 4]), None);
-      assert_eq!(BuildId::from_notes(&[]), None);
+      assert_eq!(BuildId::out_of_notes(&notes).unwrap().to_string(), "ab0102");
+      assert_eq!(BuildId::out_of_notes(&notes[..notes.len() - 4]), None);
+      assert_eq!(BuildId::out_of_notes(&[]), None);
    }
 
    #[test]
@@ -219,8 +219,8 @@ mod tests {
       assert_eq!(image.read(0x108, 2), None);
       assert_eq!(image.read(0x100, usize::MAX), None);
       assert_eq!(image.read_u32(0x101), Some(0x0504_0302));
-      assert_eq!(image.read_usize(0x101), Some(0x0908_0706_0504_0302));
-      assert_eq!(image.read_usize(0x102), None);
-      assert!(!image.is_code(0x100));
+      assert_eq!(image.one_word_from(0x101), Some(0x0908_0706_0504_0302));
+      assert_eq!(image.one_word_from(0x102), None);
+      assert!(!image.is_made_of_code(0x100));
    }
 }

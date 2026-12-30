@@ -25,7 +25,7 @@ pub use banner::build;
 
 pub const DURATION: Duration = Duration::from_secs(5);
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Notice {
    pub actions:   Vec<NoticeButton>,
    pub picture:   Option<Picture>,
@@ -52,13 +52,11 @@ pub struct NoticeButton {
 impl Notice {
    pub fn plain(source: &str, title: &str, body: Option<&str>) -> Self {
       Self {
-         source:    source.into(),
-         title:     title.into(),
-         body:      body.map(Into::into),
-         accent:    None,
+         source: source.into(),
+         title: title.into(),
+         body: body.map(Into::into),
          stays_for: Some(DURATION),
-         picture:   None,
-         actions:   Vec::new(),
+         ..Self::default()
       }
    }
 }
@@ -165,7 +163,7 @@ pub fn enable(has_frames: bool) {
       return;
    }
    thread::spawn(move || keep_time(has_frames));
-   phoenix_ui_desktop::show_in_app(|title, body| {
+   phoenix_ui_desktop::show_inside(|title, body| {
       let notice = Notice::plain("Velacord", title, body);
       show(notice).is_some()
    });
@@ -176,11 +174,11 @@ pub fn show(notice: Notice) -> Option<u64> {
       return None;
    }
    let id = locked(&BOARD).add(notice);
-   modal::refresh_overlays();
+   modal::redraw_overlays();
    Some(id)
 }
 
-pub fn show_when_ready(notice: Notice, wait: Duration) -> Option<u64> {
+pub fn show_once_possible(notice: Notice, wait: Duration) -> Option<u64> {
    const PAUSE: Duration = Duration::from_millis(250);
 
    let start = Instant::now();
@@ -192,7 +190,7 @@ pub fn show_when_ready(notice: Notice, wait: Duration) -> Option<u64> {
 
 fn dismiss(id: u64) -> Option<Held> {
    let held = locked(&BOARD).remove(id);
-   modal::refresh_overlays();
+   modal::redraw_overlays();
    held
 }
 
@@ -220,7 +218,7 @@ fn keep_time(has_frames: bool) {
       if has_ended || step.is_some_and(|step| step <= now) {
          step = None;
          drop(board);
-         modal::refresh_overlays();
+         modal::redraw_overlays();
          continue;
       }
       let next = board.next_end().into_iter().chain(step).min();

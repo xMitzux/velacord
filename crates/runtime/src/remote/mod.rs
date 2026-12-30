@@ -7,25 +7,25 @@ mod shown;
 
 use serde::Serialize;
 
-pub(crate) use self::http::percent_decode;
+pub(crate) use self::http::undo_percent;
 pub use self::{
    events::{
       Trace,
-      clear_events,
+      empty_events,
       record,
    },
-   guard::random_token,
+   guard::fresh_token,
    http::{
       Request,
-      query_param,
+      value_in_query,
    },
    shell::{
-      dashboard_url,
+      check_token,
       enabled,
-      ensure_started,
-      require_token,
+      link_to_dashboard,
       set_enabled,
       set_flag,
+      start_if_needed,
    },
 };
 use crate::ButtonSpot;
@@ -60,7 +60,7 @@ pub enum Done<'a> {
    Staff(bool),
 }
 
-pub fn ok_json(value: &impl Serialize) -> Reply {
+pub fn answer_json(value: &impl Serialize) -> Reply {
    serde_json::to_vec_pretty(value).map_or_else(
       |error| err(FAILED, &error.to_string()),
       |json| (OK, JSON, json),

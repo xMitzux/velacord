@@ -7,8 +7,8 @@ use crate::host::{
    Heap,
    Parts,
    WORD,
+   nth_word,
    put_word,
-   word_at,
 };
 
 pub const NAME: &str = "Velacord";
@@ -33,7 +33,7 @@ impl Sections<'_> {
          return false;
       };
       let is_builtin =
-         |&at: &usize| unsafe { word_at(held.start().add(at * size), 0) } as u64 == shape.tag.builtin;
+         |&at: &usize| unsafe { nth_word(held.start().add(at * size), 0) } as u64 == shape.tag.builtin;
       let Some(at) = (0..held.len).find(is_builtin) else {
          return true;
       };
@@ -42,7 +42,7 @@ impl Sections<'_> {
          let Some(commands) = Parts::peek(place.expose_provenance()) else {
             return false;
          };
-         if word_at(place, 3 * WORD) != NOTHING {
+         if nth_word(place, 3 * WORD) != NOTHING {
             return false;
          }
          let command = |index: usize| commands.start().add(index * command_size);
@@ -96,7 +96,7 @@ impl Sections<'_> {
       ours: impl Fn(*const u8) -> bool,
    ) -> bool {
       (0..count).all(|at| unsafe {
-         let item = shared.add(BEFORE_ITEMS + at * self.shape.item_stride);
+         let item = shared.add(BEFORE_ITEMS + at * self.shape.bytes_per_item);
          let label = item.add(self.command_size);
          !ours(item)
             || Parts::peek(label.expose_provenance()).is_none()
@@ -114,7 +114,7 @@ mod tests {
 
    use super::*;
    use crate::host::{
-      peek_text,
+      glance_at_text,
       tests::{
          full_heap,
          heap,
@@ -126,24 +126,24 @@ mod tests {
    const SECTION: usize = 10;
    const COMMANDS: usize = 5;
    const BUILTIN: usize = 7;
-   const APP_TAG: usize = 9;
+   const APP_KIND: usize = 9;
 
    const SHAPE: CommandSections = CommandSections {
-      browse:      phoenix_sigs::locate::commands::Callee {
+      browse:         phoenix_sigs::locate::commands::Callee {
          at:     0,
          out_x8: false,
       },
-      typed:       0,
-      item_stride: (COMMAND + 4) * WORD,
-      section:     SectionRecord {
+      typed:          0,
+      bytes_per_item: (COMMAND + 4) * WORD,
+      section:        SectionRecord {
          size:        SECTION * WORD,
          app_id_at:   WORD,
          name_at:     2 * WORD,
          commands_at: COMMANDS * WORD,
       },
-      tag:         SectionTags {
+      tag:            SectionTags {
          builtin: BUILTIN as u64,
-         app:     APP_TAG as u64,
+         app:     APP_KIND as u64,
       },
    };
 
@@ -156,7 +156,7 @@ mod tests {
    }
 
    fn is_ours(command: *const u8) -> bool {
-      unsafe { word_at(command, 0) >= 100 }
+      unsafe { nth_word(command, 0) >= 100 }
    }
 
    fn section(tag: usize, commands: Parts) -> [usize; SECTION] {
@@ -204,10 +204,10 @@ mod tests {
       assert_eq!(ids(&now[1]), [1, 2, 3]);
       assert_eq!(now[1][COMMANDS], 5);
       assert_eq!(ids(&now[2]), [100, 101]);
-      assert_eq!(now[2][..2], [APP_TAG, APP]);
+      assert_eq!(now[2][..2], [APP_KIND, APP]);
       assert_eq!(now[2][8..], [NOTHING, BUILTIN * 11]);
       let name = now[2][2..].as_ptr().expose_provenance();
-      assert_eq!(peek_text(name, 32).as_deref(), Some(NAME));
+      assert_eq!(glance_at_text(name, 32).as_deref(), Some(NAME));
       unsafe {
          assert!(sections(heap()).split_off(place(&mut list), is_ours));
          assert_eq!(list.len, 4);
@@ -265,7 +265,7 @@ mod tests {
       assert!(unsafe { sections(heap()).label(items, 2, is_ours) });
       let label = |at: usize| {
          let label = shared[2 + at * (COMMAND + 4) + COMMAND..].as_ptr();
-         (peek_text(label.expose_provenance(), 32), unsafe {
+         (glance_at_text(label.expose_provenance(), 32), unsafe {
             Parts::at(label.cast())
          })
       };

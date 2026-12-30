@@ -1,23 +1,16 @@
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    screen,
-   sound::{
-      self,
-      Clip,
-   },
+   sound,
+   sound::Clip,
    tone::{
       Note,
       Wave,
@@ -27,37 +20,29 @@ use velacord_sdk::{
 
 const LETTERS_MAX: usize = 48;
 const LETTER_MS: u32 = 55;
-const GAP_MS: u32 = 35;
+const TIME_BETWEEN: u32 = 35;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
    Message,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(key = "own", title = "Babble your own messages too", usual = false)]
-   own:    bool,
-   #[option(
-      key = "pitch",
-      title = "Voice pitch",
-      about = "From -10 (deep) to 10 (squeaky)",
-      usual = 0.0
-   )]
-   pitch:  f64,
-   #[option(
-      key = "volume",
-      title = "Volume",
-      about = "From 0 to 100",
-      usual = 40.0
-   )]
-   volume: f64,
+velacord_sdk::options! {
+   own = switch(off),
+      "Babble your own messages too";
+
+   pitch = number(0.0),
+      "Voice pitch",
+      "From -10 (deep) to 10 (squeaky)";
+
+   volume = number(40.0),
+      "Volume",
+      "From 0 to 100";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   WARNED: Cell<bool>;
 }
 
 fn options() -> Options {
@@ -67,7 +52,7 @@ fn options() -> Options {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0..=100 first"
+   reason = "it stays between 0 and 100"
 )]
 fn volume(options: &Options) -> u8 {
    if options.volume.is_finite() {
@@ -85,7 +70,7 @@ fn base_pitch(author: u64, options: &Options) -> f32 {
       0.0
    };
    let voice = (author % 7) as f32 * 18.0;
-   #[expect(clippy::cast_possible_truncation, reason = "clamped to -10..=10")]
+   #[expect(clippy::cast_possible_truncation, reason = "kept between -10 and 10")]
    let shift = shift as f32 * 22.0;
    (260.0 + voice + shift).max(90.0)
 }
@@ -99,7 +84,7 @@ fn babble(text: &str, base: f32) -> Option<Vec<u8>> {
          break;
       }
       if c.is_whitespace() {
-         notes.push(Note::rest(GAP_MS));
+         notes.push(Note::rest(TIME_BETWEEN));
          continue;
       }
       if !c.is_alphanumeric() {
@@ -127,11 +112,7 @@ struct Animalese;
 impl Plugin for Animalese {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      HOOKS.set(vec![events::listen(
-         Hook::Message,
-         Event::MessageCreate,
-         all,
-      )?]);
+      events::listen(Hook::Message, Event::MessageCreate, all).hold()?;
       Ok(())
    }
 

@@ -17,7 +17,7 @@ pub struct People {
    order:    VecDeque<u64>,
 }
 
-fn id_of(person: &Tree) -> Option<u64> {
+fn its_id(person: &Tree) -> Option<u64> {
    person.text("id")?.parse().ok()
 }
 
@@ -30,7 +30,7 @@ fn named_in(message: &Tree) -> Vec<Tree> {
 
 impl People {
    pub fn learn(&mut self, person: &Tree) -> Option<u64> {
-      let id = id_of(person)?;
+      let id = its_id(person)?;
       if self.profiles.insert(id, person.json(false)).is_none() {
          self.order.push_back(id);
       }
@@ -102,7 +102,7 @@ pub fn nameless_in(message: &Message) -> Vec<u64> {
    }
    let named = named_in(message)
       .iter()
-      .filter_map(id_of)
+      .filter_map(its_id)
       .collect::<Vec<_>>();
    ids.retain(|id| !named.contains(id));
    ids

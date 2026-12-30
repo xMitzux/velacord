@@ -1,24 +1,19 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
@@ -28,15 +23,10 @@ use velacord_sdk::{
 
 const PICKED_KEY: &str = "picked";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "users",
-      title = "People to silence (user IDs)",
-      about = "User IDs separated by commas. Their messages still show, they just can't ping you. DMs from them still count as unread. You can also right-click someone and pick Silence pings",
-      usual = ""
-   )]
-   users: String,
+velacord_sdk::options! {
+   users = line,
+      "People to silence (user IDs)",
+      "User IDs separated by commas. Their messages still show, they just can't ping you. DMs from them still count as unread. You can also right-click someone and pick Silence pings";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -48,12 +38,10 @@ enum Hook {
 #[derive(Default)]
 struct State {
    picked: BTreeSet<u64>,
-   hooks:  Vec<Listener>,
-   menu:   Option<Entry>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn ids_in(text: &str) -> BTreeSet<u64> {
@@ -97,7 +85,7 @@ fn silenced(user: u64) -> bool {
       || STATE.with_borrow(|state| state.picked.contains(&user))
 }
 
-fn author_of(message: &Tree) -> Option<u64> {
+fn who_wrote(message: &Tree) -> Option<u64> {
    let id = message.at("author")?.at("id")?;
    id.as_text()
       .and_then(|id| id.parse().ok())
@@ -114,7 +102,7 @@ fn has_pings(message: &Tree) -> bool {
 }
 
 fn silence(message: &Tree) -> bool {
-   let Some(author) = author_of(message) else {
+   let Some(author) = who_wrote(message) else {
       return false;
    };
    if Some(author) == app::me() || !silenced(author) || !has_pings(message) {
@@ -126,21 +114,10 @@ fn silence(message: &Tree) -> bool {
    true
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Silence pings".to_owned(),
-         icon:   Some(Icon::Named("BellSlash".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   vec![Choice {
-         label:  "Silence their pings".to_owned(),
-         icon:   None,
-         danger: false,
-      }],
-   }
+fn row_for_menu() -> Row {
+   Row::new("Silence pings", "BellSlash")
+      .asking()
+      .with(vec![Choice::new("Silence their pings")])
 }
 
 struct SilenceUsers;
@@ -157,20 +134,12 @@ struct SilenceUsers;
 impl Plugin for SilenceUsers {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hooks = vec![
-         events::listen_first(Hook::Message, Event::MessageCreate, all)
-            .map_err(|err| format!("no message events: {err:?}"))?,
-         events::listen_first(Hook::Message, Event::MessageUpdate, all)
-            .map_err(|err| format!("no message events: {err:?}"))?,
-      ];
-      let menu = menus::add(Hook::Menu, On::Person, &menu_row())
-         .inspect_err(|err| app::note(&format!("silence-users: no menu row: {}", err.name())))
-         .ok();
+      events::listen_first(Hook::Message, Event::MessageCreate, all).needed("no message events")?;
+      events::listen_first(Hook::Message, Event::MessageUpdate, all).needed("no message events")?;
+      menus::add(Hook::Menu, On::Person, &row_for_menu()).offer("the menu stays without its row");
       let picked = load_picked();
       STATE.with_borrow_mut(|state| {
          state.picked = picked;
-         state.hooks = hooks;
-         state.menu = menu;
       });
       Ok(())
    }
@@ -190,11 +159,7 @@ impl Plugin for SilenceUsers {
       } else {
          "Silence their pings"
       };
-      vec![Choice {
-         label:  label.to_owned(),
-         icon:   None,
-         danger: false,
-      }]
+      vec![Choice::new(label)]
    }
 
    async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {

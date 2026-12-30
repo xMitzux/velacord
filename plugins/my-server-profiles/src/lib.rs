@@ -1,22 +1,17 @@
-mod clock;
-mod names;
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Spot,
    Tree,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   past,
+   screen,
+   screen::Shown,
    view::{
       Gap,
       Lettering,
@@ -41,21 +36,19 @@ struct Profile {
    booster: bool,
 }
 
-thread_local! {
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<(Shown, Node)>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PAGE: Option<(Shown, Node)>;
 }
 
 async fn me_names() -> (String, Option<String>) {
-   let rows = names::rows(
-      PLUGIN,
+   let rows = past::rows(
       "SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me' LIMIT 1",
       Vec::new(),
    )
    .await;
    let me = rows
       .first()
-      .and_then(|row| names::cell_text(row.first()))
+      .and_then(|row| row.text(0))
       .and_then(|text| Tree::parse(&text));
    let text = |key: &str| {
       me.as_ref()
@@ -67,20 +60,16 @@ async fn me_names() -> (String, Option<String>) {
 }
 
 async fn profiles(me: u64) -> Vec<Profile> {
-   let rows = names::rows(
-      PLUGIN,
-      "SELECT substr(m.k, 1, 20), CAST(m.v AS TEXT), json_extract(CAST(g.v AS TEXT), '$.properties.name'), \
+   let rows = past::rows("SELECT substr(m.k, 1, 20), CAST(m.v AS TEXT), json_extract(CAST(g.v AS TEXT), '$.properties.name'), \
        json_extract(CAST(g.v AS TEXT), '$.name') FROM members m JOIN guilds g ON g.k = substr(m.k, 1, 20) \
-       WHERE m.k LIKE ?",
-      vec![format!("%:{me:020}")],
-   )
+       WHERE m.k LIKE ?", vec![format!("%:{me:020}")])
    .await;
    let mut found = rows
       .iter()
       .filter_map(|row| {
-         let guild: u64 = names::cell_text(row.first())?.parse().ok()?;
-         let member = Tree::parse(&names::cell_text(row.get(1))?)?;
-         let server = names::cell_text(row.get(2)).or_else(|| names::cell_text(row.get(3)))?;
+         let guild: u64 = row.number(0)?;
+         let member = row.tree(1)?;
+         let server = row.text(2).or_else(|| row.text(3))?;
          let text = |key: &str| {
             member
                .field(key)
@@ -97,7 +86,7 @@ async fn profiles(me: u64) -> Vec<Profile> {
             server,
             nick: text("nick"),
             avatar,
-            joined: text("joined_at").and_then(|at| clock::iso_ms(&at)),
+            joined: text("joined_at").and_then(|at| clock::read(&at)),
             roles: member
                .at("roles")
                .map(|roles| roles.items().len())
@@ -182,7 +171,7 @@ fn build(profiles: &[Profile], username: &str, global: Option<&str>) -> Option<N
       build::add(&words, build::text(&name, Lettering::Normal));
       let mut details = Vec::new();
       if let Some(joined) = profile.joined {
-         details.push(format!("joined {}", clock::date(joined)));
+         details.push(format!("joined {}", clock::long_date(joined)));
       }
       details.push(wording::count(profile.roles, "role", "roles"));
       build::add(&words, build::text(&details.join(" · "), Lettering::Quiet));
@@ -238,15 +227,7 @@ struct MyServerProfiles;
 )]
 impl Plugin for MyServerProfiles {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
-         "myprofiles",
-         "See how you appear in each of your servers",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /myprofiles command: {}", err.name()))?;
-      SLASH.set(Some(command));
+      Slash::new("myprofiles", "See how you appear in each of your servers").needed(COMMAND)?;
       Ok(())
    }
 

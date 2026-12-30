@@ -8,14 +8,16 @@ use crate::{
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
    switches::Flag,
 };
 
-type ReasonFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> u8;
+type ReasonCall =
+   unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> u8;
 
 const IN_A_MESSAGE: u8 = 3;
-const NEEDS_NITRO: u8 = 2;
+const NITRO_ONLY: u8 = 2;
 const NO_REASON: u8 = u8::MAX;
 
 struct Context {
@@ -23,18 +25,19 @@ struct Context {
    wants:    usize,
 }
 
-static CAUSE: Original<ReasonFn> = Original::new();
+static CAUSE: Original<ReasonCall> = Original::new();
 static CONTEXT: OnceLock<Context> = OnceLock::new();
 static UNLOCKED: Flag = Flag::off();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = match located::get("locate::emoji_check", || locate::emoji_check(ix)) {
-      Ok(found) => found,
-      Err(err) => return log::warn!("emoji check: {err}, Nitro-locked emojis stay locked"),
+   let Some(found) = located::get("locate::emoji_check", || locate::emoji_check(ix))
+      .or_warn("emoji check", "emojis that need Nitro stay locked")
+   else {
+      return;
    };
    if !(found.context + 1..=8).contains(&found.args) {
       return log::warn!(
-         "emoji check: context in argument {} of {}, Nitro-locked emojis stay locked",
+         "emoji check: argument {} of {} holds the context, emojis that need Nitro stay locked",
          found.context,
          found.args
       );
@@ -46,7 +49,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
       }
    });
    if unsafe { CAUSE.at_entry(image, found.func, reason, "emoji check") } {
-      log::info!("emoji check: hooked @ {:#x}", found.func);
+      log::info!("emoji check: following it at {:#x}", found.func);
    }
 }
 
@@ -66,7 +69,7 @@ unsafe extern "C" fn reason(
 ) -> u8 {
    let ask = CAUSE.function();
    let reason = unsafe { ask(a, b, c, d, e, f, g, h) };
-   if reason == NEEDS_NITRO
+   if reason == NITRO_ONLY
       && UNLOCKED.is_on()
       && let Some(context) = CONTEXT.get()
    {

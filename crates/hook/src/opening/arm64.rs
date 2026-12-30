@@ -107,7 +107,7 @@ pub fn rewritten(words: [u32; WORDS], target: usize) -> Result<(Vec<u8>, [usize;
                Some(Literal::Number(load)) => {
                   let to = word & 31;
                   if to == 31 {
-                     return Err(format!("{word:08x} cannot be moved"));
+                     return Err(format!("{word:08x} only works at its old place"));
                   }
                   code.number(to, from).word(load | to << 5 | to);
                },
@@ -162,7 +162,7 @@ pub fn takes_hook(image: &Image<'_>, target: usize, end: usize) -> Result<(), St
       return Err(refused(format!("it has only {size} bytes")));
    }
    let words = image.read(target, JUMP).and_then(first_words);
-   rewritten(words.ok_or_else(|| refused("it is not mapped".to_owned()))?, target).map_err(refused)?;
+   rewritten(words.ok_or_else(|| refused("nothing is mapped there".to_owned()))?, target).map_err(refused)?;
    match jumps_back(image, target, end) {
       Some(from) => Err(refused(format!("{from:#x} jumps back into its first instructions"))),
       None => Ok(()),

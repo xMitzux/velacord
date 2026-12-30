@@ -1,29 +1,22 @@
-mod cache;
-
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    app,
+   coding,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   names,
    rest,
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
    store,
 };
 
@@ -40,30 +33,18 @@ enum Hook {
    Load,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "account",
-      title = "My email and phone number",
-      about = "Watch for the email address and phone number of your Discord account. They are read from Discord and never leave your device",
-      usual = true
-   )]
-   account: bool,
-   #[option(
-      key = "token",
-      title = "My login token",
-      about = "Watch for anything that looks like a login token of your account",
-      usual = true
-   )]
-   token:   bool,
-   #[option(
-      key = "words",
-      title = "Other private details",
-      about = "One per line, like your real name, street, school or workplace. At least 4 letters each",
-      usual = "",
-      lines
-   )]
-   words:   String,
+velacord_sdk::options! {
+   account = switch(on),
+      "My email and phone number",
+      "Watch for the email address and phone number of your Discord account. They are read from Discord and never leave your device";
+
+   token = switch(on),
+      "My login token",
+      "Watch for anything that looks like a login token of your account";
+
+   words = lines,
+      "Other private details",
+      "One per line, like your real name, street, school or workplace. At least 4 letters each";
 }
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -84,35 +65,15 @@ struct Mine {
 
 #[derive(Default)]
 struct State {
-   mine:    Mine,
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
+   mine: Mine,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn base64(text: &str) -> String {
-   const SET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-   let bytes = text.as_bytes();
-   let mut out = String::new();
-   for chunk in bytes.chunks(3) {
-      let a = u32::from(chunk[0]);
-      let b = u32::from(*chunk.get(1).unwrap_or(&0));
-      let c = u32::from(*chunk.get(2).unwrap_or(&0));
-      let joined = (a << 16) | (b << 8) | c;
-      let count = chunk.len() + 1;
-      for at in 0..count {
-         let index = (joined >> (18 - 6 * at)) & 63;
-         out.push(char::from(SET[index as usize]));
-      }
-   }
-   out
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 async fn load_mine() {
-   let prefix = app::me().map(|me| base64(&me.to_string()));
+   let prefix = app::me().map(|me| coding::base64(me.to_string().as_bytes()).replace('=', ""));
    let mut mine = Mine {
       prefix,
       ..Mine::default()
@@ -244,10 +205,10 @@ async fn check(json: &Tree) {
    let Some(author) = json.at("author") else {
       return;
    };
-   let Some(author_id) = author.id("id") else {
+   let Some(id_of_author) = author.id("id") else {
       return;
    };
-   if Some(author_id) == app::me() {
+   if Some(id_of_author) == app::me() {
       return;
    }
    let Some(content) = json.text("content") else {
@@ -261,7 +222,7 @@ async fn check(json: &Tree) {
       .at("guild_id")
       .filter(|guild| guild.sort() != data::Kind::Nothing)
       .and_then(|guild| guild.as_id());
-   let channel = json.id("channel_id").unwrap_or(0);
+   let channel = json.channel().unwrap_or(0);
    let message = json.id("id").unwrap_or(0);
    let link = format!(
       "https://discord.com/channels/{}/{channel}/{message}",
@@ -269,21 +230,16 @@ async fn check(json: &Tree) {
    );
    let name = ["global_name", "username"]
       .into_iter()
-      .find_map(|key| {
-         author
-            .field(key)?
-            .as_text()
-            .filter(|name| !name.trim().is_empty())
-      })
+      .find_map(|key| author.text(key).filter(|name| !name.trim().is_empty()))
       .unwrap_or_else(|| "Someone".to_owned());
    let place = if guild.is_some() {
-      cache::place_label(channel, guild).await
+      names::place(channel, guild).await
    } else {
       "a private chat".to_owned()
    };
    let what = join(&found);
    add_log(Entry {
-      author: author_id,
+      author: id_of_author,
       name: name.clone(),
       what: what.clone(),
       link,
@@ -337,44 +293,21 @@ struct DoxAlert;
 )]
 impl Plugin for DoxAlert {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Messages, Event::MessageCreate.name()),
          (Hook::Messages, Event::MessageUpdate.name()),
          (Hook::Me, Event::UserUpdate.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => app::note(&format!("dox-alert: no {event} events: {}", err.name())),
-         }
-      }
-      let command = match commands::add(
-         Hook::List,
-         "doxalerts",
-         "List where your private details were posted",
-         None,
-         &Form::Words,
-      ) {
-         Ok(command) => Some(command),
-         Err(err) => {
-            app::note(&format!("dox-alert: no /doxalerts: {}", err.name()));
-            None
-         },
-      };
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
-      });
+      ]);
+      Slash::new("doxalerts", "List where your private details were posted").offer(Hook::List);
       app::later(Hook::Load, 0);
       Ok(())
    }
 
    async fn heard(tag: Hook, payload: &Heard) {
-      match tag {
-         Hook::Messages => check(payload).await,
-         Hook::Me => load_mine().await,
-         Hook::List | Hook::Load => {},
+      if tag == Hook::Messages {
+         check(payload).await;
+      } else {
+         load_mine().await;
       }
    }
 

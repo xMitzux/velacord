@@ -12,8 +12,8 @@ use crate::{
       },
    },
    locate::{
+      arguments_on_stack,
       join_calls,
-      stack_arity,
    },
    one,
 };
@@ -56,17 +56,17 @@ pub fn voice_request(ix: &CodeMap<'_>) -> Found<VoiceRequest> {
       })
       .copied()
       .collect::<Vec<_>>();
-   let quiet = one("quiet voice join", &quiet)?;
+   let quiet = one("joining a call without a sound", &quiet)?;
    let word = WORD;
    let table = ix
       .image
-      .pointers_to(quiet.start)
+      .words_leading_to(quiet.start)
       .into_iter()
       .min()
       .and_then(|first| first.checked_sub(VTABLE_HEAD * word))
       .ok_or_else(|| format!("{quiet:?} is in no closure table"))?;
-   let request = ix.loaders(table..table + 1).one("voice join request")?;
-   if let Some(arity) = stack_arity(ix, &request)
+   let request = ix.loaders(table..table + 1).one("asking to join a call")?;
+   if let Some(arity) = arguments_on_stack(ix, &request)
       && arity != REQUEST_ARGS
    {
       return Err(format!(
@@ -100,7 +100,7 @@ fn passes<const N: usize>(
    wanted: [(usize, u64); N],
 ) -> bool {
    let mut matched = false;
-   walk(ix.isa, &caller.flat_steps(), |_, step, regs| {
+   walk(ix.isa, &caller.plain_steps(), |_, step, regs| {
       if step.op == Op::Call(callee) {
          matched |= wanted.iter().all(|&(arg, value)| {
             ix.isa

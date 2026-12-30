@@ -18,22 +18,26 @@ use phoenix_sigs::locate::{
 use crate::{
    accessories,
    arrange,
+   detour::function_at,
    gpui::{
       self,
       ClosureTable,
       RawElement,
-      RcInner,
+      RcParts,
    },
-   located,
+   located::{
+      self,
+      OrWarn as _,
+   },
 };
 
-type ChildNodeFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-type EmptyFn = unsafe extern "C" fn() -> *mut c_void;
-type DrawnFn = unsafe extern "C" fn(
+type ChildNodeCall = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+type EmptyCall = unsafe extern "C" fn() -> *mut c_void;
+type DrawnCall = unsafe extern "C" fn(
    *mut u8,
    *const u8,
    usize,
-   *mut RcInner,
+   *mut RcParts,
    *const ClosureTable,
    *mut c_void,
 ) -> *mut u8;
@@ -43,9 +47,9 @@ const DEEPEST: usize = 6;
 const MOST_LEFT_OUT: usize = 512;
 
 struct Parts {
-   child_node: ChildNodeFn,
-   empty:      EmptyFn,
-   drawn:      DrawnFn,
+   child_node: ChildNodeCall,
+   empty:      EmptyCall,
+   drawn:      DrawnCall,
    own:        OwnDrawing,
    body:       BodyLayout,
 }
@@ -55,27 +59,21 @@ static LEFT_OUT: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
 static LINES: ClosureTable = ClosureTable::for_u64(lines as *const c_void);
 
 pub fn install(ix: &located::LazyMap<'_>) {
-   match locate(ix) {
-      Ok(parts) => {
-         log::info!("above: lines can go above a message {:x?}", parts.own);
-         let _ = PARTS.set(parts);
-      },
-      Err(err) => log::warn!("above: {err}, these lines go below the message"),
+   if let Some(parts) = locate(ix).or_warn("above", "these lines go below the message") {
+      log::info!("above: lines can go above a message {:x?}", parts.own);
+      PARTS.get_or_init(|| parts);
    }
 }
 
 fn locate(ix: &located::LazyMap<'_>) -> Result<Parts, String> {
    let fill = located::POST_FILL.get(ix)?;
-   let child_node = located::HEADER.get(ix)?.add_child;
-   unsafe {
-      Ok(Parts {
-         child_node: std::mem::transmute::<usize, ChildNodeFn>(child_node),
-         empty:      std::mem::transmute::<usize, EmptyFn>(fill.empty),
-         drawn:      std::mem::transmute::<usize, DrawnFn>(fill.drawn),
-         own:        located::OWN_DRAWING.get(ix)?,
-         body:       located::BODY_LAYOUT.get(ix)?,
-      })
-   }
+   Ok(Parts {
+      child_node: function_at(located::HEADER.get(ix)?.add_child),
+      empty:      function_at(fill.empty),
+      drawn:      function_at(fill.drawn),
+      own:        located::OWN_DRAWING.get(ix)?,
+      body:       located::BODY_LAYOUT.get(ix)?,
+   })
 }
 
 pub fn ready() -> bool {
@@ -112,9 +110,9 @@ unsafe fn before_text(parts: &Parts, body: *mut c_void, message: u64) -> Option<
       if !arrange::is_only_owner(body.cast()) {
          return None;
       }
-      let to = text_at(&leaves(parts, body.cast()), parts.own.kind)?;
-      let drawing = gpui::host_alloc(parts.own.size, align_of::<u64>())?;
-      let capture = gpui::alloc_rc_u64(message)?;
+      let to = words_at(&leaves(parts, body.cast()), parts.own.kind)?;
+      let drawing = gpui::discords_alloc(parts.own.size, align_of::<u64>())?;
+      let capture = gpui::new_rc_number(message)?;
       let grown = (parts.child_node)(body, (parts.empty)());
       let Some((start, count)) =
          arrange::slots(grown.cast(), &parts.body).filter(|&(_, count)| count > to)
@@ -139,7 +137,7 @@ unsafe fn before_text(parts: &Parts, body: *mut c_void, message: u64) -> Option<
    }
 }
 
-fn text_at(leaves: &[Option<u32>], drawing: u32) -> Option<usize> {
+fn words_at(leaves: &[Option<u32>], drawing: u32) -> Option<usize> {
    leaves
       .iter()
       .position(|leaf| leaf.is_some_and(|kind| kind != drawing))
@@ -182,13 +180,13 @@ unsafe extern "C" fn lines(
 ) -> *mut RawElement {
    let message = unsafe { message.read() };
    let shown = catch_unwind(|| {
-      gpui::with_app(app, || {
+      gpui::inside_app(app, || {
          gpui::lines_any(&accessories::lines_above(message), message)
       })
    })
    .ok()
    .flatten()
-   .or_else(|| gpui::raw_div().and_then(gpui::div_any));
+   .or_else(|| gpui::bare_box().and_then(gpui::box_as_any));
    if let Some(shown) = shown {
       unsafe { out.write(shown) };
    }
@@ -205,23 +203,23 @@ mod tests {
    #[test]
    fn the_lines_go_right_before_the_text() {
       assert_eq!(
-         text_at(&[None, None, Some(TEXT), Some(DRAWING)], DRAWING),
+         words_at(&[None, None, Some(TEXT), Some(DRAWING)], DRAWING),
          Some(2)
       );
       assert_eq!(
-         text_at(&[None, Some(TEXT), Some(DRAWING)], DRAWING),
+         words_at(&[None, Some(TEXT), Some(DRAWING)], DRAWING),
          Some(1)
       );
    }
 
    #[test]
    fn a_message_without_text_has_them_before_its_attachments() {
-      assert_eq!(text_at(&[None, None, Some(DRAWING)], DRAWING), Some(2));
+      assert_eq!(words_at(&[None, None, Some(DRAWING)], DRAWING), Some(2));
    }
 
    #[test]
    fn nothing_is_placed_in_an_unknown_message() {
-      assert_eq!(text_at(&[None, None], DRAWING), None);
-      assert_eq!(text_at(&[], DRAWING), None);
+      assert_eq!(words_at(&[None, None], DRAWING), None);
+      assert_eq!(words_at(&[], DRAWING), None);
    }
 }

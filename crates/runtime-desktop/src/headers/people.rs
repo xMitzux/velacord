@@ -12,22 +12,22 @@ use serde::Deserialize;
 use crate::{
    accessories::{
       self,
-      RenderedAccessory,
+      DrawnExtra,
    },
    answers::Answers,
-   cache::BoundedCache,
-   gpui::argb_to_hsla,
+   cache::SmallStore,
+   gpui::argb_as_hsla,
    known_message,
    members::{
       HEADERS,
-      MIN_SNOWFLAKE,
+      OLDEST_ID,
    },
    switches::locked,
 };
 
 static AUTHORS: Answers<u64> = Answers::new("velacord-authors", find_authors);
-static WITH_HEADER: LazyLock<Mutex<BoundedCache<()>>> =
-   LazyLock::new(|| Mutex::new(BoundedCache::new(2048)));
+static WITH_HEADER: LazyLock<Mutex<SmallStore<()>>> =
+   LazyLock::new(|| Mutex::new(SmallStore::new(2048)));
 
 #[derive(Deserialize)]
 struct Message {
@@ -45,7 +45,7 @@ fn author_in(message: &str) -> Option<u64> {
 }
 
 pub fn rendered(message: u64, json: Option<&str>) {
-   if message < MIN_SNOWFLAKE || !HEADERS.active() {
+   if message < OLDEST_ID || !HEADERS.active() {
       return;
    }
    match json.and_then(author_in) {
@@ -54,12 +54,12 @@ pub fn rendered(message: u64, json: Option<&str>) {
          HEADERS.lookup(author);
       },
       None => {
-         author_of(message);
+         writer_of(message);
       },
    }
 }
 
-fn author_of(message: u64) -> Option<u64> {
+fn writer_of(message: u64) -> Option<u64> {
    let author = AUTHORS.get(message, |&author| author);
    author.filter(|&author| author != 0)
 }
@@ -77,45 +77,45 @@ fn find_authors(messages: Vec<u64>) {
 }
 
 pub fn active() -> bool {
-   HEADERS.active() || wasm_decorates(Decoration::MessageHeader)
+   HEADERS.active() || wasm_decorates(Decoration::HeaderOfMessage)
 }
 
-pub fn has_header(message: u64) -> bool {
+pub fn shows_name(message: u64) -> bool {
    locked(&WITH_HEADER).contains_key(message)
 }
 
-pub fn items(message: u64) -> Vec<RenderedAccessory> {
-   if message < MIN_SNOWFLAKE {
+pub fn items(message: u64) -> Vec<DrawnExtra> {
+   if message < OLDEST_ID {
       return Vec::new();
    }
-   let author = HEADERS.active().then(|| author_of(message)).flatten();
+   let author = HEADERS.active().then(|| writer_of(message)).flatten();
    let mut items = author
       .and_then(|author| HEADERS.lookup(author))
       .unwrap_or_default();
-   if wasm_decorates(Decoration::MessageHeader) {
+   if wasm_decorates(Decoration::HeaderOfMessage) {
       let mut seen = locked(&WITH_HEADER);
       if !seen.contains_key(message) {
          seen.insert(message, ());
       }
       drop(seen);
-      items.extend(accessories::header_items(message));
+      items.extend(accessories::name_parts(message));
    }
    items
 }
 
 #[repr(C)]
-pub struct NameColor {
+pub struct ColorForName {
    is_set: u32,
    hsla:   [f32; 4],
 }
 
-pub fn name_color() -> Option<NameColor> {
-   let message = accessories::current_rendering_message_id();
-   let argb = accessories::active().then(|| accessories::cached_tint(message));
+pub fn color_for_name() -> Option<ColorForName> {
+   let message = accessories::message_being_drawn();
+   let argb = accessories::active().then(|| accessories::known_tint(message));
    argb.flatten().map(|argb| {
-      NameColor {
+      ColorForName {
          is_set: 1,
-         hsla:   argb_to_hsla(argb),
+         hsla:   argb_as_hsla(argb),
       }
    })
 }
@@ -126,10 +126,10 @@ mod tests {
 
    #[test]
    fn an_author_of_zero_is_nobody() {
-      let messages = [MIN_SNOWFLAKE + 1, MIN_SNOWFLAKE + 2];
+      let messages = [OLDEST_ID + 1, OLDEST_ID + 2];
       AUTHORS.put(messages[0], 0);
       AUTHORS.put(messages[1], 7);
-      assert_eq!(messages.map(author_of), [None, Some(7)]);
+      assert_eq!(messages.map(writer_of), [None, Some(7)]);
    }
 
    #[test]

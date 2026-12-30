@@ -39,11 +39,14 @@ fn breaks(old: &Wit, new: &Wit) -> Vec<String> {
       &new.all.packages[new.package],
    );
    if was.name != now.name {
-      broken.push(format!("package {} is called {} now", was.name, now.name));
+      broken.push(format!(
+         "the package {} was renamed to {}",
+         was.name, now.name
+      ));
    }
    for (name, world) in &was.worlds {
       let Some(kept) = now.worlds.get(name) else {
-         broken.push(format!("world {name} is gone"));
+         broken.push(format!("there's no world {name} any more"));
          continue;
       };
       let offered: Vec<String> = new.all.worlds[*kept]
@@ -58,19 +61,19 @@ fn breaks(old: &Wit, new: &Wit) -> Vec<String> {
       broken.extend(
          wanted
             .filter(|import| !offered.contains(import))
-            .map(|import| format!("world {name} no longer imports {import}")),
+            .map(|import| format!("the world {name} doesn't import {import} any more")),
       );
    }
    for (name, id) in &was.interfaces {
       let Some(kept) = now.interfaces.get(name) else {
-         broken.push(format!("interface {name} is gone"));
+         broken.push(format!("there's no interface {name} any more"));
          continue;
       };
       let before = old.shapes(&old.all.interfaces[*id]);
       let after = new.shapes(&new.all.interfaces[*kept]);
       for (item, shape) in &before {
          match after.iter().find(|(other, _)| other == item) {
-            None => broken.push(format!("{name}.{item} is gone")),
+            None => broken.push(format!("{name}.{item} no longer exists")),
             Some((_, now)) if now != shape => broken.push(format!("{name}.{item} changed")),
             Some(_) => {},
          }
@@ -262,6 +265,8 @@ world mod { import people; export plugin; }";
    #[test]
    fn a_missing_interface_is_named() {
       let gone = broken("import people; ", "");
-      assert_eq!(gone, ["world mod no longer imports velacord:test/people"]);
+      assert_eq!(gone, [
+         "the world mod doesn't import velacord:test/people any more"
+      ]);
    }
 }

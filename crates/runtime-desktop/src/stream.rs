@@ -17,9 +17,9 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::stream::{
+   FEATURES_OF_STREAM,
    HdCheck,
    QualityGates,
-   STREAM_FEATURES,
 };
 
 use crate::{
@@ -39,13 +39,13 @@ use crate::{
    },
 };
 
-type AllowedFn = unsafe extern "C" fn(who: *const u8, what: u8) -> u8;
-type PerksFn = unsafe extern "C" fn(perks: *mut u8, store: *const u8) -> *mut u8;
-type SettleFn = unsafe extern "C" fn(*mut Quality, *const u8, *const Quality) -> *mut Quality;
-type PickFn = unsafe extern "C" fn(kind: u32, value: u32, app: *mut c_void);
+type AllowedCall = unsafe extern "C" fn(who: *const u8, what: u8) -> u8;
+type PerksCall = unsafe extern "C" fn(perks: *mut u8, store: *const u8) -> *mut u8;
+type SettleCall = unsafe extern "C" fn(*mut Quality, *const u8, *const Quality) -> *mut Quality;
+type PickCall = unsafe extern "C" fn(kind: u32, value: u32, app: *mut c_void);
 
 const FIXED_SIZE: u32 = 1;
-const MOST_KIND: u32 = 3;
+const KIND_LIMIT: u32 = 3;
 const MOST_RATE: u32 = 240;
 const BITS_PER_KILOBIT: u32 = 1000;
 const LOCKED_KINDS: u32 = 2;
@@ -71,12 +71,12 @@ pub struct Shape {
    pub kilobits: Option<u32>,
 }
 
-static ALLOWED: Original<AllowedFn> = Original::new();
-static PERKS: Original<PerksFn> = Original::new();
-static SETTLE: Original<SettleFn> = Original::new();
+static ALLOWED: Original<AllowedCall> = Original::new();
+static PERKS: Original<PerksCall> = Original::new();
+static SETTLE: Original<SettleCall> = Original::new();
 static QUALITY: OnceLock<QualityGates> = OnceLock::new();
 static IS_STREAM: OnceLock<isize> = OnceLock::new();
-static PICK: OnceLock<PickFn> = OnceLock::new();
+static PICK: OnceLock<PickCall> = OnceLock::new();
 static IS_UNLOCKED: Flag = Flag::off();
 static HEIGHT: AtomicU32 = AtomicU32::new(0);
 static RATE: AtomicU32 = AtomicU32::new(0);
@@ -88,7 +88,7 @@ static RENEW: Flag = Flag::off();
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match STREAM_QUALITY.get(ix) {
       Ok(found) => QUALITY.get_or_init(|| found),
-      Err(err) => return log::warn!("stream quality: {err}"),
+      Err(err) => return log::warn!("trouble with the stream quality: {err}"),
    };
    let (HdCheck::Check(check) | HdCheck::Feature(check)) = found.hd;
    unsafe {
@@ -149,7 +149,7 @@ fn renew_soon() {
       thread::sleep(SETTLES);
       if TURN.load(Ordering::Acquire) == turn {
          RENEW.turn(true);
-         modal::refresh_overlays();
+         modal::redraw_overlays();
       }
    });
    if let Err(err) = started {
@@ -172,7 +172,7 @@ pub unsafe fn renew(app: *mut c_void) {
 
 impl Quality {
    const fn is_known(&self) -> bool {
-      self.kind <= MOST_KIND
+      self.kind <= KIND_LIMIT
          && self.rate > 0
          && self.rate <= MOST_RATE
          && self.least <= self.start
@@ -233,7 +233,7 @@ pub fn unlock(on: bool) {
 fn is_quality(gate: HdCheck, what: u8) -> bool {
    match gate {
       HdCheck::Check(_) => true,
-      HdCheck::Feature(_) => STREAM_FEATURES.contains(&what),
+      HdCheck::Feature(_) => FEATURES_OF_STREAM.contains(&what),
    }
 }
 
@@ -271,12 +271,12 @@ mod tests {
 
    #[test]
    fn only_stream_features_are_opened() {
-      let other = (0..=u8::MAX).find(|what| !STREAM_FEATURES.contains(what));
+      let other = (0..=u8::MAX).find(|what| !FEATURES_OF_STREAM.contains(what));
       let other = other.expect("Discord has more features");
       assert!(is_quality(HdCheck::Check(1), other));
       assert!(!is_quality(HdCheck::Feature(1), other));
       assert!(
-         STREAM_FEATURES
+         FEATURES_OF_STREAM
             .iter()
             .all(|&what| is_quality(HdCheck::Feature(1), what))
       );

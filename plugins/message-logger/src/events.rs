@@ -21,19 +21,19 @@ use crate::{
    Hook,
    Options,
    STATE,
+   account_from,
    cache,
    cache::Home,
    copies,
+   entry_left_out,
    excluded,
-   excluded_entry,
    extras,
    memory::{
       Change,
       Entry,
       File,
-      has_history,
+      keeps_history,
    },
-   read_account,
    redraw,
    save,
    versions::written_at,
@@ -108,7 +108,7 @@ fn account() -> Option<u64> {
 
 fn keep(id: u64, entry: Entry) {
    STATE.with_borrow_mut(|state| {
-      state.make_room(id);
+      state.drop_oldest(id);
       state.seen.insert(id, entry);
    });
 }
@@ -159,7 +159,7 @@ pub fn remember(message: &Message, options: &Options) -> bool {
       bot: told.bot,
       message: copy.or(before.message),
    };
-   let logged = has_history(&entry);
+   let logged = keeps_history(&entry);
    keep(id, entry);
    logged
 }
@@ -181,7 +181,7 @@ fn names_of_new(missing: &[File]) -> Option<String> {
    (!names.is_empty()).then(|| names.join(", "))
 }
 
-fn put_back(message: &Tree, missing: &[File], copy: Option<&str>) {
+fn set_back(message: &Tree, missing: &[File], copy: Option<&str>) {
    if missing.is_empty() {
       return;
    }
@@ -195,7 +195,7 @@ fn put_back(message: &Tree, missing: &[File], copy: Option<&str>) {
 }
 
 pub fn edited(message: &Message) {
-   read_account();
+   account_from();
    let Some(mut told) = Told::read(message) else {
       return;
    };
@@ -232,7 +232,7 @@ pub fn edited(message: &Message) {
          let missing = missing_files(&entry.files, &told.files);
          entry.files = told.files;
          if options.keep_attachments {
-            put_back(message, &missing, old_copy.as_deref());
+            set_back(message, &missing, old_copy.as_deref());
             if let Some(names) = names_of_new(&missing) {
                entry.note(Change {
                   text: names,
@@ -276,7 +276,7 @@ fn mark(id: u64, channel: Option<u64>, guild: Option<u64>, options: &Options) ->
    let mut entry = known(id).unwrap_or_default();
    entry.channel = channel.or(entry.channel);
    entry.guild = guild.or(entry.guild);
-   if excluded_entry(options, &entry, account()) {
+   if entry_left_out(options, &entry, account()) {
       return false;
    }
    entry.deleted_at = entry.deleted_at.or_else(|| Some(app::clock()));
@@ -290,7 +290,7 @@ fn mark(id: u64, channel: Option<u64>, guild: Option<u64>, options: &Options) ->
 }
 
 pub fn deleted(payload: &Heard) -> bool {
-   read_account();
+   account_from();
    let Some(id) = payload.id("id") else {
       return false;
    };
@@ -302,7 +302,7 @@ pub fn deleted(payload: &Heard) -> bool {
 }
 
 pub fn deleted_many(payload: &Heard) -> bool {
-   read_account();
+   account_from();
    let json = payload;
    let Some(ids) = json.at("ids").map(|ids| ids.items()) else {
       return false;
@@ -344,7 +344,7 @@ pub async fn fill(id: u64, channel: Option<u64>) -> bool {
    };
    let channel = channel
       .or_else(|| known(id)?.channel)
-      .or_else(|| found.id("channel_id"));
+      .or_else(|| found.channel());
    let guild = match (known(id).and_then(|entry| entry.guild), channel) {
       (Some(guild), _) => Some(guild),
       (None, Some(channel)) => cache::home_of(channel).await.server(),
@@ -380,14 +380,14 @@ pub async fn fill(id: u64, channel: Option<u64>) -> bool {
       message: Some(copy),
       ..before.clone().unwrap_or_default()
    };
-   if before.is_none() && excluded_entry(&Options::load(), &entry, owner) {
+   if before.is_none() && entry_left_out(&Options::load(), &entry, owner) {
       return false;
    }
    keep(id, entry);
    true
 }
 
-pub async fn look_up(id: u64) {
+pub async fn search_for(id: u64) {
    let channel = known(id).and_then(|entry| entry.channel);
    let owner = account();
    let found = fill(id, channel).await;
@@ -401,7 +401,7 @@ fn settle(id: u64, found: bool) {
       return;
    };
    let options = Options::load();
-   if excluded_entry(&options, &entry, account()) || (!found && options.ignore_self) {
+   if entry_left_out(&options, &entry, account()) || (!found && options.ignore_self) {
       forget(id);
    } else {
       redraw_message(id, !entry.changes.is_empty());
@@ -409,8 +409,8 @@ fn settle(id: u64, found: bool) {
    save();
 }
 
-pub async fn confirm_delete(channel: u64, id: u64, status: u16) {
-   read_account();
+pub async fn ask_before_delete(channel: u64, id: u64, status: u16) {
+   account_from();
    let options = Options::load();
    if !options.keep_deleted {
       return;
@@ -452,7 +452,7 @@ pub async fn confirm_delete(channel: u64, id: u64, status: u16) {
    let Some(mut entry) = known(id).filter(|_| options.keep_deleted) else {
       return;
    };
-   if excluded_entry(&options, &entry, owner) {
+   if entry_left_out(&options, &entry, owner) {
       if entry.deleted_at.is_some() {
          forget(id);
          save();
@@ -486,7 +486,7 @@ pub async fn restore(id: u64) {
          && account() == owner
          && app::me() == owner
          && entry.deleted_at.is_some()
-         && !excluded_entry(&options, entry, owner)
+         && !entry_left_out(&options, entry, owner)
    });
    let Some(copy) = entry.and_then(|entry| Tree::parse(&entry.message?)) else {
       return;
@@ -500,19 +500,8 @@ pub async fn restore(id: u64) {
    }
 }
 
-fn delete_event(id: u64, entry: &Entry) -> Option<String> {
-   let guild = entry
-      .guild
-      .map(|guild| format!(",\"guild_id\":\"{guild}\""))
-      .unwrap_or_default();
-   Some(format!(
-      "{{\"id\":\"{id}\",\"channel_id\":\"{}\"{guild}}}",
-      entry.channel?
-   ))
-}
-
 pub fn forget(id: u64) -> bool {
-   let Some(entry) = known(id).filter(has_history) else {
+   let Some(entry) = known(id).filter(keeps_history) else {
       return false;
    };
    let edited = !entry.changes.is_empty();
@@ -526,8 +515,8 @@ pub fn forget(id: u64) -> bool {
       return true;
    }
    STATE.with_borrow_mut(|state| state.seen.remove(&id));
-   let gone = delete_event(id, &entry).is_some_and(|event| {
-      events::feed(Event::MessageDelete, &event)
+   let gone = entry.channel.is_some_and(|channel| {
+      events::remove_message(channel, id, entry.guild)
          .inspect_err(|err| {
             app::note(&format!(
                "a deleted message stays until the chat loads again: {}",
@@ -547,7 +536,7 @@ pub fn logged() -> HashSet<u64> {
       state
          .seen
          .iter()
-         .filter(|(_, entry)| has_history(entry))
+         .filter(|(_, entry)| keeps_history(entry))
          .map(|(id, _)| *id)
          .collect()
    })
@@ -577,22 +566,6 @@ mod tests {
       assert_eq!((again.len(), names_of_new(&again)), (2, None));
       let one_more = missing_files(&[file(2, false), file(1, true)], &[]);
       assert_eq!(names_of_new(&one_more).as_deref(), Some("2.png"));
-   }
-
-   #[test]
-   fn the_delete_event_needs_a_channel() {
-      let mut entry = Entry::default();
-      assert_eq!(delete_event(1, &entry), None);
-      entry.channel = Some(2);
-      assert_eq!(
-         delete_event(1, &entry).as_deref(),
-         Some(r#"{"id":"1","channel_id":"2"}"#)
-      );
-      entry.guild = Some(3);
-      assert_eq!(
-         delete_event(1, &entry).as_deref(),
-         Some(r#"{"id":"1","channel_id":"2","guild_id":"3"}"#)
-      );
    }
 
    #[test]

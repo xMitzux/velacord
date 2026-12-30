@@ -288,7 +288,7 @@ impl Servers {
       bare:     [false; Button::ALL.len()],
    };
 
-   pub fn set_icons(&mut self, icons: f32) {
+   pub fn use_icons(&mut self, icons: f32) {
       if icons.is_finite() {
          self.icons = icons.round().clamp(ICONS_LEAST, ICONS_MOST);
       }
@@ -1024,7 +1024,7 @@ impl Design {
          .find(|area| contrast(text, self.color(*area)) < READABLE)
    }
 
-   pub fn fix_text(&mut self) {
+   pub fn mend_text(&mut self) {
       let worst = |text: u32| {
          Area::WITH_TEXT
             .into_iter()
@@ -1624,7 +1624,7 @@ mod tests {
       ("edges", |design| design.set_edges(12.0)),
       ("width", |design| design.set_width(130.0)),
       ("bar place", |design| design.servers.place = Place::Top),
-      ("bar icons", |design| design.servers.set_icons(140.0)),
+      ("bar icons", |design| design.servers.use_icons(140.0)),
       ("bar spacing", |design| design.servers.set_spacing(20.0)),
       ("bar shape", |design| design.servers.round = true),
       ("bar middle", |design| design.servers.centered = true),
@@ -1911,7 +1911,7 @@ mod tests {
       let mut design = preset("Velacord Night");
       design.set_color(Area::Text, design.color(Area::Chat));
       assert!(design.hard_to_read().is_some());
-      design.fix_text();
+      design.mend_text();
       assert_eq!(design.hard_to_read(), None);
    }
 

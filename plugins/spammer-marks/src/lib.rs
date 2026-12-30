@@ -1,23 +1,19 @@
-mod cache;
 mod marks;
-
-use std::cell::RefCell;
 
 use velacord_sdk::{
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
    lists::Which,
    marks::{
       Drawing,
       Place,
    },
+   past,
 };
 
 const SPAMMER: u64 = 1 << 20;
@@ -33,26 +29,14 @@ enum Hook {
    Rescan,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "chat",
-      title = "Mark in chat",
-      about = "Show the mark next to their name on their messages",
-      usual = true
-   )]
-   chat:  bool,
-   #[option(
-      key = "lists",
-      title = "Mark in member and DM lists",
-      about = "Show the mark in the member list and your DM list",
-      usual = true
-   )]
-   lists: bool,
-}
+velacord_sdk::options! {
+   chat = switch(on),
+      "Mark in chat",
+      "Show the mark next to their name on their messages";
 
-thread_local! {
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   lists = switch(on),
+      "Mark in member and DM lists",
+      "Show the mark in the member list and your DM list";
 }
 
 fn bits(value: Option<Tree>) -> u64 {
@@ -72,20 +56,16 @@ fn cell_bits(text: Option<String>) -> u64 {
 }
 
 async fn scan_cache() {
-   let rows = cache::rows(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.public_flags'), json_extract(CAST(v AS TEXT), '$.flags') FROM users \
+   let rows = past::rows("SELECT k, json_extract(CAST(v AS TEXT), '$.public_flags'), json_extract(CAST(v AS TEXT), '$.flags') FROM users \
        WHERE (CAST(json_extract(CAST(v AS TEXT), '$.public_flags') AS INTEGER) & 1048576) != 0 \
-       OR (CAST(json_extract(CAST(v AS TEXT), '$.flags') AS INTEGER) & 1048576) != 0",
-      Vec::new(),
-   )
+       OR (CAST(json_extract(CAST(v AS TEXT), '$.flags') AS INTEGER) & 1048576) != 0", Vec::new())
    .await;
    let me = app::me();
    let found = rows
       .iter()
       .filter_map(|row| {
-         let user = cache::cell_text(row.first())?.parse::<u64>().ok()?;
-         let flags =
-            cell_bits(cache::cell_text(row.get(1))) | cell_bits(cache::cell_text(row.get(2)));
+         let user = row.number::<u64>(0)?;
+         let flags = cell_bits(row.text(1)) | cell_bits(row.text(2));
          (flags & SPAMMER != 0 && Some(user) != me).then(|| (user, LABEL.to_owned(), RED))
       })
       .collect::<Vec<_>>();
@@ -115,19 +95,11 @@ struct SpammerMarks;
 impl Plugin for SpammerMarks {
    async fn start() -> Result<(), String> {
       start(&Options::load());
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Messages, Event::MessageCreate.name()),
          (Hook::Members, "GUILD_MEMBER_ADD"),
          (Hook::Members, Event::RelationshipAdd.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => app::note(&format!("spammer-marks: no {event} events: {}", err.name())),
-         }
-      }
-      HOOKS.set(hooks);
+      ]);
       scan_cache().await;
       app::later(Hook::Rescan, 0);
       Ok(())

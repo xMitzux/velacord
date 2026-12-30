@@ -2,12 +2,14 @@ use phoenix_runtime::permissions::Permission;
 
 pub(crate) const NOT_IN_THIS_VERSION: &str = "Not available in this Discord version yet";
 
+pub(super) const OWN_RISK: &str = "Use at your own risk";
+
 const KNOWN: &[(&str, &str)] = &[
    ("notfoundinthisbuild", NOT_IN_THIS_VERSION),
    ("notinthisbuild", NOT_IN_THIS_VERSION),
    ("noendpoint", NOT_IN_THIS_VERSION),
-   ("notonthisplatform", "Not available on this platform"),
-   ("unsupported", "Not available on this platform"),
+   ("notonthisplatform", "Doesn't run on this system"),
+   ("unsupported", "Doesn't run on this system"),
    (
       "refused",
       "Discord said no to something this plugin tried to do",

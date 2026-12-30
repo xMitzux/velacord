@@ -1,34 +1,26 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::{
-      BTreeSet,
-      HashMap,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
 };
 
 use velacord_sdk::{
    FromJson as _,
+   Hold,
    Spot,
    ToJson as _,
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
    past,
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
+   screen,
    screen::{
-      self,
       Shown,
       Slot,
    },
@@ -40,33 +32,24 @@ use velacord_sdk::{
       Part,
       Touch,
    },
+   wording,
 };
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "includeMuted",
-      title = "Include muted servers",
-      about = "When off, muted servers are skipped",
-      usual = true
-   )]
-   include_muted:         bool,
-   #[option(
-      key = "blacklistedGuildIds",
-      title = "Servers to skip",
-      about = "Server IDs that Read All leaves alone, separated by commas",
-      usual = ""
-   )]
-   blacklisted_guild_ids: String,
+velacord_sdk::options! {
+   include_muted = switch(on),
+      "Muted servers too",
+      "Turned off, it leaves muted servers alone";
+
+   blacklisted_guild_ids = line,
+      "Servers to skip",
+      "Server IDs that Read All leaves alone, separated by commas";
 }
 
-thread_local! {
-   static BUTTON: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static BUSY: Cell<bool> = const { Cell::new(false) };
-   static ACK_FIX: RefCell<Option<Listener>> = const { RefCell::new(None) };
-   static VERSION: Cell<u64> = const { Cell::new(0) };
-   static HIDDEN: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
-   static NEW_MESSAGES: RefCell<Option<Listener>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   BUTTON: Option<Shown>;
+   BUSY: Cell<bool>;
+   VERSION: Cell<u64>;
+   HIDDEN: BTreeSet<u64>;
 }
 
 const MAX_TRIES: u32 = 6;
@@ -75,20 +58,14 @@ const GUILD_CHANNEL: u32 = 1;
 const ECHO_WAIT_MS: u32 = 250;
 const ECHO_TRIES: u32 = 12;
 const DISCORD_EPOCH_SHIFT: u32 = 22;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const HIDDEN_KEY: &str = "hidden";
 const MAX_HIDDEN: usize = 2000;
 const HIDDEN_CHECKS: usize = 25;
-const SETTLE_MS: u32 = 2500;
+const CALM_DOWN: u32 = 2500;
 
 fn look() -> Part {
-   Part::Button(Button {
-      label:    "Read all".to_owned(),
-      icon:     None,
-      look:     ButtonLook::Second,
-      active:   false,
-      disabled: false,
-   })
+   Part::from(Button::new("Read all", ButtonLook::Second))
 }
 
 fn servers_text(count: usize) -> String {
@@ -116,43 +93,23 @@ struct BulkBody {
 }
 
 #[derive(velacord_sdk::FromJson)]
-struct RateLimit {
+struct AskedTooOften {
    retry_after: f64,
-}
-
-fn cell_text(cell: Option<&past::Cell>) -> Option<String> {
-   match cell? {
-      past::Cell::Text(text) => Some(text.clone()),
-      past::Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      past::Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
-fn id_of(value: Option<Tree>) -> u64 {
-   value
-      .and_then(|value| {
-         value
-            .as_text()
-            .and_then(|text| text.parse().ok())
-            .or_else(|| value.as_id())
-      })
-      .unwrap_or(0)
 }
 
 fn days_since_2015(message_id: &str) -> u64 {
    message_id
       .parse::<u64>()
-      .map_or(0, |id| (id >> DISCORD_EPOCH_SHIFT) / DAY_MS)
+      .map_or(0, |id| (id >> DISCORD_EPOCH_SHIFT) / ONE_DAY)
 }
 
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0.25 to 10 seconds"
+   reason = "it stays between 0.25 and 10 seconds"
 )]
 fn wait_ms(body: &str) -> u32 {
-   let seconds = RateLimit::parse(body).map_or(1.0, |limit| limit.retry_after);
+   let seconds = AskedTooOften::parse(body).map_or(1.0, |limit| limit.retry_after);
    let seconds = if seconds.is_finite() {
       seconds.clamp(0.25, 10.0)
    } else {
@@ -184,7 +141,7 @@ async fn fetch(path: &str) -> Result<Option<Tree>, String> {
       match response.status {
          200 => return Ok(response.body.tree()),
          429 => app::sleep(wait_ms(&response.body.text())).await,
-         401 => return Err("Discord answered 401".to_owned()),
+         401 => return Err("Discord's answer was 401".to_owned()),
          _ => return Ok(None),
       }
    }
@@ -199,7 +156,7 @@ async fn write_to_discord(path: String, body: String) -> Result<bool, String> {
       match response.status {
          200..=299 => return Ok(true),
          429 => app::sleep(wait_ms(&response.body.text())).await,
-         401 => return Err("Discord answered 401".to_owned()),
+         401 => return Err("Discord's answer was 401".to_owned()),
          _ => return Ok(false),
       }
    }
@@ -224,14 +181,11 @@ async fn known_reads() -> HashMap<u64, Known> {
       .rows
       .iter()
       .filter_map(|row| {
-         let channel = cell_text(row.first())?
-            .trim_start_matches('0')
-            .parse()
-            .ok()?;
-         let state = Tree::parse(&cell_text(row.get(1))?)?;
+         let channel = row.any_text(0)?.trim_start_matches('0').parse().ok()?;
+         let state = row.tree(1)?;
          Some((channel, Known {
-            read:   id_of(state.at("ack_message_id")),
-            newest: id_of(state.at("last_message_id")),
+            read:   state.id("ack_message_id").unwrap_or(0),
+            newest: state.id("last_message_id").unwrap_or(0),
          }))
       })
       .collect()
@@ -249,7 +203,7 @@ async fn muted_servers() -> Vec<u64> {
    rows
       .rows
       .iter()
-      .filter_map(|row| Tree::parse(&cell_text(row.first())?))
+      .filter_map(|row| row.tree(0))
       .filter(|settings| settings.truth("muted") == Some(true))
       .filter_map(|settings| settings.text("guild_id")?.parse().ok())
       .collect()
@@ -263,11 +217,7 @@ struct Plan {
 
 async fn plan() -> Result<Plan, String> {
    let options = Options::load();
-   let excluded = options
-      .blacklisted_guild_ids
-      .split(',')
-      .filter_map(|id| id.trim().parse::<u64>().ok())
-      .collect::<Vec<_>>();
+   let excluded: Vec<u64> = wording::ids(&options.blacklisted_guild_ids);
    let muted = if options.include_muted {
       Vec::new()
    } else {
@@ -284,7 +234,7 @@ async fn plan() -> Result<Plan, String> {
       skipped: BTreeSet::new(),
    };
    for guild in guilds {
-      let guild_id = id_of(guild.at("id"));
+      let guild_id = guild.id("id").unwrap_or(0);
       if guild_id == 0 {
          continue;
       }
@@ -296,9 +246,12 @@ async fn plan() -> Result<Plan, String> {
          continue;
       };
       for channel in channels.items() {
-         let channel_id = id_of(channel.at("id"));
+         let channel_id = channel.id("id").unwrap_or(0);
          let known = reads.get(&channel_id);
-         let last = id_of(channel.at("last_message_id")).max(known.map_or(0, |known| known.newest));
+         let last = channel
+            .id("last_message_id")
+            .unwrap_or(0)
+            .max(known.map_or(0, |known| known.newest));
          if channel_id == 0 || last == 0 {
             continue;
          }
@@ -422,16 +375,16 @@ async fn still_unread() -> Vec<Ack> {
       .rows
       .iter()
       .filter_map(|row| {
-         let channel = cell_text(row.first())?;
-         let info = Tree::parse(&cell_text(row.get(1))?)?;
-         let state = cell_text(row.get(2)).and_then(|text| Tree::parse(&text));
+         let channel = row.any_text(0)?;
+         let info = row.tree(1)?;
+         let state = row.tree(2);
          let read = state
             .as_ref()
-            .map_or(0, |state| id_of(state.at("ack_message_id")));
+            .map_or(0, |state| state.id("ack_message_id").unwrap_or(0));
          let last = state
             .as_ref()
-            .map_or(0, |state| id_of(state.at("last_message_id")))
-            .max(id_of(info.at("last_message_id")));
+            .map_or(0, |state| state.id("last_message_id").unwrap_or(0))
+            .max(info.id("last_message_id").unwrap_or(0));
          (last > read).then(|| {
             Ack {
                channel_id: channel.trim_start_matches('0').to_owned(),
@@ -444,7 +397,7 @@ async fn still_unread() -> Vec<Ack> {
 }
 
 async fn settle_hidden_channels() {
-   app::sleep(SETTLE_MS).await;
+   app::sleep(CALM_DOWN).await;
    let mut found = false;
    for ack in still_unread().await {
       let Ok(response) = rest::get(format!("/channels/{}/messages?limit=1", ack.channel_id)).await
@@ -505,26 +458,26 @@ async fn local_unread(skipped: &BTreeSet<u64>, servers: &mut BTreeSet<u64>) -> L
       return local;
    };
    for row in &rows.rows {
-      let Some(guild) = cell_text(row.first()).and_then(|text| trimmed_id(&text)) else {
+      let Some(guild) = row.any_text(0).and_then(|text| trimmed_id(&text)) else {
          continue;
       };
       if skipped.contains(&guild) {
          continue;
       }
-      let Some(channel) = cell_text(row.get(1)).and_then(|text| trimmed_id(&text)) else {
+      let Some(channel) = row.any_text(1).and_then(|text| trimmed_id(&text)) else {
          continue;
       };
-      let Some(info) = cell_text(row.get(2)).and_then(|text| Tree::parse(&text)) else {
+      let Some(info) = row.tree(2) else {
          continue;
       };
-      let state = cell_text(row.get(3)).and_then(|text| Tree::parse(&text));
+      let state = row.tree(3);
       let read = state
          .as_ref()
-         .map_or(0, |state| id_of(state.at("ack_message_id")));
+         .map_or(0, |state| state.id("ack_message_id").unwrap_or(0));
       let last = state
          .as_ref()
-         .map_or(0, |state| id_of(state.at("last_message_id")))
-         .max(id_of(info.at("last_message_id")));
+         .map_or(0, |state| state.id("last_message_id").unwrap_or(0))
+         .max(info.id("last_message_id").unwrap_or(0));
       if last == 0 || last <= read {
          continue;
       }
@@ -613,7 +566,7 @@ async fn read_all() -> Result<(), String> {
       format!(", {} skipped", servers_text(skipped.len()))
    };
    screen::toast(&format!(
-      "Marked {} as read{suffix}",
+      "Done, {} read{suffix}",
       servers_text(servers.len())
    ));
    Ok(())
@@ -634,18 +587,10 @@ impl Plugin for ReadAll {
       let everywhere = Only::ALL;
       load_hidden();
       let anywhere = || Only::ALL;
-      match events::listen_first(0u32, "MESSAGE_ACK", everywhere) {
-         Ok(subscription) => ACK_FIX.set(Some(subscription)),
-         Err(err) => {
-            app::note(&format!(
-               "read-all: read states from other devices stay as they are: {err:?}"
-            ))
-         },
-      }
-      match events::listen_first(1u32, "MESSAGE_CREATE", anywhere()) {
-         Ok(subscription) => NEW_MESSAGES.set(Some(subscription)),
-         Err(err) => app::note(&format!("read-all: hidden channels may show dots: {err:?}")),
-      }
+      events::listen_first(0u32, "MESSAGE_ACK", everywhere)
+         .offer("read states from other devices stay as they are");
+      events::listen_first(1u32, "MESSAGE_CREATE", anywhere())
+         .offer("hidden channels may show dots");
       let node = Node::new(0, &look())?;
       let mounted = screen::place(Slot::ServerList, &node)
          .inspect_err(|err| {
@@ -669,13 +614,15 @@ impl Plugin for ReadAll {
    }
 
    async fn touched(_tag: u32, event: Touch, _place: Spot) {
-      if !matches!(event, Touch::Pressed) || BUSY.replace(true) {
-         return;
+      if matches!(event, Touch::Pressed) && !BUSY.replace(true) {
+         let done = read_all().await;
+         BUSY.set(false);
+         if let Err(err) = done {
+            app::warn(&format!("read-all: {err}"));
+            screen::toast(
+               "Couldn't mark your servers as read. Check your connection and try again.",
+            );
+         }
       }
-      if let Err(err) = read_all().await {
-         app::warn(&format!("read-all: {err}"));
-         screen::toast("Couldn't mark your servers as read. Check your connection and try again.");
-      }
-      BUSY.set(false);
    }
 }

@@ -4,7 +4,7 @@ use iced_x86::{
 };
 
 use super::{
-   MessageHeader,
+   HeaderOfMessage,
    boxed_size,
 };
 use crate::{
@@ -36,7 +36,7 @@ pub struct NodeTooltip {
    pub tooltip: usize,
 }
 
-fn makes_text(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<usize> {
+fn makes_text(ix: &CodeMap<'_>, header: &HeaderOfMessage) -> Found<usize> {
    const HEAD: usize = 16;
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("images and tooltips of nodes are x86 only so far".to_owned());
@@ -48,18 +48,18 @@ fn makes_text(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<usize> {
       .ok_or_else(|| "node svg_new makes no text for its path".to_owned())
 }
 
-pub fn node_image(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<NodeLeaf> {
+pub fn node_image(ix: &CodeMap<'_>, header: &HeaderOfMessage) -> Found<NodeLeaf> {
    const REACH: usize = 31;
    const FEWEST: usize = 2;
    let text = makes_text(ix, header)?;
-   let makers = ix.func(text)?.flat_callers();
+   let makers = ix.func(text)?.plain_callers();
    let makers = makers.filter(|func| func.start != header.svg.leaf.new);
    let (new, size) = makers
       .iter()
       .filter_map(|func| Some((func, image_size(ix, func, text)?)))
-      .single("node image new")?;
+      .single("making an image node")?;
    let mut pushes = Vec::new();
-   for user in new.flat_callers().iter() {
+   for user in new.plain_callers().iter() {
       let body = user.flat_body();
       for (made, _) in body.calls().filter(|&(_, callee)| callee == new.start) {
          let after = body.after(made.at).take(REACH);
@@ -131,28 +131,17 @@ fn boxes_leaf(ix: &CodeMap<'_>, push: usize, size: usize) -> bool {
    const LONGEST: usize = 0x400;
    const COUNTS: usize = 0x10;
    let boxed = Some((size + COUNTS) as u64);
-   let mut level = vec![push];
-   for _ in 0..DEPTH {
-      let mut next = Vec::new();
-      let funcs = level.iter().filter_map(|&start| ix.func(start).ok());
-      for func in funcs.filter(|func| func.size() <= LONGEST) {
-         let body = func.body();
-         for (line, callee) in body.calls() {
-            if boxed_size(&line) == boxed {
-               return true;
-            }
-            next.push(callee);
-         }
-      }
-      level = next.into_iter().settled();
-   }
-   false
+   let mut reached = ix.reached([push], LONGEST, DEPTH);
+   reached.any(|func| {
+      let body = func.body();
+      body.calls().any(|(line, _)| boxed_size(&line) == boxed)
+   })
 }
 
-pub fn node_tooltip(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<NodeTooltip> {
+pub fn node_tooltip(ix: &CodeMap<'_>, header: &HeaderOfMessage) -> Found<NodeTooltip> {
    let text = makes_text(ix, header)?;
    let keys = ix.text(b"SUPPRESS_NOTIFICATIONS_TOOLTIP").into_iter();
-   let users = keys.flat_map(|key| ix.flat_loaders(key..key + 1).starts());
+   let users = keys.flat_map(|key| ix.plain_loaders(key..key + 1).starts());
    let users = ix.funcs(users);
    let callees = ix.funcs(users.iter().flat_map(Func::calls));
    let starts = |wanted: &dyn Fn(&Func<'_>) -> bool, what: &str| {
@@ -167,16 +156,14 @@ pub fn node_tooltip(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<NodeToolt
 
 fn sets_id(ix: &CodeMap<'_>, func: &Func<'_>, text: usize) -> bool {
    const HEAD: usize = 24;
-   let (Some(id), Some(len)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
+   let [_, id, len] = ix.isa.first_args();
+   let steps = func.head(HEAD);
+   let before = steps.iter().take_while(|step| step.op.callee().is_none());
+   let (steps, rest) = steps.split_at(before.count());
+   if rest.first().is_none_or(|step| step.op != Op::Call(text)) {
       return false;
-   };
-   let mut steps = func.head(HEAD);
-   let call = steps.iter().position(|step| step.op.callee().is_some());
-   let Some(call) = call.filter(|&call| steps[call].op == Op::Call(text)) else {
-      return false;
-   };
-   steps.truncate(call);
-   let holds = RegSet::along(ix.isa, &steps, id);
+   }
+   let holds = RegSet::along(ix.isa, steps, id);
    let loads = |reg: u8, disp: isize| {
       steps.iter().zip(&holds).any(|(step, holds)| {
          step

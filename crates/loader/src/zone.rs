@@ -30,55 +30,50 @@ fn missing() -> Result<Option<String>, String> {
       fn GetDynamicTimeZoneInformation(zone: *mut Zone) -> u32;
    }
 
-   let mut zone = Zone {
-      rules:  [0; 43],
-      name:   [0; 128],
-      no_dst: 0,
-   };
-   if unsafe { GetDynamicTimeZoneInformation(&raw mut zone) } == u32::MAX {
+   let mut zone = std::mem::MaybeUninit::<Zone>::zeroed();
+   if unsafe { GetDynamicTimeZoneInformation(zone.as_mut_ptr()) } == u32::MAX {
       return Err(std::io::Error::last_os_error().to_string());
    }
-   let name = zone
-      .name
-      .split(|unit| *unit == 0)
-      .next()
-      .unwrap_or_default();
-   Ok(discord_lacks(&String::from_utf16_lossy(name)).map(str::to_owned))
+   let name = unsafe { zone.assume_init() }.name.into_iter();
+   let name = name.take_while(|unit| *unit != 0).collect::<Vec<_>>();
+   Ok(discord_lacks(&String::from_utf16_lossy(&name)).map(str::to_owned))
 }
 
 #[cfg(windows)]
 fn discord_lacks(windows_name: &str) -> Option<&'static str> {
-   Some(match windows_name.strip_suffix(" Standard Time")? {
-      "Alberta" => "America/Edmonton",
-      "British Columbia" => "America/Vancouver",
-      "Manitoba" => "America/Winnipeg",
-      "Mid-Atlantic" => "Etc/GMT+2",
-      "Kamchatka" => "Asia/Kamchatka",
-      _ => return None,
-   })
-}
-
-#[cfg(target_os = "macos")]
-const fn missing() -> Result<Option<String>, String> {
-   Ok(None)
+   const LACKING: [(&str, &str); 5] = [
+      ("Alberta Standard Time", "America/Edmonton"),
+      ("British Columbia Standard Time", "America/Vancouver"),
+      ("Manitoba Standard Time", "America/Winnipeg"),
+      ("Mid-Atlantic Standard Time", "Etc/GMT+2"),
+      ("Kamchatka Standard Time", "Asia/Kamchatka"),
+   ];
+   let known = LACKING.iter().find(|(name, _)| *name == windows_name);
+   known.map(|(_, zone)| *zone)
 }
 
 #[cfg(target_os = "linux")]
 fn missing() -> Result<Option<String>, String> {
-   use std::fs;
+   use std::{
+      fs,
+      path::PathBuf,
+   };
 
    const CHOSEN: &str = "/etc/localtime";
 
-   let direct = fs::read_link(CHOSEN).ok();
-   if direct.is_some_and(|link| within_zones(&link.to_string_lossy()).is_some()) {
+   let zone = |file: &PathBuf| within_zones(&file.to_string_lossy()).map(str::to_owned);
+   if fs::read_link(CHOSEN).is_ok_and(|link| zone(&link).is_some()) {
       return Ok(None);
    }
    let file = fs::canonicalize(CHOSEN).map_err(|err| format!("{CHOSEN}: {err}"))?;
-   let file = file.to_string_lossy();
-   match within_zones(&file) {
-      Some(zone) if !zone.is_empty() => Ok(Some(zone.to_owned())),
-      _ => Err(format!("{CHOSEN} leads to {file}, which names no zone")),
-   }
+   let found = zone(&file).filter(|zone| !zone.is_empty());
+   let nowhere = || {
+      format!(
+         "{CHOSEN} points at {}, that isn't the name of a zone",
+         file.display()
+      )
+   };
+   found.map(Some).ok_or_else(nowhere)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -92,12 +87,19 @@ mod tests {
 
    #[test]
    fn a_zone_is_the_path_below_zoneinfo() {
-      assert_eq!(
-         within_zones("/usr/share/zoneinfo/Europe/Berlin"),
-         Some("Europe/Berlin")
-      );
-      assert_eq!(within_zones("../usr/share/zoneinfo/UTC"), Some("UTC"));
-      assert_eq!(within_zones("/etc/my-zone"), None);
+      for (path, zone) in [
+         (
+            "/var/db/zoneinfo/Asia/Ho_Chi_Minh",
+            Some("Asia/Ho_Chi_Minh"),
+         ),
+         ("zoneinfo/Etc/GMT+2", Some("Etc/GMT+2")),
+         ("/opt/zoneinfo/old/zoneinfo/Japan", Some("Japan")),
+         ("/usr/share/zoneinfo/", Some("")),
+         ("/usr/share/zoneinfo", None),
+         ("", None),
+      ] {
+         assert_eq!(within_zones(path), zone, "{path}");
+      }
    }
 
    #[cfg(windows)]

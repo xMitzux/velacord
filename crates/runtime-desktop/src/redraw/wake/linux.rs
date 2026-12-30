@@ -16,7 +16,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::gpui::LinuxEventLoop;
+use phoenix_sigs::locate::gpui::LoopOnLinux;
 
 use super::{
    APP,
@@ -29,6 +29,7 @@ use crate::{
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
 };
 
@@ -36,19 +37,18 @@ type Dispatch =
    unsafe extern "C" fn(*mut c_void, *const c_void, u64, u32, *mut c_void) -> *mut c_void;
 
 static DISPATCH: Original<Dispatch> = Original::new();
-static PLACES: OnceLock<LinuxEventLoop> = OnceLock::new();
+static PLACES: OnceLock<LoopOnLinux> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let places = match located::LINUX_EVENT_LOOP.get(ix) {
-      Ok(places) => places,
-      Err(err) => {
-         log::warn!("targeted GPUI redraw: {err}");
-         return;
-      },
+   let Some(places) = located::LINUX_EVENT_LOOP
+      .get(ix)
+      .or_warn("redrawing single parts", "")
+   else {
+      return;
    };
    let place = places.dispatch;
    PLACES.get_or_init(|| places);
-   unsafe { DISPATCH.at_entry(image, place, on_dispatch, "calloop redraw wake") };
+   unsafe { DISPATCH.at_entry(image, place, on_dispatch, "waking calloop for a redraw") };
 }
 
 unsafe extern "C" fn on_dispatch(
@@ -83,7 +83,7 @@ fn opened(number: RawFd) -> Option<OwnedFd> {
    (number >= 0).then(|| unsafe { OwnedFd::from_raw_fd(number) })
 }
 
-unsafe fn poller(events: *const c_void, places: &LinuxEventLoop) -> Option<RawFd> {
+unsafe fn poller(events: *const c_void, places: &LoopOnLinux) -> Option<RawFd> {
    let next = |from: *const c_void, at: usize| {
       if from.is_null() {
          return ptr::null();
@@ -100,7 +100,7 @@ unsafe fn poller(events: *const c_void, places: &LinuxEventLoop) -> Option<RawFd
 }
 
 impl Wake {
-   unsafe fn watched_by(events: *const c_void, places: &LinuxEventLoop) -> Option<Self> {
+   unsafe fn watched_by(events: *const c_void, places: &LoopOnLinux) -> Option<Self> {
       let poller = unsafe { poller(events, places) }?;
       let bell = opened(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
       let flags = libc::TFD_NONBLOCK | libc::TFD_CLOEXEC;

@@ -1,37 +1,28 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   ToJson,
    Tree,
    app,
+   clock,
+   coding,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
+      Slash,
       Takes,
    },
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
    screen,
    web,
 };
 
 const VOICE_FLAG: u64 = 1 << 13;
 const SILENT_FLAG: u64 = 1 << 12;
-const FILE_NAME: &str = "voice-message.ogg";
+const NAME_OF_FILE: &str = "voice-message.ogg";
 const OPUS_RATE: f64 = 48_000.0;
 const WAVE_POINTS: usize = 256;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
-
 struct Audio {
    seconds:  f64,
    waveform: String,
@@ -98,23 +89,6 @@ fn packets(bytes: &[u8]) -> Result<(Vec<usize>, i64, u16), &'static str> {
    Ok((sizes, last_granule, pre_skip))
 }
 
-fn base64(bytes: &[u8]) -> String {
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let triple = (u32::from(chunk[0]) << 16)
-         | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-         | u32::from(*chunk.get(2).unwrap_or(&0));
-      for (position, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-         if position <= chunk.len() {
-            out.push(char::from(BASE64[((triple >> shift) & 63) as usize]));
-         } else {
-            out.push('=');
-         }
-      }
-   }
-   out
-}
-
 fn waveform(sizes: &[usize]) -> String {
    let points = sizes.len().clamp(1, WAVE_POINTS);
    let buckets = (0..points)
@@ -131,7 +105,7 @@ fn waveform(sizes: &[usize]) -> String {
       .iter()
       .map(|size| u8::try_from((size - quiet) * 255 / (loud - quiet)).unwrap_or(u8::MAX))
       .collect::<Vec<_>>();
-   base64(&levels)
+   coding::base64(&levels)
 }
 
 fn inspect(bytes: &[u8]) -> Result<Audio, &'static str> {
@@ -142,22 +116,6 @@ fn inspect(bytes: &[u8]) -> Result<Audio, &'static str> {
       seconds,
       waveform: waveform(&sizes),
    })
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
 }
 
 async fn discord(method: Method, path: String, body: String) -> Result<String, String> {
@@ -182,7 +140,7 @@ async fn send_voice(
    silent: bool,
 ) -> Result<(), String> {
    let slot_request = format!(
-      r#"{{"files":[{{"filename":"{FILE_NAME}","file_size":{},"id":"0","is_clip":false}}]}}"#,
+      r#"{{"files":[{{"filename":"{NAME_OF_FILE}","file_size":{},"id":"0","is_clip":false}}]}}"#,
       bytes.len()
    );
    let answer = discord(
@@ -212,10 +170,10 @@ async fn send_voice(
       return Err(format!("The upload failed (error {})", put.status));
    }
    let flags = VOICE_FLAG | if silent { SILENT_FLAG } else { 0 };
-   let nonce = app::clock().saturating_sub(DISCORD_EPOCH) << 22;
+   let nonce = clock::first_id(app::clock());
    let message = format!(
-      r#"{{"flags":{flags},"channel_id":"{channel}","content":"","nonce":"{nonce}","sticker_ids":[],"type":0,"attachments":[{{"id":"0","filename":"{FILE_NAME}","uploaded_filename":{},"duration_secs":{:.2},"waveform":"{}"}}]}}"#,
-      quoted(&uploaded),
+      r#"{{"flags":{flags},"channel_id":"{channel}","content":"","nonce":"{nonce}","sticker_ids":[],"type":0,"attachments":[{{"id":"0","filename":"{NAME_OF_FILE}","uploaded_filename":{},"duration_secs":{:.2},"waveform":"{}"}}]}}"#,
+      uploaded.to_json(),
       audio.seconds,
       audio.waveform
    );
@@ -228,23 +186,16 @@ async fn send_voice(
    Ok(())
 }
 
-fn shape() -> Form {
-   Form::Fields(vec![
-      Field {
-         name: "file".to_owned(),
-         about: "An Ogg Opus audio file, like one saved from a voice recorder app".to_owned(),
-         takes: Takes::File,
-         needed: true,
-         ..Default::default()
-      },
-      Field {
-         name: "silent".to_owned(),
-         about: "Send it without a notification".to_owned(),
-         takes: Takes::Truth,
-         needed: false,
-         ..Default::default()
-      },
-   ])
+fn shape() -> Vec<Field> {
+   vec![
+      Field::new(
+         Takes::File,
+         "file",
+         "An Ogg Opus audio file, like one saved from a voice recorder app",
+      )
+      .needed(),
+      Field::new(Takes::Truth, "silent", "Send it without a notification"),
+   ]
 }
 
 struct VoiceMessages;
@@ -257,22 +208,19 @@ struct VoiceMessages;
 )]
 impl Plugin for VoiceMessages {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
+      Slash::new(
          "voicemessage",
          "Sends an Ogg Opus audio file as a voice message",
-         None,
-         &shape(),
       )
-      .map_err(|err| format!("no /voicemessage: {err:?}"))?;
-      COMMAND.set(Some(command));
+      .asks(shape())
+      .needed(0u32)?;
       Ok(())
    }
 
    async fn run(_tag: u32, invocation: Call) -> commands::Answer {
       let place = invocation.spot;
       let Some(channel) = place.channel else {
-         screen::toast("Open a channel first");
+         screen::toast("Go to a channel before you do this");
          return commands::Answer::Nothing;
       };
       let mut file = None;

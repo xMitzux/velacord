@@ -1,44 +1,32 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    ToJson as _,
    Tree,
    app,
+   coding,
+   commands,
    commands::{
-      self,
       Branch,
       Call,
-      Command,
       Field,
-      Form,
       Given,
       Hint,
-      Step,
-      Takes,
+      Slash,
+      step,
    },
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
    screen,
    store,
    web,
 };
 
 const SET_PREFIX: &str = "set:";
-const LONGEST_NAME: usize = 32;
+const LETTERS_PER_NAME: usize = 32;
 const MOST_SUGGESTIONS: usize = 25;
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "includeAvatar",
-      title = "Include the avatar",
-      about = "Save and restore your avatar too. Discord only lets you change it a few times in a row",
-      usual = true
-   )]
-   include_avatar: bool,
+velacord_sdk::options! {
+   include_avatar = switch(on),
+      "Include the avatar",
+      "Save and restore your avatar too. Discord only lets you change it a few times in a row";
 }
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -52,32 +40,13 @@ struct ProfileSet {
    avatar:       Option<String>,
 }
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static INCLUDE_AVATAR: RefCell<Option<bool>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   INCLUDE_AVATAR: Option<bool>;
 }
 
 fn include_avatar() -> bool {
    INCLUDE_AVATAR
       .with_borrow_mut(|cached| *cached.get_or_insert_with(|| Options::load().include_avatar))
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let joined = chunk.iter().enumerate().fold(0u32, |acc, (at, byte)| {
-         acc | (u32::from(*byte) << (16 - 8 * at))
-      });
-      for at in 0..4 {
-         if at <= chunk.len() {
-            let index = (joined >> (18 - 6 * at)) & 0x3F;
-            out.push(char::from(ALPHABET[index as usize]));
-         } else {
-            out.push('=');
-         }
-      }
-   }
-   out
 }
 
 fn key_for(name: &str) -> String {
@@ -98,23 +67,8 @@ fn all_sets() -> Vec<ProfileSet> {
    sets
 }
 
-fn text_field(value: Option<&Tree>, key: &str) -> Option<String> {
-   value?
-      .field(key)?
-      .as_text()
-      .filter(|text| !text.trim().is_empty())
-}
-
-async fn read_json(path: &str) -> Option<Tree> {
-   let response = rest::get(path.to_owned()).await.ok()?;
-   if !(200..300).contains(&response.status) {
-      app::warn(&format!(
-         "profile-sets: {path} returned {}",
-         response.status
-      ));
-      return None;
-   }
-   response.body.tree()
+fn field_with_text(value: Option<&Tree>, key: &str) -> Option<String> {
+   value?.text(key).filter(|text| !text.trim().is_empty())
 }
 
 async fn avatar_data(user: &str, hash: &str) -> Option<String> {
@@ -137,7 +91,7 @@ async fn avatar_data(user: &str, hash: &str) -> Option<String> {
    };
    Some(format!(
       "data:{kind};base64,{}",
-      encode_base64(&response.body)
+      coding::base64(&response.body)
    ))
 }
 
@@ -166,13 +120,17 @@ fn describe(set: &ProfileSet) -> String {
 }
 
 async fn save(name: String) {
-   let name = name.trim().chars().take(LONGEST_NAME).collect::<String>();
+   let name = name
+      .trim()
+      .chars()
+      .take(LETTERS_PER_NAME)
+      .collect::<String>();
    if name.is_empty() {
       screen::toast("Give the profile set a name");
       return;
    }
    screen::toast("Saving your profile");
-   let Some(me) = read_json("/users/@me").await else {
+   let Some(me) = rest::load("/users/@me", "your profile").await.ok() else {
       screen::toast("Couldn't read your profile. Try again in a moment.");
       return;
    };
@@ -183,11 +141,13 @@ async fn save(name: String) {
       screen::toast("Couldn't read your profile. Try again in a moment.");
       return;
    };
-   let profile = read_json(&format!("/users/{id}/profile")).await;
+   let profile = rest::load(&format!("/users/{id}/profile"), "your profile")
+      .await
+      .ok();
    let user_profile = profile
       .as_ref()
       .and_then(|profile| profile.at("user_profile"));
-   let avatar_hash = text_field(Some(&me), "avatar");
+   let avatar_hash = field_with_text(Some(&me), "avatar");
    let mut avatar = None;
    if include_avatar()
       && let Some(hash) = &avatar_hash
@@ -199,9 +159,10 @@ async fn save(name: String) {
    }
    let set = ProfileSet {
       name: name.clone(),
-      global_name: text_field(Some(&me), "global_name"),
-      bio: text_field(user_profile.as_ref(), "bio").or_else(|| text_field(Some(&me), "bio")),
-      pronouns: text_field(user_profile.as_ref(), "pronouns"),
+      global_name: field_with_text(Some(&me), "global_name"),
+      bio: field_with_text(user_profile.as_ref(), "bio")
+         .or_else(|| field_with_text(Some(&me), "bio")),
+      pronouns: field_with_text(user_profile.as_ref(), "pronouns"),
       accent_color: user_profile
          .as_ref()
          .and_then(|profile| profile.at("accent_color"))
@@ -271,9 +232,10 @@ async fn apply(name: String) {
       screen::toast(reason);
       return;
    }
-   let current_avatar = read_json("/users/@me")
+   let current_avatar = rest::load("/users/@me", "your profile")
       .await
-      .and_then(|me| text_field(Some(&me), "avatar"));
+      .ok()
+      .and_then(|me| field_with_text(Some(&me), "avatar"));
    let avatar = set
       .avatar
       .as_ref()
@@ -323,26 +285,15 @@ fn list() -> commands::Answer {
 }
 
 fn name_option(description: &str, autocomplete: bool) -> Field {
-   Field {
-      name: "name".to_owned(),
-      about: description.to_owned(),
-      takes: Takes::Text,
-      needed: true,
-      longest: Some(LONGEST_NAME as u32),
-      hints: autocomplete,
-      ..Default::default()
-   }
+   Field::text("name", description)
+      .needed()
+      .up_to(LETTERS_PER_NAME as u32)
+      .hinted_if(autocomplete)
 }
 
-fn shape() -> Form {
-   let leaf = |name: &str, description: &str, options: Vec<Field>| {
-      Branch::Step(Step {
-         name:   name.to_owned(),
-         about:  description.to_owned(),
-         fields: options,
-      })
-   };
-   Form::Branches(vec![
+fn shape() -> Vec<Branch> {
+   let leaf = |name: &str, description: &str, options: Vec<Field>| step(name, description, options);
+   vec![
       leaf(
          "save",
          "Saves your display name, bio, pronouns, accent color and avatar",
@@ -352,11 +303,11 @@ fn shape() -> Form {
          name_option("The set to use", true),
       ]),
       leaf("delete", "Deletes a saved set", vec![name_option(
-         "The set to delete",
+         "Which set to remove",
          true,
       )]),
       leaf("list", "Lists your saved sets", Vec::new()),
-   ])
+   ]
 }
 
 fn name_argument(invocation: &Call) -> String {
@@ -383,15 +334,9 @@ struct ProfileSets;
 )]
 impl Plugin for ProfileSets {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
-         "profileset",
-         "Saves and loads profile sets",
-         None,
-         &shape(),
-      )
-      .map_err(|_| "The /profileset command could not be added".to_owned())?;
-      COMMAND.set(Some(command));
+      Slash::new("profileset", "Saves and loads profile sets")
+         .splits(shape())
+         .needed(0u32)?;
       Ok(())
    }
 

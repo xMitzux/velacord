@@ -1,5 +1,6 @@
 use std::{
    collections::VecDeque,
+   iter,
    sync::{
       Mutex,
       OnceLock,
@@ -12,52 +13,54 @@ use std::{
          channel,
       },
    },
-   thread,
 };
 
 use phoenix_runtime::{
    IconChoice,
-   MenuTarget,
+   LookOfRow,
+   PluginAction,
    PluginTab,
-   RowLook,
-   WasmAction,
+   WhereInMenu,
 };
 
 use super::{
    answers,
    message,
 };
-use crate::switches::{
-   Flag,
-   locked,
+use crate::{
+   switches::{
+      Flag,
+      locked,
+   },
+   threads,
 };
 
-const MENUS: [MenuTarget; 9] = [
-   MenuTarget::Message,
-   MenuTarget::User,
-   MenuTarget::Channel,
-   MenuTarget::Guild,
-   MenuTarget::Role,
-   MenuTarget::StreamQuality,
-   MenuTarget::WatchedStream,
-   MenuTarget::Camera,
-   MenuTarget::Folder,
+const MENUS: [WhereInMenu; 9] = [
+   WhereInMenu::Message,
+   WhereInMenu::User,
+   WhereInMenu::Channel,
+   WhereInMenu::Guild,
+   WhereInMenu::Role,
+   WhereInMenu::StreamQuality,
+   WhereInMenu::WatchedStream,
+   WhereInMenu::Camera,
+   WhereInMenu::Folder,
 ];
 
-fn number(menu: MenuTarget) -> usize {
+fn number(menu: WhereInMenu) -> usize {
    let at = MENUS.iter().position(|known| *known == menu);
    at.unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Target {
-   pub(super) menu: MenuTarget,
+   pub(super) menu: WhereInMenu,
    pub(super) id:   u64,
    channel:         u64,
 }
 
 impl Target {
-   pub(super) const fn new(menu: MenuTarget, id: u64) -> Self {
+   pub(super) const fn new(menu: WhereInMenu, id: u64) -> Self {
       Self {
          menu,
          id,
@@ -67,18 +70,18 @@ impl Target {
 
    pub(super) const fn message(id: u64, channel: u64) -> Self {
       Self {
-         menu: MenuTarget::Message,
+         menu: WhereInMenu::Message,
          id,
          channel,
       }
    }
 
-   pub(super) fn place(menu: MenuTarget) -> Self {
+   pub(super) fn place(menu: WhereInMenu) -> Self {
       Self::new(menu, number(menu) as u64)
    }
 
-   pub(super) fn message_json(self) -> Option<String> {
-      let is_message = self.menu == MenuTarget::Message;
+   pub(super) fn json_of_message(self) -> Option<String> {
+      let is_message = self.menu == WhereInMenu::Message;
       is_message.then(|| message::json(self.id, self.channel))
    }
 }
@@ -109,7 +112,7 @@ impl Look {
       }
    }
 
-   pub(super) fn of(row: &RowLook) -> Self {
+   pub(super) fn of(row: &LookOfRow) -> Self {
       Self::new(&row.label, row.icon.as_ref(), row.danger)
    }
 }
@@ -122,7 +125,7 @@ pub(super) struct Entry {
    pub(super) owner:  Owner,
    priority:          i32,
    asks:              bool,
-   menu:              MenuTarget,
+   menu:              WhereInMenu,
 }
 
 const PLUGIN_IDS: u64 = 1 << 48;
@@ -133,7 +136,7 @@ const MOST_GROWN: usize = 128;
 static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static USED: [Flag; MENUS.len()] = [const { Flag::off() }; MENUS.len()];
 
-pub(super) fn is_used(menu: MenuTarget) -> bool {
+pub(super) fn is_used(menu: WhereInMenu) -> bool {
    USED[number(menu)].is_on()
 }
 
@@ -152,31 +155,29 @@ fn change(edit: impl FnOnce(&mut Vec<Entry>)) {
    answers::forget_all();
 }
 
-pub fn wasm_added(action: &WasmAction) {
+pub fn plugin_row_came(action: &PluginAction) {
    static NEXT: AtomicU64 = AtomicU64::new(PLUGIN_IDS);
-   let entry = |row: &RowLook, parent: Option<u64>, child| {
+   let rows = iter::once(&action.row).chain(&action.children);
+   let first = NEXT.fetch_add(1 + action.children.len() as u64, Ordering::Relaxed);
+   let places = iter::once(None).chain((0..).map(Some));
+   let new = rows.zip(places).zip(first..).map(|((row, child), id)| {
       Entry {
-         id: NEXT.fetch_add(1, Ordering::Relaxed),
+         id,
          look: Look::of(row),
-         parent,
+         parent: child.map(|_| first),
          owner: Owner::Plugin {
             action: action.id,
             child,
          },
          priority: action.priority,
-         asks: action.conditional && parent.is_none(),
+         asks: action.conditional && child.is_none(),
          menu: action.target,
       }
-   };
-   let row = entry(&action.row, None, None);
-   let parent = Some(row.id);
-   let children = action.children.iter().zip(0..);
-   let children = children.map(|(child, at)| entry(child, parent, Some(at)));
-   let new: Vec<Entry> = std::iter::once(row).chain(children).collect();
+   });
    change(|entries| entries.extend(new));
 }
 
-pub fn wasm_removed(action: u64) {
+pub fn plugin_row_left(action: u64) {
    change(|entries| {
       entries.retain(
          |entry| !matches!(entry.owner, Owner::Plugin { action: owner, .. } if owner == action),
@@ -184,7 +185,7 @@ pub fn wasm_removed(action: u64) {
    });
 }
 
-pub fn tab_added(tab: &PluginTab) {
+pub fn plugin_tab_came(tab: &PluginTab) {
    static NEXT: AtomicU64 = AtomicU64::new(TAB_IDS);
    let entry = Entry {
       id:       NEXT.fetch_add(1, Ordering::Relaxed),
@@ -193,12 +194,12 @@ pub fn tab_added(tab: &PluginTab) {
       owner:    Owner::Tab(tab.id),
       priority: tab.priority,
       asks:     false,
-      menu:     MenuTarget::Message,
+      menu:     WhereInMenu::Message,
    };
    change(|entries| entries.push(entry));
 }
 
-pub fn tab_removed(tab: u64) {
+pub fn plugin_tab_left(tab: u64) {
    change(|entries| entries.retain(|entry| entry.owner != Owner::Tab(tab)));
 }
 
@@ -212,7 +213,7 @@ impl Entry {
          return true;
       };
       let ask = || {
-         target.message_json().map_or_else(
+         target.json_of_message().map_or_else(
             || phoenix_runtime::wasm_menu_asked(action, target.menu, target.id),
             |message| phoenix_runtime::wasm_action_asked(action, &message),
          )
@@ -226,7 +227,7 @@ pub(super) struct Shown {
    pub(super) children: Vec<Entry>,
 }
 
-pub(super) fn shown_on(target: Target) -> Vec<Shown> {
+pub(super) fn entries_for(target: Target) -> Vec<Shown> {
    answers::menu_built(target.id);
    let mut entries = locked(&ENTRIES).clone();
    entries.retain(|entry| entry.menu == target.menu);
@@ -247,8 +248,8 @@ pub(super) fn shown_on(target: Target) -> Vec<Shown> {
       .collect()
 }
 
-fn asked_rows(children: &[Entry], parent: u64, target: Target) -> Option<Vec<RowLook>> {
-   if target.menu == MenuTarget::Message {
+fn asked_rows(children: &[Entry], parent: u64, target: Target) -> Option<Vec<LookOfRow>> {
+   if target.menu == WhereInMenu::Message {
       return None;
    }
    let owner = children.first()?.owner;
@@ -262,7 +263,7 @@ fn asked_rows(children: &[Entry], parent: u64, target: Target) -> Option<Vec<Row
    })
 }
 
-fn relabel(children: &mut [Entry], rows: &[RowLook]) {
+fn relabel(children: &mut [Entry], rows: &[LookOfRow]) {
    if rows.len() == children.len() {
       for (child, row) in children.iter_mut().zip(rows) {
          child.look = Look::of(row);
@@ -277,12 +278,12 @@ pub(super) fn inline_rows(mut shown: Shown, target: Target) -> Vec<Entry> {
    shown.children
 }
 
-fn grows(children: &[Entry], rows: &[RowLook]) -> bool {
+fn grows(children: &[Entry], rows: &[LookOfRow]) -> bool {
    let is_from_plugin = |entry: &Entry| matches!(entry.owner, Owner::Plugin { .. });
    !rows.is_empty() && rows.len() != children.len() && children.first().is_some_and(is_from_plugin)
 }
 
-fn grown(children: &[Entry], rows: &[RowLook]) -> Option<Vec<Entry>> {
+fn grown(children: &[Entry], rows: &[LookOfRow]) -> Option<Vec<Entry>> {
    let first = children.first()?;
    let parent = first.parent?;
    let Owner::Plugin { action, .. } = first.owner else {
@@ -305,7 +306,7 @@ fn grown(children: &[Entry], rows: &[RowLook]) -> Option<Vec<Entry>> {
    Some(entries.collect())
 }
 
-fn filled(mut children: Vec<Entry>, rows: Option<&[RowLook]>) -> Vec<Entry> {
+fn filled(mut children: Vec<Entry>, rows: Option<&[LookOfRow]>) -> Vec<Entry> {
    let Some(rows) = rows else {
       return children;
    };
@@ -316,7 +317,7 @@ fn filled(mut children: Vec<Entry>, rows: Option<&[RowLook]>) -> Vec<Entry> {
    children
 }
 
-pub(super) fn submenu_rows(parent: u64, target: Target) -> Vec<Entry> {
+pub(super) fn rows_below(parent: u64, target: Target) -> Vec<Entry> {
    let mut children = locked(&ENTRIES).clone();
    children.retain(|entry| entry.parent == Some(parent));
    let key = (parent, target.id);
@@ -368,7 +369,7 @@ impl Click {
 }
 
 fn press(owner: Owner, target: Target) {
-   match (owner, target.message_json()) {
+   match (owner, target.json_of_message()) {
       (Owner::Plugin { action, child }, Some(message)) => {
          phoenix_runtime::wasm_action_press(action, child, &message);
       },
@@ -378,7 +379,7 @@ fn press(owner: Owner, target: Target) {
       (Owner::Tab(tab), Some(message)) => {
          match message::author(&message) {
             Some(author) => phoenix_runtime::wasm_tab_opened(tab, author),
-            None => phoenix_ui_desktop::toast("This message has no author to show"),
+            None => phoenix_ui_desktop::toast("This message doesn't say who wrote it"),
          }
       },
       (Owner::Tab(_), None) => {},
@@ -388,14 +389,10 @@ fn press(owner: Owner, target: Target) {
 fn worker() -> &'static Sender<Click> {
    static WORKER: OnceLock<Sender<Click>> = OnceLock::new();
    WORKER.get_or_init(|| {
-      let (sender, clicks) = channel::<Click>();
-      let started = thread::Builder::new()
-         .name("velacord-msg-act".to_owned())
-         .spawn(move || clicks.iter().for_each(Click::run));
-      if let Err(err) = started {
+      threads::queue("velacord-msg-act", Click::run).unwrap_or_else(|err| {
          log::error!("desktop context menu: {err}, clicks do nothing");
-      }
-      sender
+         channel().0
+      })
    })
 }
 
@@ -462,12 +459,12 @@ mod tests {
          },
          priority: 3,
          asks:     false,
-         menu:     MenuTarget::Channel,
+         menu:     WhereInMenu::Channel,
       }
    }
 
-   fn row(label: &str, icon: Option<&str>) -> RowLook {
-      RowLook {
+   fn row(label: &str, icon: Option<&str>) -> LookOfRow {
+      LookOfRow {
          label:  label.to_owned(),
          icon:   icon.map(|name| IconChoice::Mana(name.to_owned())),
          danger: false,
@@ -542,7 +539,7 @@ mod tests {
          assert!(entry.is_grown());
          assert_eq!(
             (entry.parent, entry.menu),
-            (Some(PARENT), MenuTarget::Channel)
+            (Some(PARENT), WhereInMenu::Channel)
          );
          assert_eq!(entry.owner, Owner::Plugin {
             action: 42,
@@ -555,7 +552,7 @@ mod tests {
 
    #[test]
    fn a_submenu_grows_only_so_far() {
-      let rows: Vec<RowLook> = (0..MOST_GROWN + 20)
+      let rows: Vec<LookOfRow> = (0..MOST_GROWN + 20)
          .map(|at| row(&format!("Row {at}"), None))
          .collect();
       let filled = filled(vec![child(0, "Pick")], Some(&rows));
@@ -594,10 +591,10 @@ mod tests {
    #[test]
    fn a_place_is_told_by_its_number() {
       let ids = [
-         MenuTarget::StreamQuality,
-         MenuTarget::WatchedStream,
-         MenuTarget::Camera,
-         MenuTarget::Folder,
+         WhereInMenu::StreamQuality,
+         WhereInMenu::WatchedStream,
+         WhereInMenu::Camera,
+         WhereInMenu::Folder,
       ];
       assert_eq!(ids.map(|menu| Target::place(menu).id), [5, 6, 7, 8]);
    }

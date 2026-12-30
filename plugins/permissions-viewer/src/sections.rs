@@ -128,7 +128,7 @@ mod tests {
       let permissions = Permissions {
          roles: vec!["Mod · Team".to_owned()],
          server: reasons(&[(10, EVERYONE), (1, "Mod · Team"), (63, EVERYONE)]),
-         denied: reasons(&[(20, "overwrite for this member"), (10, "not granted")]),
+         denied: reasons(&[(20, "overwrite of this person"), (10, "not granted")]),
          timed_out: true,
          ..Permissions::default()
       };
@@ -136,7 +136,7 @@ mod tests {
       assert_eq!(sections[0].chips, [EVERYONE, "Mod · Team"]);
       let expected = "Permissions · Ada\n\nRoles (2)\n@everyone · Mod · Team\n\nServer · General (2)\n✅ View \
                       Channels\n✅ Kick Members (Mod · Team)\n\nIn #general\nNo permissions\n\nDenied in #general \
-                      (2)\n❌ View Channels (not granted)\n❌ Connect (overwrite for this member)\n\nTimed out, so \
+                      (2)\n❌ View Channels (not granted)\n❌ Connect (overwrite of this person)\n\nTimed out, so \
                       only View Channels and Read Message History apply.";
       assert_eq!(as_text("Permissions · Ada", &sections), expected);
    }

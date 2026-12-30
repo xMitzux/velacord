@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    screen,
@@ -13,51 +12,32 @@ use velacord_sdk::{
 const LONGEST_MESSAGE: usize = 2000;
 const SHORT_MESSAGE: usize = 12;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Style {
-   #[offer(value = "small", label = "Small grey text below")]
-   Small,
-   #[offer(value = "line", label = "On a new line")]
-   Line,
-   #[offer(value = "inline", label = "Right after the text")]
-   Inline,
+velacord_sdk::options! {
+   signature = line,
+      "Signature",
+      "The text added to your messages, emojis work too";
+
+   style = one_of Style {
+      *Small "Small grey text below",
+      Line "On a new line",
+      Inline "Right after the text",
+   },
+      "Where it goes";
+
+   scope = one_of Scope {
+      *Everywhere "Everywhere",
+      Dms "Only in direct messages",
+      Servers "Not in DMs",
+   },
+      "Add it in";
+
+   skip_short = switch(on),
+      "Leave short replies alone",
+      "No signature on very short messages like ok or lol";
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Scope {
-   #[offer(value = "everywhere", label = "Everywhere")]
-   Everywhere,
-   #[offer(value = "dms", label = "Only in direct messages")]
-   Dms,
-   #[offer(value = "servers", label = "Only in servers")]
-   Servers,
-}
-
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "signature",
-      title = "Signature",
-      about = "The text added to your messages, emojis work too",
-      usual = ""
-   )]
-   signature:  String,
-   #[option(key = "style", title = "Where it goes", usual = Style::Small)]
-   style:      Style,
-   #[option(key = "scope", title = "Add it in", usual = Scope::Everywhere)]
-   scope:      Scope,
-   #[option(
-      key = "skipShort",
-      title = "Leave short replies alone",
-      about = "No signature on very short messages like ok or lol",
-      usual = true
-   )]
-   skip_short: bool,
-}
-
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
 }
 
 fn options() -> Options {
@@ -101,7 +81,7 @@ struct MessageSignature;
 )]
 impl Plugin for MessageSignature {
    async fn start() -> Result<(), String> {
-      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
+      typing::follow(0u32, Moment::Send).hold()?;
       Ok(())
    }
 

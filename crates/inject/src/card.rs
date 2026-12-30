@@ -1,424 +1,311 @@
 use std::{
-   ffi::c_void,
+   array,
    io::{
-      Read,
-      Write,
+      self,
+      Read as _,
+      Write as _,
    },
+   process::exit,
    ptr,
+   sync::OnceLock,
+   thread,
 };
 
-const WM_PAINT: u32 = 0x000F;
-const WM_ERASEBKGND: u32 = 0x0014;
-const WM_MOUSEACTIVATE: u32 = 0x0021;
-const WM_TIMER: u32 = 0x0113;
-const WM_CLOSE: u32 = 0x0010;
-const MA_NOACTIVATE: isize = 3;
-const WS_POPUP: u32 = 0x8000_0000;
-const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
-const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
-const SM_XVIRTUALSCREEN: i32 = 76;
-const SM_CXVIRTUALSCREEN: i32 = 78;
-const SW_SHOWNA: i32 = 8;
-const NULL_PEN: i32 = 8;
-const TRANSPARENT: i32 = 1;
-const DT_CENTER: u32 = 0x0001;
-const DT_WORDBREAK: u32 = 0x0010;
-const DT_CALCRECT: u32 = 0x0400;
-const DT_NOPREFIX: u32 = 0x0800;
-const SRCCOPY: u32 = 0x00CC_0020;
+use windows_sys::Win32::{
+   Foundation::{
+      COLORREF,
+      HWND,
+      LPARAM,
+      LRESULT,
+      RECT,
+      WPARAM,
+   },
+   Graphics::Gdi::{
+      BeginPaint,
+      BitBlt,
+      CLEARTYPE_QUALITY,
+      CreateCompatibleBitmap,
+      CreateCompatibleDC,
+      CreateFontW,
+      CreateSolidBrush,
+      DEFAULT_CHARSET,
+      DRAW_TEXT_FORMAT,
+      DT_CALCRECT,
+      DT_CENTER,
+      DT_NOPREFIX,
+      DT_WORDBREAK,
+      DeleteDC,
+      DeleteObject,
+      DrawTextW,
+      Ellipse,
+      EndPaint,
+      FW_BOLD,
+      FillRect,
+      GetStockObject,
+      HDC,
+      HGDIOBJ,
+      InvalidateRect,
+      NULL_PEN,
+      PAINTSTRUCT,
+      SRCCOPY,
+      SelectObject,
+      SetBkMode,
+      SetTextColor,
+      TRANSPARENT,
+   },
+   System::LibraryLoader::GetModuleHandleW,
+   UI::WindowsAndMessaging::{
+      CreateWindowExW,
+      DefWindowProcW,
+      DispatchMessageW,
+      GetClientRect,
+      GetMessageW,
+      GetSystemMetrics,
+      MA_NOACTIVATE,
+      MSG,
+      RegisterClassExW,
+      SM_CXVIRTUALSCREEN,
+      SM_XVIRTUALSCREEN,
+      SW_SHOWNA,
+      SetTimer,
+      ShowWindow,
+      TranslateMessage,
+      WM_CLOSE,
+      WM_ERASEBKGND,
+      WM_MOUSEACTIVATE,
+      WM_PAINT,
+      WM_TIMER,
+      WNDCLASSEXW,
+      WS_EX_NOACTIVATE,
+      WS_EX_TOOLWINDOW,
+      WS_POPUP,
+   },
+};
+
+use crate::process::wide;
+
 const WIDTH: i32 = 1280;
 const HEIGHT: i32 = 720;
 const GAP: i32 = 100;
 const PADDING: i32 = 64;
+const RINGS: i32 = 64;
+const TICK: usize = 1;
 const TICK_MS: u32 = 1000;
-const STEPS: i32 = 64;
-const TIMER_ID: usize = 1;
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Rect {
-   left:   i32,
-   top:    i32,
-   right:  i32,
-   bottom: i32,
-}
+const MIDDLE: [u8; 3] = [0x2B, 0x2D, 0x31];
+const EDGE: [u8; 3] = [0x0B, 0x0C, 0x0E];
+const WORDS: [u8; 3] = [0xF2, 0xF3, 0xF5];
 
-#[repr(C)]
-struct Msg {
-   hwnd:    isize,
-   message: u32,
-   wparam:  usize,
-   lparam:  isize,
-   time:    u32,
-   pt:      [i32; 2],
-   private: u32,
-}
+static TEXT: OnceLock<String> = OnceLock::new();
 
-#[repr(C)]
-struct WndClass {
-   size:       u32,
-   style:      u32,
-   proc:       unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
-   cls_extra:  i32,
-   wnd_extra:  i32,
-   instance:   isize,
-   icon:       isize,
-   cursor:     isize,
-   background: isize,
-   menu_name:  *const u16,
-   class_name: *const u16,
-   icon_small: isize,
-}
+struct Drawn(HGDIOBJ);
 
-#[repr(C)]
-struct Paint {
-   hdc:        isize,
-   erase:      i32,
-   rect:       Rect,
-   restore:    i32,
-   inc_update: i32,
-   reserved:   [u8; 32],
-}
-
-#[link(name = "user32")]
-unsafe extern "system" {
-   fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
-   fn TranslateMessage(msg: *const Msg) -> i32;
-   fn DispatchMessageW(msg: *const Msg) -> isize;
-   fn RegisterClassExW(class: *const WndClass) -> u16;
-   fn CreateWindowExW(
-      ex_style: u32,
-      class: *const u16,
-      title: *const u16,
-      style: u32,
-      x: i32,
-      y: i32,
-      width: i32,
-      height: i32,
-      parent: isize,
-      menu: isize,
-      instance: *mut c_void,
-      param: *const c_void,
-   ) -> isize;
-   fn DefWindowProcW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize;
-   fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
-   fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
-   fn SetTimer(hwnd: isize, id: usize, elapsed: u32, proc: *const c_void) -> usize;
-   fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
-   fn BeginPaint(hwnd: isize, paint: *mut Paint) -> isize;
-   fn EndPaint(hwnd: isize, paint: *const Paint) -> i32;
-   fn FillRect(hdc: isize, rect: *const Rect, brush: isize) -> i32;
-   fn DrawTextW(hdc: isize, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
-   fn GetSystemMetrics(index: i32) -> i32;
-}
-
-#[link(name = "gdi32")]
-unsafe extern "system" {
-   fn CreateSolidBrush(color: u32) -> isize;
-   fn DeleteObject(object: isize) -> i32;
-   fn SelectObject(hdc: isize, object: isize) -> isize;
-   fn GetStockObject(which: i32) -> isize;
-   fn Ellipse(hdc: isize, left: i32, top: i32, right: i32, bottom: i32) -> i32;
-   fn SetBkMode(hdc: isize, mode: i32) -> i32;
-   fn SetTextColor(hdc: isize, color: u32) -> u32;
-   fn CreateFontW(
-      height: i32,
-      width: i32,
-      escapement: i32,
-      orientation: i32,
-      weight: i32,
-      italic: u32,
-      underline: u32,
-      strike: u32,
-      charset: u32,
-      precision: u32,
-      clip: u32,
-      quality: u32,
-      pitch: u32,
-      face: *const u16,
-   ) -> isize;
-   fn CreateCompatibleDC(hdc: isize) -> isize;
-   fn CreateCompatibleBitmap(hdc: isize, width: i32, height: i32) -> isize;
-   fn BitBlt(
-      dst: isize,
-      x: i32,
-      y: i32,
-      cx: i32,
-      cy: i32,
-      src: isize,
-      sx: i32,
-      sy: i32,
-      rop: u32,
-   ) -> i32;
-   fn DeleteDC(hdc: isize) -> i32;
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-   fn GetModuleHandleW(name: *const u16) -> *mut c_void;
-}
-
-static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-struct Gdi(isize);
-
-impl Drop for Gdi {
+impl Drop for Drawn {
    fn drop(&mut self) {
-      if self.0 != 0 {
-         unsafe { DeleteObject(self.0) };
-      }
+      unsafe { DeleteObject(self.0) };
    }
 }
 
-fn wide(text: &str) -> Vec<u16> {
-   text.encode_utf16().chain(std::iter::once(0)).collect()
+const fn color([red, green, blue]: [u8; 3]) -> COLORREF {
+   u32::from_le_bytes([red, green, blue, 0])
 }
 
-const fn rgb(red: u8, green: u8, blue: u8) -> u32 {
-   (blue as u32) << 16 | (green as u32) << 8 | red as u32
+fn ring_color(ring: i32) -> [u8; 3] {
+   array::from_fn(|at| {
+      let (from, to) = (i32::from(MIDDLE[at]), i32::from(EDGE[at]));
+      u8::try_from(from + (to - from) * ring / RINGS).unwrap_or(EDGE[at])
+   })
 }
 
-fn blend(inner: (u8, u8, u8), outer: (u8, u8, u8), at: i32, steps: i32) -> u32 {
-   let mix = |from: u8, to: u8| -> u8 {
-      let (start, end) = (i32::from(from), i32::from(to));
-      u8::try_from(start + (end - start) * at / steps.max(1)).unwrap_or(to)
-   };
-   rgb(
-      mix(inner.0, outer.0),
-      mix(inner.1, outer.1),
-      mix(inner.2, outer.2),
-   )
-}
-
-fn text_size(text: &str) -> i32 {
-   match text.encode_utf16().count() {
-      count if count > 80 => 44,
-      count if count > 30 => 60,
-      _ => 84,
+const fn letter_height(letters: usize) -> i32 {
+   match letters {
+      0..=30 => 84,
+      31..=80 => 60,
+      _ => 44,
    }
-}
-
-fn text_at(hdc: isize, text: &str, rect: &mut Rect, format: u32) {
-   let wide = text.encode_utf16().collect::<Vec<_>>();
-   let count = i32::try_from(wide.len()).unwrap_or(i32::MAX);
-   unsafe { DrawTextW(hdc, wide.as_ptr(), count, rect, format | DT_NOPREFIX) };
 }
 
 #[expect(
    clippy::cast_possible_truncation,
    reason = "pixel math on a fixed window size"
 )]
-fn paint_into(hdc: isize, size: Rect, text: &str) {
-   let width = size.right - size.left;
-   let height = size.bottom - size.top;
-   let inner = (0x2B, 0x2D, 0x31);
-   let outer = (0x0B, 0x0C, 0x0E);
-   let base = Gdi(unsafe { CreateSolidBrush(rgb(outer.0, outer.1, outer.2)) });
+unsafe fn draw_background(hdc: HDC, size: &RECT) {
+   let (x, y) = (size.right / 2, size.bottom * 2 / 5);
+   let reach = f64::from(x.max(size.right - x)).hypot(f64::from(y.max(size.bottom - y)));
    unsafe {
-      FillRect(hdc, &raw const size, base.0);
-      SetBkMode(hdc, TRANSPARENT);
-   }
-   let (center_x, center_y) = (width / 2, height * 2 / 5);
-   let far_x = f64::from(center_x.max(width - center_x));
-   let far_y = f64::from(center_y.max(height - center_y));
-   let reach = far_x.hypot(far_y);
-   unsafe {
+      let edge = Drawn(CreateSolidBrush(color(EDGE)));
+      FillRect(hdc, size, edge.0);
       let pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-      for step in 0..STEPS {
-         let radius = (reach * f64::from(STEPS - step) / f64::from(STEPS)).round() as i32;
-         let fill = Gdi(CreateSolidBrush(blend(inner, outer, STEPS - step, STEPS)));
+      for ring in (1..=RINGS).rev() {
+         let radius = (reach * f64::from(ring) / f64::from(RINGS)).round() as i32;
+         let fill = Drawn(CreateSolidBrush(color(ring_color(ring))));
          let brush = SelectObject(hdc, fill.0);
-         Ellipse(
-            hdc,
-            center_x - radius,
-            center_y - radius,
-            center_x + radius,
-            center_y + radius,
-         );
+         Ellipse(hdc, x - radius, y - radius, x + radius, y + radius);
          SelectObject(hdc, brush);
       }
       SelectObject(hdc, pen);
    }
-   let shown = if text.is_empty() { " " } else { text };
-   let face_name = wide("Segoe UI");
-   let face = Gdi(unsafe {
-      CreateFontW(
-         -text_size(shown),
-         0,
-         0,
-         0,
-         700,
-         0,
-         0,
-         0,
-         1,
-         0,
-         0,
-         5,
-         0,
-         face_name.as_ptr(),
-      )
-   });
-   let previous = unsafe { SelectObject(hdc, face.0) };
-   unsafe { SetTextColor(hdc, rgb(0xF2, 0xF3, 0xF5)) };
-   let format = DT_CENTER | DT_WORDBREAK;
-   let mut measure = Rect {
-      left:   PADDING,
-      top:    0,
-      right:  width - PADDING,
-      bottom: 0,
-   };
-   text_at(hdc, shown, &mut measure, format | DT_CALCRECT);
-   let tall = (measure.bottom - measure.top).min(height);
-   let mut place = Rect {
-      left:   PADDING,
-      top:    (height - tall) / 2,
-      right:  width - PADDING,
-      bottom: (height - tall) / 2 + tall,
-   };
-   text_at(hdc, shown, &mut place, format);
-   unsafe { SelectObject(hdc, previous) };
 }
 
-fn paint(hwnd: isize) {
-   let mut paint = Paint {
-      hdc:        0,
-      erase:      0,
-      rect:       Rect::default(),
-      restore:    0,
-      inc_update: 0,
-      reserved:   [0; 32],
+unsafe fn draw_words(hdc: HDC, size: &RECT, text: &str) {
+   let units = text.encode_utf16().collect::<Vec<_>>();
+   let draw = |place: &mut RECT, more: DRAW_TEXT_FORMAT| {
+      let how = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | more;
+      let length = i32::try_from(units.len()).unwrap_or(i32::MAX);
+      unsafe { DrawTextW(hdc, units.as_ptr(), length, place, how) }
    };
-   let hdc = unsafe { BeginPaint(hwnd, &raw mut paint) };
-   if hdc == 0 {
-      return;
-   }
-   let mut size = Rect::default();
-   unsafe { GetClientRect(hwnd, &raw mut size) };
-   if size.right > 0 && size.bottom > 0 {
-      unsafe {
-         let memory = CreateCompatibleDC(hdc);
-         let bitmap = CreateCompatibleBitmap(hdc, size.right, size.bottom);
-         if memory != 0 && bitmap != 0 {
-            let old = SelectObject(memory, bitmap);
-            paint_into(memory, size, TEXT.get().map_or("", String::as_str));
-            BitBlt(hdc, 0, 0, size.right, size.bottom, memory, 0, 0, SRCCOPY);
-            SelectObject(memory, old);
-         }
-         if bitmap != 0 {
-            DeleteObject(bitmap);
-         }
-         if memory != 0 {
-            DeleteDC(memory);
-         }
+   let lines = |top: i32, bottom: i32| {
+      RECT {
+         left: PADDING,
+         top,
+         right: size.right - PADDING,
+         bottom,
       }
-   }
-   unsafe { EndPaint(hwnd, &raw const paint) };
-}
-
-unsafe extern "system" fn card_proc(
-   hwnd: isize,
-   message: u32,
-   wparam: usize,
-   lparam: isize,
-) -> isize {
-   match message {
-      WM_PAINT => {
-         paint(hwnd);
-         0
-      },
-      WM_ERASEBKGND => 1,
-      WM_MOUSEACTIVATE => MA_NOACTIVATE,
-      WM_TIMER if wparam == TIMER_ID => {
-         unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
-         0
-      },
-      WM_CLOSE => 0,
-      _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-   }
-}
-
-fn open() -> Option<isize> {
-   let name = wide("VelacordStreamCard");
-   let instance = unsafe { GetModuleHandleW(ptr::null()) };
-   let class = WndClass {
-      size:       u32::try_from(size_of::<WndClass>()).unwrap_or(0),
-      style:      0,
-      proc:       card_proc,
-      cls_extra:  0,
-      wnd_extra:  0,
-      instance:   instance.addr().cast_signed(),
-      icon:       0,
-      cursor:     0,
-      background: 0,
-      menu_name:  ptr::null(),
-      class_name: name.as_ptr(),
-      icon_small: 0,
    };
-   if unsafe { RegisterClassExW(&raw const class) } == 0 {
-      return None;
+   unsafe {
+      let face = Drawn(CreateFontW(
+         -letter_height(units.len()),
+         0,
+         0,
+         0,
+         FW_BOLD.cast_signed(),
+         0,
+         0,
+         0,
+         DEFAULT_CHARSET.into(),
+         0,
+         0,
+         CLEARTYPE_QUALITY.into(),
+         0,
+         wide("Segoe UI").as_ptr(),
+      ));
+      let before = SelectObject(hdc, face.0);
+      SetBkMode(hdc, TRANSPARENT.cast_signed());
+      SetTextColor(hdc, color(WORDS));
+      let mut measured = lines(0, 0);
+      draw(&mut measured, DT_CALCRECT);
+      let tall = (measured.bottom - measured.top).min(size.bottom);
+      let top = (size.bottom - tall) / 2;
+      draw(&mut lines(top, top + tall), 0);
+      SelectObject(hdc, before);
    }
-   let left =
-      unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) } + GAP;
-   let title = wide("FakeLive");
-   let hwnd = unsafe {
-      CreateWindowExW(
+}
+
+fn paint(window: HWND) {
+   let (mut paint, mut size) = (PAINTSTRUCT::default(), RECT::default());
+   unsafe {
+      let screen = BeginPaint(window, &raw mut paint);
+      if screen.is_null() {
+         return;
+      }
+      GetClientRect(window, &raw mut size);
+      if size.right > 0 && size.bottom > 0 {
+         let memory = CreateCompatibleDC(screen);
+         let picture = Drawn(CreateCompatibleBitmap(screen, size.right, size.bottom));
+         if !memory.is_null() && !picture.0.is_null() {
+            let before = SelectObject(memory, picture.0);
+            draw_background(memory, &size);
+            let text = TEXT.get().filter(|text| !text.is_empty());
+            draw_words(memory, &size, text.map_or(" ", String::as_str));
+            BitBlt(screen, 0, 0, size.right, size.bottom, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, before);
+         }
+         DeleteDC(memory);
+      }
+      EndPaint(window, &raw const paint);
+   }
+}
+
+unsafe extern "system" fn on_message(
+   window: HWND,
+   message: u32,
+   first: WPARAM,
+   second: LPARAM,
+) -> LRESULT {
+   match message {
+      WM_PAINT => paint(window),
+      WM_TIMER if first == TICK => {
+         unsafe { InvalidateRect(window, ptr::null(), 0) };
+      },
+      WM_CLOSE => {},
+      WM_ERASEBKGND => return 1,
+      WM_MOUSEACTIVATE => return MA_NOACTIVATE.cast_signed() as LRESULT,
+      _ => return unsafe { DefWindowProcW(window, message, first, second) },
+   }
+   0
+}
+
+fn open() -> Option<HWND> {
+   let (name, title) = (wide("VelacordStreamCard"), wide("FakeLive"));
+   unsafe {
+      let program = GetModuleHandleW(ptr::null());
+      let class = WNDCLASSEXW {
+         cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or_default(),
+         lpfnWndProc: Some(on_message),
+         hInstance: program,
+         lpszClassName: name.as_ptr(),
+         ..WNDCLASSEXW::default()
+      };
+      if RegisterClassExW(&raw const class) == 0 {
+         return None;
+      }
+      let window = CreateWindowExW(
          WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
          name.as_ptr(),
          title.as_ptr(),
          WS_POPUP,
-         left,
+         GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + GAP,
          0,
          WIDTH,
          HEIGHT,
-         0,
-         0,
-         instance,
+         ptr::null_mut(),
+         ptr::null_mut(),
+         program,
          ptr::null(),
-      )
-   };
-   if hwnd == 0 {
-      return None;
+      );
+      if window.is_null() {
+         return None;
+      }
+      SetTimer(window, TICK, TICK_MS, None);
+      ShowWindow(window, SW_SHOWNA);
+      Some(window)
    }
-   unsafe {
-      SetTimer(hwnd, TIMER_ID, TICK_MS, ptr::null());
-      ShowWindow(hwnd, SW_SHOWNA);
-   }
-   Some(hwnd)
+}
+
+fn tell(window: HWND) -> io::Result<()> {
+   let mut out = io::stdout();
+   writeln!(out, "{}", window.addr())?;
+   out.flush()
 }
 
 pub fn run(text: &str) -> ! {
-   let _ = TEXT.set(text.to_owned());
-   let Some(hwnd) = open() else {
-      std::process::exit(1);
-   };
-   let mut out = std::io::stdout();
-   if writeln!(out, "{}", hwnd.cast_unsigned())
-      .and_then(|()| out.flush())
-      .is_err()
-   {
-      std::process::exit(1);
+   TEXT.get_or_init(|| text.to_owned());
+   if open().is_none_or(|window| tell(window).is_err()) {
+      exit(1);
    }
-   std::thread::spawn(|| {
-      let mut sink = [0u8; 64];
-      let mut input = std::io::stdin();
-      while matches!(input.read(&mut sink), Ok(read) if read > 0) {}
-      std::process::exit(0);
+   thread::spawn(|| {
+      let mut input = io::stdin();
+      while matches!(input.read(&mut [0; 64]), Ok(1..)) {}
+      exit(0);
    });
-   let mut msg = Msg {
-      hwnd:    0,
-      message: 0,
-      wparam:  0,
-      lparam:  0,
-      time:    0,
-      pt:      [0; 2],
-      private: 0,
-   };
-   while unsafe { GetMessageW(&raw mut msg, 0, 0, 0) } > 0 {
-      unsafe {
-         TranslateMessage(&raw const msg);
-         DispatchMessageW(&raw const msg);
+   let mut message = MSG::default();
+   unsafe {
+      while GetMessageW(&raw mut message, ptr::null_mut(), 0, 0) > 0 {
+         TranslateMessage(&raw const message);
+         DispatchMessageW(&raw const message);
       }
    }
-   std::process::exit(0);
+   exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn the_card_is_brightest_in_the_middle_and_long_texts_get_smaller() {
+      assert_eq!((ring_color(0), ring_color(RINGS)), (MIDDLE, EDGE));
+      assert_eq!(color([1, 2, 3]), 0x03_0201);
+      assert_eq!([1, 30, 31, 80, 81].map(letter_height), [84, 84, 60, 60, 44]);
+   }
 }

@@ -2,29 +2,29 @@ use std::sync::Mutex;
 
 use super::{
    AUTO,
-   JUSTIFY_CENTER,
+   CENTER_PACKED,
    refilter,
    small_text,
 };
 use crate::{
    gpui::{
       self,
-      RawDiv,
+      BareBox,
       RawElement,
       gpui_px,
    },
    mana_theme::{
-      color_to_hsla,
+      color_as_hsla,
       velacord_palette,
    },
    presses::{
       self,
-      OnPress,
       Presses,
+      WhenPressed,
    },
    shape::{
-      ALIGN_CENTER,
       BOTTOM,
+      CENTERED_ITEMS,
       LEFT,
       POINTING_HAND,
       RIGHT,
@@ -50,7 +50,7 @@ pub struct Button {
 
 struct Press;
 
-impl OnPress for Press {
+impl WhenPressed for Press {
    fn press(held: u64) {
       PRESSES.send(held);
    }
@@ -82,7 +82,7 @@ pub fn remove(ids: &[u64]) {
    }
 }
 
-fn drawn(draw: impl Fn(&Button) -> Option<RawDiv>) -> Vec<RawDiv> {
+fn drawn(draw: impl Fn(&Button) -> Option<BareBox>) -> Vec<BareBox> {
    locked(&BUTTONS).iter().filter_map(draw).collect()
 }
 
@@ -93,19 +93,19 @@ pub fn put_below(home: *mut RawElement) {
    if buttons.is_empty() {
       return;
    }
-   let Some(column) = gpui::v_stack(GAP) else {
+   let Some(column) = gpui::pile_up(GAP) else {
       return;
    };
    let mut column = styled(column, |style| {
       style.length(style.at.padding[BOTTOM], gpui_px(GAP));
-      style.set(style.at.flex.align, ALIGN_CENTER);
+      style.set(style.at.flex.align, CENTERED_ITEMS);
    });
-   if gpui::push_any(&mut column, unsafe { &mut *home }) {
-      gpui::write_any(holding(column, buttons), home);
+   if gpui::append_any(&mut column, unsafe { &mut *home }) {
+      gpui::store_any(holding(column, buttons), home);
    }
 }
 
-pub fn beside_home() -> Vec<RawDiv> {
+pub fn buttons_by_home() -> Vec<BareBox> {
    const HEIGHT: f32 = 28.0;
    const INSIDE: f32 = 10.0;
    const OUTSIDE: f32 = 4.0;
@@ -123,37 +123,37 @@ pub fn beside_home() -> Vec<RawDiv> {
    })
 }
 
-fn pill(button: &Button) -> Option<RawDiv> {
+fn pill(button: &Button) -> Option<BareBox> {
    const WIDTH: f32 = 48.0;
 
    let palette = velacord_palette();
-   let pill = styled(gpui::h_row(0.0, false)?, |style| {
+   let pill = styled(gpui::line_up(0.0, false)?, |style| {
       let padding = style.at.padding;
       style.lengths(&[padding[TOP], padding[BOTTOM]], gpui_px(4.0));
       style.length(style.at.size[WIDE], gpui_px(WIDTH));
       style.lengths(&style.at.border.corners, gpui_px(8.0));
-      style.solid_background(color_to_hsla(palette.raised_back, None));
-      style.set(style.at.flex.align, ALIGN_CENTER);
-      style.set(style.at.flex.justify, JUSTIFY_CENTER);
+      style.plain_ground(color_as_hsla(palette.raised_back));
+      style.set(style.at.flex.align, CENTERED_ITEMS);
+      style.set(style.at.flex.justify, CENTER_PACKED);
       style.set(style.at.cursor, POINTING_HAND);
    });
    #[cfg(all(windows, x86_desktop))]
    let pill = brighter_on_hover(pill, button.id);
-   let label = small_text(&button.label, color_to_hsla(palette.quiet_text, None), FONT)?;
-   let mut pill = gpui::push_div(pill, label);
+   let label = small_text(&button.label, color_as_hsla(palette.quiet_text), FONT)?;
+   let mut pill = gpui::append_box(pill, label);
    presses::listen::<Press>(&mut pill, button.id);
    Some(pill)
 }
 
 #[cfg(all(windows, x86_desktop))]
-fn brighter_on_hover(mut pill: RawDiv, id: u64) -> RawDiv {
+fn brighter_on_hover(mut pill: BareBox, id: u64) -> BareBox {
    const HOVERED: f32 = 0.1;
 
    let palette = velacord_palette();
-   gpui::hover_background(
+   gpui::ground_on_hover(
       &mut pill,
       &format!("velacord-server-list-button-{id}"),
-      color_to_hsla(palette.raised_back.mix(palette.text, HOVERED), None),
+      color_as_hsla(palette.raised_back.mix(palette.text, HOVERED)),
    );
    pill
 }

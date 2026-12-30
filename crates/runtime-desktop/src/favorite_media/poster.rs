@@ -3,9 +3,9 @@ use std::ffi::c_void;
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::favorite_media::{
    FavoriteMedia,
-   POSTER_CONTEXT_CAP,
-   POSTER_ELEMENT_CAP,
-   PosterStar,
+   POSTER_CONTEXT_SPACE,
+   POSTER_SPACE,
+   StarOnPoster,
 };
 
 use super::{
@@ -32,31 +32,28 @@ use crate::{
       self,
       ClosureTable,
       RawElement,
-      RcInner,
+      RcParts,
       Scratch,
    },
-   host::word_at,
+   host::nth_word,
 };
 
-type CoverFn = unsafe extern "C" fn(node: usize, a: usize, b: usize) -> usize;
-type CopyFn = unsafe extern "C" fn(copy: *mut u8, place: *const u8) -> *mut u8;
-type DropFn = unsafe extern "C" fn(place: *mut u8);
-type NewFn = unsafe extern "C" fn() -> usize;
-type ComponentFn = unsafe extern "C" fn(
+type CoverCall = unsafe extern "C" fn(node: usize, a: usize, b: usize) -> usize;
+type CopyCall = unsafe extern "C" fn(copy: *mut u8, place: *const u8) -> *mut u8;
+type DropCall = unsafe extern "C" fn(place: *mut u8);
+type NewCall = unsafe extern "C" fn() -> usize;
+type ComponentCall = unsafe extern "C" fn(
    element: *mut u8,
    id: *const u8,
    id_length: usize,
-   data: *mut RcInner,
+   data: *mut RcParts,
    draw: *const ClosureTable,
    otherwise: usize,
 ) -> *mut u8;
-type AddFn = unsafe extern "C" fn(node: usize, child: *mut u8) -> usize;
+type AddCall = unsafe extern "C" fn(node: usize, child: *mut u8) -> usize;
 
-static COVER: Original<CoverFn> = Original::new();
-static DRAW: ClosureTable = ClosureTable {
-   drop_in_place: forget as *const c_void,
-   ..ClosureTable::for_u64(drawn as *const c_void)
-};
+static COVER: Original<CoverCall> = Original::new();
+static DRAW: ClosureTable = ClosureTable::owning::<Preview>(drawn as *const c_void);
 
 pub unsafe fn install(image: &Image<'static>, found: &FavoriteMedia) {
    match &found.poster {
@@ -70,11 +67,11 @@ pub unsafe fn install(image: &Image<'static>, found: &FavoriteMedia) {
 struct Preview {
    id:       usize,
    favorite: Favorite<'static>,
-   place:    Scratch<POSTER_CONTEXT_CAP>,
+   place:    Scratch<POSTER_CONTEXT_SPACE>,
 }
 
 impl Preview {
-   unsafe fn of(media: Drawn, found: &FavoriteMedia, poster: &PosterStar) -> Option<Box<Self>> {
+   unsafe fn of(media: Drawn, found: &FavoriteMedia, poster: &StarOnPoster) -> Option<Box<Self>> {
       let Drawn {
          item,
          index,
@@ -88,7 +85,7 @@ impl Preview {
          if place.cast::<u32>().read_unaligned() == found.video.as_ref()?.place.nowhere {
             return None;
          }
-         if word_at(item, found.item.favorite) == NONE {
+         if nth_word(item, found.item.favorite) == NONE {
             let [stored_wide, stored_tall] = found.item.size.map(|field| size_at(item.add(field)));
             let size = [
                stored_wide.unwrap_or_else(|| pixels(wide)),
@@ -104,53 +101,47 @@ impl Preview {
          favorite: favorite.as_video(),
          place:    Scratch::zeroed(),
       });
-      let copy = function_at::<CopyFn>(poster.place.copy);
+      let copy = function_at::<CopyCall>(poster.place.copy);
       unsafe { copy(preview.place.as_mut_ptr(), place) };
       Some(preview)
+   }
+
+   unsafe fn laid_over(self: Box<Self>, node: usize, poster: &StarOnPoster) -> Option<usize> {
+      let id = format!("velacord-star-{:x}", short(self.favorite.src()));
+      let data = gpui::new_rc_box(self)?;
+      let wrap = function_at::<ComponentCall>(poster.wrap);
+      let blank = function_at::<NewCall>(poster.blank);
+      let add = function_at::<AddCall>(poster.add);
+      let mut element = Scratch::<POSTER_SPACE>::zeroed();
+      let place = element.as_mut_ptr();
+      unsafe {
+         wrap(place, id.as_ptr(), id.len(), data, &raw const DRAW, blank());
+         Some(add(node, place))
+      }
+   }
+
+   unsafe fn star(&self, app: usize, found: &FavoriteMedia) -> Option<RawElement> {
+      let favorite = self.favorite.lent(&found.gif);
+      unsafe { star(self.place.as_ptr(), favorite.as_ptr(), self.id, app, found) }
    }
 }
 
 impl Drop for Preview {
    fn drop(&mut self) {
       if let Some(poster) = FOUND.get().and_then(|found| found.poster.as_ref()) {
-         unsafe { function_at::<DropFn>(poster.place.free)(self.place.as_mut_ptr()) };
+         unsafe { function_at::<DropCall>(poster.place.free)(self.place.as_mut_ptr()) };
       }
    }
 }
 
 unsafe extern "C" fn covered(node: usize, a: usize, b: usize) -> usize {
    let node = unsafe { COVER.function()(node, a, b) };
-   let Some(found) = found_and_on().filter(|_| gpui::located()) else {
-      return node;
+   let starred = || {
+      let found = found_and_on().filter(|_| gpui::located())?;
+      let (media, poster) = DRAWN.get().zip(found.poster.as_ref())?;
+      unsafe { Preview::of(media, found, poster)?.laid_over(node, poster) }
    };
-   DRAWN
-      .get()
-      .and_then(|media| unsafe { with_star(node, media, found) })
-      .unwrap_or(node)
-}
-
-unsafe fn with_star(node: usize, media: Drawn, found: &FavoriteMedia) -> Option<usize> {
-   let poster = found.poster.as_ref()?;
-   let preview = unsafe { Preview::of(media, found, poster) }?;
-   let id = format!("velacord-star-{:x}", short(preview.favorite.src()));
-   let data = gpui::alloc_rc_box(preview)?;
-   let mut element = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
-   unsafe {
-      function_at::<ComponentFn>(poster.wrap)(
-         element.as_mut_ptr(),
-         id.as_ptr(),
-         id.len(),
-         data,
-         &raw const DRAW,
-         function_at::<NewFn>(poster.blank)(),
-      );
-      let add = function_at::<AddFn>(poster.add);
-      Some(add(node, element.as_mut_ptr()))
-   }
-}
-
-unsafe extern "C" fn forget(data: *mut *mut Preview) {
-   drop(unsafe { Box::from_raw(data.read()) });
+   starred().unwrap_or(node)
 }
 
 unsafe extern "C" fn drawn(
@@ -159,13 +150,8 @@ unsafe extern "C" fn drawn(
    _window: usize,
    app: usize,
 ) -> *mut RawElement {
-   let preview = unsafe { &*data.read() };
-   let star = found_and_on().and_then(|found| {
-      let favorite = preview.favorite.lent(&found.gif);
-      let place = preview.place.as_ptr();
-      unsafe { star(place, favorite.as_ptr(), preview.id, app, found) }
-   });
-   if let Some(element) = star.or_else(|| gpui::div_any(gpui::raw_div()?)) {
+   let star = found_and_on().and_then(|found| unsafe { (**data).star(app, found) });
+   if let Some(element) = star.or_else(|| gpui::box_as_any(gpui::bare_box()?)) {
       unsafe { out.write(element) };
    }
    out

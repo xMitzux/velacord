@@ -1,13 +1,10 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data::Kind,
    rest,
@@ -26,13 +23,12 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   account:  Option<u64>,
-   token:    Option<String>,
-   commands: Vec<Command>,
+   account: Option<u64>,
+   token:   Option<String>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 enum Problem {
@@ -51,39 +47,31 @@ impl Problem {
    }
 }
 
-fn text_of(value: Option<Tree>) -> Option<String> {
-   value
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.is_empty())
-}
-
-async fn discord_json(path: &str) -> Option<Tree> {
-   let response = rest::get(path.to_owned()).await.ok()?;
-   if !(200..300).contains(&response.status) {
-      return None;
-   }
-   response.body.tree()
-}
-
 async fn fresh_token(refused: Option<&str>) -> Result<String, Problem> {
-   let connections = discord_json("/users/@me/connections")
+   let connections = rest::load("/users/@me/connections", "your Spotify connection")
       .await
+      .ok()
       .ok_or(Problem::Failed)?;
    let spotify = connections
       .items()
       .into_iter()
-      .find(|connection| text_of(connection.at("type")).as_deref() == Some("spotify"))
+      .find(|connection| connection.word("type").as_deref() == Some("spotify"))
       .ok_or(Problem::NoAccount)?;
-   if let Some(token) =
-      text_of(spotify.at("access_token")).filter(|token| Some(token.as_str()) != refused)
+   if let Some(token) = spotify
+      .word("access_token")
+      .filter(|token| Some(token.as_str()) != refused)
    {
       return Ok(token);
    }
-   let id = text_of(spotify.at("id")).ok_or(Problem::NoAccount)?;
-   let answer = discord_json(&format!("/users/@me/connections/spotify/{id}/access-token"))
-      .await
-      .ok_or(Problem::Failed)?;
-   text_of(answer.at("access_token")).ok_or(Problem::Failed)
+   let id = spotify.word("id").ok_or(Problem::NoAccount)?;
+   let answer = rest::load(
+      &format!("/users/@me/connections/spotify/{id}/access-token"),
+      "your Spotify connection",
+   )
+   .await
+   .ok()
+   .ok_or(Problem::Failed)?;
+   answer.word("access_token").ok_or(Problem::Failed)
 }
 
 async fn playing_with(token: &str) -> Result<Option<Tree>, u16> {
@@ -143,7 +131,7 @@ async fn now_playing() -> Result<Tree, Problem> {
 }
 
 fn link_of(value: &Tree) -> Option<String> {
-   text_of(value.at("external_urls")?.at("spotify"))
+   value.at("external_urls")?.word("spotify")
 }
 
 fn first_link(value: Option<Tree>) -> Option<String> {
@@ -184,7 +172,7 @@ struct SpotifyShareCommands;
 )]
 impl Plugin for SpotifyShareCommands {
    async fn start() -> Result<(), String> {
-      let commands = [
+      let added = [
          (
             Hook::Track,
             "track",
@@ -201,17 +189,10 @@ impl Plugin for SpotifyShareCommands {
             "Sends a link to the artist you are playing on Spotify",
          ),
       ]
-      .into_iter()
-      .filter_map(|(hook, name, description)| {
-         commands::add(hook, name, description, None, &Form::Words)
-            .inspect_err(|err| app::note(&format!("spotify-share-commands: no /{name}: {err:?}")))
-            .ok()
-      })
-      .collect::<Vec<_>>();
-      if commands.is_empty() {
+      .map(|(hook, name, description)| Slash::new(name, description).offer(hook));
+      if !added.contains(&true) {
          return Err("none of the commands could be added".to_owned());
       }
-      STATE.with_borrow_mut(|state| state.commands = commands);
       Ok(())
    }
 

@@ -10,7 +10,7 @@ use std::{
    },
 };
 
-use phoenix_runtime::RowLook;
+use phoenix_runtime::LookOfRow;
 
 use crate::switches::locked;
 
@@ -28,7 +28,7 @@ struct Answers<V> {
 }
 
 static SHOWN: LazyLock<Mutex<Answers<bool>>> = LazyLock::new(Mutex::default);
-static ROWS: LazyLock<Mutex<Answers<Vec<RowLook>>>> = LazyLock::new(Mutex::default);
+static ROWS: LazyLock<Mutex<Answers<Vec<LookOfRow>>>> = LazyLock::new(Mutex::default);
 
 impl<V: Clone> Answers<V> {
    fn fresh(&self, key: Key, now: Instant) -> Option<V> {
@@ -38,13 +38,10 @@ impl<V: Clone> Answers<V> {
 
    fn remember(&mut self, key: Key, answer: V, now: Instant) {
       if self.recent.len() >= MOST {
-         self.recent.retain(|_, (_, since)| is_fresh(*since, now));
-      }
-      if self.recent.len() >= MOST {
-         let oldest = self.recent.iter().min_by_key(|(_, (_, since))| *since);
-         if let Some(oldest) = oldest.map(|(key, _)| *key) {
-            self.recent.remove(&oldest);
-         }
+         let oldest = self.recent.values().map(|(_, since)| *since).min();
+         self
+            .recent
+            .retain(|_, (_, since)| Some(*since) != oldest && is_fresh(*since, now));
       }
       self.recent.insert(key, (answer, now));
    }
@@ -105,15 +102,18 @@ pub(super) fn shown(key: Key, ask: impl FnOnce() -> Option<bool>) -> bool {
    is_shown
 }
 
-pub(super) fn rows(key: Key, ask: impl FnOnce() -> Option<Vec<RowLook>>) -> Option<Vec<RowLook>> {
+pub(super) fn rows(
+   key: Key,
+   ask: impl FnOnce() -> Option<Vec<LookOfRow>>,
+) -> Option<Vec<LookOfRow>> {
    asked(&ROWS, key, Instant::now(), ask)
 }
 
-pub(super) fn kept_rows(key: Key) -> Option<Vec<RowLook>> {
+pub(super) fn kept_rows(key: Key) -> Option<Vec<LookOfRow>> {
    locked(&ROWS).kept.get(&key).cloned()
 }
 
-pub(super) fn keep_rows(key: Key, rows: Vec<RowLook>) {
+pub(super) fn keep_rows(key: Key, rows: Vec<LookOfRow>) {
    locked(&ROWS).kept.insert(key, rows);
 }
 
@@ -132,15 +132,15 @@ pub fn thaw(target: Option<u64>) {
    locked(&ROWS).thaw(target);
 }
 
-struct OpenMenu {
+struct MenuOnScreen {
    target:  u64,
    built:   Instant,
    changed: bool,
 }
 
-static OPEN: Mutex<Option<OpenMenu>> = Mutex::new(None);
+static OPEN: Mutex<Option<MenuOnScreen>> = Mutex::new(None);
 
-impl OpenMenu {
+impl MenuOnScreen {
    fn is_still(&self, target: u64, now: Instant) -> bool {
       let was_closed = now.duration_since(self.built) > CLOSED_AFTER;
       self.target == target && !(self.changed && was_closed)
@@ -159,7 +159,7 @@ impl OpenMenu {
 }
 
 pub(super) fn menu_built(target: u64) {
-   let is_new = OpenMenu::open(&mut locked(&OPEN), target, Instant::now());
+   let is_new = MenuOnScreen::open(&mut locked(&OPEN), target, Instant::now());
    if is_new {
       thaw(None);
       #[cfg(x86_desktop)]
@@ -249,7 +249,7 @@ mod tests {
    fn kept_rows_stay_until_their_target_thaws() {
       let target = 900_001;
       let key = (7, target);
-      keep_rows(key, vec![RowLook::new("Later (4)", false)]);
+      keep_rows(key, vec![LookOfRow::new("Later (4)", false)]);
       thaw(Some(target + 1));
       assert_eq!(kept_rows(key).map(|rows| rows.len()), Some(1));
       thaw(Some(target));
@@ -260,7 +260,7 @@ mod tests {
    fn a_menu_is_the_same_until_its_message_changed_and_it_was_closed() {
       let built = Instant::now();
       let open = |changed| {
-         OpenMenu {
+         MenuOnScreen {
             target: 5,
             built,
             changed,

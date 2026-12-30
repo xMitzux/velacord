@@ -1,12 +1,6 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::{
-      BTreeSet,
-      HashMap,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
 };
 
 use velacord_sdk::{
@@ -31,7 +25,7 @@ const MOST_LOOKS: usize = 2000;
 const MOST_HIDDEN: usize = 1000;
 const HIDDEN_KEY: &str = "hidden";
 const LOOK_KEY: &str = "look:";
-const NO_MESSAGE: &str = "1";
+const NO_MESSAGE_YET: &str = "1";
 const PICTURE_MARK: &str = "a_76656c61";
 const PICTURE_HEX: usize = 34;
 
@@ -84,12 +78,12 @@ struct PersonUpdate {
    author:     Tree,
 }
 
-thread_local! {
-   static PICTURES: Cell<bool> = const { Cell::new(false) };
-   static HIDDEN: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
-   static PLAIN: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
-   static LOOKS: RefCell<HashMap<u64, Look>> = RefCell::new(HashMap::new());
-   static ITEMS: RefCell<HashMap<u64, Option<Item>>> = RefCell::new(HashMap::new());
+velacord_sdk::memory! {
+   PICTURES: Cell<bool>;
+   HIDDEN: BTreeSet<u64>;
+   PLAIN: HashMap<u64, String>;
+   LOOKS: HashMap<u64, Look>;
+   ITEMS: HashMap<u64, Option<Item>>;
 }
 
 fn item_key(sku: u64) -> String {
@@ -132,7 +126,7 @@ fn needed(look: &Look) -> impl Iterator<Item = u64> {
    [look.decoration, plate].into_iter().flatten()
 }
 
-async fn look_up(sku: u64) {
+async fn search_for(sku: u64) {
    if recall(sku) {
       return;
    }
@@ -153,20 +147,18 @@ async fn look_up(sku: u64) {
    ITEMS.with_borrow_mut(|items| items.insert(sku, item));
 }
 
-fn text_of(value: Option<&Tree>, key: &str) -> String {
-   value
-      .and_then(|value| value.field(key)?.as_text())
-      .unwrap_or_default()
+fn its_text(value: Option<&Tree>, key: &str) -> String {
+   value.and_then(|value| value.text(key)).unwrap_or_default()
 }
 
 fn read(profile: &Tree) -> Look {
    let member = profile.at("guild_member_profile");
    let everywhere = profile.at("user_profile");
    let texts = [
-      text_of(member.as_ref(), "pronouns"),
-      text_of(member.as_ref(), "bio"),
-      text_of(everywhere.as_ref(), "bio"),
-      text_of(everywhere.as_ref(), "pronouns"),
+      its_text(member.as_ref(), "pronouns"),
+      its_text(member.as_ref(), "bio"),
+      its_text(everywhere.as_ref(), "bio"),
+      its_text(everywhere.as_ref(), "pronouns"),
    ];
    Look::read(&texts.each_ref().map(String::as_str))
 }
@@ -299,7 +291,7 @@ fn dress_user(user: &Tree, look: &Look) {
          },
       }
    }
-   if let Some(style) = &look.name_style
+   if let Some(style) = &look.looks_of_name
       && missing(user, "display_name_styles")
    {
       let style = Style {
@@ -366,7 +358,7 @@ pub async fn dress(profile: &Tree) {
       return;
    }
    for sku in needed(&look) {
-      look_up(sku).await;
+      search_for(sku).await;
    }
    keep_plain(id, &user);
    dress_profile(profile, &look);
@@ -376,7 +368,7 @@ pub async fn dress(profile: &Tree) {
 fn own(user: &Tree) -> Option<Look> {
    let id = user.id("id")?;
    user.at("bio")?;
-   let look = Look::read(&[&text_of(Some(user), "bio")]);
+   let look = Look::read(&[&its_text(Some(user), "bio")]);
    remember(id, look.clone());
    (!look.is_empty()).then_some(look)
 }
@@ -393,7 +385,7 @@ pub fn dress_own(user: &Tree) -> bool {
 pub async fn dress_own_fully(user: &Tree) {
    if let Some(look) = own(user) {
       for sku in needed(&look) {
-         look_up(sku).await;
+         search_for(sku).await;
       }
       dress_user(user, &look);
    }
@@ -471,8 +463,8 @@ fn draw_again(user: u64) {
    };
    dress_known(&author);
    let update = PersonUpdate {
-      id: NO_MESSAGE.to_owned(),
-      channel_id: NO_MESSAGE.to_owned(),
+      id: NO_MESSAGE_YET.to_owned(),
+      channel_id: NO_MESSAGE_YET.to_owned(),
       author,
    };
    if let Err(err) = events::feed("MESSAGE_UPDATE", &update.to_json()) {

@@ -1,38 +1,32 @@
-use velacord_sdk::ToJson as _;
-mod cache;
+use velacord_sdk::{
+   ToJson as _,
+   clock,
+   commands::Slash,
+   names,
+   past,
+};
 mod fold;
-
-use std::cell::RefCell;
 
 use velacord_sdk::{
    Tree,
    app,
-   commands::{
-      self,
-      Call,
-      Command,
-      Form,
-   },
+   commands,
+   commands::Call,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
    store,
 };
 
 const FOUND: &str = "found";
 const RESCAN_MS: u32 = 1_800_000;
 const SHORTEST: usize = 4;
-const DAY_MS: u64 = 86_400_000;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const MOST_KEPT: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -44,30 +38,17 @@ enum Hook {
    List,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Strictness {
-   #[offer(value = "strict", label = "Name and user name both look like mine")]
-   Strict,
-   #[offer(value = "loose", label = "Display name alone looks like mine")]
-   Loose,
-}
+velacord_sdk::options! {
+   strictness = one_of Strictness {
+      *Strict "Name and user name both look like mine",
+      Loose "Display name alone looks like mine",
+   },
+      "When to warn",
+      "Strict only warns when their user name also copies yours, which almost never happens by chance";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "strictness",
-      title = "When to warn",
-      about = "Strict only warns when their user name also copies yours, which almost never happens by chance",
-      usual = Strictness::Strict
-   )]
-   strictness: Strictness,
-   #[option(
-      key = "notify",
-      title = "Notify me",
-      about = "Send a notification when a new copycat shows up. They are always listed with /copycats",
-      usual = true
-   )]
-   notify:     bool,
+   notify = switch(on),
+      "Notify me",
+      "Send a notification when a new copycat shows up. They are always listed with /copycats";
 }
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -87,14 +68,12 @@ struct Mine {
 
 #[derive(Default)]
 struct State {
-   mine:    Mine,
-   found:   Vec<Copycat>,
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
+   mine:  Mine,
+   found: Vec<Copycat>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_found() -> Vec<Copycat> {
@@ -112,17 +91,10 @@ async fn load_me() {
    let Some(me) = app::me() else {
       return;
    };
-   let row = cache::first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1",
-      vec![format!("{me:020}")],
-   )
-   .await;
-   let username = cache::cell_text(row.get(1))
-      .map(|name| fold::fold(&name))
-      .unwrap_or_default();
-   let display = cache::cell_text(row.first())
-      .map(|name| fold::fold(&name))
-      .unwrap_or_else(|| username.clone());
+   let me = names::profile(me).await.unwrap_or_default();
+   let folded = |name: Option<String>| name.map(|name| fold::fold(&name));
+   let username = folded(me.username).unwrap_or_default();
+   let display = folded(me.global_name).unwrap_or_else(|| username.clone());
    STATE.with_borrow_mut(|state| state.mine = Mine { display, username });
 }
 
@@ -155,7 +127,7 @@ fn copies(display: Option<&str>, nick: Option<&str>, username: Option<&str>, str
 }
 
 fn age_days(user: u64) -> u64 {
-   app::clock().saturating_sub((user >> 22) + DISCORD_EPOCH) / DAY_MS
+   app::clock().saturating_sub(clock::made(user)) / ONE_DAY
 }
 
 fn record(user: u64, name: &str, username: &str, seen: &str) {
@@ -193,27 +165,17 @@ fn record(user: u64, name: &str, username: &str, seen: &str) {
    }
 }
 
-fn text_of(json: &Tree, key: &str) -> Option<String> {
-   json
-      .field(key)?
-      .as_text()
-      .filter(|text| !text.trim().is_empty())
-}
-
 async fn scan_cache() {
    load_me().await;
    let strict = Options::load().strictness == Strictness::Strict;
-   let users = cache::rows(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM users",
-      Vec::new(),
-   )
+   let users = past::rows("SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM users", Vec::new())
    .await;
    for row in &users {
-      let Some(user) = cache::cell_text(row.first()).and_then(|id| id.parse::<u64>().ok()) else {
+      let Some(user) = row.number::<u64>(0) else {
          continue;
       };
-      let display = cache::cell_text(row.get(1));
-      let username = cache::cell_text(row.get(2));
+      let display = row.text(1);
+      let username = row.text(2);
       if copies(display.as_deref(), None, username.as_deref(), strict) {
          let name = display
             .clone()
@@ -236,7 +198,7 @@ async fn where_seen(json: &Tree) -> String {
       .and_then(|guild| guild.as_id());
    match guild {
       Some(guild) => {
-         match cache::server_name(guild).await {
+         match names::server(guild).await {
             Some(server) => format!("in {server}"),
             None => "in a server you share".to_owned(),
          }
@@ -278,36 +240,13 @@ struct CopycatAlert;
 impl Plugin for CopycatAlert {
    async fn start() -> Result<(), String> {
       STATE.with_borrow_mut(|state| state.found = load_found());
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Messages, Event::MessageCreate.name()),
          (Hook::Members, "GUILD_MEMBER_ADD"),
          (Hook::Members, Event::GuildMemberUpdate.name()),
          (Hook::Me, Event::UserUpdate.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => app::note(&format!("copycat-alert: no {event} events: {}", err.name())),
-         }
-      }
-      let command = match commands::add(
-         Hook::List,
-         "copycats",
-         "List people who use a name like yours",
-         None,
-         &Form::Words,
-      ) {
-         Ok(command) => Some(command),
-         Err(err) => {
-            app::note(&format!("copycat-alert: no /copycats: {}", err.name()));
-            None
-         },
-      };
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
-      });
+      ]);
+      Slash::new("copycats", "List people who use a name like yours").offer(Hook::List);
       app::later(Hook::Scan, 0);
       Ok(())
    }
@@ -319,15 +258,8 @@ impl Plugin for CopycatAlert {
          return;
       }
       let (user, nick) = match tag {
-         Hook::Messages => {
-            (
-               json.at("author"),
-               json
-                  .at("member")
-                  .and_then(|member| text_of(&member, "nick")),
-            )
-         },
-         _ => (json.at("user"), text_of(&json, "nick")),
+         Hook::Messages => (json.at("author"), json.word("member/nick")),
+         _ => (json.at("user"), json.word("nick")),
       };
       let Some(user) = user else {
          return;
@@ -340,8 +272,8 @@ impl Plugin for CopycatAlert {
       {
          return;
       }
-      let display = text_of(&user, "global_name");
-      let username = text_of(&user, "username");
+      let display = user.word("global_name");
+      let username = user.word("username");
       let strict = Options::load().strictness == Strictness::Strict;
       if copies(
          display.as_deref(),

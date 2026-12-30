@@ -1,17 +1,13 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
+   looks,
    looks::{
-      self,
       Look,
       LookTrouble,
    },
    menus::Choice,
+   options,
    options::{
-      self,
-      Control,
-      Offer,
       OptionRow,
       Value,
    },
@@ -21,8 +17,8 @@ use velacord_sdk::{
 const DISCORD: &str = "discord";
 const APPLE: &str = "apple";
 
-thread_local! {
-   static SHOWN: RefCell<Option<Look>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN: Option<Look>;
 }
 
 fn failed(err: &LookTrouble) {
@@ -37,30 +33,16 @@ fn failed(err: &LookTrouble) {
    }
 }
 
-fn row(label: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   None,
-      danger: false,
-   }
-}
-
-fn define_settings() {
-   let option = |value: &str, label: &str| {
-      Offer {
-         value: value.to_owned(),
-         label: label.to_owned(),
-      }
-   };
-   options::show(&[OptionRow {
-      key:     "style".to_owned(),
-      title:   "Emoji style".to_owned(),
-      about:   Some("Apple pictures are downloaded once and kept on this PC.".to_owned()),
-      control: Control::Choice(options::Choice {
-         offers: vec![option(DISCORD, "Discord"), option(APPLE, "Apple")],
-         usual:  DISCORD.to_owned(),
-      }),
-   }]);
+fn set_up_settings() {
+   options::show(&[OptionRow::one_of(
+      [
+         "style",
+         "Emoji style",
+         "Apple pictures are downloaded once and kept on this PC.",
+      ],
+      DISCORD,
+      &[[DISCORD, "Discord"], [APPLE, "Apple"]],
+   )]);
 }
 
 async fn show(style: &str) -> bool {
@@ -87,7 +69,7 @@ async fn show(style: &str) -> bool {
 async fn ask_restart() {
    let title = "Restart Discord?".to_owned();
    let reason = "Emojis already on screen change after a restart.".to_owned();
-   let answers = ["Restart now", "Not now"].map(row);
+   let answers = ["Restart now", "Not now"].map(Choice::new);
    match screen::ask(Some(title), Some(reason), answers.to_vec()).await {
       Some(0) => looks::restart().unwrap_or_else(|err| failed(&err)),
       _ => {},
@@ -105,7 +87,7 @@ struct EmojiStyle;
 )]
 impl Plugin for EmojiStyle {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       if let Value::Text(saved) = options::read("style")
          && saved == APPLE
       {

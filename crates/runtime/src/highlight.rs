@@ -8,7 +8,7 @@ pub enum Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JsonKind {
+pub enum JsonPart {
    Bool,
    Key,
    Null,
@@ -173,7 +173,7 @@ pub fn code(source: &str) -> Vec<(Kind, &str)> {
 }
 
 #[must_use]
-pub fn json(source: &str) -> Vec<(JsonKind, &str)> {
+pub fn json(source: &str) -> Vec<(JsonPart, &str)> {
    paint(source, |text, first| {
       let rest = &text[first.len_utf8()..];
       match first {
@@ -181,33 +181,33 @@ pub fn json(source: &str) -> Vec<(JsonKind, &str)> {
             let end = quoted(text, first);
             let after = text[end..].trim_start_matches([' ', '\t', '\r', '\n']);
             let kind = if after.starts_with(':') {
-               JsonKind::Key
+               JsonPart::Key
             } else {
-               JsonKind::String
+               JsonPart::String
             };
             (kind, end)
          },
          '-' | '0'..='9' if first != '-' || rest.starts_with(|ch: char| ch.is_ascii_digit()) => {
             let in_number = |ch| matches!(ch, '0'..='9' | '.' | 'e' | 'E' | '+' | '-');
-            (JsonKind::Number, until(text, |ch| !in_number(ch)))
+            (JsonPart::Number, until(text, |ch| !in_number(ch)))
          },
-         '{' | '}' | '[' | ']' | ':' | ',' => (JsonKind::Punctuation, 1),
+         '{' | '}' | '[' | ']' | ':' | ',' => (JsonPart::Punctuation, 1),
          'a'..='z' | 'A'..='Z' => {
             let end = until(text, |ch| !ch.is_ascii_alphabetic());
             let kind = match &text[..end] {
-               "true" | "false" => JsonKind::Bool,
-               "null" => JsonKind::Null,
-               _ => JsonKind::Plain,
+               "true" | "false" => JsonPart::Bool,
+               "null" => JsonPart::Null,
+               _ => JsonPart::Plain,
             };
             (kind, end)
          },
-         _ => (JsonKind::Plain, first.len_utf8()),
+         _ => (JsonPart::Plain, first.len_utf8()),
       }
    })
 }
 
 #[must_use]
-pub fn looks_like_json(text: &str) -> bool {
+pub fn seems_json(text: &str) -> bool {
    text.trim_start().starts_with(['{', '['])
 }
 
@@ -273,6 +273,6 @@ mod tests {
       ] {
          assert_eq!(shown(json(source)), expected);
       }
-      assert!(looks_like_json(" \n[1]") && looks_like_json("{") && !looks_like_json("x{"));
+      assert!(seems_json(" \n[1]") && seems_json("{") && !seems_json("x{"));
    }
 }

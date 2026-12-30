@@ -1,45 +1,36 @@
-mod clock;
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      VecDeque,
-   },
-};
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Spot,
    Trouble,
    app,
    build,
+   clock,
+   coding,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
-      Takes,
+      Slash,
    },
+   links,
    marks::{
-      self,
       Drawing,
-      Marker,
-      Piece,
+      Notes,
       Place,
    },
+   menus,
    menus::{
-      self,
       Choice,
       Entry,
       Menu,
       Row,
    },
    past,
+   recent::Recent,
    rest,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -59,12 +50,12 @@ const COPY_ID: u32 = 4;
 const RED: u32 = 0xF2_3F_43;
 const ORANGE: u32 = 0xF0_B2_32;
 const GREEN: u32 = 0x23_A5_5A;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const VERIFIED_BOT: u64 = 1 << 16;
 const NOTE: u32 = 5;
 const OPAQUE: u32 = 0xFF00_0000;
-const MAX_REMEMBERED: usize = 2000;
 const MOST_INLINE: usize = 2;
+const MOST_APPS: usize = 2000;
 
 const DISCORD_HOSTS: [&str; 6] = [
    "discord.com",
@@ -236,59 +227,11 @@ struct Shown {
    client_id: u64,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static NOTES: RefCell<Notes> = RefCell::new(Notes::default());
-}
-
-#[derive(Default)]
-struct Notes {
-   found: HashMap<u64, Option<(String, u32)>>,
-   order: VecDeque<u64>,
-   apps:  HashMap<u64, Option<App>>,
-}
-
-impl Notes {
-   fn remember(&mut self, id: u64, note: Option<(String, u32)>) {
-      if self.found.insert(id, note).is_none() {
-         self.order.push_back(id);
-      }
-      while self.order.len() > MAX_REMEMBERED {
-         if let Some(old) = self.order.pop_front() {
-            self.found.remove(&old);
-         }
-      }
-      if self.apps.len() > MAX_REMEMBERED {
-         self.apps.clear();
-      }
-   }
-}
-
-fn decode_percent(text: &str) -> String {
-   let bytes = text.as_bytes();
-   let mut out = Vec::with_capacity(bytes.len());
-   let mut index = 0;
-   while index < bytes.len() {
-      match bytes[index] {
-         b'+' => out.push(b' '),
-         b'%' if index + 2 < bytes.len() => {
-            let digit = |byte: u8| char::from(byte).to_digit(16);
-            match (digit(bytes[index + 1]), digit(bytes[index + 2])) {
-               (Some(high), Some(low)) => {
-                  out.push(u8::try_from(high * 16 + low).unwrap_or(b'?'));
-                  index += 2;
-               },
-               _ => out.push(b'%'),
-            }
-         },
-         byte => out.push(byte),
-      }
-      index += 1;
-   }
-   String::from_utf8_lossy(&out).into_owned()
+velacord_sdk::memory! {
+   ACTION: Option<Entry>;
+   SHOWN: Option<Shown>;
+   NOTES: Notes<(String, u32)>;
+   APPS: Recent<App> = Recent::new(MOST_APPS);
 }
 
 fn is_authorize_path(path: &str) -> bool {
@@ -348,7 +291,7 @@ fn parse_invite(link: &str) -> Option<Invite> {
    };
    for pair in query.split('&') {
       let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-      let value = decode_percent(value);
+      let value = coding::from_percent(&value.replace('+', " "));
       match name.to_ascii_lowercase().as_str() {
          "client_id" => invite.client_id = value.trim().parse().unwrap_or(0),
          "scope" => {
@@ -367,14 +310,6 @@ fn parse_invite(link: &str) -> Option<Invite> {
       }
    }
    (invite.client_id != 0).then_some(invite)
-}
-
-fn host_of(link: &str) -> Option<String> {
-   let rest = link.split_once("://").map_or(link, |(_, rest)| rest);
-   let host = rest.split(['/', '?', '#']).next()?;
-   let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-   let host = host.split(':').next()?.to_ascii_lowercase();
-   (!host.is_empty()).then_some(host)
 }
 
 fn is_discord_host(host: &str) -> bool {
@@ -465,7 +400,7 @@ fn scope_notes(invite: &Invite) -> Vec<(String, bool)> {
       })
       .collect::<Vec<_>>();
    if let Some(redirect) = &invite.redirect {
-      match host_of(redirect) {
+      match Some(links::host(redirect)).filter(|host| !host.is_empty()) {
          Some(host) if !is_discord_host(&host) => notes.push((
             format!("Sends you to {host} afterwards. This is a site outside Discord, so make sure you trust it"),
             true,
@@ -521,17 +456,17 @@ fn show(invite: &Invite, app: Option<&App>) -> Option<()> {
    }
    let (dangerous, ordinary) = granted(invite.permissions);
    let (summary, color) = verdict(&dangerous);
-   let created = clock::snowflake_ms(invite.client_id);
-   let age_days = app::clock().saturating_sub(created) / DAY_MS;
+   let created = clock::made(invite.client_id);
+   let age_days = app::clock().saturating_sub(created) / ONE_DAY;
    let stats = build::row(0, Gap::Small)?;
    build::add(&stats, build::stat("Verdict", &summary, None, Some(color)));
-   let age_hint = format!("Created {}", clock::date(created));
+   let age_hint = format!("Created {}", clock::long_date(created));
    let age_color = (age_days < 30).then_some(ORANGE);
    build::add(
       &stats,
       build::stat(
          "App age",
-         &clock::span(app::clock().saturating_sub(created)),
+         &clock::words(app::clock().saturating_sub(created)),
          Some(age_hint.as_str()),
          age_color,
       ),
@@ -620,7 +555,7 @@ fn show(invite: &Invite, app: Option<&App>) -> Option<()> {
    build::add(&footer, build::button(CLOSE, "Close", ButtonLook::Second));
    build::add(
       &footer,
-      build::button(COPY_ID, "Copy app ID", ButtonLook::Second),
+      build::button(COPY_ID, "Copy the App's ID", ButtonLook::Second),
    );
    let mounted = screen::open_dialog(
       &Dialog {
@@ -657,7 +592,7 @@ async fn check(link: &str) {
    let app = app_info(invite.client_id).await;
    SHOWN.set(None);
    if show(&invite, app.as_ref()).is_none() {
-      screen::toast("The check could not be shown");
+      screen::toast("The result of the check didn't open");
    }
 }
 
@@ -676,9 +611,9 @@ fn invite_line(invite: &Invite, app: Option<&App>) -> (String, u32) {
    let (dangerous, _) = granted(invite.permissions);
    let (summary, mut color) = verdict(&dangerous);
    let mut parts = vec![format!("Bot invite for {name}"), summary];
-   let age = app::clock().saturating_sub(clock::snowflake_ms(invite.client_id));
-   if age / DAY_MS < 30 {
-      parts.push(format!("only {} old", clock::span(age)));
+   let age = app::clock().saturating_sub(clock::made(invite.client_id));
+   if age / ONE_DAY < 30 {
+      parts.push(format!("only {} old", clock::words(age)));
       if rank(color) < rank(ORANGE) {
          color = ORANGE;
       }
@@ -715,17 +650,13 @@ async fn note_for(message: &Message) -> Option<(String, u32)> {
    let mut lines = Vec::new();
    let mut color = GREEN;
    for invite in &invites {
-      let known = NOTES.with_borrow(|notes| notes.apps.get(&invite.client_id).cloned());
-      let app = match known {
-         Some(app) => app,
-         None => {
-            let app = app_info(invite.client_id).await;
-            if app.is_some() {
-               NOTES.with_borrow_mut(|notes| notes.apps.insert(invite.client_id, app.clone()));
-            }
-            app
-         },
-      };
+      let mut app = APPS.with_borrow(|apps| apps.get(invite.client_id).cloned());
+      if app.is_none() {
+         app = app_info(invite.client_id).await;
+         if let Some(app) = &app {
+            APPS.with_borrow_mut(|apps| apps.keep(invite.client_id, app.clone()));
+         }
+      }
       let (line, tone) = invite_line(invite, app.as_ref());
       if rank(tone) > rank(color) {
          color = tone;
@@ -735,19 +666,10 @@ async fn note_for(message: &Message) -> Option<(String, u32)> {
    Some((lines.join("\n"), color))
 }
 
-async fn look_up(id: u64) {
-   let note = match past::message(id).await {
-      Some(message) => note_for(&message).await,
-      None => None,
-   };
-   let shown = note.is_some();
-   NOTES.with_borrow_mut(|notes| notes.remember(id, note));
-   if shown {
-      DECORATOR.with_borrow(|decorator| {
-         if let Some(decorator) = decorator {
-            decorator.refresh(Some(id));
-         }
-      });
+async fn search_for(id: u64) {
+   if let Some(message) = past::message(id).await {
+      let note = note_for(&message).await;
+      NOTES.with_borrow_mut(|notes| notes.set(id, note));
    }
 }
 
@@ -761,16 +683,11 @@ struct BotInviteCheck;
 )]
 impl Plugin for BotInviteCheck {
    async fn start() -> Result<(), String> {
-      match menus::add(ROW, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Check bot invite".to_owned(),
-            icon:   Some(Icon::Named("MagnifyingGlass".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      }) {
+      match menus::add(
+         ROW,
+         Menu::Message,
+         &Row::new("Check bot invite", "MagnifyingGlass").asking(),
+      ) {
          Ok(action) => ACTION.set(Some(action)),
          Err(err) => {
             app::note(&format!(
@@ -779,58 +696,25 @@ impl Plugin for BotInviteCheck {
             ))
          },
       }
-      match commands::add(
-         COMMAND,
-         "botinvite",
-         "Check a bot invite link without opening it",
-         None,
-         &Form::Fields(vec![Field {
-            name: "link".to_owned(),
-            about: "The bot invite link to check".to_owned(),
-            takes: Takes::Text,
-            needed: true,
-            ..Field::default()
-         }]),
-      ) {
-         Ok(command) => SLASH.set(Some(command)),
-         Err(err) => app::note(&format!("bot-invite-check: no command: {err:?}")),
-      }
-      match marks::add(NOTE, Place::MessageContent, 0) {
-         Ok(decorator) => DECORATOR.set(Some(decorator)),
-         Err(err) => app::note(&format!("bot-invite-check: no chat line: {}", err.name())),
-      }
-      if ACTION.with_borrow(Option::is_none)
-         && SLASH.with_borrow(Option::is_none)
-         && DECORATOR.with_borrow(Option::is_none)
-      {
+      let slash = Slash::new("botinvite", "Check a bot invite link without opening it")
+         .asks([Field::text("link", "The bot invite link to check").needed()])
+         .offer(COMMAND);
+      let line = NOTES
+         .with_borrow_mut(|notes| notes.draws_at(NOTE, Place::MessageContent, 0))
+         .offer("no line under messages");
+      if ACTION.with_borrow(Option::is_none) && !slash && !line {
          return Err("This Discord version has no place to show the check".to_owned());
       }
       Ok(())
    }
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
-      let (text, color) = NOTES.with_borrow_mut(|notes| {
-         match notes.found.get(&id) {
-            Some(note) => note.clone(),
-            None => {
-               notes.remember(id, None);
-               app::later(NOTE, id);
-               None
-            },
-         }
-      })?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: Some(OPAQUE | color),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      let (text, color) = NOTES.with_borrow_mut(|notes| notes.of(id, NOTE).cloned())?;
+      Some(Drawing::words(text, OPAQUE | color))
    }
 
    async fn later(_tag: u32, id: u64) {
-      look_up(id).await;
+      search_for(id).await;
    }
 
    fn message_fits(_tag: u32, message: &Message) -> bool {
@@ -842,13 +726,7 @@ impl Plugin for BotInviteCheck {
       let link = if links.len() > 1 {
          let rows = links
             .iter()
-            .map(|link| {
-               Choice {
-                  label:  shortened_link(link),
-                  icon:   None,
-                  danger: false,
-               }
-            })
+            .map(|link| Choice::new(shortened_link(link)))
             .collect();
          let Some(picked) = screen::ask(Some("Check which invite?".to_owned()), None, rows).await
          else {

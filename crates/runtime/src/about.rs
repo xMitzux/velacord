@@ -9,7 +9,7 @@ use crate::{
 };
 
 #[derive(Clone, Debug)]
-pub struct PluginInfo {
+pub struct PluginFacts {
    pub name:        String,
    pub header:      Header,
    pub state:       PluginStatus,
@@ -42,10 +42,10 @@ impl PluginStatus {
 
    #[must_use]
    pub fn error(&self) -> Option<&str> {
-      let Self::Failed(why) = self else {
-         return None;
-      };
-      Some(why)
+      match self {
+         Self::Failed(why) => Some(why),
+         _ => None,
+      }
    }
 }
 
@@ -54,6 +54,7 @@ pub struct Header {
    pub version:      Option<String>,
    pub author:       Option<String>,
    pub description:  Option<String>,
+   pub risk:         Option<String>,
    pub min_velacord: Option<String>,
    pub platform:     PluginSystems,
    pub default_off:  bool,

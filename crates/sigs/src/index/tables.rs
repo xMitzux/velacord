@@ -23,7 +23,7 @@ use super::{
 };
 use crate::Found;
 
-pub const PARTS_VERSION: u32 = 2;
+pub const UNWIND_VERSION: u32 = 2;
 
 pub(super) type Keys = Cow<'static, [u64]>;
 
@@ -150,7 +150,7 @@ impl CodeMap<'_> {
          behind += next.take_while(|&&(start, _)| start <= target).count();
          let last = self.functions[..behind].last();
          match last.filter(|&&(_, end)| target < end) {
-            None if self.image.is_code(target) => leaves.push(target),
+            None if self.image.is_made_of_code(target) => leaves.push(target),
             _ => {},
          }
       }
@@ -205,17 +205,37 @@ pub(super) fn across<T: Send>(spans: &Spans, work: impl Fn(&Spans) -> T + Sync) 
 
 #[derive(Clone, Copy)]
 #[repr(C)]
+pub(super) struct RawList<T> {
+   len:   usize,
+   start: *const T,
+}
+
+impl<T> RawList<T> {
+   const fn of(list: &[T]) -> Self {
+      Self {
+         len:   list.len(),
+         start: list.as_ptr(),
+      }
+   }
+
+   const unsafe fn read(&self) -> &'static [T] {
+      if self.start.is_null() || self.len == 0 {
+         &[]
+      } else {
+         unsafe { std::slice::from_raw_parts(self.start, self.len) }
+      }
+   }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Parts {
-   pub version:        u32,
-   pub strs_len:       usize,
-   pub strs:           *const TextSlot,
-   pub addr_count:     usize,
-   pub addrs:          *const u64,
-   pub call_count:     usize,
-   pub calls:          *const u64,
-   pub function_count: usize,
-   pub functions:      *const [usize; 2],
-   pub base:           usize,
+   pub(super) version:   u32,
+   pub(super) strs:      RawList<TextSlot>,
+   pub(super) addrs:     RawList<u64>,
+   pub(super) calls:     RawList<u64>,
+   pub(super) functions: RawList<[usize; 2]>,
+   pub(super) base:      usize,
 }
 
 pub(super) struct Lists {
@@ -226,16 +246,9 @@ pub(super) struct Lists {
 
 impl Parts {
    pub(super) unsafe fn lists(&'static self, base: usize) -> Found<Lists> {
-      const unsafe fn list<T>(start: *const T, len: usize) -> &'static [T] {
-         if start.is_null() || len == 0 {
-            &[]
-         } else {
-            unsafe { std::slice::from_raw_parts(start, len) }
-         }
-      }
-      if self.version != PARTS_VERSION {
+      if self.version != UNWIND_VERSION {
          return Err(format!(
-            "index version {} instead of {PARTS_VERSION}",
+            "index version {} instead of {UNWIND_VERSION}",
             self.version
          ));
       }
@@ -245,18 +258,14 @@ impl Parts {
             self.base
          ));
       }
-      let functions = unsafe { list(self.functions, self.function_count) };
+      let functions = unsafe { self.functions.read() }.iter();
       Ok(Lists {
-         functions: functions
-            .iter()
-            .copied()
-            .map(<(usize, usize)>::from)
-            .collect(),
+         functions: functions.copied().map(<(usize, usize)>::from).collect(),
          tables:    Tables {
-            calls: Cow::Borrowed(unsafe { list(self.calls, self.call_count) }),
-            addrs: Cow::Borrowed(unsafe { list(self.addrs, self.addr_count) }),
+            calls: Cow::Borrowed(unsafe { self.calls.read() }),
+            addrs: Cow::Borrowed(unsafe { self.addrs.read() }),
          },
-         strs:      Cow::Borrowed(unsafe { list(self.strs, self.strs_len) }),
+         strs:      Cow::Borrowed(unsafe { self.strs.read() }),
       })
    }
 }
@@ -274,16 +283,12 @@ impl<'ix> Shared<'ix> {
       let (Tables { calls, addrs }, strs) = (index.tables(), index.strs());
       Self {
          parts:      Parts {
-            version:        PARTS_VERSION,
-            base:           index.base,
-            functions:      functions.as_ptr(),
-            function_count: functions.len(),
-            calls:          calls.as_ptr(),
-            call_count:     calls.len(),
-            addrs:          addrs.as_ptr(),
-            addr_count:     addrs.len(),
-            strs:           strs.as_ptr(),
-            strs_len:       strs.len(),
+            version:   UNWIND_VERSION,
+            strs:      RawList::of(strs),
+            addrs:     RawList::of(addrs),
+            calls:     RawList::of(calls),
+            functions: RawList::of(&functions),
+            base:      index.base,
          },
          _functions: functions,
          _index:     PhantomData,

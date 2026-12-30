@@ -8,12 +8,12 @@ use crate::discord::ApiFault;
 const SETTINGS: &str = "/users/@me/settings-proto/2";
 
 #[derive(Debug, flub::Error)]
-pub enum FavoritesError {
-   #[error("Discord's settings could not be fetched")]
+pub enum FavoritesTrouble {
+   #[error("getting Discord's settings didn't work")]
    Network,
-   #[error("Phoenix has not made an API request yet, so there is no session")]
+   #[error("Discord hasn't asked its API for anything so far, so its session isn't known")]
    NoSession,
-   #[error("Discord's GIF favorites did not decode")]
+   #[error("Discord's favorite GIFs can't be read")]
    Unreadable,
 }
 
@@ -26,23 +26,23 @@ pub struct StarredGif {
    pub url:    String,
 }
 
-pub fn favorite_gifs() -> Result<Vec<StarredGif>, FavoritesError> {
+pub fn gifs_kept() -> Result<Vec<StarredGif>, FavoritesTrouble> {
    #[derive(serde::Deserialize)]
    struct Answer {
       settings: String,
    }
 
-   let platform = crate::platform().ok_or(FavoritesError::NoSession)?;
+   let platform = crate::platform().ok_or(FavoritesTrouble::NoSession)?;
    let answer = match platform.discord("GET", SETTINGS, Vec::new(), Vec::new()) {
       Ok(answer) if answer.is_success() => answer.body,
-      Err(ApiFault::NoSession) => return Err(FavoritesError::NoSession),
-      _ => return Err(FavoritesError::Network),
+      Err(ApiFault::NoSession) => return Err(FavoritesTrouble::NoSession),
+      _ => return Err(FavoritesTrouble::Network),
    };
    let read = || {
       let Answer { settings } = serde_json::from_slice(&answer).ok()?;
       gifs(&STANDARD.decode(settings).ok()?)
    };
-   let mut gifs = read().ok_or(FavoritesError::Unreadable)?;
+   let mut gifs = read().ok_or(FavoritesTrouble::Unreadable)?;
    gifs.sort_by_key(|gif| gif.order);
    Ok(gifs)
 }

@@ -8,16 +8,11 @@ use phoenix_hook::image::Image;
 
 use crate::gpui::{
    self,
-   RawDiv,
+   BareBox,
    RawElement,
 };
 
 const WORD: usize = size_of::<usize>();
-const DATA: usize = 1;
-const TABLE: usize = 2;
-const TABLE_WORDS: usize = 3;
-const MOST_BYTES: usize = 0x1000;
-const MOST_CHILDREN: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Shape {
@@ -44,6 +39,9 @@ unsafe fn word(at: usize) -> usize {
 }
 
 fn halves(element: *const RawElement) -> [usize; 2] {
+   const DATA: usize = 1;
+   const TABLE: usize = 2;
+
    let words = element.cast::<usize>();
    [DATA, TABLE].map(|at| unsafe { words.add(at).read_unaligned() })
 }
@@ -57,9 +55,12 @@ fn place_in(bytes: &[u8], div: &[u8]) -> Option<usize> {
 }
 
 fn learn() -> Option<Shape> {
-   let div = gpui::raw_div()?;
+   const TABLE_WORDS: usize = 3;
+   const MOST_BYTES: usize = 0x1000;
+
+   let div = gpui::bare_box()?;
    let before = div.bytes()[..gpui::layout()?.div.bytes].to_vec();
-   let made = gpui::div_any(div)?;
+   let made = gpui::box_as_any(div)?;
    let [data, table] = halves(&raw const made);
    let is_table = |known: &Range<usize>| {
       known.contains(&table) && known.contains(&(table + TABLE_WORDS * WORD))
@@ -93,13 +94,15 @@ fn shape() -> Option<Shape> {
    })
 }
 
-pub unsafe fn div_in(element: *const RawElement) -> Option<*mut RawDiv> {
+pub unsafe fn div_in(element: *const RawElement) -> Option<*mut BareBox> {
    let shape = shape()?;
    let [data, table] = halves(element);
    (table == shape.table && data != 0).then(|| ptr::with_exposed_provenance_mut(data + shape.at))
 }
 
-pub unsafe fn first_child(div: *mut RawDiv) -> Option<*mut RawElement> {
+pub unsafe fn first_child(div: *mut BareBox) -> Option<*mut RawElement> {
+   const MOST_CHILDREN: usize = 64;
+
    let layout = &gpui::layout()?.div;
    let children = unsafe { div.cast::<u8>().add(layout.children) };
    let room = (layout.bytes - layout.children - WORD) / size_of::<RawElement>();

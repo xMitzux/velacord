@@ -226,8 +226,7 @@ impl HostTree for Guest {
    }
 
    fn drop(&mut self, tree: Resource<Entity>) -> wasmtime::Result<()> {
-      self.table.delete(tree)?;
-      Ok(())
+      self.release(tree)
    }
 }
 

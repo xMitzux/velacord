@@ -1,5 +1,6 @@
 use std::{
    ffi::c_void,
+   iter,
    panic::{
       self,
       AssertUnwindSafe,
@@ -12,37 +13,38 @@ use std::{
 
 use phoenix_hook::image::{
    Image,
-   sret_callee,
-   sret_caller,
+   answers_by_place,
+   calls_by_place,
 };
 use phoenix_runtime::gateway::{
    SendVerdict,
-   observe_send,
+   see_send,
 };
 use phoenix_sigs::locate::gateway::{
    self,
-   WS_MESSAGE_TEXT_TAG,
+   TEXT_MESSAGE_TAG,
 };
 
 use crate::{
    detour::{
-      X86_CODE,
+      X86_STUB,
       address_of,
       function_at,
    },
    discord::{
-      HostAllocFn,
-      HostDeallocFn,
+      HostAllocCall,
+      HostDeallocCall,
       VecParts,
-      host_allocator,
+      allocator_of_discord,
    },
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
 };
 
-type SendFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut Outgoing) -> *mut c_void;
+type SendCall = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut Outgoing) -> *mut c_void;
 
 const LONGEST: usize = 16 << 20;
 
@@ -53,29 +55,30 @@ struct Outgoing {
 }
 
 struct Socket {
-   send:  SendFn,
+   send:  SendCall,
    sent:  u64,
-   alloc: Option<HostAllocFn>,
-   free:  Option<HostDeallocFn>,
+   alloc: Option<HostAllocCall>,
+   free:  Option<HostDeallocCall>,
 }
 
 static SOCKET: OnceLock<Socket> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = match located::get("gateway::send", || gateway::send(ix)) {
-      Ok(found) => found,
-      Err(err) => return log::warn!("gateway send: {err}, plugins do not see what Discord sends"),
+   let found = located::get("gateway::send", || gateway::send(ix));
+   let without = "plugins do not see what Discord sends";
+   let Some(found) = found.or_warn("gateway send", without) else {
+      return;
    };
-   let own = address_of(send as SendFn);
-   let ends = if X86_CODE {
+   let own = address_of(send as SendCall);
+   let ends = if X86_STUB {
       Some((found.send, own))
    } else {
-      sret_caller(found.send).zip(sret_callee(own))
+      calls_by_place(found.send).zip(answers_by_place(own))
    };
    let Some((theirs, own)) = ends else {
-      return log::warn!("gateway send: no memory for the arm64 bridges");
+      return log::warn!("outgoing frames: the arm64 bridges got no memory");
    };
-   let (alloc, free) = host_allocator();
+   let (alloc, free) = allocator_of_discord();
    SOCKET.get_or_init(|| {
       Socket {
          send: function_at(theirs),
@@ -84,15 +87,11 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
          free,
       }
    });
-   let writes = found
-      .slots
-      .iter()
-      .map(|&slot| (slot, own))
-      .collect::<Vec<_>>();
-   match unsafe { image.swap_words(&writes) } {
-      Ok(_) => log::info!("gateway send: hooked {} places", writes.len()),
-      Err(err) => log::error!("gateway send: {err}"),
+   let writes: Vec<_> = found.slots.into_iter().zip(iter::repeat(own)).collect();
+   if let Err(err) = unsafe { image.exchange_words(&writes) } {
+      return log::error!("trouble with sending to Discord: {err}");
    }
+   log::info!("gateway send: hooked {} places", writes.len());
 }
 
 unsafe extern "C" fn send(
@@ -103,7 +102,7 @@ unsafe extern "C" fn send(
    let discord = SOCKET.wait();
    let goes_out = panic::catch_unwind(AssertUnwindSafe(|| {
       let message = unsafe { message.as_mut() };
-      message.is_none_or(|message| unsafe { discord.ask(message, observe_send) })
+      message.is_none_or(|message| unsafe { discord.ask(message, see_send) })
    }))
    .unwrap_or_else(|_| {
       log::error!("gateway send: a plugin check failed, the message goes out as it is");
@@ -121,8 +120,7 @@ unsafe extern "C" fn send(
 impl Outgoing {
    unsafe fn json(&self) -> Option<&str> {
       let VecParts { cap, ptr, len } = self.text;
-      if self.kind != WS_MESSAGE_TEXT_TAG || ptr.is_null() || !(1..=LONGEST.min(cap)).contains(&len)
-      {
+      if self.kind != TEXT_MESSAGE_TAG || ptr.is_null() || !(1..=LONGEST.min(cap)).contains(&len) {
          return None;
       }
       let text = str::from_utf8(unsafe { slice::from_raw_parts(ptr, len) }).ok()?;
@@ -142,7 +140,7 @@ impl Socket {
             true
          },
          SendVerdict::Drop => {
-            unsafe { self.give_back(&message.text) };
+            unsafe { self.return_it(&message.text) };
             message.text = VecParts {
                cap: 0,
                ptr: ptr::null_mut(),
@@ -153,7 +151,7 @@ impl Socket {
       }
    }
 
-   unsafe fn give_back(&self, text: &VecParts) {
+   unsafe fn return_it(&self, text: &VecParts) {
       if let Some(free) = self.free
          && text.cap > 0
          && !text.ptr.is_null()
@@ -173,7 +171,7 @@ impl Socket {
          if room.is_null() {
             return;
          }
-         unsafe { self.give_back(text) };
+         unsafe { self.return_it(text) };
          text.ptr = room;
          text.cap = json.len();
       }
@@ -250,7 +248,7 @@ mod tests {
    fn what_discord_sends_is_untouched_replaced_or_dropped() {
       let socket = socket(true);
       unsafe {
-         let mut same = message(WS_MESSAGE_TEXT_TAG, "{\"op\":1}", 4);
+         let mut same = message(TEXT_MESSAGE_TAG, "{\"op\":1}", 4);
          let before = (same.text.cap, same.text.ptr, same.text.len);
          assert!(socket.ask(&mut same, |json| {
             assert_eq!(json, "{\"op\":1}");
@@ -293,18 +291,18 @@ mod tests {
          }
       };
       let mut cases = [
-         whole(WS_MESSAGE_TEXT_TAG + 1, 8, 8),
-         whole(WS_MESSAGE_TEXT_TAG, 8, 0),
-         whole(WS_MESSAGE_TEXT_TAG, 4, 8),
+         whole(TEXT_MESSAGE_TAG + 1, 8, 8),
+         whole(TEXT_MESSAGE_TAG, 8, 0),
+         whole(TEXT_MESSAGE_TAG, 4, 8),
       ];
       for case in &mut cases {
          case.text.ptr = json.as_mut_ptr();
          assert!(unsafe { socket.ask(case, never) });
       }
-      let mut empty = whole(WS_MESSAGE_TEXT_TAG, 8, 8);
+      let mut empty = whole(TEXT_MESSAGE_TAG, 8, 8);
       assert!(unsafe { socket.ask(&mut empty, never) });
       for bytes in [&mut b"hello   ".to_vec(), &mut vec![b'{', 0xFF, 0xFE]] {
-         let mut case = whole(WS_MESSAGE_TEXT_TAG, bytes.len(), bytes.len());
+         let mut case = whole(TEXT_MESSAGE_TAG, bytes.len(), bytes.len());
          case.text.ptr = bytes.as_mut_ptr();
          assert!(unsafe { socket.ask(&mut case, never) });
       }
@@ -315,7 +313,7 @@ mod tests {
    fn without_discords_memory_a_longer_text_is_not_swapped() {
       let mut json = b"{\"op\":1}".to_vec();
       let mut message = Outgoing {
-         kind: WS_MESSAGE_TEXT_TAG,
+         kind: TEXT_MESSAGE_TAG,
          text: VecParts {
             cap: json.len(),
             ptr: json.as_mut_ptr(),

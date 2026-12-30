@@ -6,15 +6,15 @@ use std::{
       Path,
       PathBuf,
    },
-   sync::OnceLock,
+   sync::LazyLock,
 };
 
 pub use applied::{
    applied,
    kept,
-   record_installed,
+   note_installed,
 };
-use phoenix_runtime::update::LoaderUpdates;
+use phoenix_runtime::update::CoreUpdates;
 
 pub const STAMP: &str = if cfg!(windows) {
    "version.txt"
@@ -38,10 +38,10 @@ impl Loader {
       }
    }
 
-   pub fn updates(&self) -> LoaderUpdates {
+   pub fn updates(&self) -> CoreUpdates {
       match self {
-         Self::Managed(_) => LoaderUpdates::InApp,
-         Self::Development(path) => LoaderUpdates::Development(path.clone()),
+         Self::Managed(_) => CoreUpdates::InsideDiscord,
+         Self::Development(path) => CoreUpdates::Development(path.clone()),
       }
    }
 }
@@ -53,19 +53,20 @@ fn is_installed(loaded: &Path, installed: &Path) -> bool {
    this == ours && installed.with_file_name(STAMP).is_file()
 }
 
-pub fn loader() -> &'static Loader {
-   static LOADER: OnceLock<Loader> = OnceLock::new();
+static LOADER: LazyLock<Loader> = LazyLock::new(|| {
+   let loaded =
+      path_in_use().inspect_err(|err| log::warn!("trouble with the path of Velacord: {err}"));
+   let loader = Loader::of(loaded.ok(), install_place().as_deref());
+   if let Loader::Development(path) = &loader {
+      let path = path.as_ref().map(|path| path.to_string_lossy());
+      let path = path.unwrap_or_else(|| "unknown path".into());
+      log::info!("own build ({path}), so the loader isn't updated");
+   }
+   loader
+});
 
-   LOADER.get_or_init(|| {
-      let file = loaded_path().inspect_err(|err| log::warn!("loader path: {err}"));
-      let loader = Loader::of(file.ok(), install_place().as_deref());
-      if let Loader::Development(path) = &loader {
-         let path = path.as_deref().map(Path::to_string_lossy);
-         let path = path.unwrap_or_else(|| "unknown path".into());
-         log::info!("development build ({path}), loader updates are off");
-      }
-      loader
-   })
+pub fn loader() -> &'static Loader {
+   &LOADER
 }
 
 pub fn managed() -> Option<&'static Path> {
@@ -94,7 +95,7 @@ fn install_place() -> Option<PathBuf> {
 fn install_place() -> Option<PathBuf> {
    let named = || {
       let launcher = std::fs::read_to_string(phoenix_ui_desktop::launcher()?).ok()?;
-      Some(PathBuf::from(crate::recovery::script_value(
+      Some(PathBuf::from(crate::recovery::value_in_script(
          &launcher, "home",
       )?))
    };
@@ -106,7 +107,7 @@ fn install_place() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-pub fn loaded_path() -> Result<PathBuf, String> {
+pub fn path_in_use() -> Result<PathBuf, String> {
    use std::{
       ffi::OsString,
       io,
@@ -125,7 +126,7 @@ pub fn loaded_path() -> Result<PathBuf, String> {
 
    let failed = |step: &str| format!("{step}: {}", io::Error::last_os_error());
    let how = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-   let inside = (loaded_path as *const ()).cast();
+   let inside = (path_in_use as *const ()).cast();
    let mut module = ptr::null_mut();
    if unsafe { GetModuleHandleExW(how, inside, &raw mut module) } == 0 {
       return Err(failed("GetModuleHandleExW"));
@@ -139,7 +140,7 @@ pub fn loaded_path() -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
-pub fn loaded_path() -> Result<PathBuf, String> {
+pub fn path_in_use() -> Result<PathBuf, String> {
    use std::{
       ffi::{
          CStr,
@@ -150,11 +151,11 @@ pub fn loaded_path() -> Result<PathBuf, String> {
    };
 
    let mut place = MaybeUninit::<libc::Dl_info>::zeroed();
-   let inside = (loaded_path as *const ()).cast();
+   let inside = (path_in_use as *const ()).cast();
    let found = unsafe { libc::dladdr(inside, place.as_mut_ptr()) } != 0;
    let name = unsafe { place.assume_init() }.dli_fname;
    if !found || name.is_null() {
-      return Err("dladdr found no file for the loader".to_owned());
+      return Err("dladdr doesn't know the loader's file".to_owned());
    }
    let name = unsafe { CStr::from_ptr(name) };
    Ok(OsStr::from_bytes(name.to_bytes()).into())
@@ -204,14 +205,14 @@ mod tests {
    fn only_a_managed_loader_updates_inside_the_app() {
       let path = PathBuf::from("loader.bin");
       let updates = Loader::Managed(path.clone()).updates();
-      assert_eq!(updates, LoaderUpdates::InApp);
+      assert_eq!(updates, CoreUpdates::InsideDiscord);
       let updates = Loader::Development(Some(path.clone())).updates();
-      assert_eq!(updates, LoaderUpdates::Development(Some(path)));
+      assert_eq!(updates, CoreUpdates::Development(Some(path)));
    }
 
    #[test]
    fn this_program_knows_its_own_file() {
-      let loaded = loaded_path().unwrap().canonicalize().unwrap();
+      let loaded = path_in_use().unwrap().canonicalize().unwrap();
       let running = env::current_exe().unwrap().canonicalize().unwrap();
       assert_eq!(loaded, running);
    }

@@ -34,6 +34,8 @@ use crate::{
    Progress,
 };
 
+pub const SHORTCUT_FOR_DEVTOOLS: &str = "Cmd+Shift+X";
+
 const APP: &str = "Applications/Velacord.app";
 const AGENT: &str = "tools.velacord.launcher";
 const PLAIN_TEXT: &str = "public.utf8-plain-text";
@@ -57,9 +59,9 @@ pub fn launcher() -> Option<PathBuf> {
    .find(|app| app.join("Contents/MacOS/velacord").is_file())
 }
 
-pub fn set_autostart(mode: Autostart) -> Result<(), Error> {
+pub fn open_with_system(mode: Autostart) -> Result<(), Error> {
    let agent = home()
-      .ok_or_else(|| Error::new("HOME is unset"))?
+      .ok_or_else(|| Error::new("HOME is empty"))?
       .join(format!("Library/LaunchAgents/{AGENT}.plist"));
    if mode == Autostart::Disabled {
       return match fs::remove_file(&agent) {
@@ -67,7 +69,7 @@ pub fn set_autostart(mode: Autostart) -> Result<(), Error> {
          removed => removed.map_err(failed(&agent)),
       };
    }
-   let app = launcher().ok_or_else(|| Error::new("Velacord.app is not installed"))?;
+   let app = launcher().ok_or_else(|| Error::new("there's no Velacord.app"))?;
    if let Some(folder) = agent.parent() {
       fs::create_dir_all(folder).map_err(failed(folder))?;
    }
@@ -101,11 +103,11 @@ fn agent_file(app: &Path) -> String {
    )
 }
 
-pub const fn claim_links() -> Result<(), Error> {
+pub const fn own_links() -> Result<(), Error> {
    Err(Error::Unsupported)
 }
 
-pub const fn claim_startup() -> Result<(), Error> {
+pub const fn own_startup() -> Result<(), Error> {
    Err(Error::Unsupported)
 }
 
@@ -180,16 +182,16 @@ pub const fn progress(_progress: &Progress<'_>) -> bool {
    false
 }
 
-pub fn start_tray() {
+pub fn put_in_tray() {
    static STARTED: Once = Once::new();
    STARTED.call_once(|| {
-      objc::on_main(menu::start);
-      objc::on_main(keys::start);
+      objc::on_first_thread(menu::start);
+      objc::on_first_thread(keys::start);
    });
 }
 
-pub fn redraw_windows() {
-   objc::on_main(|| {
+pub fn repaint_windows() {
+   objc::on_first_thread(|| {
       let became_key = c"windowDidBecomeKey:";
       unsafe {
          let windows = tell!(objc::app(), c"windows"; Id);

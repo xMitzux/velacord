@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use super::{
    catalog::Support,
-   plugins::PluginFilter,
+   plugins::ShownPlugins,
 };
 use crate::{
    looks,
@@ -11,46 +11,43 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
+   General,
    Plugins,
    Themes,
    Catalog,
-   General,
    Updater,
 }
 
 impl Tab {
-   pub(crate) const ALL: [Self; 5] = {
-      use Tab::{
-         Catalog,
-         General,
-         Plugins,
-         Themes,
-         Updater,
-      };
-      [General, Plugins, Themes, Catalog, Updater]
-   };
+   const IN_ORDER: [(Self, &'static str, &'static str); 5] = [
+      (Self::General, "velacord-settings", "Velacord"),
+      (Self::Plugins, "velacord-plugins", "Plugins"),
+      (Self::Themes, "velacord-themes", "Themes"),
+      (Self::Catalog, "velacord-catalog", "Plugin Catalog"),
+      (Self::Updater, "velacord-updater", "Updater"),
+   ];
 
-   const fn names(self) -> (&'static str, &'static str) {
-      match self {
-         Self::General => ("velacord-settings", "Velacord"),
-         Self::Plugins => ("velacord-plugins", "Plugins"),
-         Self::Themes => ("velacord-themes", "Themes"),
-         Self::Catalog => ("velacord-catalog", "Plugin Catalog"),
-         Self::Updater => ("velacord-updater", "Updater"),
-      }
+   pub(crate) const COUNT: usize = Self::IN_ORDER.len();
+
+   pub(crate) fn all() -> impl Iterator<Item = Self> {
+      Self::IN_ORDER.into_iter().map(|(tab, ..)| tab)
+   }
+
+   pub(crate) const fn nth(at: usize) -> Self {
+      Self::IN_ORDER[at].0
    }
 
    pub(crate) const fn id(self) -> &'static str {
-      self.names().0
+      Self::IN_ORDER[self as usize].1
    }
 
    pub(crate) const fn title(self) -> &'static str {
-      self.names().1
+      Self::IN_ORDER[self as usize].2
    }
 
    pub(crate) fn shown(self) -> bool {
       match self {
-         Self::Themes => looks::themes_shown(),
+         Self::Themes => looks::lists_themes(),
          _ => true,
       }
    }
@@ -59,14 +56,14 @@ impl Tab {
 #[derive(Clone, Copy)]
 pub(super) struct View {
    pub(super) tab:    Tab,
-   pub(super) filter: PluginFilter,
+   pub(super) filter: ShownPlugins,
    pub(super) group:  Option<Support>,
    open:              Option<&'static str>,
 }
 
 static VIEW: Mutex<View> = Mutex::new(View {
    tab:    Tab::General,
-   filter: PluginFilter::All,
+   filter: ShownPlugins::All,
    group:  None,
    open:   None,
 });
@@ -79,15 +76,15 @@ pub(super) fn now() -> View {
    view
 }
 
-pub fn selected_tab() -> Tab {
+pub fn chosen_tab() -> Tab {
    now().tab
 }
 
-pub fn select_tab(tab: Tab) {
+pub fn choose_tab(tab: Tab) {
    locked(&VIEW).tab = tab;
 }
 
-pub(super) fn select_filter(filter: PluginFilter) {
+pub(super) fn select_filter(filter: ShownPlugins) {
    locked(&VIEW).filter = filter;
 }
 
@@ -130,8 +127,9 @@ mod tests {
 
    #[test]
    fn every_tab_has_its_own_id() {
-      let ids: std::collections::BTreeSet<_> = Tab::ALL.iter().map(|tab| tab.id()).collect();
-      assert_eq!(ids.len(), Tab::ALL.len());
+      let ids: std::collections::BTreeSet<_> = Tab::all().map(Tab::id).collect();
+      assert_eq!(ids.len(), Tab::COUNT);
+      assert!(Tab::all().enumerate().all(|(at, tab)| tab as usize == at));
       assert_eq!(
          (Tab::Catalog.id(), Tab::Catalog.title()),
          ("velacord-catalog", "Plugin Catalog")

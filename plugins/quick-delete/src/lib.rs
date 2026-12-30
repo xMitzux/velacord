@@ -1,23 +1,17 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    app,
+   menus,
    menus::{
-      self,
-      Choice,
       Entry,
       Menu,
       Row,
    },
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
    screen,
+   tweaks,
    tweaks::{
-      self,
       Kept,
       Tweak,
    },
@@ -25,15 +19,10 @@ use velacord_sdk::{
 
 const DELETE: u32 = 1;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "showSuccessToast",
-      title = "Show success notification",
-      about = "Tells you when a message was deleted with Quick Delete in the menu. The trash button never does",
-      usual = false
-   )]
-   show_success_toast: bool,
+velacord_sdk::options! {
+   show_success_toast = switch(off),
+      "Tell me when it's deleted",
+      "Tells you when a message was deleted with Quick Delete in the menu. The trash button never does";
 }
 
 enum Way {
@@ -41,8 +30,8 @@ enum Way {
    MenuRow { _row: Entry },
 }
 
-thread_local! {
-   static WAY: RefCell<Option<Way>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   WAY: Option<Way>;
 }
 
 fn is_mine(message: &Message) -> bool {
@@ -50,23 +39,18 @@ fn is_mine(message: &Message) -> bool {
    author.is_some() && author == app::me()
 }
 
-fn menu_row() -> Result<Way, String> {
-   let row = menus::add(DELETE, Menu::Message, &Row {
-      face:       Choice {
-         label:  "Quick Delete".to_owned(),
-         icon:   Some(Icon::Named("Trash".to_owned())),
-         danger: true,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   })?;
+fn row_for_menu() -> Result<Way, String> {
+   let row = menus::add(
+      DELETE,
+      Menu::Message,
+      &Row::new("Quick Delete", "Trash").risky().asking(),
+   )?;
    Ok(Way::MenuRow { _row: row })
 }
 
 async fn delete(message: &Message) -> Result<(), String> {
    let (Some(channel), Some(id)) = (message.channel(), message.id("id")) else {
-      return Err("Delete failed: this message can't be read".to_owned());
+      return Err("The message is still there: it can't be read".to_owned());
    };
    let answer = rest::send(
       Method::Delete,
@@ -79,11 +63,11 @@ async fn delete(message: &Message) -> Result<(), String> {
          "quick-delete: Discord was not reached: {}",
          err.name()
       ));
-      "Delete failed: Discord could not be reached"
+      "The message is still there: Discord could not be reached"
    })?;
    match answer.status {
       200..300 => Ok(()),
-      status => Err(format!("Delete failed: Discord returned HTTP {status}")),
+      status => Err(format!("It wasn't deleted: Discord answered HTTP {status}")),
    }
 }
 
@@ -104,7 +88,7 @@ impl Plugin for QuickDelete {
                "quick-delete: no trash button here, using the menu: {}",
                err.name()
             ));
-            menu_row()?
+            row_for_menu()?
          },
       };
       WAY.set(Some(way));

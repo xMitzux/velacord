@@ -1,6 +1,6 @@
 use phoenix_runtime::{
    CommandEnd,
-   MenuTarget,
+   WhereInMenu,
 };
 use plugin_harness::{
    App,
@@ -15,7 +15,7 @@ fn a_gif() -> Message {
 }
 
 fn name_it_jolly(app: &App) {
-   app.row(MenuTarget::Message).press(&a_gif());
+   app.row(WhereInMenu::Message).press(&a_gif());
    app.page().write("jolly");
    app.page().press("Save");
 }
@@ -23,7 +23,7 @@ fn name_it_jolly(app: &App) {
 #[test]
 fn shows_only_on_a_message_with_a_gif() {
    with_plugin(|app| {
-      let row = app.row(MenuTarget::Message);
+      let row = app.row(WhereInMenu::Message);
       assert!(row.shows_on(&a_gif()));
       assert!(!row.shows_on(&Message::new(901).file("notes.txt")));
    });
@@ -51,6 +51,8 @@ fn sends_a_named_gif_from_its_command() {
 fn says_when_no_gif_has_the_name() {
    with_plugin(|app| {
       assert_eq!(app.command("namedgif", "jolly"), CommandEnd::Nothing);
-      assert_eq!(app.toasts(), ["No GIF named :jolly:. /gifs lists yours"]);
+      assert_eq!(app.toasts(), [
+         "You have no GIF called :jolly:. See yours with /gifs"
+      ]);
    });
 }

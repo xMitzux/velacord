@@ -1,89 +1,53 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
    app,
-   rest::{
-      self,
-      Method,
-   },
+   clock::Moment,
    screen,
+   status,
    status::{
-      TRIES,
-      change,
-      retry_after,
-      status_in,
+      Custom,
+      Outcome,
    },
    store,
 };
 
-const SETTINGS_PATH: &str = "/users/@me/settings-proto/1";
 const RECORD_KEY: &str = "applied";
 const CHECK_MS: u32 = 30_000;
 const DAY_MINUTES: i64 = 1440;
-const MINUTE_MS: i64 = 60_000;
-const SETTLE_MS: u32 = 1500;
+const ONE_MINUTE: i64 = 60_000;
+const CALM_DOWN: u32 = 1500;
 const RESTORE_TRIES: u32 = 10;
 const LOOP: u32 = 1;
-const CHECK_NOW: u32 = 2;
+const LOOK_NOW: u32 = 2;
 const SETTLE: u32 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Target {
-   #[offer(value = "dnd", label = "Do not disturb")]
-   Dnd,
-   #[offer(value = "invisible", label = "Invisible")]
-   Invisible,
-   #[offer(value = "idle", label = "Idle")]
-   Idle,
-}
+velacord_sdk::options! {
+   range1 = line,
+      "Time range 1",
+      "From when to when, in 24-hour time, like 23:00-07:00. Leave empty to skip";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "range1",
-      title = "Time range 1",
-      about = "From when to when, in 24-hour time, like 23:00-07:00. Leave empty to skip",
-      usual = ""
-   )]
-   range1:  String,
-   #[option(
-      key = "status1",
-      title = "Status for range 1",
-      about = "The status you get during time range 1",
-      usual = Target::Dnd
-   )]
-   status1: Target,
-   #[option(
-      key = "range2",
-      title = "Time range 2",
-      about = "Another time range, like 13:00-14:00. Leave empty to skip",
-      usual = ""
-   )]
-   range2:  String,
-   #[option(
-      key = "status2",
-      title = "Status for range 2",
-      about = "The status you get during time range 2",
-      usual = Target::Dnd
-   )]
-   status2: Target,
-   #[option(
-      key = "range3",
-      title = "Time range 3",
-      about = "One more time range. Leave empty to skip",
-      usual = ""
-   )]
-   range3:  String,
-   #[option(
-      key = "status3",
-      title = "Status for range 3",
-      about = "The status you get during time range 3",
-      usual = Target::Dnd
-   )]
-   status3: Target,
+   status1 = one_of Target {
+      *Dnd "Do not disturb",
+      Invisible "Invisible",
+      Idle "Idle",
+   },
+      "Status for range 1",
+      "The status you get during time range 1";
+
+   range2 = line,
+      "Time range 2",
+      "Another time range, like 13:00-14:00. Leave empty to skip";
+
+   status2 = one_of(Target::Dnd),
+      "Status for range 2",
+      "The status you get during time range 2";
+
+   range3 = line,
+      "Time range 3",
+      "One more time range. Leave empty to skip";
+
+   status3 = one_of(Target::Dnd),
+      "Status for range 3",
+      "The status you get during time range 3";
 }
 
 #[derive(Clone)]
@@ -102,21 +66,11 @@ struct Record {
    ends_at:  u64,
 }
 
-thread_local! {
-   static RANGES: RefCell<Option<Vec<Range>>> = const { RefCell::new(None) };
-   static BUSY: Cell<bool> = const { Cell::new(false) };
-   static EDITS: Cell<u64> = const { Cell::new(0) };
-   static RESTORE_FAILS: Cell<u32> = const { Cell::new(0) };
-}
-
-fn label(status: &str) -> &str {
-   match status {
-      "dnd" => "Do not disturb",
-      "idle" => "Idle",
-      "invisible" => "Invisible",
-      "online" => "Online",
-      other => other,
-   }
+velacord_sdk::memory! {
+   RANGES: Option<Vec<Range>>;
+   BUSY: Cell<bool>;
+   EDITS: Cell<u64>;
+   RESTORE_FAILS: Cell<u32>;
 }
 
 fn minute_of(text: &str) -> Option<i64> {
@@ -166,9 +120,7 @@ fn ranges() -> Vec<Range> {
 }
 
 fn local_minute(at: u64) -> i64 {
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   let local = i64::try_from(at).unwrap_or(0).saturating_add(offset);
-   local.div_euclid(MINUTE_MS).rem_euclid(DAY_MINUTES)
+   Moment::here(at).minute_of_day()
 }
 
 fn inside(range: &Range, minute: i64) -> bool {
@@ -182,7 +134,7 @@ fn inside(range: &Range, minute: i64) -> bool {
 fn ends_at(range: &Range, at: u64) -> u64 {
    let minute = local_minute(at);
    let left = (range.end - minute).rem_euclid(DAY_MINUTES);
-   let left_ms = u64::try_from(left * MINUTE_MS).unwrap_or(0);
+   let left_ms = u64::try_from(left * ONE_MINUTE).unwrap_or(0);
    let into_minute = at % 60_000;
    at.saturating_add(left_ms).saturating_sub(into_minute)
 }
@@ -202,60 +154,8 @@ fn save_record(record: Option<&Record>) {
    }
 }
 
-async fn current_settings() -> Option<String> {
-   match rest::get(SETTINGS_PATH.to_owned()).await {
-      Ok(response) if (200..300).contains(&response.status) => {
-         response.body.tree()?.at("settings")?.as_text()
-      },
-      Ok(response) => {
-         app::warn(&format!(
-            "status-schedule: reading status HTTP {}",
-            response.status
-         ));
-         None
-      },
-      Err(err) => {
-         app::warn(&format!("status-schedule: reading status {err:?}"));
-         None
-      },
-   }
-}
-
-async fn current_status() -> Option<String> {
-   Some(status_in(&current_settings().await?)?.unwrap_or_else(|| "online".to_owned()))
-}
-
-async fn set_status(status: &str) -> bool {
-   let account = app::me();
-   for _ in 0..TRIES {
-      let Some(body) = current_settings()
-         .await
-         .and_then(|settings| change(&settings, status, None, app::clock()))
-      else {
-         app::warn("status-schedule: the current settings could not be read, status left alone");
-         return false;
-      };
-      if app::me() != account {
-         return false;
-      }
-      let result = rest::send(Method::Patch, SETTINGS_PATH.to_owned(), Some(body)).await;
-      match result {
-         Ok(response) if (200..300).contains(&response.status) => return true,
-         Ok(response) if response.status == 429 => {
-            app::sleep(retry_after(&response.body.text())).await
-         },
-         Ok(response) => {
-            app::warn(&format!("status-schedule: HTTP {}", response.status));
-            return false;
-         },
-         Err(err) => {
-            app::warn(&format!("status-schedule: {err:?}"));
-            return false;
-         },
-      }
-   }
-   app::warn("status-schedule: Discord kept asking to wait");
-   false
+async fn use_status(status: &str) -> bool {
+   status::set(status, |_| Custom::Keep, |_| true).await == Outcome::Set
 }
 
 fn restore_failed() -> bool {
@@ -276,16 +176,19 @@ async fn finish(record: &Record) -> bool {
    if record.previous.is_empty() {
       return true;
    }
-   let Some(current) = current_status().await else {
+   let Some(current) = status::current().await else {
       return restore_failed();
    };
    if current != record.applied {
       RESTORE_FAILS.set(0);
       return true;
    }
-   if set_status(&record.previous).await {
+   if use_status(&record.previous).await {
       RESTORE_FAILS.set(0);
-      screen::toast(&format!("Status set back to {}", label(&record.previous)));
+      screen::toast(&format!(
+         "Status set back to {}",
+         status::label(&record.previous)
+      ));
       true
    } else {
       restore_failed()
@@ -293,7 +196,7 @@ async fn finish(record: &Record) -> bool {
 }
 
 async fn begin(range: &Range, at: u64) {
-   let Some(current) = current_status().await else {
+   let Some(current) = status::current().await else {
       return;
    };
    let until = clock(range.end);
@@ -307,12 +210,12 @@ async fn begin(range: &Range, at: u64) {
       save_record(Some(&record));
       return;
    }
-   if set_status(range.status).await {
+   if use_status(range.status).await {
       record.previous = current;
       save_record(Some(&record));
       screen::toast(&format!(
          "Status set to {} until {until}",
-         label(range.status)
+         status::label(range.status)
       ));
    } else {
       screen::toast("Couldn't change your status for the schedule");
@@ -356,7 +259,7 @@ async fn check() {
 }
 
 async fn settle(edit: u64) {
-   app::sleep(SETTLE_MS).await;
+   app::sleep(CALM_DOWN).await;
    if EDITS.get() != edit {
       return;
    }
@@ -397,7 +300,7 @@ impl Plugin for StatusSchedule {
                app::sleep(CHECK_MS).await;
             }
          },
-         CHECK_NOW => check().await,
+         LOOK_NOW => check().await,
          SETTLE => settle(id).await,
          _ => {},
       }

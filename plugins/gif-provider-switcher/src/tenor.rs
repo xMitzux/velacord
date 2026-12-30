@@ -9,7 +9,7 @@ use crate::{
    },
    web::{
       MOST_PAGES,
-      PAGE_SIZE,
+      PER_PAGE,
       note_missing_page,
       read,
    },
@@ -92,7 +92,7 @@ fn gif_from(entry: Entry, format: &str) -> Option<Gif> {
 async fn load(list: &str, ask: &Ask) -> Result<Vec<Gif>, String> {
    let language = language(&ask.locale);
    let address = format!("{SERVICE}/{list}");
-   let page_size = ask.limit.min(PAGE_SIZE).to_string();
+   let page_size = ask.limit.min(PER_PAGE).to_string();
    let mut found = Collected::up_to(ask.limit);
    let mut position = String::new();
    for _ in 0..MOST_PAGES {

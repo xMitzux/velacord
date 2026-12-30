@@ -1,12 +1,11 @@
 mod emojis;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Icon,
    Message,
    Trouble,
    app,
+   coding,
    menus::{
       self,
       Choice,
@@ -25,23 +24,14 @@ const REACT: u32 = 1;
 const PAUSE_MS: u32 = 400;
 const MOST_REACTIONS: usize = 20;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "series",
-      title = "Series",
-      about = "One row per line: a name, a colon, then the emojis. Start the line with ! to send them as super reactions",
-      usual = "Fire: 🔥💀😭\nHype: 🔥💯🚀🙌\nSad: 😭💔🥀\nClown: 🤡🎪🎈",
-      lines
-   )]
-   series: String,
-   #[option(
-      key = "words",
-      title = "Words to spell",
-      about = "Short words with commas between them. They are written in letter emojis",
-      usual = "W, L, OK, YES, NO"
-   )]
-   words:  String,
+velacord_sdk::options! {
+   series = lines("Fire: 🔥⚡💥\nHype: 🎉🥳🎊🙌\nSad: 😢💧🥺\nClown: 🤡🎭🍿"),
+      "Series",
+      "One row per line: a name, a colon, then the emojis. Start the line with ! to send them as super reactions";
+
+   words = line("OK, YES, NO, WHY, NICE"),
+      "Words you can spell out",
+      "Short words with commas between them. They are written in letter emojis";
 }
 
 #[derive(Clone)]
@@ -53,21 +43,16 @@ struct Series {
 
 impl Series {
    fn read(line: &str) -> Option<Self> {
-      let line = line.trim();
-      let (burst, line) = line
-         .strip_prefix('!')
-         .map_or((false, line), |rest| (true, rest));
-      let (name, typed) = line.split_once(':')?;
-      let mut emojis = emojis::split(typed);
-      emojis.truncate(MOST_REACTIONS);
-      if name.trim().is_empty() || emojis.is_empty() {
-         return None;
-      }
-      Some(Self {
-         label: name.trim().to_owned(),
-         emojis,
-         burst,
-      })
+      let (label, typed) = line.split_once(':')?;
+      let label = label.trim();
+      let loud = label.strip_prefix('!');
+      let mut series = Self {
+         label:  loud.unwrap_or(label).trim().to_owned(),
+         emojis: emojis::split(typed),
+         burst:  loud.is_some(),
+      };
+      series.emojis.truncate(MOST_REACTIONS);
+      (!series.label.is_empty() && !series.emojis.is_empty()).then_some(series)
    }
 
    fn spell(word: &str) -> Option<Self> {
@@ -87,8 +72,8 @@ struct State {
    row:    Option<Entry>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn choice(label: &str, icon: Option<&str>) -> Choice {
@@ -110,15 +95,16 @@ fn offer(options: &Options) -> Result<(), Trouble> {
    let row = if series.is_empty() {
       None
    } else {
-      Some(menus::add(REACT, Menu::Message, &Row {
-         face:       choice("Add Reaction Series", Some("ReactionPlus")),
-         order:      0,
-         asks_first: false,
-         children:   series
-            .iter()
-            .map(|series| choice(&series.label, None))
-            .collect(),
-      })?)
+      Some(menus::add(
+         REACT,
+         Menu::Message,
+         &Row::of(choice("React With a Series", Some("ReactionPlus"))).with(
+            series
+               .iter()
+               .map(|series| choice(&series.label, None))
+               .collect(),
+         ),
+      )?)
    };
    STATE.with_borrow_mut(|state| {
       state.series = series;
@@ -127,25 +113,13 @@ fn offer(options: &Options) -> Result<(), Trouble> {
    Ok(())
 }
 
-fn escaped(emoji: &str) -> String {
-   let mut out = String::with_capacity(emoji.len() * 3);
-   for byte in emoji.bytes() {
-      if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b':') {
-         out.push(char::from(byte));
-      } else {
-         out.push_str(&format!("%{byte:02X}"));
-      }
-   }
-   out
-}
-
 async fn react(channel: u64, message: u64, emoji: &str, burst: bool) -> Result<(), String> {
    let kind = if burst { "?type=1" } else { "" };
    match rest::send(
       Method::Put,
       format!(
          "/channels/{channel}/messages/{message}/reactions/{}/@me{kind}",
-         escaped(emoji)
+         coding::percent(emoji)
       ),
       None,
    )
@@ -170,7 +144,7 @@ async fn react_with_all(channel: u64, message: u64, series: &Series) {
       }
       if let Err(reason) = react(channel, message, emoji, series.burst).await {
          screen::toast(&format!(
-            "Stopped at {} of {}: {reason}",
+            "{} of {} went through, then: {reason}",
             index + 1,
             series.emojis.len()
          ));

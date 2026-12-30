@@ -1,11 +1,11 @@
 mod people;
 
 use std::{
-   cell::RefCell,
    collections::{
       HashSet,
       VecDeque,
    },
+   mem,
    time::Duration,
 };
 
@@ -14,33 +14,31 @@ use people::{
    nameless_in,
 };
 use velacord_sdk::{
+   Hold,
    Message,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
-   tweaks::{
-      self,
-      Kept,
-      Tweak,
-   },
+   stay,
+   tweaks,
+   tweaks::Tweak,
 };
 
 const MOST_ASKED_PER_MESSAGE: usize = 3;
 const MOST_QUEUED: usize = 50;
-const MOST_WAITING: usize = 200;
+const WAITING_AT_MOST: usize = 200;
 const PAUSE: Duration = Duration::from_millis(1500);
 const SHORTEST_WAIT: f64 = 1.0;
 const USUAL_WAIT: f64 = 30.0;
@@ -62,18 +60,15 @@ struct Waiting {
 
 #[derive(Default)]
 struct State {
-   people:        People,
-   unavailable:   HashSet<u64>,
-   queue:         VecDeque<u64>,
-   waiting:       VecDeque<Waiting>,
-   asking:        bool,
-   subscriptions: Vec<Listener>,
-   interceptor:   Option<rest::Watch>,
-   open_profiles: Option<Kept>,
+   people:      People,
+   unavailable: HashSet<u64>,
+   queue:       VecDeque<u64>,
+   waiting:     VecDeque<Waiting>,
+   asking:      bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 enum Answer {
@@ -117,7 +112,7 @@ impl State {
          },
          None => warn("a message can't be updated later"),
       }
-      if self.waiting.len() > MOST_WAITING {
+      if self.waiting.len() > WAITING_AT_MOST {
          self.waiting.pop_front();
       }
    }
@@ -169,15 +164,11 @@ impl State {
 }
 
 fn fill_in(messages: &[Message]) {
-   let must_ask = STATE.with_borrow_mut(|state| {
-      for message in messages {
-         state.fill_in(message);
-      }
-      let must_ask = !state.asking && !state.queue.is_empty();
-      state.asking |= must_ask;
-      must_ask
+   let starts = STATE.with_borrow_mut(|state| {
+      messages.iter().for_each(|message| state.fill_in(message));
+      !state.queue.is_empty() && !mem::replace(&mut state.asking, true)
    });
-   if must_ask {
+   if starts {
       app::later(Hook::Ask, 0);
    }
 }
@@ -193,7 +184,7 @@ async fn pause(time: Duration) {
    app::sleep(u32::try_from(time.as_millis()).unwrap_or(u32::MAX)).await;
 }
 
-async fn profile_of(person: u64) -> Answer {
+async fn profile_behind(person: u64) -> Answer {
    let path = format!("/users/{person}/profile?with_mutual_guilds=false&with_mutual_friends=false");
    let response = match rest::get(path).await {
       Ok(response) => response,
@@ -230,7 +221,7 @@ async fn ask_discord() {
          STATE.with_borrow_mut(|state| state.finish(person));
          continue;
       }
-      match profile_of(person).await {
+      match profile_behind(person).await {
          Answer::Found(profile) => {
             STATE.with_borrow_mut(|state| state.people.learn(&profile));
          },
@@ -260,27 +251,14 @@ struct ValidUser;
 impl Plugin for ValidUser {
    async fn start() -> Result<(), String> {
       let everywhere = Only::ALL;
-      let subscriptions = vec![
-         events::listen_first(Hook::Arriving, Event::MessageCreate, everywhere)?,
-         events::listen_first(Hook::Arriving, Event::MessageUpdate, everywhere)?,
-      ];
-      let interceptor = rest::hold_answers(
+      events::listen_first(Hook::Arriving, Event::MessageCreate, everywhere).hold()?;
+      events::listen_first(Hook::Arriving, Event::MessageUpdate, everywhere).hold()?;
+      stay(rest::hold_answers(
          Hook::Loading,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      );
-      let open_profiles = tweaks::take(Tweak::OpenUnloadedUsers)
-         .inspect_err(|err| {
-            app::note(&format!(
-               "valid-user: names of people Discord hasn't loaded can't be clicked: {}",
-               err.name()
-            ));
-         })
-         .ok();
-      STATE.with_borrow_mut(|state| {
-         state.subscriptions = subscriptions;
-         state.interceptor = Some(interceptor);
-         state.open_profiles = open_profiles;
-      });
+      ));
+      tweaks::take(Tweak::OpenUnloadedUsers)
+         .offer("names of people Discord hasn't loaded can't be clicked");
       Ok(())
    }
 

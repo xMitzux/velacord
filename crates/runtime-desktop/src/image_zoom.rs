@@ -4,7 +4,6 @@ use std::{
    sync::{
       Mutex,
       OnceLock,
-      PoisonError,
       atomic::{
          AtomicBool,
          AtomicIsize,
@@ -26,27 +25,33 @@ use phoenix_sigs::locate::media_viewer::{
 };
 
 use crate::{
+   detour::{
+      Original,
+      guarded,
+   },
    gpui::{
       self,
+      BareBox,
       ClosureTable,
-      RawDiv,
       RawElement,
-      W_FULL,
-      argb_to_hsla,
+      argb_as_hsla,
       gpui_px,
+   },
+   located::{
+      self,
+      LazyMap,
+      OrWarn,
    },
    modal,
    os,
+   switches::locked,
 };
 
-type ViewFn =
+type ViewCall =
    unsafe extern "C" fn(*mut u8, *mut u8, *const f32, usize, usize, usize, usize, usize) -> *mut u8;
 
 const ITEM_URL: usize = 64;
-const BUTTON: usize = 0x10;
-const LEFT: u8 = 2;
-const POSITION_ABSOLUTE: u8 = 1;
-const OVERFLOW_HIDDEN: u8 = 2;
+const CLIPS_OVERFLOW: u8 = 2;
 const BORDER_PX: f32 = 2.0;
 const BORDER_COLOR: u32 = 0xFF80_8080;
 const HOLD_AFTER: Duration = Duration::from_millis(180);
@@ -71,7 +76,7 @@ struct Press {
    released: Option<Instant>,
 }
 
-static ORIGINAL: OnceLock<ViewFn> = OnceLock::new();
+static VIEWED: Original<ViewCall> = Original::new();
 static FIELDS: OnceLock<ImageViewer> = OnceLock::new();
 static PRESS: Mutex<Option<Press>> = Mutex::new(None);
 static LENS: Mutex<Option<ZoomLens>> = Mutex::new(None);
@@ -83,49 +88,24 @@ static WINDOW_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static APP_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const VIEWER: crate::redraw::Target = crate::redraw::Target::View(usize::MAX - 0x200);
 
-static PRESS_VTBL: ClosureTable = ClosureTable {
-   drop_in_place: keep_data as *const c_void,
-   size:          0,
-   align:         1,
-   run_once:      press as *const c_void,
-   run_again:     press as *const c_void,
-   call:          press as *const c_void,
-   extra:         ptr::null(),
-};
+static PRESS_TABLE: ClosureTable = ClosureTable::zst(press as *const c_void);
 
-const unsafe extern "C" fn keep_data(_data: *mut u8) {}
-
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::get("media_viewer::image_viewer", || image_viewer(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("image zoom: {err}");
-         return;
-      },
-   };
-   let Some(original) = (unsafe {
-      crate::hook::<ViewFn>(
-         image,
-         found.view,
-         view_detour as *const () as usize,
-         "image zoom: hook failed",
-      )
-   }) else {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::get("media_viewer::image_viewer", || image_viewer(ix));
+   let Some(found) = found.or_warn("image zoom", "") else {
       return;
    };
-   if FIELDS.set(found).is_err() || ORIGINAL.set(original).is_err() {
-      log::warn!("image zoom: installed twice");
+   let ImageViewer {
+      view, index, zoom, ..
+   } = found;
+   FIELDS.get_or_init(|| found);
+   if unsafe { VIEWED.at_entry(image, view, draw_view, "image zoom: hook failed") } {
+      log::info!("image zoom: hooked @ {view:#x}, index +{index:#x}, zoom +{zoom:#x}");
    }
-   log::info!(
-      "image zoom: hooked @ {:#x}, index +{:#x}, zoom +{:#x}",
-      found.view,
-      found.index,
-      found.zoom
-   );
 }
 
 pub fn set_lens(lens: Option<ZoomLens>) -> bool {
-   if ORIGINAL.get().is_none() {
+   if !VIEWED.is_hooked() {
       return false;
    }
    let lens = lens.map(|lens| {
@@ -135,16 +115,16 @@ pub fn set_lens(lens: Option<ZoomLens>) -> bool {
          ..lens
       }
    });
-   *LENS.lock().unwrap_or_else(PoisonError::into_inner) = lens;
+   *locked(&LENS) = lens;
    if lens.is_none() {
-      let_go();
+      release_hold();
    }
-   crate::redraw::invalidate_or_fallback(&[VIEWER]);
+   crate::redraw::redraw_somehow(&[VIEWER]);
    true
 }
 
 pub fn lens() -> Option<ZoomLens> {
-   *LENS.lock().unwrap_or_else(PoisonError::into_inner)
+   *locked(&LENS)
 }
 
 unsafe fn read<T: Copy>(base: usize, offset: usize) -> T {
@@ -169,7 +149,7 @@ unsafe fn shown_url(viewer: usize, fields: &ImageViewer) -> Option<String> {
    url.starts_with("https://").then(|| url.to_owned())
 }
 
-unsafe extern "C" fn view_detour(
+unsafe extern "C" fn draw_view(
    out: *mut u8,
    viewer: *mut u8,
    rect: *const f32,
@@ -179,8 +159,7 @@ unsafe extern "C" fn view_detour(
    a7: usize,
    a8: usize,
 ) -> *mut u8 {
-   let original = ORIGINAL.get().copied().expect("image zoom original");
-   let result = unsafe { original(out, viewer, rect, a4, a5, a6, a7, a8) };
+   let result = unsafe { VIEWED.function()(out, viewer, rect, a4, a5, a6, a7, a8) };
    if viewer.is_null() || rect.is_null() || out.is_null() {
       return result;
    }
@@ -206,10 +185,10 @@ unsafe extern "C" fn view_detour(
                   frame: FRAME.load(Ordering::Acquire),
                }
             });
-      *VIEW.lock().unwrap_or_else(PoisonError::into_inner) = view.clone();
+      *locked(&VIEW) = view.clone();
       if let Some(view) = view {
          let app = APP_PTR.load(Ordering::Acquire);
-         gpui::with_app(ptr::with_exposed_provenance_mut(app), || {
+         gpui::inside_app(ptr::with_exposed_provenance_mut(app), || {
             wrap(out.cast(), &view, lens)
          });
       }
@@ -218,22 +197,17 @@ unsafe extern "C" fn view_detour(
 }
 
 fn wrap(out: *mut RawElement, view: &View, lens: ZoomLens) {
-   let Some(mut root) = gpui::raw_div() else {
+   let Some(mut root) = gpui::covering() else {
       return;
    };
-   gpui::style_div(&mut root, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.lengths(&s.at.inset, gpui_px(0.0));
-      s.lengths(&s.at.size, W_FULL);
-   });
    let mut image = unsafe { ptr::read(out) };
-   if !gpui::push_any(&mut root, &mut image) {
+   if !gpui::append_any(&mut root, &mut image) {
       return;
    }
    let [left, top, width, height] = view.rect;
-   if let Some(mut catcher) = placed(left, top, width, height) {
-      modal::listen_mouse_down(&mut catcher, ptr::dangling_mut::<u8>(), &PRESS_VTBL);
-      root = gpui::push_div(root, catcher);
+   if let Some(mut catcher) = gpui::placed(view.rect) {
+      modal::on_mouse_press(&mut catcher, ptr::dangling_mut::<u8>(), &PRESS_TABLE);
+      root = gpui::append_box(root, catcher);
    }
    if HOLDING.load(Ordering::Acquire)
       && let Some(point) = cursor()
@@ -243,9 +217,9 @@ fn wrap(out: *mut RawElement, view: &View, lens: ZoomLens) {
       && point.1 <= top + height
       && let Some(div) = lens_div(view, lens, point)
    {
-      root = gpui::push_div(root, div);
+      root = gpui::append_box(root, div);
    }
-   gpui::write_any(root, out);
+   gpui::store_any(root, out);
 }
 
 #[cfg(windows)]
@@ -343,7 +317,7 @@ unsafe extern "system" fn wheel_hook(code: i32, wparam: usize, lparam: isize) ->
          unsafe { win::CallNextHookEx(hook, code, wparam, lparam) }
       };
       if code == 0 {
-         let_go();
+         release_hold();
          let hwnd = unsafe { (*(lparam as *const win::MouseHook)).hwnd };
          if held && unsafe { win::PostMessageW(hwnd, WM_LBUTTONUP, 0, OUTSIDE) } == 0 {
             log::warn!("image zoom: the release was lost");
@@ -356,7 +330,7 @@ unsafe extern "system" fn wheel_hook(code: i32, wparam: usize, lparam: isize) ->
 
 #[cfg(windows)]
 fn wheel(delta: f32, shift: bool) {
-   let mut lens = LENS.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut lens = locked(&LENS);
    let Some(lens) = lens.as_mut() else {
       return;
    };
@@ -400,58 +374,45 @@ unsafe fn press(
    window: *const c_void,
    _app: *mut u8,
 ) {
-   let _ = std::panic::catch_unwind(|| {
-      if phase != modal::PHASE_BUBBLE || !modal::hovered(hit_area, window) {
-         return;
-      }
-      if unsafe { event.add(BUTTON).read() } != LEFT || lens().is_none() {
+   guarded(|| {
+      let is_left = phase == modal::BUBBLING
+         && modal::hovered(hit_area, window)
+         && unsafe { modal::is_left(event) };
+      if !is_left || lens().is_none() {
          return;
       }
       #[cfg(windows)]
       WINDOW.store(unsafe { win::GetActiveWindow() }, Ordering::Release);
-      let Some(point) = cursor() else {
-         return;
-      };
-      *PRESS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Press {
-         at: Instant::now(),
-         point,
-         released: None,
-      });
-      hook_wheel();
-      crate::redraw::invalidate_or_fallback(&[VIEWER]);
+      if let Some(point) = cursor() {
+         *locked(&PRESS) = Some(Press {
+            at: Instant::now(),
+            point,
+            released: None,
+         });
+         hook_wheel();
+         crate::redraw::redraw_somehow(&[VIEWER]);
+      }
    });
 }
 
-fn placed(left: f32, top: f32, width: f32, height: f32) -> Option<RawDiv> {
-   let mut div = gpui::raw_div()?;
-   gpui::style_div(&mut div, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], gpui_px(top));
-      s.length(s.at.inset[3], gpui_px(left));
-      s.length(s.at.size[0], gpui_px(width));
-      s.length(s.at.size[1], gpui_px(height));
-   });
-   Some(div)
-}
-
-fn lens_div(view: &View, lens: ZoomLens, (x, y): (f32, f32)) -> Option<RawDiv> {
+fn lens_div(view: &View, lens: ZoomLens, (x, y): (f32, f32)) -> Option<BareBox> {
    let size = lens.size;
-   let mut div = placed(
+   let mut div = gpui::placed([
       x - size / 2.0 - BORDER_PX,
       y - size / 2.0 - BORDER_PX,
       size + BORDER_PX * 2.0,
       size + BORDER_PX * 2.0,
-   )?;
+   ])?;
    let radius = if lens.square {
       0.0
    } else {
       size / 2.0 + BORDER_PX
    };
-   gpui::style_div(&mut div, |s| {
-      s.set(s.at.overflow.x, OVERFLOW_HIDDEN);
-      s.set(s.at.overflow.y, OVERFLOW_HIDDEN);
+   gpui::dress_box(&mut div, |s| {
+      s.set(s.at.overflow.x, CLIPS_OVERFLOW);
+      s.set(s.at.overflow.y, CLIPS_OVERFLOW);
       s.lengths(&s.at.border.widths, gpui_px(BORDER_PX));
-      s.hsla(s.at.border.color, argb_to_hsla(BORDER_COLOR));
+      s.hsla(s.at.border.color, argb_as_hsla(BORDER_COLOR));
       s.lengths(&s.at.border.corners, gpui_px(radius));
    });
    let [left, top, width, height] = view.rect;
@@ -464,38 +425,31 @@ fn lens_div(view: &View, lens: ZoomLens, (x, y): (f32, f32)) -> Option<RawDiv> {
       width * lens.zoom,
       height * lens.zoom,
    )?;
-   gpui::push_any(&mut div, &mut image);
+   gpui::append_any(&mut div, &mut image);
    Some(div)
 }
 
-pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<BareBox> {
    let frame = FRAME.fetch_add(1, Ordering::AcqRel) + 1;
    WINDOW_PTR.store(window.expose_provenance(), Ordering::Release);
    if !app.is_null() {
       APP_PTR.store(app.expose_provenance(), Ordering::Release);
    }
-   let press = *PRESS.lock().unwrap_or_else(PoisonError::into_inner);
-   let Some(mut press) = press else {
-      return None;
-   };
-   let seen = VIEW
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .map(|view| view.frame);
-   if os::primary_held() == Some(false) {
+   let mut press = (*locked(&PRESS))?;
+   let seen = locked(&VIEW).as_ref().map(|view| view.frame);
+   if os::is_primary_down() == Some(false) {
       press.released.get_or_insert_with(Instant::now);
    }
    let lost = press.released.is_some_and(|at| at.elapsed() > LOST_AFTER);
    if lost || lens().is_none() || seen.is_none_or(|seen| seen + 3 < frame) {
-      let_go();
+      release_hold();
    } else {
-      *PRESS.lock().unwrap_or_else(PoisonError::into_inner) = Some(press);
+      *locked(&PRESS) = Some(press);
       if press.released.is_none() && (press.at.elapsed() >= HOLD_AFTER || strayed(press.point)) {
          HOLDING.store(true, Ordering::Release);
       }
    }
-   crate::redraw::invalidate_or_fallback(&[VIEWER]);
+   crate::redraw::redraw_somehow(&[VIEWER]);
    unsafe { modal::request_animation_frame(window, app) };
    None
 }
@@ -504,9 +458,9 @@ fn strayed((x, y): (f32, f32)) -> bool {
    cursor().is_some_and(|now| (now.0 - x).hypot(now.1 - y) > HOLD_MOVED)
 }
 
-fn let_go() {
-   *PRESS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+fn release_hold() {
+   *locked(&PRESS) = None;
    HOLDING.store(false, Ordering::Release);
    unhook_wheel();
-   crate::redraw::invalidate_or_fallback(&[VIEWER]);
+   crate::redraw::redraw_somehow(&[VIEWER]);
 }

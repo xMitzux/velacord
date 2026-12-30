@@ -1,36 +1,28 @@
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    Trouble,
    app,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    screen,
-   sound::{
-      self,
-      Clip,
-   },
+   sound,
+   sound::Clip,
    tone::{
       Note,
       melody,
    },
 };
 
-const SETTLE_MS: u32 = 1500;
-const MINUTE_MS: f64 = 60_000.0;
+const CALM_DOWN: u32 = 1500;
+const ONE_MINUTE: f64 = 60_000.0;
 const LONGEST_WAIT_MINUTES: f64 = 1440.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -41,30 +33,21 @@ enum Hook {
    Remind,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "reminder",
-      title = "Remind me every few minutes",
-      about = "Minutes between reminders while you stay alone. 0 turns reminders off",
-      usual = 0.0
-   )]
-   reminder: f64,
-   #[option(
-      key = "volume",
-      title = "Volume",
-      about = "From 0 to 100",
-      usual = 50.0
-   )]
-   volume:   f64,
+velacord_sdk::options! {
+   reminder = number(0.0),
+      "Remind me every few minutes",
+      "Minutes between reminders while you stay alone. 0 turns reminders off";
+
+   volume = number(50.0),
+      "Volume",
+      "From 0 to 100";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static WHERE: RefCell<HashMap<u64, u64>> = RefCell::default();
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static ROUND: Flag<u64> = const { Flag::new(0) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   WHERE: HashMap<u64, u64>;
+   ROUND: Cell<u64>;
+   WARNED: Cell<bool>;
 }
 
 fn options() -> Options {
@@ -74,7 +57,7 @@ fn options() -> Options {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0..=100 first"
+   reason = "it stays between 0 and 100"
 )]
 fn volume(options: &Options) -> u8 {
    if options.volume.is_finite() {
@@ -92,7 +75,7 @@ fn volume(options: &Options) -> u8 {
 fn reminder_ms(options: &Options) -> Option<u32> {
    let minutes = options.reminder;
    (minutes.is_finite() && minutes >= 1.0)
-      .then(|| (minutes.min(LONGEST_WAIT_MINUTES) * MINUTE_MS).round() as u32)
+      .then(|| (minutes.min(LONGEST_WAIT_MINUTES) * ONE_MINUTE).round() as u32)
 }
 
 fn soft_tone() -> Vec<u8> {
@@ -123,7 +106,7 @@ fn learn(json: &Tree) {
       },
       data::Kind::Object => {
          if let Some(user) = json.id("user_id") {
-            remember(user, json.id("channel_id"));
+            remember(user, json.channel());
             return;
          }
          for key in ["voice_states", "updated_voice_states", "guilds"] {
@@ -184,7 +167,7 @@ async fn live(json: &Tree) {
       learn(json);
       return;
    };
-   let after = json.id("channel_id");
+   let after = json.channel();
    let mine = my_channel(me);
    let before = remember(user, after);
    if before == after {
@@ -201,7 +184,7 @@ async fn live(json: &Tree) {
       return;
    }
    let round = next_round();
-   app::sleep(SETTLE_MS).await;
+   app::sleep(CALM_DOWN).await;
    if ROUND.get() != round || !alone_in(channel, me) {
       return;
    }
@@ -244,25 +227,13 @@ struct AloneInVoice;
 impl Plugin for AloneInVoice {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(Hook::Live, Event::VoiceStateUpdate, all)?];
-      for (hook, event) in [
+      events::listen(Hook::Live, Event::VoiceStateUpdate, all).hold()?;
+      events::watch([
          (Hook::Bulk, Event::GuildCreate),
          (Hook::Bulk, Event::ReadySupplemental),
          (Hook::Bulk, Event::CallCreate),
          (Hook::Passive, Event::PassiveUpdateV2),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => {
-               app::note(&format!(
-                  "alone-in-voice: {} is not followed: {}",
-                  event.name(),
-                  err.name()
-               ));
-            },
-         }
-      }
-      HOOKS.set(hooks);
+      ]);
       Ok(())
    }
 

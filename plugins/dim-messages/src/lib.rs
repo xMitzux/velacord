@@ -1,47 +1,26 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    marks::{
-      self,
       Drawing,
-      Marker,
+      Notes,
       Place,
    },
    past,
 };
 
-const PLUGIN: &str = "dim-messages";
 const BODY: u32 = 1;
 const CREATED: u32 = 2;
-const KEPT: usize = 8192;
 const GREY: u32 = 0x0080_848E;
-
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Strength {
-   #[offer(value = "light", label = "A little")]
-   Light,
-   #[offer(value = "medium", label = "Clearly")]
-   Medium,
-   #[offer(value = "strong", label = "A lot")]
-   Strong,
-}
 
 impl Strength {
    const fn alpha(self) -> u32 {
@@ -53,60 +32,39 @@ impl Strength {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "bots",
-      title = "Fade bots and webhooks",
-      about = "Messages from bots, apps and webhooks show faded",
-      usual = true
-   )]
-   bots:     bool,
-   #[option(
-      key = "people",
-      title = "Fade these people",
-      about = "Their messages show faded, without hiding or blocking them",
-      usual = "",
-      ids = "people"
-   )]
-   people:   String,
-   #[option(
-      key = "words",
-      title = "Fade messages with these words",
-      about = "One per line. Upper and lower case don't matter",
-      usual = "",
-      lines
-   )]
-   words:    String,
-   #[option(
-      key = "strength",
-      title = "How faded",
-      about = "How far the text fades toward grey",
-      usual = Strength::Medium
-   )]
-   strength: Strength,
+velacord_sdk::options! {
+   bots = switch(on),
+      "Fade bots and webhooks",
+      "Messages from bots, apps and webhooks show faded";
+
+   people = people,
+      "Fade these people",
+      "Their messages show faded, without hiding or blocking them";
+
+   words = lines,
+      "Fade messages with these words",
+      "One per line. Upper and lower case don't matter";
+
+   strength = one_of Strength {
+      Light "A little",
+      *Medium "Clearly",
+      Strong "A lot",
+   },
+      "How faded",
+      "How far the text fades toward grey";
 }
 
 #[derive(Default)]
 struct State {
-   bots:      bool,
-   people:    BTreeSet<u64>,
-   words:     Vec<String>,
-   tint:      u32,
-   faded:     HashMap<u64, bool>,
-   order:     VecDeque<u64>,
-   pending:   HashSet<u64>,
-   decorator: Option<Marker>,
-   hooks:     Vec<Listener>,
+   faded:  Notes<()>,
+   bots:   bool,
+   people: BTreeSet<u64>,
+   words:  Vec<String>,
+   tint:   u32,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn apply(options: &Options) {
@@ -124,12 +82,7 @@ fn apply(options: &Options) {
          .filter(|word| !word.is_empty())
          .collect();
       state.tint = (options.strength.alpha() << 24) | GREY;
-      state.faded.clear();
-      state.order.clear();
-      state.pending.clear();
-      if let Some(decorator) = &state.decorator {
-         decorator.refresh(None);
-      }
+      state.faded.start_over();
    });
 }
 
@@ -139,8 +92,8 @@ fn active(state: &State) -> bool {
 
 fn should_fade(message: &Tree) -> bool {
    let author = message.at("author");
-   let author_id = author.as_ref().and_then(|author| id_of(author.at("id")));
-   if author_id.is_some() && author_id == app::me() {
+   let id_of_author = author.as_ref().and_then(|author| author.id("id"));
+   if id_of_author.is_some() && id_of_author == app::me() {
       return false;
    }
    let bot = author
@@ -155,7 +108,7 @@ fn should_fade(message: &Tree) -> bool {
       if state.bots && bot {
          return true;
       }
-      if author_id.is_some_and(|author| state.people.contains(&author)) {
+      if id_of_author.is_some_and(|author| state.people.contains(&author)) {
          return true;
       }
       if state.words.is_empty() {
@@ -169,24 +122,8 @@ fn should_fade(message: &Tree) -> bool {
    })
 }
 
-fn remember(id: u64, faded: bool) {
-   STATE.with_borrow_mut(|state| {
-      state.pending.remove(&id);
-      let before = state.faded.insert(id, faded);
-      if before.is_none() {
-         state.order.push_back(id);
-      }
-      while state.order.len() > KEPT {
-         if let Some(old) = state.order.pop_front() {
-            state.faded.remove(&old);
-         }
-      }
-      if before != Some(faded)
-         && let Some(decorator) = &state.decorator
-      {
-         decorator.refresh(Some(id));
-      }
-   });
+fn note(id: u64, faded: bool) {
+   STATE.with_borrow_mut(|state| state.faded.set(id, faded.then_some(())));
 }
 
 struct DimMessages;
@@ -200,58 +137,28 @@ struct DimMessages;
 )]
 impl Plugin for DimMessages {
    async fn start() -> Result<(), String> {
-      let decorator =
-         marks::add(BODY, Place::MessageText, -5).map_err(|err| err.name().to_owned())?;
+      STATE.with_borrow_mut(|state| state.faded.draws_at(BODY, Place::MessageText, -5))?;
       let all = Only::ALL;
-      let hooks = match events::listen(CREATED, Event::MessageCreate, all) {
-         Ok(hook) => vec![hook],
-         Err(err) => {
-            app::note(&format!("{PLUGIN}: no new messages: {err:?}"));
-            Vec::new()
-         },
-      };
-      STATE.with_borrow_mut(|state| {
-         state.decorator = Some(decorator);
-         state.hooks = hooks;
-      });
+      events::listen(CREATED, Event::MessageCreate, all).offer("no new messages");
       apply(&Options::load());
       Ok(())
    }
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       STATE.with_borrow_mut(|state| {
-         if !active(state) {
-            return None;
-         }
-         match state.faded.get(&id) {
-            Some(true) => {
-               Some(Drawing {
-                  pieces: Vec::new(),
-                  wash:   Some(state.tint),
-               })
-            },
-            Some(false) => None,
-            None => {
-               if state.pending.insert(id) {
-                  app::later(BODY, id);
-               }
-               None
-            },
-         }
+         let fades = active(state) && state.faded.of(id, BODY).is_some();
+         fades.then(|| Drawing::wash(state.tint))
       })
    }
 
    async fn later(_tag: u32, id: u64) {
-      let faded = past::message(id)
-         .await
-         .is_some_and(|message| should_fade(&message));
-      remember(id, faded);
+      let message = past::message(id).await;
+      note(id, message.as_ref().is_some_and(should_fade));
    }
 
-   async fn heard(_tag: u32, payload: &Heard) {
-      let json = payload;
-      if let Some(id) = id_of(json.at("id")) {
-         remember(id, should_fade(&json));
+   async fn heard(_tag: u32, message: &Heard) {
+      if let Some(id) = message.id("id") {
+         note(id, should_fade(message));
       }
    }
 

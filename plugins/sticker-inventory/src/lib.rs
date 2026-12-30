@@ -1,26 +1,18 @@
-mod rest;
 mod shared;
-use std::cell::RefCell;
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Tree,
-   Trouble,
    build,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   rest,
+   screen,
+   screen::Shown,
    view::{
       ButtonLook,
       Gap,
@@ -32,21 +24,15 @@ use velacord_sdk::{
    },
 };
 
-use crate::{
-   rest::fetch,
-   shared::{
-      BLUE,
-      GREY,
-      LIST_CAP,
-      RED,
-      VIOLET,
-      created_on,
-      more_line,
-      number,
-      shorten,
-      snowflake,
-      word,
-   },
+use crate::shared::{
+   BLUE,
+   GREY,
+   LIST_CAP,
+   RED,
+   VIOLET,
+   created_on,
+   more_line,
+   shorten,
 };
 
 const MENU: u32 = 1;
@@ -113,14 +99,15 @@ struct Page {
    links:    Vec<String>,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 fn adder(sticker: &Tree) -> Option<String> {
    let user = sticker.at("user")?;
-   word(&user, "global_name").or_else(|| word(&user, "username").map(|name| format!("@{name}")))
+   user
+      .word("global_name")
+      .or_else(|| user.word("username").map(|name| format!("@{name}")))
 }
 
 fn stickers_in(list: &Tree) -> Vec<Sticker> {
@@ -129,11 +116,11 @@ fn stickers_in(list: &Tree) -> Vec<Sticker> {
       .iter()
       .filter_map(|sticker| {
          Some(Sticker {
-            id:          snowflake(sticker.at("id"))?,
-            name:        word(sticker, "name").unwrap_or_else(|| "Sticker".to_owned()),
-            description: word(sticker, "description"),
-            emoji:       word(sticker, "tags"),
-            format:      number(sticker, "format_type").unwrap_or(PNG),
+            id:          sticker.id("id")?,
+            name:        sticker.word("name").unwrap_or_else(|| "Sticker".to_owned()),
+            description: sticker.word("description"),
+            emoji:       sticker.word("tags"),
+            format:      sticker.id("format_type").unwrap_or(PNG),
             available:   sticker.truth("available").unwrap_or(true),
             added_by:    adder(sticker),
          })
@@ -191,25 +178,28 @@ fn sticker_node(sticker: &Sticker, index: u32) -> Option<Node> {
 
 async fn open_inventory(guild: u64) {
    screen::toast("Loading stickers");
-   let info = match fetch(&format!("/guilds/{guild}"), "this server's stickers").await {
+   let info = match rest::load(format!("/guilds/{guild}"), "this server's stickers").await {
       Ok(info) => info,
       Err(reason) => {
          screen::toast(&reason);
          return;
       },
    };
-   let server = word(&info, "name").unwrap_or_else(|| "this server".to_owned());
-   let tier = usize::try_from(number(&info, "premium_tier").unwrap_or(0)).unwrap_or(0);
+   let server = info
+      .word("name")
+      .unwrap_or_else(|| "this server".to_owned());
+   let tier = usize::try_from(info.id("premium_tier").unwrap_or(0)).unwrap_or(0);
    let limit = LIMITS.get(tier).copied().unwrap_or(LIMITS[0]);
-   let mut stickers = match fetch(&format!("/guilds/{guild}/stickers"), "the sticker list").await {
-      Ok(list) => stickers_in(&list),
-      Err(_) => {
-         info
-            .at("stickers")
-            .map(|list| stickers_in(&list))
-            .unwrap_or_default()
-      },
-   };
+   let mut stickers =
+      match rest::load(format!("/guilds/{guild}/stickers"), "the sticker list").await {
+         Ok(list) => stickers_in(&list),
+         Err(_) => {
+            info
+               .at("stickers")
+               .map(|list| stickers_in(&list))
+               .unwrap_or_default()
+         },
+      };
    stickers.sort_by_key(|sticker| sticker.id);
    let unavailable = stickers.iter().filter(|sticker| !sticker.available).count();
    PAGE.set(None);
@@ -276,17 +266,8 @@ async fn open_inventory(guild: u64) {
    }
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Sticker inventory".to_owned(),
-         icon:   Some(Icon::Named("Sticker".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: false,
-      children:   Vec::new(),
-   }
+fn row_for_menu() -> Row {
+   Row::new("Sticker inventory", "Sticker")
 }
 
 struct StickerInventory;
@@ -299,18 +280,8 @@ struct StickerInventory;
 )]
 impl Plugin for StickerInventory {
    async fn start() -> Result<(), String> {
-      let entry = menu_row();
-      let action = match menus::add(MENU, On::Guild, &entry) {
-         Err(Trouble::OtherSystem) => {
-            menus::add(MENU, Menu::Message, &Row {
-               asks_first: true,
-               ..entry
-            })
-         },
-         placed => placed,
-      }
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      let entry = row_for_menu();
+      menus::keep(MENU, On::Guild, entry)?;
       Ok(())
    }
 

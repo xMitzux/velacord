@@ -62,7 +62,7 @@ struct Reader<'a> {
    depth: usize,
 }
 
-const MAX_DEPTH: usize = 64;
+const DEPTH_AT_MOST: usize = 64;
 
 impl Reader<'_> {
    fn space(&mut self) {
@@ -99,7 +99,7 @@ impl Reader<'_> {
 
    fn nested(&mut self, read: fn(&mut Self) -> Option<Json>) -> Option<Json> {
       self.depth += 1;
-      if self.depth > MAX_DEPTH {
+      if self.depth > DEPTH_AT_MOST {
          return None;
       }
       let value = read(self);

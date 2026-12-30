@@ -20,7 +20,7 @@ use std::{
 use phoenix_runtime::{
    discord::{
       ApiFault,
-      api_path,
+      path_in_api,
    },
    fetch::{
       LIMIT,
@@ -31,9 +31,9 @@ use phoenix_sigs::{
    Found,
    locate::http::{
       self,
-      HttpTransport,
-      RequestLayout,
       RequestOptions,
+      ShapeOfRequest,
+      TransportForHttp,
    },
 };
 
@@ -43,14 +43,14 @@ use self::shared::{
    data_offset,
 };
 use super::{
+   allocator_of_discord,
    bytes::Bytes,
    headers::{
       self,
       Header,
-      HeaderMap,
+      HeaderTable,
       Headers,
    },
-   host_allocator,
    memory::{
       Blocks,
       ObjectTable,
@@ -60,7 +60,7 @@ use super::{
       self,
       Replies,
       Streamed,
-      StreamedFn,
+      StreamedCall,
    },
    request::{
       Body,
@@ -80,17 +80,17 @@ use crate::{
    switches::locked,
 };
 
-type CurrentFn = unsafe fn() -> Entered;
-type EnterFn = unsafe fn(*const Handle) -> Entered;
-type DropReplyFn = unsafe fn(*mut Streamed);
+type CurrentCall = unsafe fn() -> Entered;
+type EnterCall = unsafe fn(*const Handle) -> Entered;
+type DropReplyCall = unsafe fn(*mut Streamed);
 type Handle = [usize; 2];
 
 #[repr(C)]
 struct Entered([std::mem::MaybeUninit<usize>; 3]);
 
 impl Entered {
-   const NO_RUNTIME: usize = 2;
-   const NOT_ENTERED: usize = usize::MAX;
+   const WITHOUT_RUNTIME: usize = 2;
+   const NOT_INSIDE: usize = usize::MAX;
 
    const fn tag(&self) -> usize {
       unsafe { self.0[0].assume_init() }
@@ -98,13 +98,13 @@ impl Entered {
 }
 
 struct Transport {
-   current:    CurrentFn,
-   enter:      EnterFn,
-   poll:       StreamedFn,
-   drop_reply: DropReplyFn,
+   current:    CurrentCall,
+   enter:      EnterCall,
+   poll:       StreamedCall,
+   drop_reply: DropReplyCall,
    status:     usize,
    table:      usize,
-   layout:     RequestLayout,
+   layout:     ShapeOfRequest,
    extras:     RequestOptions,
 }
 
@@ -135,25 +135,27 @@ static EXAMPLES: Mutex<Vec<Example>> = Mutex::new(Vec::new());
 static NEW_EXAMPLE: Condvar = Condvar::new();
 static NUMBER: AtomicUsize = AtomicUsize::new(FIRST_NUMBER);
 
-pub fn install(ix: &LazyMap<'_>, found: &HttpTransport) {
+pub fn install(ix: &LazyMap<'_>, found: &TransportForHttp) {
    let transport = Transport::find(ix, found);
    if let Err(why) = &transport {
-      log::warn!("discord desktop: plugin requests fail: {why}");
+      log::warn!("requests: broken for plugins: {why}");
    }
    TRANSPORT.get_or_init(|| transport);
 }
 
 impl Transport {
-   fn find(ix: &LazyMap<'_>, found: &HttpTransport) -> Found<Self> {
+   fn find(ix: &LazyMap<'_>, found: &TransportForHttp) -> Found<Self> {
       let Some(Replies::Streamed { poll, status }) = replies::known() else {
-         return Err("its responses are not read as streamed".to_owned());
+         return Err("answers don't arrive as a stream".to_owned());
       };
-      let (alloc, dealloc) = host_allocator();
-      let allocates = alloc.is_some() || gpui::alloc_or_oom_addr().is_some();
+      let (alloc, dealloc) = allocator_of_discord();
+      let allocates = alloc.is_some() || gpui::allocator_address().is_some();
       if dealloc.is_none() || !allocates {
-         return Err("Discord's allocator is not located".to_owned());
+         return Err("Discord's memory functions weren't found".to_owned());
       }
-      let requests = located::get("http::plugin_requests", || http::plugin_requests(ix, found))?;
+      let requests = located::get("http::requests_by_plugins", || {
+         http::requests_by_plugins(ix, found)
+      })?;
       Ok(Self {
          current: function_at(requests.context.try_current),
          enter: function_at(requests.context.try_set_current),
@@ -170,7 +172,7 @@ impl Transport {
       if let Some(why) = STOPPED.get() {
          return Err(why.clone());
       }
-      let unhooked = "Discord's HTTP transport is not hooked";
+      let unhooked = "Discord's HTTP code isn't followed";
       let transport = TRANSPORT.get().ok_or(unhooked)?;
       transport.as_ref().map_err(Clone::clone)
    }
@@ -178,22 +180,22 @@ impl Transport {
    fn handle(&self) -> Option<Handle> {
       let entered = unsafe { (self.current)() };
       let tag = entered.tag();
-      (tag != Entered::NO_RUNTIME).then(|| [tag, unsafe { entered.0[1].assume_init() }])
+      (tag != Entered::WITHOUT_RUNTIME).then(|| [tag, unsafe { entered.0[1].assume_init() }])
    }
 
    fn enter(&self) -> Result<(), String> {
       let handle = HANDLE
          .get()
-         .ok_or("no request of Discord's has run on its runtime yet")?;
+         .ok_or("Discord itself hasn't sent anything through it yet")?;
       let entered = unsafe { (self.enter)(handle) };
-      if entered.tag() == Entered::NOT_ENTERED {
-         return Err("Discord's runtime context is gone on this thread".to_owned());
+      if entered.tag() == Entered::NOT_INSIDE {
+         return Err("this thread has lost Discord's runtime".to_owned());
       }
       Ok(())
    }
 }
 
-fn give_back([_, shared]: Handle) {
+fn return_it([_, shared]: Handle) {
    counter(shared).fetch_sub(1, Ordering::Release);
 }
 
@@ -239,7 +241,7 @@ pub unsafe fn learn(
    let Ok(transport) = Transport::known() else {
       return;
    };
-   let path = api_path(&sent.url).and_then(|path| path.split('?').next());
+   let path = path_in_api(&sent.url).and_then(|path| path.split('?').next());
    let (Some(path), Some(credential)) = (path, credential(&sent.headers)) else {
       return;
    };
@@ -253,7 +255,7 @@ pub unsafe fn learn(
          return;
       };
       if HANDLE.set(handle).is_err() {
-         give_back(handle);
+         return_it(handle);
       }
    }
    let copied = unsafe { Copied::from(place, extras) };
@@ -306,7 +308,7 @@ pub fn send(
    headers: Headers,
    body: Vec<u8>,
 ) -> Result<Response, ApiFault> {
-   let path = api_path(url).unwrap_or(url).to_owned();
+   let path = path_in_api(url).unwrap_or(url).to_owned();
    let failed = |message: String| {
       ApiFault::Network {
          path: path.clone(),
@@ -316,12 +318,12 @@ pub fn send(
    let transport = Transport::known().map_err(|why| {
       ApiFault::Network {
          path:    String::new(),
-         message: format!("Discord's API transport is unavailable to plugins: {why}"),
+         message: format!("plugins can't reach Discord's API: {why}"),
       }
    })?;
    if let Some(handle) = transport.handle() {
-      give_back(handle);
-      let why = "sent from one of Discord's own threads, which must never wait on it";
+      return_it(handle);
+      let why = "called on a thread of Discord that must never wait";
       return Err(failed(why.to_owned()));
    }
    let own = credential(&headers).ok_or(ApiFault::NoSession)?.to_owned();
@@ -334,7 +336,7 @@ pub fn send(
    let waited = NEW_EXAMPLE.wait_timeout_while(locked(&EXAMPLES), START_PATIENCE, is_missing);
    let (examples, _) = waited.unwrap_or_else(PoisonError::into_inner);
    if HANDLE.get().is_none() {
-      let why = "Discord's runtime hasn't sent a request of its own yet";
+      let why = "Discord hasn't sent anything itself so far";
       return Err(failed(why.to_owned()));
    }
    let example = find(&examples).ok_or(ApiFault::NoSession)?;
@@ -383,15 +385,17 @@ impl Outgoing {
          .iter()
          .position(|known| known.eq_ignore_ascii_case(method));
       let Some(method) = number.and_then(|number| u8::try_from(number).ok()) else {
-         return Err(format!("{method} is not a method Discord's client sends"));
+         return Err(format!("Discord never sends {method}"));
       };
-      let path = api_path(url).ok_or("not an API URL")?.to_owned();
+      let path = path_in_api(url)
+         .ok_or("only addresses of Discord's API work")?
+         .to_owned();
       if body.len() > LIMIT {
-         return Err(format!("the body is larger than {LIMIT} bytes"));
+         return Err(format!("its body has more than {LIMIT} bytes"));
       }
       let headers = in_discords_order(headers);
       if headers.len() > headers::MOST {
-         return Err(format!("more than {} headers", headers::MOST));
+         return Err(format!("too many headers, {} at most", headers::MOST));
       }
       let entries = headers
          .iter()
@@ -400,7 +404,7 @@ impl Outgoing {
       let again = |shared: &Shared| {
          shared
             .again()
-            .ok_or("Discord's transport or redirect policy reads as freed")
+            .ok_or("Discord's transport or redirects are already freed")
       };
       let mut copied = example.copied;
       copied.ids[1] = NUMBER.fetch_add(1, Ordering::Relaxed);
@@ -423,10 +427,10 @@ impl Outgoing {
       let url = blocks.copy(self.url.as_bytes())?;
       let route = route(&self.path);
       let route_block = blocks.shared_text(&route)?;
-      let map = HeaderMap::build(&self.entries, &mut blocks)?;
-      blocks.hand_over();
+      let map = HeaderTable::build(&self.entries, &mut blocks)?;
+      blocks.pass_along();
       if let Some(policy) = self.policy.take() {
-         policy.hand_over();
+         policy.pass_along();
       }
       let mut request = vec![0_usize; layout.bytes.div_ceil(size_of::<usize>())];
       let place = request.as_mut_ptr().cast::<c_void>();
@@ -456,7 +460,7 @@ impl Outgoing {
          len: self.url.len(),
       };
       unsafe {
-         place.cast::<HeaderMap>().write(map);
+         place.cast::<HeaderTable>().write(map);
          place.byte_add(layout.body.at).cast::<Body>().write(body);
          place.byte_add(layout.url).cast::<VecParts>().write(url);
          let method = Method::known(self.method);
@@ -591,7 +595,7 @@ mod tests {
    fn what_was_taken_is_given_back_when_discord_has_no_memory_left() {
       for blocks in 0..4 {
          let written = with_blocks(blocks, || outgoing("{}").write(&transport()));
-         assert_eq!(written.unwrap_err(), "Discord's allocator gave nothing");
+         assert_eq!(written.unwrap_err(), "Discord had no memory left");
          assert_eq!(open_bytes(), 0, "after {blocks} blocks");
       }
    }
@@ -608,23 +612,23 @@ mod tests {
       for (why, expected) in [
          (
             refused("LIST", &url, Headers::new(), 0),
-            "LIST is not a method Discord's client sends",
+            "Discord never sends LIST",
          ),
          (
             refused("GET", "https://example.com/", Headers::new(), 0),
-            "not an API URL",
+            "only addresses of Discord's API work",
          ),
          (
             refused("GET", &url, Headers::new(), LIMIT + 1),
-            "the body is larger than",
+            "its body has more than",
          ),
          (
             refused("GET", &url, many.collect(), 0),
-            "more than 256 headers",
+            "too many headers, 256 at most",
          ),
          (
             refused("GET", &url, headers([("a b", "")]), 0),
-            "\"a b\" is not a header name",
+            "no header can be called \"a b\"",
          ),
       ] {
          assert!(why.starts_with(expected), "{why}");

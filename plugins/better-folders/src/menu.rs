@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Icon,
    app,
@@ -24,8 +22,8 @@ use crate::{
 
 const ICON_KEY: &str = "folderIcon";
 
-thread_local! {
-   static ROWS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+velacord_sdk::memory! {
+   ROWS: Vec<Entry>;
 }
 
 struct Switch {
@@ -98,7 +96,7 @@ fn row(label: &str, icon: Option<&str>) -> Choice {
    }
 }
 
-fn switch_row(switch: &Switch, options: &Options) -> Choice {
+fn row_with_switch(switch: &Switch, options: &Options) -> Choice {
    let mark = if (switch.on)(options) {
       "velacord:check-on"
    } else {
@@ -111,7 +109,7 @@ pub fn children(tag: Hook, options: &Options) -> Vec<Choice> {
    match tag {
       Hook::Bar => {
          BAR.iter()
-            .map(|switch| switch_row(switch, options))
+            .map(|switch| row_with_switch(switch, options))
             .chain(ICONS.iter().map(|&(icon, _, label)| {
                let mark = if icon == options.icon {
                   "velacord:radio-on"
@@ -125,7 +123,7 @@ pub fn children(tag: Hook, options: &Options) -> Vec<Choice> {
       Hook::Closing => {
          CLOSING
             .iter()
-            .map(|switch| switch_row(switch, options))
+            .map(|switch| row_with_switch(switch, options))
             .collect()
       },
    }
@@ -160,12 +158,9 @@ pub fn show(options: &Options) {
          (Hook::Closing, "Open and close folders"),
       ])
       .filter_map(|(priority, (tag, label))| {
-         let action = Row {
-            face:       row(label, None),
-            order:      priority,
-            asks_first: false,
-            children:   children(tag, options),
-         };
+         let action = Row::of(row(label, None))
+            .at(priority)
+            .with(children(tag, options));
          menus::add(tag, Menu::Folder, &action)
             .inspect_err(|err| {
                app::note(&format!(

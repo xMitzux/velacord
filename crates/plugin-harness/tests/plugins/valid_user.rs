@@ -21,8 +21,8 @@ fn mention(app: &App, people: &[u64]) -> Vec<u64> {
       .iter()
       .map(|person| format!("<@{person}> "))
       .collect::<String>();
-   let shown = app.passes_on(&Message::new(901).text(text.trim_end()));
-   mentioned(&shown.expect("Discord takes the message"))
+   let shown = app.send_in(&Message::new(901).text(text.trim_end()));
+   mentioned(&shown.expect("Discord lets the message in"))
 }
 
 fn asked_once_for_the_stranger(app: &App) {
@@ -33,7 +33,7 @@ fn asked_once_for_the_stranger(app: &App) {
 #[test]
 fn names_someone_who_wrote_earlier() {
    with_plugin(|app| {
-      let earlier = app.passes_on(&Message::new(900).author(WRITER).text("hi"));
+      let earlier = app.send_in(&Message::new(900).author(WRITER).text("hi"));
       assert!(earlier.is_some());
 
       assert_eq!(mention(app, &[WRITER]), [WRITER]);
@@ -48,7 +48,7 @@ fn fetches_someone_unknown_then_updates_the_message() {
       app.answers(PROFILE, json!({ "user": stranger }));
       assert!(mention(app, &[STRANGER]).is_empty());
 
-      let update = app.late_update().expect("the plugin updates the message");
+      let update = app.late_update().expect("the plugin rewrites the message");
       assert_eq!(mentioned(&update), [STRANGER]);
       assert_eq!(mention(app, &[STRANGER]), [STRANGER]);
       asked_once_for_the_stranger(app);

@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
@@ -13,38 +12,24 @@ use velacord_sdk::{
 
 const CONFIRM_MS: u64 = 60_000;
 const RESTORE: u32 = 1;
-const RESTORE_DELAY_MS: u32 = 300;
+const WAIT_BEFORE_RESTORE: u32 = 300;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "coordinates",
-      title = "GPS coordinates",
-      about = "Hold back messages with a pair of map coordinates, like 52.52003, 13.40495",
-      usual = true
-   )]
-   coordinates: bool,
-   #[option(
-      key = "maps",
-      title = "Map links",
-      about = "Hold back links to a place on Google Maps, Apple Maps, OpenStreetMap, Bing Maps or Waze",
-      usual = true
-   )]
-   maps:        bool,
-   #[option(
-      key = "words",
-      title = "what3words addresses",
-      about = "Hold back three word addresses like ///filled.count.soap, which point to a spot of 3 by 3 meters",
-      usual = true
-   )]
-   words:       bool,
-   #[option(
-      key = "dms",
-      title = "Also in DMs",
-      about = "Check messages in direct messages and group chats too, not only in servers",
-      usual = false
-   )]
-   dms:         bool,
+velacord_sdk::options! {
+   coordinates = switch(on),
+      "GPS coordinates",
+      "Hold back messages with a pair of map coordinates, like 52.52003, 13.40495";
+
+   maps = switch(on),
+      "Map links",
+      "Hold back links to a place on Google Maps, Apple Maps, OpenStreetMap, Bing Maps or Waze";
+
+   words = switch(on),
+      "what3words addresses",
+      "Hold back three word addresses like ///filled.count.soap, which point to a spot of 3 by 3 meters";
+
+   dms = switch(off),
+      "Also in DMs",
+      "Check messages in direct messages and group chats too, not only in servers";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,10 +55,9 @@ struct Held {
    at:      u64,
 }
 
-thread_local! {
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static RESTORING: RefCell<Option<String>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   HELD: Option<Held>;
+   RESTORING: Option<String>;
 }
 
 fn number_at(text: &[u8], start: usize) -> Option<(f64, usize, usize)> {
@@ -232,7 +216,7 @@ struct LocationGuard;
 )]
 impl Plugin for LocationGuard {
    async fn start() -> Result<(), String> {
-      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
+      typing::follow(0u32, Moment::Send).hold()?;
       Ok(())
    }
 
@@ -266,7 +250,7 @@ impl Plugin for LocationGuard {
       if tag != RESTORE {
          return;
       }
-      app::sleep(RESTORE_DELAY_MS).await;
+      app::sleep(WAIT_BEFORE_RESTORE).await;
       let Some(text) = RESTORING.take() else {
          return;
       };

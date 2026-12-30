@@ -23,11 +23,11 @@ use crate::{
 };
 
 const SHORT: usize = 0x100;
-const CALL_SLOT: usize = 5 * size_of::<usize>();
+const SLOT_IN_CALL: usize = 5 * size_of::<usize>();
 const LISTENERS: Range<isize> = 0x40..0x4000;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ScrollHandle {
+pub struct HandleOfScroll {
    pub make:    usize,
    pub go:      usize,
    pub cell:    OffsetCell,
@@ -46,13 +46,13 @@ pub struct OffsetCell {
 #[derive(
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
-pub enum VecPush {
+pub enum PushToVec {
    Call(usize),
    Grow(usize),
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct MouseMove {
+pub struct MoveOfMouse {
    pub listeners: Listeners,
    pub point:     usize,
    pub held:      Tag<Option<u8>>,
@@ -62,7 +62,7 @@ pub struct MouseMove {
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Listeners {
    pub at:   usize,
-   pub push: VecPush,
+   pub push: PushToVec,
 }
 
 fn x86(ix: &CodeMap<'_>) -> Found<()> {
@@ -72,16 +72,16 @@ fn x86(ix: &CodeMap<'_>) -> Found<()> {
    }
 }
 
-pub fn scroll_handle(ix: &CodeMap<'_>) -> Found<ScrollHandle> {
+pub fn handle_of_scroll(ix: &CodeMap<'_>) -> Found<HandleOfScroll> {
    x86(ix)?;
    let divs = ix.source("elements/div.rs");
-   let clamps = divs.iter().filter_map(|func| clamp_layout(ix, func));
+   let clamps = divs.iter().filter_map(|func| shape_of_clamp(ix, func));
    let clamp = clamps.single("clamp_scroll_position")?;
    let short = divs.iter().filter(|func| func.size() <= SHORT);
-   let setters = short.filter_map(|func| Some((func, setter_layout(ix, func, clamp.borrow)?)));
+   let setters = short.filter_map(|func| Some((func, shape_of_setter(ix, func, clamp.borrow)?)));
    let (setter, (disp, point)) = setters.single("ScrollHandle::set_offset")?;
-   Ok(ScrollHandle {
-      make:    handle_new(ix, disp)?,
+   Ok(HandleOfScroll {
+      make:    makes_handle(ix, disp)?,
       go:      setter.start,
       cell:    OffsetCell {
          at: disp,
@@ -114,19 +114,19 @@ fn words_of(isa: Isa, steps: &[Step], owner: Reg) -> Vec<(usize, Reg, isize)> {
    loads.collect()
 }
 
-fn clamp_layout(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Clamp> {
+fn shape_of_clamp(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Clamp> {
    let steps = func.steps();
    let mut fields = words_of(ix.isa, &steps, ix.isa.arg(0)?);
    fields.retain(|(.., disp)| LISTENERS.contains(disp));
    let (loaded, handle, tracked, borrow) = fields.iter().find_map(|&(at, reg, disp)| {
-      let borrow = borrows_mut(&steps[at + 1..], reg)?;
+      let borrow = borrows_to_change(&steps[at + 1..], reg)?;
       Some((at, reg, disp, borrow))
    })?;
    let mut earlier = fields.iter().take_while(|&&(at, ..)| at < loaded);
    if earlier.all(|&(.., disp)| disp == tracked) {
       return None;
    }
-   let mut writes = biased_writes(ix, &steps[loaded..], handle);
+   let mut writes = shifted_writes(ix, &steps[loaded..], handle);
    let floats = writes
       .iter()
       .filter(|write| write.vector && write.size == 4);
@@ -168,7 +168,7 @@ fn unborrowed(steps: &[Step], cell: Reg) -> impl Iterator<Item = (usize, isize)>
    })
 }
 
-fn borrows_mut(steps: &[Step], cell: Reg) -> Option<isize> {
+fn borrows_to_change(steps: &[Step], cell: Reg) -> Option<isize> {
    const REACH: usize = 16;
    unborrowed(steps, cell).find_map(|(at, flag)| {
       let claimed = (Value::Imm(u64::MAX), Place::word(cell, flag));
@@ -230,7 +230,7 @@ impl Offsets {
    }
 }
 
-fn biased_writes(ix: &CodeMap<'_>, steps: &[Step], base: Reg) -> Vec<Write> {
+fn shifted_writes(ix: &CodeMap<'_>, steps: &[Step], base: Reg) -> Vec<Write> {
    let mut offsets = Offsets {
       sp:      ix.isa.sp(),
       regs:    HashMap::from([(base, 0)]),
@@ -271,7 +271,7 @@ fn biased_writes(ix: &CodeMap<'_>, steps: &[Step], base: Reg) -> Vec<Write> {
    writes.into_iter().settled()
 }
 
-fn setter_layout(ix: &CodeMap<'_>, func: &Func<'_>, borrow: usize) -> Option<(usize, usize)> {
+fn shape_of_setter(ix: &CodeMap<'_>, func: &Func<'_>, borrow: usize) -> Option<(usize, usize)> {
    let borrow = isize::try_from(borrow).ok()?;
    let steps = func.steps();
    let words = words_of(ix.isa, &steps, ix.isa.arg(0)?);
@@ -286,7 +286,7 @@ fn setter_layout(ix: &CodeMap<'_>, func: &Func<'_>, borrow: usize) -> Option<(us
    if !unborrowed(tail, cell).any(|(_, flag)| flag == borrow) {
       return None;
    }
-   let mut floats = biased_writes(ix, tail, cell);
+   let mut floats = shifted_writes(ix, tail, cell);
    floats.retain(|write| write.size == 4 && write.at != borrow);
    floats.dedup_by_key(|write| write.at);
    match floats[..] {
@@ -295,20 +295,21 @@ fn setter_layout(ix: &CodeMap<'_>, func: &Func<'_>, borrow: usize) -> Option<(us
    }
 }
 
-fn handle_new(ix: &CodeMap<'_>, disp: usize) -> Found<usize> {
+fn makes_handle(ix: &CodeMap<'_>, disp: usize) -> Found<usize> {
    const HEAD: usize = 12;
    const CELLS: usize = 3;
-   let field = isize::try_from(disp).map_err(|err| err.to_string())?;
-   let aligns = Op::Imm {
-      reg:   ix.isa.takes(1)?,
-      value: 8,
-   };
-   let allocating = ix.heads(HEAD, |head| head.iter().any(|step| step.op == aligns));
-   let makes_cells = |func: &Func<'_>| func.size() <= 4 * SHORT && allocations(func) >= CELLS;
-   let makers = allocating.filter(makes_cells).filter(|func| {
-      let steps = func.steps();
-      !reads_args(ix.isa, &steps) && stores_rc(ix, &steps, field)
-   });
+   const LONGEST: usize = 4 * SHORT;
+   let (align, field) = (ix.isa.takes(1)?, isize::try_from(disp));
+   let field = field.map_err(|err| err.to_string())?;
+   let aligns = |step: &Step| step.op.constant() == Some((align, 8));
+   let makers = ix
+      .heads(HEAD, |head| head.iter().any(aligns))
+      .filter(|func| {
+         func.size() <= LONGEST && allocations(func) >= CELLS && {
+            let steps = func.steps();
+            !uses_arguments(ix.isa, &steps) && stores_rc(ix, &steps, field)
+         }
+      });
    Ok(makers.one("ScrollHandle::new")?.start)
 }
 
@@ -331,30 +332,22 @@ fn stores_rc(ix: &CodeMap<'_>, steps: &[Step], field: isize) -> bool {
    })
 }
 
-fn reads_args(isa: Isa, steps: &[Step]) -> bool {
-   let is_arg = |reg: Reg| (0..4).any(|index| isa.arg(index) == Some(reg));
-   let mut entry = steps
-      .iter()
-      .map(|step| step.op)
-      .take_while(|op| op.callee().is_none());
-   entry.any(|op| {
-      match op {
-         Op::Move { src, .. } => is_arg(src),
-         Op::Load { base, .. }
-         | Op::Offset { base, .. }
-         | Op::Store {
-            value: Value::Imm(_),
-            base,
-            ..
-         } => is_arg(base),
-         Op::Store {
-            value: Value::Reg(value),
-            base,
-            ..
-         } => is_arg(base) || is_arg(value),
-         _ => false,
-      }
-   })
+fn uses_arguments(isa: Isa, steps: &[Step]) -> bool {
+   let args = isa.first_args::<4>();
+   let entry = steps.iter().take_while(|step| step.op.callee().is_none());
+   let mut read = entry.flat_map(|step| {
+      let from = step.op.pointer().or_else(|| step.op.load());
+      let (value, into) = step.op.store().unzip();
+      let stored = value.and_then(|value| {
+         match value {
+            Value::Reg(reg) => Some(reg),
+            Value::Imm(_) => None,
+         }
+      });
+      let bases = [from.map(|(_, from)| from), into].map(|place| Some(place?.base));
+      bases.into_iter().chain([stored]).flatten()
+   });
+   read.any(|reg| args.contains(&reg))
 }
 
 #[derive(Clone, Copy)]
@@ -373,7 +366,7 @@ impl Pushed {
          .find(|&(reg, _)| reg == vtable);
       Some(Self {
          listeners: ops().find_map(|op| listeners_in(op, vec))?,
-         wrapper:   ix.code_at(table?.1 + CALL_SLOT)?,
+         wrapper:   ix.code_at(table?.1 + SLOT_IN_CALL)?,
          push:      ops().find_map(Op::goes_to)?,
       })
    }
@@ -393,7 +386,7 @@ struct Dragged {
    pressed_button: usize,
 }
 
-pub fn mouse_move(ix: &CodeMap<'_>) -> Found<MouseMove> {
+pub fn move_of_mouse(ix: &CodeMap<'_>) -> Found<MoveOfMouse> {
    const HEAD: usize = 8;
    x86(ix)?;
    let vec = ix.isa.takes(0)?;
@@ -411,7 +404,7 @@ pub fn mouse_move(ix: &CodeMap<'_>) -> Found<MouseMove> {
    let mut pushes = pushes.collect::<Vec<_>>();
    let drags = pushes.iter().filter_map(|pushed| {
       let wrapper = ix.func(pushed.wrapper).ok()?;
-      Some((pushed.listeners, drag_wrapper(ix, &wrapper)?))
+      Some((pushed.listeners, wraps_drag(ix, &wrapper)?))
    });
    let drags = drags.settled();
    if drags.is_empty() {
@@ -424,20 +417,20 @@ pub fn mouse_move(ix: &CodeMap<'_>) -> Found<MouseMove> {
       .first()
       .ok_or("nothing pushes a mouse-move listener")?;
    let known = pushes.iter().map(|pushed| pushed.wrapper);
-   let wrappers = pushed_wrappers(ix, push, listeners).into_iter();
+   let wrappers = wrappers_it_pushes(ix, push, listeners).into_iter();
    let left = left_button(ix, &wrappers.chain(known).settled(), dragged)?;
    let left = if left.is_some() {
       left
    } else {
-      let copies = push_copies(ix, push).into_iter();
-      let wrappers = copies.flat_map(|copy| pushed_wrappers(ix, copy, listeners));
+      let copies = copies_it_pushes(ix, push).into_iter();
+      let wrappers = copies.flat_map(|copy| wrappers_it_pushes(ix, copy, listeners));
       left_button(ix, &wrappers.settled(), dragged)?
    };
-   MouseMove::new(listeners, VecPush::Call(push), dragged, left)
+   MoveOfMouse::new(listeners, PushToVec::Call(push), dragged, left)
 }
 
-impl MouseMove {
-   fn new(listeners: isize, push: VecPush, dragged: Dragged, left: Option<u8>) -> Found<Self> {
+impl MoveOfMouse {
+   fn new(listeners: isize, push: PushToVec, dragged: Dragged, left: Option<u8>) -> Found<Self> {
       Ok(Self {
          listeners: Listeners {
             at: usize::try_from(listeners).map_err(|err| err.to_string())?,
@@ -453,7 +446,7 @@ impl MouseMove {
    }
 }
 
-fn inlined_move(ix: &CodeMap<'_>) -> Found<MouseMove> {
+fn inlined_move(ix: &CodeMap<'_>) -> Found<MoveOfMouse> {
    const HEAD: usize = 48;
    let vec = ix.isa.takes(0)?;
    let grows = |steps: &[Step]| {
@@ -493,10 +486,10 @@ fn inlined_move(ix: &CodeMap<'_>) -> Found<MouseMove> {
       };
       let wrappers = head.iter().filter_map(|step| {
          let (_, table) = step.op.address()?;
-         ix.func(ix.code_at(table + CALL_SLOT)?).ok()
+         ix.func(ix.code_at(table + SLOT_IN_CALL)?).ok()
       });
       for wrapper in wrappers {
-         match drag_wrapper(ix, &wrapper) {
+         match wraps_drag(ix, &wrapper) {
             Some(layout) => drags.push((listeners, grow, layout, wrapper.start)),
             None => others.push((listeners, wrapper.start)),
          }
@@ -519,46 +512,33 @@ fn inlined_move(ix: &CodeMap<'_>) -> Found<MouseMove> {
    let push = pair_push(ix, grow);
    let push = push.ok_or_else(|| format!("{grow:#x} grows no list of pointer pairs"))?;
    let left = left_button(ix, &wrappers, dragged)?;
-   MouseMove::new(listeners, push, dragged, left)
+   MoveOfMouse::new(listeners, push, dragged, left)
 }
 
-pub(crate) fn pair_push(ix: &CodeMap<'_>, grow: usize) -> Option<VecPush> {
+pub(crate) fn pair_push(ix: &CodeMap<'_>, grow: usize) -> Option<PushToVec> {
    const HEAD: usize = 24;
    const PAIR: u64 = 16;
    let vec = ix.isa.arg(0)?;
-   let shared = ix
-      .func(grow)
-      .ok()?
-      .callers()
-      .filter(|func| func.size() <= SHORT && pushes_pair(ix, func, grow))
-      .iter()
-      .map(|func| func.start)
-      .min();
-   shared
-      .or_else(|| {
-         ix.heads(HEAD, |head| {
-            let grows = head.iter().find_map(|step| {
-               match step.op {
-                  Op::Call(grow) => Some(grow),
-                  _ => None,
-               }
-            });
-            grows.is_some()
-               && head.iter().any(|step| {
-                  matches!(step.op, Op::Load { base, disp: 16, size: 8, .. } if base != ix.isa.sp())
-               })
-         })
-         .filter(|func| {
-            func.size() <= SHORT
-               && matches!(func.calls()[..], [other] if grows_elements(ix, other, vec, PAIR)
-                  && pushes_pair(ix, func, other))
-         })
-         .iter()
-         .map(|func| func.start)
-         .min()
-      })
-      .map(VecPush::Call)
-      .or_else(|| grows_elements(ix, grow, vec, PAIR).then_some(VecPush::Grow(grow)))
+   let pushes = |func: &Func<'_>, grow: usize| func.size() <= SHORT && pushes_pair(ix, func, grow);
+   let mut callers = ix.func(grow).ok()?.callers().into_iter();
+   if let Some(push) = callers.find(|func| pushes(func, grow)) {
+      return Some(PushToVec::Call(push.start));
+   }
+   let reads_len = |step: &Step| {
+      let read = step.op.loads_word();
+      read.is_some_and(|(_, from)| from.disp == 16 && from.base != ix.isa.sp())
+   };
+   let calls_with_len = |head: &[Step]| {
+      let calls = head.iter().any(|step| step.op.callee().is_some());
+      calls && head.iter().any(reads_len)
+   };
+   let others = ix.heads(HEAD, calls_with_len);
+   let mut others = others.iter().filter(|func| {
+      let is_push = |other| pushes(func, other) && grows_elements(ix, other, vec, PAIR);
+      func.size() <= SHORT && matches!(func.calls()[..], [other] if is_push(other))
+   });
+   let push = others.next().map(|push| PushToVec::Call(push.start));
+   push.or_else(|| grows_elements(ix, grow, vec, PAIR).then_some(PushToVec::Grow(grow)))
 }
 
 pub(super) fn grows_elements(ix: &CodeMap<'_>, grow: usize, vec: Reg, element: u64) -> bool {
@@ -690,7 +670,7 @@ fn pushes_pair(ix: &CodeMap<'_>, func: &Func<'_>, grow: usize) -> bool {
    seen == [true; 3]
 }
 
-fn drag_wrapper(ix: &CodeMap<'_>, wrapper: &Func<'_>) -> Option<Dragged> {
+fn wraps_drag(ix: &CodeMap<'_>, wrapper: &Func<'_>) -> Option<Dragged> {
    const GETTER: usize = 0x20;
    let first = ix.isa.arg(0)?;
    let steps = wrapper.steps();
@@ -753,7 +733,7 @@ fn field_behind(steps: &[Step], mut reg: Reg) -> Option<isize> {
    None
 }
 
-fn pushed_wrappers(ix: &CodeMap<'_>, push: usize, listeners: isize) -> Vec<usize> {
+fn wrappers_it_pushes(ix: &CodeMap<'_>, push: usize, listeners: isize) -> Vec<usize> {
    const REACH: usize = 12;
    let (Some(vec), Ok(push)) = (ix.isa.arg(0), ix.func(push)) else {
       return Vec::new();
@@ -770,23 +750,19 @@ fn pushed_wrappers(ix: &CodeMap<'_>, push: usize, listeners: isize) -> Vec<usize
          };
          let near = &body.steps[call.at.saturating_sub(REACH)..call.at];
          let is_listener = field_behind(near, vec) == Some(listeners);
-         ix.code_at(table + CALL_SLOT).filter(|_| is_listener)
+         ix.code_at(table + SLOT_IN_CALL).filter(|_| is_listener)
       }));
    }
    wrappers
 }
 
-fn push_copies(ix: &CodeMap<'_>, push: usize) -> Vec<usize> {
-   let Ok(push) = ix.func(push) else {
-      return Vec::new();
-   };
-   let calls = push.calls();
-   let grow = calls.first().and_then(|&grow| ix.func(grow).ok());
-   let twins = grow.map(|grow| {
-      let users = grow.callers();
-      users.filter(|user| user.size() == push.size() && user.calls() == calls)
+fn copies_it_pushes(ix: &CodeMap<'_>, push: usize) -> Vec<usize> {
+   let twins = ix.func(push).and_then(|push| {
+      let (size, calls) = (push.size(), push.calls());
+      let users = push.call(0)?.callers();
+      Ok(users.filter(|user| user.size() == size && user.calls() == calls))
    });
-   twins.map_or_else(Vec::new, |twins| twins.starts())
+   twins.map_or_else(|_| Vec::new(), |twins| twins.starts())
 }
 
 fn left_button(ix: &CodeMap<'_>, wrappers: &[usize], dragged: Dragged) -> Found<Option<u8>> {

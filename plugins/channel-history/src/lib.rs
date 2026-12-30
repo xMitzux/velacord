@@ -1,14 +1,15 @@
 use velacord_sdk::{
+   Hold,
    ToJson as _,
    build,
+   clock,
+   commands::Slash,
+   names,
+   past,
 };
 mod shared;
 
 use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
    collections::{
       HashMap,
       hash_map::DefaultHasher,
@@ -20,40 +21,29 @@ use std::{
 };
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Tree,
-   Trouble,
    app,
-   commands::{
-      self,
-      Call,
-      Command,
-      Form,
-   },
+   commands,
+   commands::Call,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Menu,
       On,
       Row,
    },
+   options,
    options::{
-      self,
       Control,
       OptionRow,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   screen,
+   screen::Shown,
    store,
    view::{
       ButtonLook,
@@ -66,22 +56,16 @@ use velacord_sdk::{
 
 use crate::shared::{
    BLUE,
-   DAY_MS,
    GREEN,
    GREY,
    LIST_CAP,
+   ONE_DAY,
    RED,
    VIOLET,
    YELLOW,
-   cell_text,
    more_line,
    plural,
-   rows,
-   server_name,
    shorten,
-   snowflake,
-   stamp,
-   word,
 };
 
 const HISTORY_KEY: &str = "history";
@@ -97,7 +81,7 @@ const FIRST_SERVER_KEY: &str = "00000000000000000001";
 
 const HOOK_CREATE: u32 = 1;
 const HOOK_UPDATE: u32 = 2;
-const HOOK_DELETE: u32 = 3;
+const ON_DELETE: u32 = 3;
 const HOOK_LEARN: u32 = 4;
 const HOOK_SAVE: u32 = 5;
 const COMMAND: u32 = 6;
@@ -143,22 +127,14 @@ struct Page {
    guild:    Option<u64>,
 }
 
-#[derive(Default)]
-struct Held {
-   _hooks:   Vec<Listener>,
-   _command: Option<Command>,
-   _action:  Option<menus::Entry>,
-}
-
-thread_local! {
-   static SNAPSHOTS: RefCell<HashMap<u64, Snapshot>> = RefCell::default();
-   static FULL_WARNED: Flag<bool> = const { Flag::new(false) };
-   static HISTORY: RefCell<Option<Vec<Entry>>> = const { RefCell::new(None) };
-   static UNSAVED: Flag<usize> = const { Flag::new(0) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static KEEP_DAYS: Flag<u64> = const { Flag::new(30) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HELD: RefCell<Held> = RefCell::default();
+velacord_sdk::memory! {
+   SNAPSHOTS: HashMap<u64, Snapshot>;
+   FULL_WARNED: Cell<bool>;
+   HISTORY: Option<Vec<Entry>>;
+   UNSAVED: Cell<usize>;
+   SAVING: Cell<bool>;
+   KEEP_DAYS: Cell<u64> = 30;
+   PAGE: Option<Page>;
 }
 
 fn topic_of(text: &str) -> Topic {
@@ -187,7 +163,7 @@ fn with_history<R>(work: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
 }
 
 fn prune(history: &mut Vec<Entry>) {
-   let oldest = app::clock().saturating_sub(KEEP_DAYS.get() * DAY_MS);
+   let oldest = app::clock().saturating_sub(KEEP_DAYS.get() * ONE_DAY);
    history.retain(|entry| entry.at >= oldest);
    history.sort_by_key(|entry| std::cmp::Reverse(entry.at));
    history.truncate(MOST_ENTRIES);
@@ -201,11 +177,11 @@ fn save_now() {
    });
    if let Err(err) = store::write(HISTORY_KEY, &json) {
       app::warn(&format!("channel-history: saving: {}", err.name()));
-      screen::toast("Couldn't save the channel history");
+      screen::toast("The history of your channels wasn't saved");
    }
 }
 
-fn save_soon() {
+fn write_shortly() {
    if UNSAVED.get() >= SAVE_AFTER_CHANGES {
       save_now();
       return;
@@ -245,7 +221,7 @@ async fn learn_from_cache() {
    let mut cursor = FIRST_SERVER_KEY.to_owned();
    let mut learned = 0usize;
    loop {
-      let found = rows(
+      let found = past::rows(
          "SELECT k, json_extract(t, '$.name'), COALESCE(json_type(t, '$.topic'), 'text'), \
           COALESCE(json_extract(t, '$.topic'), \
           (SELECT json_extract(CAST(s.v AS TEXT), '$') FROM channel_topics s WHERE s.k = c.k)), \
@@ -256,35 +232,33 @@ async fn learn_from_cache() {
          vec![cursor.clone(), LEARN_CHUNK.to_string()],
       )
       .await;
-      let Some(last) = found.last().and_then(|row| cell_text(row.first())) else {
+      let Some(last) = found.last().and_then(|row| row.text(0)) else {
          break;
       };
       for row in &found {
-         let Some((guild, channel)) = cell_text(row.first()).and_then(|key| {
+         let Some((guild, channel)) = row.text(0).and_then(|key| {
             let (guild, channel) = key.split_once(':')?;
             Some((guild.parse::<u64>().ok()?, channel.parse::<u64>().ok()?))
          }) else {
             continue;
          };
-         let kind = cell_text(row.get(9)).and_then(|kind| kind.parse::<u64>().ok());
+         let kind = row.number::<u64>(9);
          if guild == 0 || kind.is_some_and(|kind| SKIPPED_KINDS.contains(&kind)) {
             continue;
          }
-         let present = |index: usize| cell_text(row.get(index)).is_some();
-         let topic = present(2).then(|| topic_of(&cell_text(row.get(3)).unwrap_or_default()));
-         let slow = present(4).then(|| {
-            cell_text(row.get(5))
-               .and_then(|slow| slow.parse::<u64>().ok())
-               .unwrap_or(0)
+         let present = |index: usize| row.text(index).is_some();
+         let topic = present(2).then(|| topic_of(&row.text(3).unwrap_or_default()));
+         let slow = present(4).then(|| row.number::<u64>(5).unwrap_or(0));
+         let nsfw = present(6).then(|| {
+            row.text(7)
+               .is_some_and(|nsfw| nsfw == "1" || nsfw == "true")
          });
-         let nsfw = present(6)
-            .then(|| cell_text(row.get(7)).is_some_and(|nsfw| nsfw == "1" || nsfw == "true"));
-         let overwrites = cell_text(row.get(8)).and_then(|count| count.parse::<usize>().ok());
+         let overwrites = row.number::<usize>(8);
          remember(
             channel,
             Snapshot {
                guild,
-               name: cell_text(row.get(1)).unwrap_or_default(),
+               name: row.text(1).unwrap_or_default(),
                topic,
                slow,
                nsfw,
@@ -316,7 +290,7 @@ fn snapshot_from(json: &Tree, guild: u64) -> Snapshot {
       .map(|list| list.items().len());
    Snapshot {
       guild,
-      name: word(json, "name").unwrap_or_default(),
+      name: json.word("name").unwrap_or_default(),
       topic,
       slow,
       nsfw,
@@ -416,7 +390,7 @@ async fn record(guild: u64, channel: u64, name: &str, changes: Vec<(String, Stri
    if changes.is_empty() {
       return;
    }
-   let server = server_name(guild)
+   let server = names::server(guild)
       .await
       .unwrap_or_else(|| format!("Server {guild}"));
    let at = app::clock();
@@ -437,7 +411,7 @@ async fn record(guild: u64, channel: u64, name: &str, changes: Vec<(String, Stri
       history.truncate(MOST_ENTRIES);
    });
    UNSAVED.set(UNSAVED.get() + count);
-   save_soon();
+   write_shortly();
    redraw();
 }
 
@@ -455,10 +429,10 @@ fn kind_words(json: &Tree) -> &'static str {
 
 async fn on_event(tag: u32, payload: &Heard) {
    let json = payload;
-   let Some(channel) = snowflake(json.at("id")) else {
+   let Some(channel) = json.id("id") else {
       return;
    };
-   let Some(guild) = snowflake(json.at("guild_id")).or_else(|| payload.guild()) else {
+   let Some(guild) = json.guild().or_else(|| payload.guild()) else {
       return;
    };
    if json
@@ -480,7 +454,7 @@ async fn on_event(tag: u32, payload: &Heard) {
          )])
          .await;
       },
-      HOOK_DELETE => {
+      ON_DELETE => {
          let old = SNAPSHOTS.with_borrow_mut(|known| known.remove(&channel));
          let name = old
             .map(|old| old.name)
@@ -533,7 +507,7 @@ fn entry_node(entry: &Entry) -> Option<Node> {
    build::add(
       &card,
       build::text(
-         &format!("{} · {}", stamp(entry.at), entry.server),
+         &format!("{} · {}", clock::long_stamp(entry.at), entry.server),
          Lettering::Quiet,
       ),
    );
@@ -601,7 +575,7 @@ async fn open_history(guild: Option<u64>) {
       Some(guild) => {
          format!(
             "Channel history in {}",
-            server_name(guild)
+            names::server(guild)
                .await
                .unwrap_or_else(|| "this server".to_owned())
          )
@@ -678,26 +652,19 @@ async fn clear_history() {
    screen::toast("History cleared");
 }
 
-fn define_settings() {
-   options::show(&[OptionRow {
-      key:     KEEP_DAYS_KEY.to_owned(),
-      title:   "Keep entries for (days)".to_owned(),
-      about:   Some("Older changes are removed from the history".to_owned()),
-      control: Control::Number(DEFAULT_KEEP_DAYS),
-   }]);
+fn set_up_settings() {
+   options::show(&[OptionRow::of(
+      [
+         KEEP_DAYS_KEY,
+         "Keep entries for (days)",
+         "Older changes are removed from the history",
+      ],
+      Control::Number(DEFAULT_KEEP_DAYS),
+   )]);
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Channel history".to_owned(),
-         icon:   Some(Icon::Named("Clock".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: false,
-      children:   Vec::new(),
-   }
+fn row_for_menu() -> Row {
+   Row::new("Channel history", "Clock")
 }
 
 struct ChannelHistory;
@@ -711,50 +678,23 @@ struct ChannelHistory;
 )]
 impl Plugin for ChannelHistory {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       KEEP_DAYS.set(read_keep_days());
       let all = Only::ALL;
-      let mut held = Held::default();
       for (hook, event) in [
          (HOOK_CREATE, events::Event::ChannelCreate.name()),
          (HOOK_UPDATE, events::Event::ChannelUpdate.name()),
-         (HOOK_DELETE, events::Event::ChannelDelete.name()),
+         (ON_DELETE, events::Event::ChannelDelete.name()),
       ] {
-         held._hooks.push(
-            events::listen(hook, event, all)
-               .map_err(|err| format!("{event} is not available: {err:?}"))?,
-         );
+         events::listen(hook, event, all).needed(&format!("{event} can't be followed here"))?;
       }
-      match commands::add(
-         COMMAND,
+      Slash::new(
          "channelhistory",
          "Show recent channel changes in your servers",
-         None,
-         &Form::Words,
-      ) {
-         Ok(command) => held._command = Some(command),
-         Err(err) => app::note(&format!("channel-history: no command: {}", err.name())),
-      }
-      let entry = menu_row();
-      let action = match menus::add(MENU, On::Guild, &entry) {
-         Err(Trouble::OtherSystem) => {
-            menus::add(MENU, Menu::Message, &Row {
-               asks_first: true,
-               ..entry
-            })
-         },
-         placed => placed,
-      };
-      match action {
-         Ok(action) => held._action = Some(action),
-         Err(err) => {
-            app::note(&format!(
-               "channel-history: no server menu row: {}",
-               err.name()
-            ))
-         },
-      }
-      HELD.set(held);
+      )
+      .offer(COMMAND);
+      menus::add_somewhere(MENU, On::Guild, row_for_menu())
+         .offer("the menu of servers stays without its row");
       app::later(HOOK_LEARN, 0);
       Ok(())
    }

@@ -1,7 +1,6 @@
 use std::{
    slice,
    str::FromStr,
-   sync::OnceLock,
 };
 
 use phoenix_hook::image::Image;
@@ -10,31 +9,36 @@ use phoenix_sigs::{
    locate::counts::{
       self,
       Badges,
-      FRIENDS_BADGE,
-      MESSAGE_REQUESTS_BADGE,
+      FRIENDS_MARK,
+      REQUESTS_MARK,
       TALLIES,
    },
 };
 
 use crate::{
-   accessories::invalidate_discord_windows,
-   detour::{
-      Original,
-      function_at,
+   accessories::redraw_all_windows,
+   detour::Original,
+   gpui::{
+      Make1,
+      Make2,
    },
    located::{
       self,
       LazyMap,
+      OrWarn as _,
       PENDING_COUNTS,
    },
-   switches::Flag,
+   switches::{
+      Chosen,
+      Flag,
+   },
 };
 
-type NamedBadgeFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u32, usize, usize) -> *mut u8;
-type RowBadgeFn = unsafe extern "C" fn(*mut u8, u32, usize) -> *mut u8;
-type CountFn = unsafe extern "C" fn(*const u8) -> u32;
-type HomeBadgeFn = unsafe fn(*const u8, usize) -> (u32, u32);
-type TallyFn = unsafe extern "C" fn(*mut Tally, *const u8) -> *mut Tally;
+type NamedBadgeCall = unsafe extern "C" fn(*mut u8, *const u8, usize, u32, usize, usize) -> *mut u8;
+type RowBadgeCall = Make2<u8, u32, usize>;
+type CountCall = unsafe extern "C" fn(*const u8) -> u32;
+type HomeBadgeCall = unsafe fn(*const u8, usize) -> (u32, u32);
+type TallyCall = Make1<Tally, *const u8>;
 
 #[repr(C)]
 struct Tally {
@@ -54,18 +58,18 @@ const REQUESTS: usize = Count::MessageRequests as usize;
 const NO_BADGE: u32 = 0;
 const NUMBER: u32 = 2;
 
-const NAMED_BADGES: [NamedBadgeFn; 2] = [named_badge::<0>, named_badge::<1>];
-const TALLY_FNS: [TallyFn; TALLIES] = [tally::<0>, tally::<1>];
+const NAMED_BADGES: [NamedBadgeCall; 2] = [named_badge::<0>, named_badge::<1>];
+const TALLY_FNS: [TallyCall; TALLIES] = [tally::<0>, tally::<1>];
 
-static HIDDEN: [Flag; 2] = [const { Flag::off() }; 2];
-static NAMED_BADGE: [Original<NamedBadgeFn>; 2] = [const { Original::new() }; 2];
-static ROW_BADGE: [Original<RowBadgeFn>; 2] = [const { Original::new() }; 2];
-static FRIEND_COUNT: Original<CountFn> = Original::new();
-static REQUEST_COUNT: OnceLock<CountFn> = OnceLock::new();
-static HOME_COUNT: Original<CountFn> = Original::new();
+static HIDDEN: Chosen = Chosen::none();
+static NAMED_BADGE: [Original<NamedBadgeCall>; 2] = [const { Original::new() }; 2];
+static BADGE_OF_ROW: [Original<RowBadgeCall>; 2] = [const { Original::new() }; 2];
+static FRIEND_COUNT: Original<CountCall> = Original::new();
+static REQUEST_COUNT: Original<CountCall> = Original::new();
+static COUNT_AT_HOME: Original<CountCall> = Original::new();
 static HOME_ADDS_FRIENDS: Flag = Flag::off();
-static HOME_BADGE: Original<HomeBadgeFn> = Original::new();
-static TALLY: [Original<TallyFn>; TALLIES] = [const { Original::new() }; TALLIES];
+static BADGE_AT_HOME: Original<HomeBadgeCall> = Original::new();
+static TALLY: [Original<TallyCall>; TALLIES] = [const { Original::new() }; TALLIES];
 
 impl FromStr for Count {
    type Err = ();
@@ -81,12 +85,8 @@ impl FromStr for Count {
    }
 }
 
-fn is_hidden(count: usize) -> bool {
-   HIDDEN[count].is_on()
-}
-
 fn shown(count: usize, number: u32) -> u32 {
-   if is_hidden(count) { 0 } else { number }
+   if HIDDEN.has(1 << count) { 0 } else { number }
 }
 
 const WHAT: &str = "pending counts";
@@ -100,15 +100,19 @@ fn place(found: Found<usize>, hook: impl FnOnce(usize) -> bool) {
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = match PENDING_COUNTS.get(ix) {
-      Ok(found) => found,
-      Err(err) => return log::warn!("{WHAT}: {err}, the counts stay"),
+   let Some(found) = PENDING_COUNTS
+      .get(ix)
+      .or_warn(WHAT, "counts are left alone")
+   else {
+      return;
    };
-   let home_count_at = located::get("counts::home_count", || counts::home_count(ix, &found));
-   let home_badge_at = located::get("counts::home_badge", || counts::home_badge(ix, &found));
-   let tallies = located::get("counts::relationship_counts", || {
-      counts::relationship_counts(ix)
+   let home_count_at = located::get("counts::count_at_home", || {
+      counts::count_at_home(ix, &found)
    });
+   let home_badge_at = located::get("counts::badge_at_home", || {
+      counts::badge_at_home(ix, &found)
+   });
+   let tallies = located::get("counts::friend_tallies", || counts::friend_tallies(ix));
    unsafe {
       match &found.badges {
          Badges::ById(places) => {
@@ -118,52 +122,39 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
          },
          Badges::PerRow(rows) => {
             place(Ok(rows.friends), |at| {
-               ROW_BADGE[FRIENDS].at_builder(image, at, row_badge::<FRIENDS>, WHAT)
+               BADGE_OF_ROW[FRIENDS].at_builder(image, at, badge_of_row::<FRIENDS>, WHAT)
             });
             place(Ok(rows.requests), |at| {
-               ROW_BADGE[REQUESTS].at_builder(image, at, row_badge::<REQUESTS>, WHAT)
+               BADGE_OF_ROW[REQUESTS].at_builder(image, at, badge_of_row::<REQUESTS>, WHAT)
             });
          },
       }
       place(Ok(found.counters.friends), |at| {
          FRIEND_COUNT.at_entry(image, at, friend_count, WHAT)
       });
-      REQUEST_COUNT.get_or_init(|| function_at(found.counters.requests));
+      REQUEST_COUNT.point_at(found.counters.requests);
       place(
          home_count_at.map(|home| {
             HOME_ADDS_FRIENDS.turn(!home.calls_counter);
             home.func
          }),
-         |at| HOME_COUNT.at_entry(image, at, home_count, WHAT),
+         |at| COUNT_AT_HOME.at_entry(image, at, count_at_home, WHAT),
       );
       if !home_badge_at.as_ref().is_ok_and(|home| home.calls_counter) {
          place(home_badge_at.map(|home| home.func), |at| {
-            HOME_BADGE.at_entry(image, at, home_badge, WHAT)
+            BADGE_AT_HOME.at_entry(image, at, badge_at_home, WHAT)
          });
       }
-      match tallies {
-         Ok(places) => {
-            for ((original, own), at) in TALLY.iter().zip(TALLY_FNS).zip(places) {
-               place(Ok(at), |at| original.at_builder(image, at, own, WHAT));
-            }
-         },
-         Err(err) => log::warn!("{WHAT}: {err}"),
+      let tallies = tallies.or_warn(WHAT, "").into_iter().flatten();
+      for ((original, own), at) in TALLY.iter().zip(TALLY_FNS).zip(tallies) {
+         place(Ok(at), |at| original.at_builder(image, at, own, WHAT));
       }
    }
 }
 
 pub fn hide(hidden: impl IntoIterator<Item = Count>) {
-   let mut wanted = [false; 2];
-   for count in hidden {
-      wanted[count as usize] = true;
-   }
-   let changed = HIDDEN
-      .iter()
-      .zip(wanted)
-      .filter(|(flag, on)| flag.turn(*on))
-      .count();
-   if changed > 0 {
-      invalidate_discord_windows();
+   if HIDDEN.choose(hidden.into_iter().map(|count| 1 << count as u8)) {
+      redraw_all_windows();
    }
 }
 
@@ -177,34 +168,34 @@ unsafe extern "C" fn named_badge<const N: usize>(
 ) -> *mut u8 {
    let build = NAMED_BADGE[N].function();
    let which = match unsafe { slice::from_raw_parts(name, name_span) } {
-      FRIENDS_BADGE => Some(FRIENDS),
-      MESSAGE_REQUESTS_BADGE => Some(REQUESTS),
+      FRIENDS_MARK => Some(FRIENDS),
+      REQUESTS_MARK => Some(REQUESTS),
       _ => None,
    };
    let number = which.map_or(number, |which| shown(which, number));
    unsafe { build(out, name, name_span, number, cx, window) }
 }
 
-unsafe extern "C" fn row_badge<const COUNT: usize>(
+unsafe extern "C" fn badge_of_row<const COUNT: usize>(
    out: *mut u8,
    number: u32,
    flag: usize,
 ) -> *mut u8 {
-   let build = ROW_BADGE[COUNT].function();
+   let build = BADGE_OF_ROW[COUNT].function();
    unsafe { build(out, shown(COUNT, number), flag) }
 }
 
 unsafe extern "C" fn friend_count(store: *const u8) -> u32 {
-   if is_hidden(FRIENDS) {
+   if HIDDEN.has(1 << FRIENDS) {
       return 0;
    }
    let count = FRIEND_COUNT.function();
    unsafe { count(store) }
 }
 
-fn without(which: usize, count: Option<CountFn>, store: *const u8, total: u32) -> u32 {
+fn without(which: usize, count: Option<CountCall>, store: *const u8, total: u32) -> u32 {
    match count {
-      Some(count) if is_hidden(which) => total.saturating_sub(unsafe { count(store) }),
+      Some(count) if HIDDEN.has(1 << which) => total.saturating_sub(unsafe { count(store) }),
       _ => total,
    }
 }
@@ -213,19 +204,19 @@ fn without_friends(store: *const u8, total: u32) -> u32 {
    without(FRIENDS, FRIEND_COUNT.known(), store, total)
 }
 
-unsafe extern "C" fn home_count(store: *const u8) -> u32 {
-   let count = HOME_COUNT.function();
+unsafe extern "C" fn count_at_home(store: *const u8) -> u32 {
+   let count = COUNT_AT_HOME.function();
    let all = unsafe { count(store) };
    let total = if HOME_ADDS_FRIENDS.is_on() {
       without_friends(store, all)
    } else {
       all
    };
-   without(REQUESTS, REQUEST_COUNT.get().copied(), store, total)
+   without(REQUESTS, REQUEST_COUNT.known(), store, total)
 }
 
-unsafe fn home_badge(store: *const u8, rest: usize) -> (u32, u32) {
-   let badge = HOME_BADGE.function();
+unsafe fn badge_at_home(store: *const u8, rest: usize) -> (u32, u32) {
+   let badge = BADGE_AT_HOME.function();
    match unsafe { badge(store, rest) } {
       (NUMBER, number) => {
          let left = without_friends(store, number);
@@ -238,7 +229,7 @@ unsafe fn home_badge(store: *const u8, rest: usize) -> (u32, u32) {
 unsafe extern "C" fn tally<const N: usize>(out: *mut Tally, store: *const u8) -> *mut Tally {
    let count = TALLY[N].function();
    let written = unsafe { count(out, store) };
-   if is_hidden(FRIENDS) {
+   if HIDDEN.has(1 << FRIENDS) {
       let tally = unsafe { &mut *out };
       tally.summed += std::mem::take(&mut tally.incoming);
    }
@@ -248,6 +239,8 @@ unsafe extern "C" fn tally<const N: usize>(out: *mut Tally, store: *const u8) ->
 #[cfg(test)]
 mod tests {
    use super::*;
+   #[cfg(target_arch = "x86_64")]
+   use crate::detour::function_at;
 
    #[test]
    fn names_from_plugins_are_known() {
@@ -279,9 +272,9 @@ mod tests {
       unsafe fn ours(_: *const u8, _: usize) -> (u32, u32) {
          (2, 9)
       }
-      let badge: HomeBadgeFn = function_at(discords as *const () as usize);
+      let badge: HomeBadgeCall = function_at(discords as *const () as usize);
       assert_eq!(unsafe { badge(std::ptr::null(), 0) }, (2, 7));
-      let same: HomeBadgeFn = ours;
+      let same: HomeBadgeCall = ours;
       assert_eq!(unsafe { same(std::ptr::null(), 0) }, (2, 9));
       assert_eq!(sum_of_ours(), 2 | 9 << 32);
    }

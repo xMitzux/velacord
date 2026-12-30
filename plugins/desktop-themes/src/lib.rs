@@ -1,23 +1,20 @@
 mod on_light;
 mod palettes;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   looks,
    looks::{
-      self,
       Look,
       LookTrouble,
    },
+   options,
    options::{
-      self,
       Choice,
       Control,
       Offer,
@@ -38,14 +35,13 @@ struct Worn {
    look:   Option<Look>,
 }
 
-thread_local! {
-   static WORN: RefCell<Worn> = RefCell::default();
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   WORN: Worn;
 }
 
 fn reason(err: LookTrouble) -> String {
    match err {
-      LookTrouble::OtherSystem => "this Discord version can't be themed".to_owned(),
+      LookTrouble::OtherSystem => "themes don't work with this Discord".to_owned(),
       LookTrouble::Failed(reason) => reason,
    }
 }
@@ -82,7 +78,7 @@ fn look_of(picked: &str) -> Result<Option<Look>, String> {
    let look = if let Some(file) = picked.strip_prefix(FILE) {
       looks::use_theme(file)
    } else {
-      let css = palettes::css(picked).ok_or_else(|| format!("there is no theme \"{picked}\""))?;
+      let css = palettes::css(picked).ok_or_else(|| format!("no theme is called \"{picked}\""))?;
       looks::style(&css)
    };
    look.map(Some).map_err(reason)
@@ -100,7 +96,7 @@ fn wear(picked: String) -> Result<(), String> {
    Ok(())
 }
 
-fn show_folder() {
+fn reveal_folder() {
    if let Err(err) = looks::open_themes() {
       let why = reason(err);
       app::warn(&format!("the themes folder can't be opened: {why}"));
@@ -126,34 +122,24 @@ impl Plugin for DesktopThemes {
          },
       };
       options::show(&[
-         OptionRow {
-            key:         THEME.to_owned(),
-            title:       "Theme".to_owned(),
-            about: Some("A finished theme or one of your own files from the themes folder".to_owned()),
-            control:        Control::Choice(Choice {
+         OptionRow::of(
+            [
+               THEME,
+               "Theme",
+               "A finished theme or one of your own files from the themes folder",
+            ],
+            Control::Choice(Choice {
                offers: options,
-               usual: OFF.to_owned(),
+               usual:  OFF.to_owned(),
             }),
-         },
-         OptionRow {
-            key:         FOLDER.to_owned(),
-            title:       "Open themes folder".to_owned(),
-            about: Some(
-               "Put your .theme.css files here, then turn the plugin off and on to see them in the list".to_owned(),
-            ),
-            control:        Control::Button(None),
-         },
+         ),
+         OptionRow::button([
+            FOLDER,
+            "Show the Themes Folder",
+            "Put your .theme.css files here, then turn the plugin off and on to see them in the list",
+         ]),
       ]);
-      let command = commands::add(
-         0u32,
-         "themes-folder",
-         "Open the folder for your own themes",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /themes-folder: {}", err.name())))
-      .ok();
-      COMMAND.set(command);
+      Slash::new("themes-folder", "Open the folder for your own themes").offer(0u32);
       if let Err(why) = wear(picked()) {
          app::warn(&format!("the theme can't be shown: {why}"));
       }
@@ -172,12 +158,12 @@ impl Plugin for DesktopThemes {
 
    async fn pressed(key: String) {
       if key == FOLDER {
-         show_folder();
+         reveal_folder();
       }
    }
 
    async fn run(_tag: u32, _call: Call) -> commands::Answer {
-      show_folder();
+      reveal_folder();
       commands::Answer::Nothing
    }
 }

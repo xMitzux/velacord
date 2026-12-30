@@ -16,13 +16,8 @@ use phoenix_runtime::{
    wasm_decorates,
 };
 
-#[cfg(any(x86_desktop, target_os = "macos"))]
-use crate::redraw::{
-   self,
-   Target,
-};
 use crate::{
-   accessories::RenderedAccessory,
+   accessories::DrawnExtra,
    answers::Answers,
    detour::Original,
    gpui::{
@@ -33,8 +28,13 @@ use crate::{
    located::{
       self,
       LazyMap,
+      OrWarn,
    },
-   members::MIN_SNOWFLAKE,
+   members::OLDEST_ID,
+   redraw::{
+      self,
+      Target,
+   },
 };
 
 type Rows = Vec<Vec<Piece>>;
@@ -48,22 +48,21 @@ static SHOWN: AtomicU64 = AtomicU64::new(0);
 static ROWS: Answers<Rows, 4096> = Answers::new("velacord-server-tooltips", find_rows);
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   if !gpui::supports_accessories() {
-      log::warn!("server tooltip: GPUI text/push primitives unavailable, skipping");
+   if !gpui::can_take_extras() {
+      log::warn!("server hint: text and children can't be added here");
       return;
    }
-   gpui::locate_svg(ix);
-   let found = match located::SERVER_TOOLTIP.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("server tooltip: {err}");
-         return;
-      },
+   gpui::find_svg_parts(ix);
+   let Some(found) = located::SERVER_TOOLTIP
+      .get(ix)
+      .or_warn("server tooltip", "")
+   else {
+      return;
    };
    SERVER.get_or_init(|| found.guild);
    if unsafe { RENDER.at_builder(image, found.render, render, "server tooltip") } {
       log::info!(
-         "server tooltip: hooked @ {:#x}, server id at self+{:#x}",
+         "server hint: following it at {:#x}, the server's id is at +{:#x}",
          found.render,
          found.guild
       );
@@ -83,13 +82,7 @@ pub fn redecorate(server: Option<u64>) {
 }
 
 fn redraw_for(server: u64) {
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   redraw::invalidate_or_fallback(&[Target::ServerTooltip(server)]);
-   #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   {
-      let _ = server;
-      crate::accessories::invalidate_discord_windows();
-   }
+   redraw::redraw_somehow(&[Target::ServerTooltip(server)]);
 }
 
 fn find_rows(servers: Vec<u64>) {
@@ -103,7 +96,7 @@ fn find_rows(servers: Vec<u64>) {
       let rendered = wasm_decorate(Decoration::ServerTooltip, server);
       let rows = rendered.iter().map(|rendered| {
          let pieces = rendered.pieces.iter();
-         pieces.map(RenderedAccessory::piece_of).collect::<Vec<_>>()
+         pieces.map(DrawnExtra::part_for).collect::<Vec<_>>()
       });
       let rows = rows.flat_map(short_rows).collect();
       if ROWS.settle(server, turn, rows) && SHOWN.load(Ordering::Acquire) == server {
@@ -171,40 +164,39 @@ fn short_rows(row: Vec<Piece>) -> Rows {
    rows.collect()
 }
 
+fn rows_now(server: u64) -> Option<Rows> {
+   let has_opened = SHOWN.swap(server, Ordering::AcqRel) != server;
+   if !is_drawn_on() {
+      return None;
+   }
+   if has_opened {
+      ROWS.request_anew(server);
+   }
+   ROWS.get(server, Vec::clone).filter(|rows| !rows.is_empty())
+}
+
 unsafe extern "C" fn render(
    out: *mut RawElement,
    tooltip: *const u8,
    window: *mut c_void,
    app: *mut c_void,
 ) -> *mut RawElement {
-   const FONT_PX: f32 = 16.0;
+   const FONT_HEIGHT: f32 = 16.0;
    const FONT_WEIGHT: f32 = 600.0;
 
    let drawn = unsafe { RENDER.function()(out, tooltip, window, app) };
-   let Some(&server) = SERVER.get().filter(|_| !tooltip.is_null()) else {
-      return drawn;
-   };
-   let server = unsafe { tooltip.offset(server).cast::<u64>().read_unaligned() };
-   if server < MIN_SNOWFLAKE {
-      return drawn;
-   }
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe {
-      redraw::capture(Target::ServerTooltip(server), window);
-   }
-   let has_opened = SHOWN.swap(server, Ordering::AcqRel) != server;
-   if !is_drawn_on() {
-      return drawn;
-   }
-   if has_opened {
-      ROWS.ask_again(server);
-   }
-   let rows = ROWS.get(server, Vec::clone);
-   if let Some(rows) = rows.filter(|rows| !rows.is_empty()) {
-      let has_text = unsafe { out.cast::<usize>().read_unaligned() } != 0;
-      gpui::with_app(app, || {
-         gpui::wrap_with_rows(out, has_text, &rows, FONT_PX, Some(FONT_WEIGHT));
-      });
+   let field = SERVER.get().filter(|_| !tooltip.is_null());
+   let server = field.map_or(0, |&field| unsafe {
+      tooltip.offset(field).cast::<u64>().read_unaligned()
+   });
+   if server >= OLDEST_ID {
+      unsafe { redraw::capture(Target::ServerTooltip(server), window) };
+      if let Some(rows) = rows_now(server) {
+         let has_text = unsafe { out.cast::<usize>().read_unaligned() } != 0;
+         gpui::inside_app(app, || {
+            gpui::enclose_with_rows(out, has_text, &rows, FONT_HEIGHT, Some(FONT_WEIGHT));
+         });
+      }
    }
    drawn
 }

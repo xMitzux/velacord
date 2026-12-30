@@ -6,9 +6,9 @@ use crate::{
       Knob,
    },
    spec::{
+      LightOrDark,
       ThemeAbout,
-      ThemeMode,
-      ThemeSpec,
+      ThemePlan,
    },
    variables::{
       outside_brackets,
@@ -157,7 +157,7 @@ fn blocks(mut text: &str) -> impl Iterator<Item = (&str, &str)> {
    })
 }
 
-fn read_blocks(text: &str, outer: Modes, nested: usize, theme: &mut ThemeSpec) -> bool {
+fn read_blocks(text: &str, outer: Modes, nested: usize, theme: &mut ThemePlan) -> bool {
    let mut any = false;
    for (head, body) in blocks(text) {
       any = true;
@@ -190,8 +190,8 @@ fn draws_a_background(css: &str) -> bool {
    })
 }
 
-pub fn read(css: &str) -> ThemeSpec {
-   let mut theme = ThemeSpec::default();
+pub fn read(css: &str) -> ThemePlan {
+   let mut theme = ThemePlan::default();
    let mut plain = String::with_capacity(css.len());
    let mut rest = css;
    while let Some((before, comment)) = rest.split_once("/*") {
@@ -226,7 +226,7 @@ impl ThemeAbout {
             "author" => self.author = self.author.take().or_else(text),
             "version" => self.version = self.version.take().or_else(text),
             "source" | "website" => self.source = self.source.take().or_else(text),
-            "mode" => self.mode = self.mode.or_else(|| ThemeMode::named(value)),
+            "mode" => self.mode = self.mode.or_else(|| LightOrDark::named(value)),
             "param" => params::add(&mut self.params, Knob::read(value)),
             _ => {},
          }
@@ -334,7 +334,7 @@ mod tests {
       );
       assert_eq!(
          (meta.description, meta.mode, meta.params.len()),
-         (None, Some(ThemeMode::Dark), 1)
+         (None, Some(LightOrDark::Dark), 1)
       );
       assert_eq!(theme.root["--a"], "1");
       assert_eq!(theme.root.len(), 1);

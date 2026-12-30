@@ -9,11 +9,11 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-pub use install::script_value;
+pub use install::value_in_script;
 pub use install::{
-   install_loader,
-   installs_loader,
-   refresh_launcher,
+   does_place_loader,
+   place_loader,
+   renew_launcher,
 };
 use phoenix_runtime::update::{
    self,
@@ -36,7 +36,7 @@ use crate::{
    },
 };
 
-const TITLE: &str = "Velacord - Patch Error";
+const TITLE: &str = "Velacord can't patch this Discord";
 
 pub fn start() {
    static ASKED: AtomicBool = AtomicBool::new(false);
@@ -53,28 +53,28 @@ pub fn start() {
 fn talk() -> Result<(), String> {
    let broken = format!(
       "Velacord {VERSION} could not patch this Discord build:\n\n{}",
-      listed(&health::snapshot().critical_failures())
+      listed(&health::snapshot().worst_failures())
    );
    if let Loader::Development(path) = managed::loader() {
       let from = path
          .as_ref()
          .map_or_else(String::new, |path| format!(" ({})", path.display()));
       return Err(format!(
-         "{broken}\n\nThis is a development build{from}, which Velacord does not update. Build a \
-          newer one, or start Discord through the installed Velacord launcher."
+         "{broken}\n\nYou run a build of your own{from}, so Velacord leaves it alone. Build it \
+          again from newer code, or open Discord with the installed launcher."
       ));
    }
    let question = format!(
-      "{broken}\n\nDiscord most likely updated before Velacord did. Check for a Velacord update \
-       and install it now?"
+      "{broken}\n\nDiscord has probably updated itself ahead of Velacord. Look for a new Velacord \
+       now and install it?"
    );
    if !confirm(TITLE, &question) {
-      log::info!("recovery: update declined");
+      log::info!("recovery: no update wanted");
       return Ok(());
    }
 
-   let update = update::check_blocking().map_err(|err| {
-      log::info!("recovery: update check: {err}");
+   let update = update::look_and_wait().map_err(|err| {
+      log::info!("recovery: looking for an update: {err}");
       "Couldn't reach the Velacord update server right now.\n\nCheck your internet connection and \
        try again later from the Velacord tray menu."
          .to_owned()
@@ -82,25 +82,28 @@ fn talk() -> Result<(), String> {
    let update = update.unwrap_or_default();
    let version = update.loader.as_deref().ok_or_else(|| {
       format!(
-         "Velacord {VERSION} is already the latest release. Discord likely updated before a \
-          Velacord build for it shipped.\n\nUntil one does, start Velacord in access-gate-only \
-          mode (--gate-only) to use Discord without plugins, or wait for an update."
+         "You already have the newest Velacord, {VERSION}. Discord has probably updated itself \
+          before a Velacord for it was out.\n\nUntil then you can wait, or start Velacord with \
+          --gate-only and use Discord without plugins."
       )
    })?;
-   install_loader(version, &update).map_err(|err| {
+   place_loader(version, &update).map_err(|err| {
       log::error!("recovery: {err}");
-      format!("Installing Velacord {version} failed: {err}")
+      format!("Velacord {version} couldn't be installed: {err}")
    })?;
-   let left_out = update::stage_plugins(version, &update);
+   let left_out = update::lay_plugins_ready(version, &update);
    if !left_out.is_empty() {
-      log::warn!("recovery: plugins not staged: {}", left_out.join("; "));
+      log::warn!(
+         "recovery: these plugins aren't ready: {}",
+         left_out.join("; ")
+      );
    }
-   refresh_launcher();
-   log::info!("recovery: installed Velacord {version}, restarting");
+   renew_launcher();
+   log::info!("recovery: Velacord {version} is in place, restarting now");
    restart().map_err(|err| {
       format!(
-         "Velacord updated to {version}, but Discord could not be restarted ({err}). Quit Discord \
-          and open Velacord again."
+         "Velacord {version} is in place, but Discord didn't restart ({err}). Quit it and open \
+          Velacord once more."
       )
    })
 }

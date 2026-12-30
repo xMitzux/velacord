@@ -8,6 +8,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{
+   fetch::Headers,
    remote::{
       self,
       Reply,
@@ -33,19 +34,16 @@ const SECRET_PATHS: [&str; 2] = ["/auth/", "/oauth2/"];
 const SECRET_KEYS: [&str; 2] = ["\"token\"", "\"password\""];
 const HIDDEN: &str = "[redacted]";
 
-type Headers = Vec<(String, String)>;
-
 fn shown(headers: &[(String, String)]) -> Headers {
-   let mut shown = headers.to_vec();
-   for (name, value) in &mut shown {
-      if SECRET_HEADERS
-         .iter()
-         .any(|secret| name.eq_ignore_ascii_case(secret))
-      {
-         HIDDEN.clone_into(value);
-      }
-   }
-   shown
+   let is_secret = |name: &str| {
+      let mut secrets = SECRET_HEADERS.iter();
+      secrets.any(|secret| name.eq_ignore_ascii_case(secret))
+   };
+   let shown = headers.iter().map(|(name, value)| {
+      let value = if is_secret(name) { HIDDEN } else { value };
+      (name.clone(), value.to_owned())
+   });
+   shown.collect()
 }
 
 #[derive(Clone, Serialize)]
@@ -57,14 +55,14 @@ struct Body {
 
 impl Body {
    fn new(path: &str, bytes: &[u8]) -> Self {
-      let start = &bytes[..bytes.len().min(MOST_OF_A_BODY)];
+      let (start, rest) = bytes.split_at(bytes.len().min(MOST_OF_A_BODY));
       let text = String::from_utf8_lossy(start);
       let secret = SECRET_PATHS.iter().any(|secret| path.starts_with(secret))
          || SECRET_KEYS.iter().any(|key| text.contains(key));
       Self {
          size:      bytes.len(),
          text:      secret.not().then(|| text.into_owned()),
-         truncated: start.len() < bytes.len(),
+         truncated: !rest.is_empty(),
       }
    }
 
@@ -190,7 +188,7 @@ pub fn start(method: &str, path: &str, headers: &[(String, String)], body: &[u8]
    remote::enabled().then(|| held(&LOG).add(time, method, path, headers, body))
 }
 
-pub fn sent_for_plugin(id: u64) {
+pub fn note_sent_by_plugin(id: u64) {
    held(&LOG).change(id, |exchange| exchange.plugin = true);
 }
 
@@ -220,7 +218,7 @@ pub fn clear() {
 pub fn list() -> Reply {
    let log = held(&LOG);
    let latest_first = log.exchanges.iter().rev();
-   remote::ok_json(&latest_first.map(Exchange::overview).collect::<Vec<_>>())
+   remote::answer_json(&latest_first.map(Exchange::overview).collect::<Vec<_>>())
 }
 
 #[must_use]
@@ -232,8 +230,8 @@ pub fn entry(id: &str) -> Reply {
       .iter()
       .find(|exchange| Some(exchange.id) == id)
    {
-      Some(exchange) => remote::ok_json(exchange),
-      None => remote::err("404 Not Found", "no such request in the log"),
+      Some(exchange) => remote::answer_json(exchange),
+      None => remote::err("404 Not Found", "the log has no request like that"),
    }
 }
 
@@ -247,7 +245,7 @@ mod tests {
    use super::*;
    use crate::discord;
 
-   const TOKEN: &str = "mfa.not-a-real-token-but-shaped-like-one";
+   const TOKEN: &str = "a login that only this test knows";
 
    fn pair(name: &str, value: &str) -> (String, String) {
       (name.to_owned(), value.to_owned())
@@ -272,9 +270,9 @@ mod tests {
          pair("Set-Cookie", TOKEN),
          pair("X-RateLimit-Remaining", "4"),
       ];
-      discord::log_response_headers(&watched, &received);
+      discord::note_response_headers(&watched, &received);
       let body = b"[{\"id\":\"2\"}]".to_vec();
-      assert_eq!(discord::run_response_hooks(watched, 200, body).0, 200);
+      assert_eq!(discord::tell_response_watchers(watched, 200, body).0, 200);
 
       let overview = read(list())[0].clone();
       assert_eq!(overview["path"], "/channels/1/messages?limit=50");

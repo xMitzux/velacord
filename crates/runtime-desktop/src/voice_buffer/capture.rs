@@ -85,7 +85,7 @@ unsafe extern "system" {
    fn QueryPerformanceFrequency(count: *mut i64) -> i32;
 }
 
-type ActivateFn = unsafe extern "system" fn(
+type ActivateCall = unsafe extern "system" fn(
    *const u16,
    *const Guid,
    *const Variant,
@@ -184,13 +184,13 @@ struct Handler {
 }
 
 static HANDLER_CALLS: HandlerCalls = HandlerCalls {
-   query:     handler_query,
+   query:     answer_query,
    add:       handler_add,
-   release:   handler_release,
+   release:   answer_release,
    activated: handler_activated,
 };
 
-unsafe extern "system" fn handler_query(
+unsafe extern "system" fn answer_query(
    this: *mut Handler,
    wanted: *const Guid,
    object: *mut *mut Handler,
@@ -211,7 +211,7 @@ unsafe extern "system" fn handler_add(this: *mut Handler) -> u32 {
    unsafe { &(*this).uses }.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn handler_release(this: *mut Handler) -> u32 {
+unsafe extern "system" fn answer_release(this: *mut Handler) -> u32 {
    let left = unsafe { &(*this).uses }.fetch_sub(1, Ordering::AcqRel) - 1;
    if left == 0 {
       drop(unsafe { Box::from_raw(this) });
@@ -244,7 +244,7 @@ fn discord_sound() -> Result<Com, String> {
    if activate.is_null() {
       return Err("this Windows can't record one program".to_owned());
    }
-   let activate = unsafe { std::mem::transmute::<*mut c_void, ActivateFn>(activate) };
+   let activate = unsafe { std::mem::transmute::<*mut c_void, ActivateCall>(activate) };
    let target = Target {
       kind:    PROCESS_LOOPBACK,
       process: std::process::id(),
@@ -277,7 +277,7 @@ fn discord_sound() -> Result<Com, String> {
    } else {
       false
    };
-   unsafe { handler_release(handler) };
+   unsafe { answer_release(handler) };
    let operation = Com::new(code, operation, "asking for Discord's sound")?;
    if !waited {
       return Err("Windows didn't answer in time".to_owned());
@@ -321,7 +321,7 @@ fn microphone(chosen: Option<&str>) -> Result<Com, String> {
                      devices.0, 5,
                   )(devices.0, id.as_ptr(), &raw mut device)
                };
-            Com::new(code, device, "the chosen microphone").ok()
+            Com::new(code, device, "your chosen microphone").ok()
          })
          .map_or_else(
             || {
@@ -332,7 +332,7 @@ fn microphone(chosen: Option<&str>) -> Result<Com, String> {
                         devices.0, 4,
                      )(devices.0, MICROPHONES, COMMUNICATION, &raw mut device)
                   };
-               Com::new(code, device, "the default microphone")
+               Com::new(code, device, "the one Windows uses")
             },
             Ok,
          )?;
@@ -348,7 +348,7 @@ fn microphone(chosen: Option<&str>) -> Result<Com, String> {
          &raw mut client,
       )
    };
-   Com::new(code, client, "opening the microphone")
+   Com::new(code, client, "getting at the microphone")
 }
 
 pub enum Source {

@@ -1,35 +1,46 @@
 use velacord_sdk_macros::Named;
 
-pub use crate::raw::velacord::api::screen::{
-   Dialog,
-   DialogSize,
-   Keys,
-   Note,
-   Panel,
-   PanelBar,
-   PanelButton,
-   PictureShape,
-   Shown,
-   Tab,
-   UserPanel,
-   add_panel,
-   ask,
-   copy,
-   folder_icon,
-   here,
-   moved,
-   notify,
-   open_dialog,
-   open_link,
-   open_page,
-   toast,
-   write,
-};
 use crate::{
    Trouble,
    menus::Choice,
    raw::velacord::api::screen,
    view::Node,
+};
+pub use crate::{
+   fixture::{
+      Fixed,
+      Fixture,
+   },
+   keys::{
+      Bound,
+      bind,
+      hold_shortcut,
+   },
+   raw::velacord::api::screen::{
+      Dialog,
+      DialogSize,
+      Keys,
+      Note,
+      Panel,
+      PanelBar,
+      PanelButton,
+      PictureShape,
+      Shown,
+      Tab,
+      UserPanel,
+      add_panel,
+      ask,
+      copy,
+      folder_icon,
+      here,
+      moved,
+      notify,
+      open_dialog,
+      open_link,
+      open_page,
+      toast,
+      write,
+   },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Named)]

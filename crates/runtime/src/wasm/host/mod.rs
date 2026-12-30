@@ -8,6 +8,7 @@ mod plugin;
 use std::{
    borrow::Cow,
    collections::BTreeMap,
+   fmt::Display,
    path::{
       Path,
       PathBuf,
@@ -40,8 +41,8 @@ use found::Found;
 use manifest::Manifest;
 pub(crate) use manifest::min_velacord;
 pub use manifest::{
-   grants_of,
-   version_of,
+   rights_in,
+   version_in,
 };
 pub(crate) use plugin::Plugin;
 use plugin::{
@@ -53,11 +54,11 @@ use wasmtime::component::InstancePre;
 use super::{
    Guest,
    Shared,
-   lists::wish,
    lock,
    options::value_of,
    session::{
       self,
+      Call,
       Clock,
       Live,
       Session,
@@ -65,8 +66,8 @@ use super::{
 };
 use crate::{
    Chosen,
-   PluginInfo,
-   ToggleError,
+   PluginFacts,
+   SwitchTrouble,
    lists::DmEvent,
    permissions::Permissions,
 };
@@ -75,30 +76,24 @@ const STARTING_MAY_TAKE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, flub::Error)]
 pub enum WasmError {
-   #[error("the wasm host is not running")]
+   #[error("plugins aren't running")]
    NotStarted,
-   #[error("{name}: {message}")]
-   Start { name: String, message: String },
-   #[error("{name}: the velacord:manifest section is missing or not JSON")]
-   Manifest { name: String },
-   #[error("{name}: not a component wasmtime can compile: {message}")]
-   Compile { name: String, message: String },
-   #[error("{name}: imports {import}, which no grant provides")]
-   UnknownImport { name: String, import: String },
-   #[error("{name}: needs Velacord {min} or newer")]
-   TooOld { name: String, min: String },
-   #[error("{name}: needs a newer Velacord ({detail})")]
-   TooNew { name: String, detail: String },
-   #[error("{name}: made for an older Velacord, it needs a new version")]
-   Outdated { name: String },
+   #[error("{0}: made for an older Velacord, it needs a new version")]
+   Outdated(String),
+   #[error("{name}: {why}")]
+   Plugin { name: String, why: String },
 }
 
 impl WasmError {
-   fn start(name: &str, why: impl ToString) -> Self {
-      Self::Start {
-         name:    name.to_owned(),
-         message: why.to_string(),
+   fn of(name: &str, why: impl ToString) -> Self {
+      Self::Plugin {
+         name: name.to_owned(),
+         why:  why.to_string(),
       }
+   }
+
+   fn not_compiled(name: &str, why: impl Display) -> Self {
+      Self::of(name, format!("wasmtime can't build this: {why}"))
    }
 }
 
@@ -133,22 +128,8 @@ pub fn host() -> Option<&'static Host> {
 }
 
 pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
-   if let Some(host) = host() {
-      return Ok(host);
-   }
-   let compiler = Compiler::new(home)?;
-   let no_thread = |err| WasmError::start("threads", err);
-   let clock = Clock::start(compiler.engine.clone()).map_err(no_thread)?;
-   session::start_exec().map_err(no_thread)?;
-   Ok(HOST.get_or_init(|| {
-      Host {
-         compiler,
-         clock,
-         plugins: Mutex::default(),
-         shipped: Mutex::default(),
-         outdated: Mutex::default(),
-      }
-   }))
+   let start = || Host::new(home).map(|host| HOST.get_or_init(|| host));
+   host().map_or_else(start, Ok)
 }
 
 type AllFound = BTreeMap<String, std::io::Result<Found>>;
@@ -183,14 +164,9 @@ fn set_aside(found: &mut AllFound, saved: Option<&Saved>) -> BTreeMap<String, bo
 }
 
 fn valid(name: &str, bytes: &[u8]) -> Result<(), WasmError> {
-   let broken = |message: String| {
-      WasmError::Compile {
-         name: name.to_owned(),
-         message,
-      }
-   };
+   let broken = |why: String| WasmError::not_compiled(name, why);
    if !wasmparser::Parser::is_component(bytes) {
-      return Err(broken("expected a WebAssembly component".to_owned()));
+      return Err(broken("this isn't a WebAssembly component".to_owned()));
    }
    let checked = wasmparser::Validator::new().validate_all(bytes);
    checked.map(drop).map_err(|err| broken(err.to_string()))
@@ -212,6 +188,20 @@ fn starting<'found>(found: &'found AllFound, saved: &Saved) -> Vec<Wanted<'found
 }
 
 impl Host {
+   fn new(home: &Path) -> Result<Self, WasmError> {
+      let no_thread = |err| WasmError::of("threads", err);
+      let compiler = Compiler::new(home)?;
+      let clock = Clock::start(compiler.engine.clone()).map_err(no_thread)?;
+      session::begin_login().map_err(no_thread)?;
+      Ok(Self {
+         compiler,
+         clock,
+         plugins: Mutex::default(),
+         shipped: Mutex::default(),
+         outdated: Mutex::default(),
+      })
+   }
+
    pub(super) const fn clock(&self) -> &Clock {
       &self.clock
    }
@@ -240,7 +230,7 @@ impl Host {
             .filter(unchanged)
       });
       bytes.map(Cow::Owned).ok_or_else(|| {
-         WasmError::start(
+         WasmError::of(
             name,
             "its file is gone or was changed. Restart Discord, or install it again from the \
              plugin catalog",
@@ -255,7 +245,7 @@ impl Host {
       choices: &Choices,
    ) -> Result<Checked, WasmError> {
       let manifest = Manifest::checked(name, bytes)?;
-      let permissions = grants_of(name, bytes)?;
+      let permissions = rights_in(name, bytes)?;
       let print = Print::of(bytes);
       let stays_off = manifest.platform.supported() && !manifest.wanted(choices.enabled);
       if stays_off && self.is_outdated(name) {
@@ -270,8 +260,8 @@ impl Host {
       self.check_code(name, print, manifest, || Ok(Cow::Borrowed(bytes)))
    }
 
-   pub(crate) fn compile_new(&self, plugins: &[(&str, Vec<u8>)], choices_path: &Path) {
-      let Ok(saved) = Saved::read(choices_path) else {
+   pub(crate) fn compile_new(&self, plugins: &[(&str, Vec<u8>)], file_of_choices: &Path) {
+      let Ok(saved) = Saved::read(file_of_choices) else {
          return;
       };
       let new = plugins
@@ -287,7 +277,7 @@ impl Host {
          let bytes = bytes.get(plugin.name).copied();
          bytes
             .map(Cow::Borrowed)
-            .ok_or_else(|| WasmError::start(plugin.name, "no code"))
+            .ok_or_else(|| WasmError::of(plugin.name, "no code"))
       });
    }
 
@@ -304,7 +294,7 @@ impl Host {
       } else {
          let bytes = bytes()?;
          valid(name, &bytes)?;
-         (Code::Foreign, grants_of(name, &bytes)?)
+         (Code::Foreign, rights_in(name, &bytes)?)
       };
       Ok(Checked {
          print,
@@ -344,10 +334,10 @@ impl Host {
       } else {
          self.check_code(name, found.print, manifest, || bytes(found.file))?
       };
-      Ok(self.load_checked(name, choices, checked, state.storage_path(name)))
+      Ok(self.load_after_check(name, choices, checked, state.file_in_storage(name)))
    }
 
-   pub(crate) fn load_checked(
+   pub(crate) fn load_after_check(
       &'static self,
       name: &str,
       choices: Choices,
@@ -388,11 +378,10 @@ impl Host {
       let session = Arc::new(session);
       let guest = Guest::new(&plugin.shared, &session);
       let mut store = session::store(&self.compiler.engine, guest);
-      session::arm(&mut store, STARTING_MAY_TAKE);
-      let ticking = self.clock.run();
-      let exports = futures::executor::block_on(code.instantiate_async(&mut store))
-         .and_then(|instance| Exports::load(&mut store, code, &instance));
-      drop(ticking);
+      let exports = session::within(&mut store, &self.clock, STARTING_MAY_TAKE, |store| {
+         futures::executor::block_on(code.instantiate_async(&mut *store))
+            .and_then(|instance| Exports::load(store, code, &instance))
+      });
       let exports = match exports {
          Ok(exports) => Arc::new(exports),
          Err(err) => {
@@ -402,26 +391,20 @@ impl Host {
       };
       store.data_mut().exports = Some(Arc::clone(&exports));
       if plugin.started(attempt, &session, Live { store, exports }) {
-         session.run(Box::new(|accessor, exports| {
-            Box::pin(async move {
-               if let Err(why) = exports.plugin.call_start(accessor).await? {
-                  accessor.with(|mut access| access.get().refused = Some(why));
-               }
-               Ok(())
-            })
-         }));
+         session.run(Call::Start);
       }
    }
 
    fn code_again(&self, plugin: &Plugin) -> Result<InstancePre<Guest>, WasmError> {
       let (name, print) = (&plugin.shared.name, &plugin.print);
-      let file = crate::state().map(|state| state.plugins_dir().join(format!("{name}.wasm")));
+      let file =
+         crate::state().map(|state| state.folder_for_plugins().join(format!("{name}.wasm")));
       let bytes = || self.bytes_again(name, print, file.as_deref());
       let (code, grants) = self.compiler.link(name, print, bytes)?;
       if plugin.shared.permissions.0 != grants {
-         return Err(WasmError::start(
+         return Err(WasmError::of(
             name,
-            "its code asks for other grants than its import names",
+            "what it asks for and what its code uses don't match",
          ));
       }
       Ok(code)
@@ -434,10 +417,10 @@ impl Host {
       }
    }
 
-   pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), ToggleError> {
-      let plugin = self.plugin(name).ok_or(ToggleError::Missing)?;
+   pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), SwitchTrouble> {
+      let plugin = self.plugin(name).ok_or(SwitchTrouble::Missing)?;
       if !plugin.header.platform.supported() {
-         return Err(ToggleError::Unsupported);
+         return Err(SwitchTrouble::Unsupported);
       }
       if enabled {
          if let Some(attempt) = plugin.turn_on() {
@@ -486,10 +469,10 @@ impl Host {
       self.compiler.compile_ahead(starting(found, saved), read);
    }
 
-   pub fn load_installed(
+   pub fn load_present(
       &'static self,
       folder: &Path,
-      choices_path: &Path,
+      file_of_choices: &Path,
       shipped: BTreeMap<String, Vec<u8>>,
    ) -> Vec<String> {
       let began = Instant::now();
@@ -499,7 +482,7 @@ impl Host {
          lock(&self.shipped).insert(name, bytes.into());
       }
       add_installed(&mut found, found::in_folder(folder));
-      let mut saved = Saved::read(choices_path);
+      let mut saved = Saved::read(file_of_choices);
       let outdated = set_aside(&mut found, saved.as_ref().ok());
       if !outdated.is_empty() {
          let names = outdated.keys().map(String::as_str).collect::<Vec<_>>();
@@ -524,10 +507,10 @@ impl Host {
       let compiled_after = began.elapsed();
       let mut started = Vec::new();
       for (name, found) in found {
-         match self.load_one(&name, found, &mut saved) {
+         match self.load_single(&name, found, &mut saved) {
             Ok(true) => started.push(name),
             Ok(false) => {},
-            Err(err) => log::error!("{err}, loading the other plugins"),
+            Err(err) => log::error!("{err}, the others still load"),
          }
       }
       log::info!(
@@ -539,16 +522,16 @@ impl Host {
       started
    }
 
-   fn load_one(
+   fn load_single(
       &'static self,
       name: &str,
       found: std::io::Result<Found>,
       saved: &mut Result<Saved, String>,
    ) -> Result<bool, WasmError> {
-      let found = found.map_err(|err| WasmError::start(name, err))?;
+      let found = found.map_err(|err| WasmError::of(name, err))?;
       let choices = match saved {
          Ok(saved) => saved.take(name),
-         Err(why) => return Err(WasmError::start(name, why)),
+         Err(why) => return Err(WasmError::of(name, why)),
       };
       let print = found.print;
       self.load_found(name, found, choices, |file| {
@@ -562,21 +545,16 @@ impl Host {
    }
 
    #[must_use]
-   pub fn info(&self, name: &str) -> Option<PluginInfo> {
+   pub fn info(&self, name: &str) -> Option<PluginFacts> {
       Some(self.plugin(name)?.info())
    }
 
    #[must_use]
-   pub fn plugins(&self) -> Vec<PluginInfo> {
+   pub fn plugins(&self) -> Vec<PluginFacts> {
       lock(&self.plugins)
          .values()
          .map(|plugin| plugin.info())
          .collect()
-   }
-
-   #[must_use]
-   pub fn ships(&self, name: &str) -> bool {
-      lock(&self.shipped).contains_key(name)
    }
 
    #[must_use]
@@ -585,12 +563,12 @@ impl Host {
    }
 
    #[must_use]
-   pub fn code_crc(&self, name: &str) -> Option<u32> {
+   pub fn crc_of_code(&self, name: &str) -> Option<u32> {
       Some(self.plugin(name)?.print.crc)
    }
 
    #[must_use]
-   pub fn code_sha256(&self, name: &str) -> Option<String> {
+   pub fn sha256_of_code(&self, name: &str) -> Option<String> {
       Some(self.plugin(name)?.print.sha256())
    }
 
@@ -644,60 +622,25 @@ impl Host {
       let (key, told) = (key.to_owned(), value_of(&value));
       lock(&plugin.shared.chosen).insert(key.clone(), value);
       if let Some(session) = plugin.session() {
-         session.run(Box::new(move |accessor, exports| {
-            Box::pin(async move {
-               accessor.with(|mut access| access.get().sync_holds());
-               match &exports.options {
-                  Some(handler) => handler.call_changed(accessor, key, told).await,
-                  None => Ok(()),
-               }
-            })
-         }));
+         session.run(Call::OptionChanged { key, value: told });
       }
    }
 
    pub fn press(&self, name: &str, key: &str) {
-      let key = key.to_owned();
       if let Some(session) = self.plugin(name).and_then(|plugin| plugin.session()) {
-         session.run(Box::new(move |accessor, exports| {
-            Box::pin(async move {
-               match &exports.options {
-                  Some(handler) => handler.call_pressed(accessor, key).await,
-                  None => Ok(()),
-               }
-            })
-         }));
+         session.run(Call::OptionPressed(key.to_owned()));
       }
    }
 
-   pub fn account_switched(&self, user: u64) {
+   pub fn other_account(&self, user: u64) {
       for session in self.sessions() {
-         session.run(Box::new(move |accessor, exports| {
-            Box::pin(async move {
-               match &exports.account {
-                  Some(handler) => handler.call_account(accessor, user).await,
-                  None => Ok(()),
-               }
-            })
-         }));
+         session.run(Call::Account(user));
       }
    }
 
    pub fn dm_event(&self, event: DmEvent) {
       for session in self.sessions() {
-         session.run(Box::new(move |accessor, exports| {
-            Box::pin(async move {
-               match (&exports.groups, event) {
-                  (Some(handler), DmEvent::Toggled { id, collapsed }) => {
-                     handler.call_folded(accessor, id, collapsed).await
-                  },
-                  (Some(handler), DmEvent::Chosen { id, action }) => {
-                     handler.call_wished(accessor, id, wish(action)).await
-                  },
-                  (None, _) => Ok(()),
-               }
-            })
-         }));
+         session.run(Call::DmList(event));
       }
    }
 }
@@ -722,11 +665,11 @@ mod tests {
          ..Choices::default()
       });
       let checked = host.check(name, &bytes, &choices).unwrap();
-      assert!(!host.load_checked(name, choices, checked, home.join("toaster.json")));
+      assert!(!host.load_after_check(name, choices, checked, home.join("toaster.json")));
       host.reload(name);
       assert!(matches!(
          host.set_enabled(name, true),
-         Err(ToggleError::Unsupported)
+         Err(SwitchTrouble::Unsupported)
       ));
       let plugin = host.plugin(name).unwrap();
       assert!(plugin.session().is_none());
@@ -740,8 +683,11 @@ mod tests {
          [bytes.as_slice(), b"x"].map(|code| host.runs(name, code)),
          [Some(true), Some(false)]
       );
-      assert_eq!(host.code_sha256(name), Some(crate::repos::sha256(&bytes)));
-      assert_eq!(host.code_crc(name), Some(crc32fast::hash(&bytes)));
+      assert_eq!(
+         host.sha256_of_code(name),
+         Some(crate::repos::sha256(&bytes))
+      );
+      assert_eq!(host.crc_of_code(name), Some(crc32fast::hash(&bytes)));
       assert!(host.bytes_again(name, &Print::of(&bytes), None).is_err());
       host.unload(name);
       assert!(!host.owns(name));
@@ -828,7 +774,7 @@ mod tests {
          ..Choices::default()
       };
       assert!(host.check(name, &bytes, &on).is_err());
-      assert!(!host.load_checked(name, off, checked, home.join("renewed.json")));
+      assert!(!host.load_after_check(name, off, checked, home.join("renewed.json")));
       assert!(host.owns(name) && !host.is_outdated(name));
       host.unload(name);
    }
@@ -836,10 +782,13 @@ mod tests {
    #[test]
    fn code_that_is_no_plugin_is_refused() {
       let host = start(&std::env::temp_dir().join("velacord-host-test")).unwrap();
-      assert!(matches!(
-         host.check("junk", b"junk", &Choices::default()),
-         Err(WasmError::Manifest { .. })
-      ));
+      let Err(refused) = host.check("junk", b"junk", &Choices::default()) else {
+         panic!("junk was taken");
+      };
+      assert_eq!(
+         refused.to_string(),
+         "junk: its velacord:manifest can't be read as JSON"
+      );
       let empty = plugin_with("{}");
       let Err(err) = host.check("empty", &empty, &Choices::default()).map(drop) else {
          panic!("an empty plugin has nothing to start");
@@ -847,7 +796,7 @@ mod tests {
       assert!(err.to_string().starts_with("empty: "), "{err}");
       assert!(matches!(
          host.set_enabled("nobody", true),
-         Err(ToggleError::Missing)
+         Err(SwitchTrouble::Missing)
       ));
    }
 }

@@ -41,7 +41,7 @@ static LAST: Mutex<Last> = Mutex::new(Last {
    menu:   None,
    hidden: None,
 });
-static ROW: ClosureTable = ClosureTable::zst(row_pressed as *const c_void);
+static ROW: ClosureTable = ClosureTable::zst(hit_row as *const c_void);
 
 struct Last {
    menu:   Option<Waiting>,
@@ -76,22 +76,15 @@ pub fn set_active(active: bool) {
    ACTIVE.turn(active);
 }
 
-pub fn wrap_row(row: *mut RawElement, message: u64) {
+pub fn enclose_row(row: *mut RawElement, message: u64) {
    if message == 0 || !ACTIVE.is_on() {
       return;
    }
-   if let Some(mut around) = gpui::v_stack(0.0) {
-      let mut inner = unsafe { row.read() };
-      if gpui::push_any(&mut around, &mut inner) {
-         modal::listen_mouse_down(
-            &mut around,
-            ptr::without_provenance_mut(message as usize),
-            &ROW,
-         );
-         gpui::write_any(around, row);
-      } else {
-         unsafe { row.write(inner) };
-      }
+   let around = gpui::pile_up(0.0).and_then(|around| unsafe { gpui::moved_into(around, row) });
+   if let Some(mut around) = around {
+      let message = ptr::without_provenance_mut(message as usize);
+      modal::on_mouse_press(&mut around, message, &ROW);
+      gpui::store_any(around, row);
    }
 }
 
@@ -99,7 +92,7 @@ pub fn pending() -> bool {
    last().menu.as_ref().is_some_and(Waiting::is_fresh)
 }
 
-pub fn take_press(message: u64) -> Option<Press> {
+pub fn claim_press(message: u64) -> Option<Press> {
    let waiting = last()
       .menu
       .take_if(|waiting| waiting.message == message && waiting.is_fresh())?;
@@ -155,7 +148,7 @@ fn answer(message: u64, window: *const c_void, app: *mut u8) -> Option<&'static 
    if !ACTIVE.is_on() {
       return None;
    }
-   let item = match wasm_double_tap(&described(message), Some(os::tap_modifiers()))? {
+   let item = match wasm_double_tap(&described(message), Some(os::modifiers_held()))? {
       Gesture::Reply if client_commands::reply(message) => return None,
       Gesture::Reply => "reply",
       Gesture::Edit => "edit",
@@ -167,7 +160,7 @@ fn answer(message: u64, window: *const c_void, app: *mut u8) -> Option<&'static 
    Some(item)
 }
 
-unsafe fn row_pressed(
+unsafe fn hit_row(
    row: *const u8,
    event: *mut u8,
    phase: u8,
@@ -178,7 +171,7 @@ unsafe fn row_pressed(
    const LEFT: u8 = 2;
    const RIGHT: u8 = 3;
    let handled = panic::catch_unwind(|| {
-      if phase != modal::PHASE_CAPTURE || !modal::hovered(hit_area, window) {
+      if phase != modal::CAPTURING || !modal::hovered(hit_area, window) {
          return;
       }
       let message = row.addr() as u64;
@@ -223,7 +216,7 @@ pub mod pane {
       },
    };
 
-   use phoenix_hook::x86::read_memory;
+   use phoenix_hook::x86::copy_from_process;
    use phoenix_sigs::locate::chat::PaneActions;
 
    use crate::{
@@ -235,7 +228,7 @@ pub mod pane {
    };
 
    type Handle = [u8; 32];
-   type RunFn =
+   type RunCall =
       unsafe extern "C" fn(*const Handle, *const *mut u8, *const u64, *const c_void) -> usize;
 
    const STACK: usize = 4096;
@@ -253,7 +246,7 @@ pub mod pane {
          Ok(commands) => {
             COMMANDS.get_or_init(|| commands);
          },
-         Err(err) => log::warn!("double click: {err}, replies and edits open the menu"),
+         Err(err) => log::warn!("double click: {err}, replying and editing open the menu instead"),
       }
    }
 
@@ -274,7 +267,7 @@ pub mod pane {
       let mut stacks = frames
          .iter()
          .filter(|&&frame| frame != 0)
-         .filter_map(|&frame| read_memory(frame, STACK));
+         .filter_map(|&frame| copy_from_process(frame, STACK));
       if let Some(handle) = stacks.find_map(|stack| handle_in(&stack, &commands.pane_kind)) {
          if handles.len() == MOST {
             handles.clear();
@@ -295,7 +288,7 @@ pub mod pane {
       let (Some(command), Some(handle)) = (command, handle) else {
          return false;
       };
-      let run = function_at::<RunFn>(command);
+      let run = function_at::<RunCall>(command);
       unsafe {
          run(
             &raw const handle,

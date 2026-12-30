@@ -1,40 +1,32 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
    screen,
+   stay,
 };
 
 const ADMINISTRATOR: u64 = 1 << 3;
@@ -53,85 +45,50 @@ const LOAD_RETRY_MS: u64 = 2_000;
 const DISCORD_EMPLOYEE: u64 = 1;
 const CACHE_LIMIT: usize = 20_000;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "inChat",
-      title = "Show in chat",
-      about = "Show the tags after names above messages.",
-      usual = true
-   )]
-   in_chat:       bool,
-   #[option(
-      key = "inMemberList",
-      title = "Show in the member list",
-      about = "Show the tags after names in the member list.",
-      usual = true
-   )]
-   in_members:    bool,
-   #[option(
-      key = "dontShowForBots",
-      title = "Skip bots",
-      about = "Don't put tags on bot accounts.",
-      usual = false
-   )]
-   skip_bots:     bool,
-   #[option(
-      key = "discordStaff",
-      title = "Discord Staff tag",
-      about = "Tag people who work at Discord, everywhere including DMs.",
-      usual = false
-   )]
-   discord_staff: bool,
-   #[option(
-      key = "webhook",
-      title = "Webhook tag",
-      about = "Tag messages sent by webhooks.",
-      usual = false
-   )]
-   webhook:       bool,
-   #[option(
-      key = "owner",
-      title = "Owner tag",
-      about = "Tag the person who owns the server.",
-      usual = false
-   )]
-   owner:         bool,
-   #[option(
-      key = "admin",
-      title = "Admin tag",
-      about = "Tag people with the administrator permission.",
-      usual = false
-   )]
-   admin:         bool,
-   #[option(
-      key = "staff",
-      title = "Staff tag",
-      about = "Tag people who can manage the server, channels or roles.",
-      usual = false
-   )]
-   staff:         bool,
-   #[option(
-      key = "mod",
-      title = "Mod tag",
-      about = "Tag people who can manage messages, kick or ban.",
-      usual = false
-   )]
-   moderator:     bool,
-   #[option(
-      key = "vcMod",
-      title = "VC mod tag",
-      about = "Tag people who can manage voice chats.",
-      usual = false
-   )]
-   voice_mod:     bool,
-   #[option(
-      key = "chatMod",
-      title = "Chat mod tag",
-      about = "Tag people who can time out others.",
-      usual = false
-   )]
-   chat_mod:      bool,
+velacord_sdk::options! {
+   in_chat = switch(on),
+      "Tags in the chat",
+      "Show the tags after names above messages.";
+
+   in_members as "inMemberList" = switch(on),
+      "Tags in the member list",
+      "Show the tags after names in the member list.";
+
+   skip_bots as "dontShowForBots" = switch(off),
+      "Skip bots",
+      "Don't put tags on bot accounts.";
+
+   discord_staff = switch(off),
+      "Discord Staff tag",
+      "Tag people who work at Discord, everywhere including DMs.";
+
+   webhook = switch(off),
+      "Webhook tag",
+      "Tag messages sent by webhooks.";
+
+   owner = switch(off),
+      "Owner tag",
+      "Tag the person who owns the server.";
+
+   admin = switch(off),
+      "Admin tag",
+      "Tag people with the administrator permission.";
+
+   staff = switch(off),
+      "Staff tag",
+      "Tag people who can manage the server, channels or roles.";
+
+   moderator as "mod" = switch(off),
+      "Mod tag",
+      "Tag people who can manage messages, kick or ban.";
+
+   voice_mod as "vcMod" = switch(off),
+      "VC mod tag",
+      "Tag people who can manage voice chats.";
+
+   chat_mod = switch(off),
+      "Chat mod tag",
+      "Tag people who can time out others.";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -231,15 +188,13 @@ struct State {
    place:    Option<Spot>,
    author:   Option<Marker>,
    members:  Option<Marker>,
-   hooks:    Vec<Listener>,
-   observer: Option<rest::Watch>,
    watching: bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static WEBHOOKS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: State;
+   WEBHOOKS_READ: Cell<bool>;
+   OPTIONS: Option<Options>;
 }
 
 fn with_options<T>(read: impl FnOnce(&Options) -> T) -> T {
@@ -254,15 +209,6 @@ fn invalidate(user: Option<u64>) {
    });
 }
 
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
 async fn row(table: &str, key: String) -> Option<Tree> {
    let rows = past::ask(
       format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"),
@@ -270,18 +216,7 @@ async fn row(table: &str, key: String) -> Option<Tree> {
    )
    .await
    .ok()?;
-   Tree::parse(&text_of(rows.rows.first()?.first())?)
-}
-
-fn bits(value: Option<Tree>) -> u64 {
-   value
-      .and_then(|value| {
-         value
-            .as_text()
-            .and_then(|text| text.parse().ok())
-            .or_else(|| value.as_id())
-      })
-      .unwrap_or(0)
+   rows.rows.first()?.tree(0)
 }
 
 fn permissions(
@@ -298,7 +233,7 @@ fn permissions(
          continue;
       };
       if id == guild_id || member_roles.contains(&id) {
-         perms |= bits(role.at("permissions"));
+         perms |= role.id("permissions").unwrap_or(0);
       }
    }
    if perms & ADMINISTRATOR != 0 {
@@ -312,7 +247,12 @@ fn permissions(
       overwrites
          .iter()
          .find(|overwrite| overwrite.id("id") == Some(id))
-         .map(|overwrite| (bits(overwrite.at("allow")), bits(overwrite.at("deny"))))
+         .map(|overwrite| {
+            (
+               overwrite.id("allow").unwrap_or(0),
+               overwrite.id("deny").unwrap_or(0),
+            )
+         })
    };
    if let Some((allow, deny)) = find(guild_id) {
       perms = (perms & !deny) | allow;
@@ -339,7 +279,7 @@ async fn load(spot: Spot, user: u64) -> Option<Facts> {
       .unwrap_or(false);
    let flags = account
       .as_ref()
-      .map(|found| bits(found.at("public_flags")) | bits(found.at("flags")))
+      .map(|found| found.id("public_flags").unwrap_or(0) | found.id("flags").unwrap_or(0))
       .unwrap_or(0);
    let staff = flags & DISCORD_EMPLOYEE != 0;
    let Some(guild_id) = spot.guild else {
@@ -405,12 +345,9 @@ async fn learn_cached_webhooks() {
    match found {
       Ok(rows) => {
          STATE.with_borrow_mut(|state| {
-            state.webhooks.extend(
-               rows
-                  .rows
-                  .iter()
-                  .filter_map(|row| text_of(row.first())?.parse::<u64>().ok()),
-            );
+            state
+               .webhooks
+               .extend(rows.rows.iter().filter_map(|row| row.number::<u64>(0)));
          });
       },
       Err(err) => {
@@ -457,7 +394,7 @@ fn learn_webhook(message: &Tree) {
    if message.id("webhook_id").is_none() {
       return;
    }
-   let Some(author) = message.id("author/id") else {
+   let Some(author) = message.author() else {
       return;
    };
    if STATE.with_borrow_mut(|state| state.webhooks.insert(author)) {
@@ -546,25 +483,14 @@ struct MoreUserTags;
 )]
 impl Plugin for MoreUserTags {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Messages, Event::MessageCreate),
          (Hook::MemberUpdate, Event::GuildMemberUpdate),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{} is not tracked: {err:?}", event.name())),
-         }
-      }
-      let observer = rest::follow(
+      ]);
+      stay(rest::follow(
          Hook::MessagesGet,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      );
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.observer = Some(observer);
-      });
+      ));
       sync_decorators(&Options::load());
       app::later(Hook::Watch, 0);
       Ok(())
@@ -588,14 +514,7 @@ impl Plugin for MoreUserTags {
       });
       let picked =
          with_options(|options| found.and_then(|(facts, webhook)| pick(facts, webhook, options)))?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    picked.text().to_owned(),
-            color:   Some(picked.color()),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(picked.text().to_owned(), picked.color()))
    }
 
    async fn later(tag: Hook, _id: u64) {

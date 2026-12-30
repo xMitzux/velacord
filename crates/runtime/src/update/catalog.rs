@@ -36,6 +36,8 @@ pub struct CatalogPlugin {
    pub description: String,
    #[serde(default)]
    pub warning:     Option<String>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub risk:        Option<String>,
    #[serde(default, skip_serializing_if = "PluginSystems::unrestricted")]
    pub platform:    PluginSystems,
    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -65,10 +67,10 @@ pub fn refresh_catalog() {
    if matches!(catalog(), Catalog::Loaded(_)) {
       forget();
    }
-   fetch_catalog();
+   bring_catalog();
 }
 
-pub fn fetch_catalog() {
+pub fn bring_catalog() {
    let mut catalog = held(&CATALOG);
    if matches!(*catalog, Catalog::Loading | Catalog::Loaded(_)) {
       return;
@@ -78,10 +80,10 @@ pub fn fetch_catalog() {
    thread::spawn(|| {
       let loaded = try_again(&PAUSES.map(Duration::from_secs), load);
       if let Err(error) = &loaded {
-         log::info!("plugin list: {error}");
+         log::info!("trouble with the plugin list: {error}");
       }
       *held(&CATALOG) = loaded.map_or_else(Catalog::Failed, Catalog::Loaded);
-      crate::refresh_settings();
+      crate::redraw_settings();
    });
 }
 
@@ -114,24 +116,25 @@ pub(super) fn note_on(name: &str) -> Option<String> {
    plugin.warning.filter(|note| !note.is_empty())
 }
 
-pub fn install_listed(name: &str) -> Result<Installed, Error> {
+pub fn install_by_name(name: &str) -> Result<Installed, Error> {
    if let Some(version) = search::found().and_then(|update| update.loader) {
-      return Err(Error::LoaderOutdated { version });
+      let problem =
+         format!("the plugins on the site need Velacord {version}, so update that first");
+      return Err(problem.into());
    }
-   let site = Site::fetch().map_err(Error::Unverified)?;
-   let Some(asset) = site.find(name) else {
-      let problem = format!("{name} is not in the official catalog");
-      return Err(Error::Unverified(problem));
-   };
-   let code = asset.download().map_err(Error::Unverified)?;
+   let site = Site::fetch()?;
+   let asset = site.find(name);
+   let code = asset
+      .ok_or_else(|| format!("the catalog doesn't have {name}"))?
+      .download()?;
    crate::add_verified(name.to_owned(), code, None)
 }
 
-pub fn install_item(item: &CatalogPlugin) -> Result<Installed, Error> {
+pub fn install_from_catalog(item: &CatalogPlugin) -> Result<Installed, Error> {
    if let Some((repo, download)) = item.repo.as_ref().zip(item.download.as_ref()) {
       return repos::install(repo, &item.name, download);
    }
-   install_listed(&item.name)
+   install_by_name(&item.name)
 }
 
 #[cfg(test)]

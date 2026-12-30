@@ -8,7 +8,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TokioContext {
+pub struct ContextOfTokio {
    pub try_current:     usize,
    pub try_set_current: usize,
 }
@@ -20,7 +20,7 @@ fn wrapper_calls(func: &Func<'_>) -> Option<Vec<usize>> {
    (func.size() <= LARGEST && calls.len() <= MOST).then_some(calls)
 }
 
-pub fn tokio_context(ix: &CodeMap<'_>) -> Found<TokioContext> {
+pub fn context_of_tokio(ix: &CodeMap<'_>) -> Found<ContextOfTokio> {
    let setters = ix.literal(b"reached max `enter` depth");
    let wrapped = setters.iter().flat_map(|setter| {
       setter.callers().into_iter().filter_map(|wrapper| {
@@ -49,7 +49,7 @@ pub fn tokio_context(ix: &CodeMap<'_>) -> Found<TokioContext> {
       .filter(|func| func.start != try_set_current && reads_handle(func))
       .one("try_current")?
       .start;
-   Ok(TokioContext {
+   Ok(ContextOfTokio {
       try_current,
       try_set_current,
    })

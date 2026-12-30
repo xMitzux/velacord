@@ -1,23 +1,18 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    app,
    build,
+   emoji,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -87,9 +82,8 @@ const LANGUAGES: [(&str, &[&str]); 12] = [
    ]),
 ];
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
 struct Shown {
@@ -116,29 +110,6 @@ struct Numbers {
 
 fn is_emoji(letter: char) -> bool {
    matches!(u32::from(letter), 0x1F300..=0x1FAFF | 0x2600..=0x27BF | 0x1F000..=0x1F2FF)
-}
-
-fn count_custom_emojis(text: &str) -> usize {
-   let mut count = 0;
-   let mut rest = text;
-   while let Some(start) = rest.find('<') {
-      let after = &rest[start + 1..];
-      let Some(end) = after.find('>') else {
-         break;
-      };
-      let inner = &after[..end];
-      let inner = inner.strip_prefix('a').unwrap_or(inner);
-      if let Some(body) = inner.strip_prefix(':')
-         && let Some((name, id)) = body.rsplit_once(':')
-         && !name.is_empty()
-         && !id.is_empty()
-         && id.chars().all(|digit| digit.is_ascii_digit())
-      {
-         count += 1;
-      }
-      rest = &after[end..];
-   }
-   count
 }
 
 fn count_mentions(text: &str) -> usize {
@@ -240,7 +211,7 @@ fn measure(text: &str) -> Numbers {
       .iter()
       .filter(|token| token.contains("http://") || token.contains("https://"))
       .count();
-   let emojis = text.chars().filter(|letter| is_emoji(*letter)).count() + count_custom_emojis(text);
+   let emojis = text.chars().filter(|letter| is_emoji(*letter)).count() + emoji::find(text).len();
    let numbers = words
       .iter()
       .filter(|word| {
@@ -444,18 +415,11 @@ struct TextStats;
 )]
 impl Plugin for TextStats {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Text statistics".to_owned(),
-            icon:   Some(Icon::Named("CircleInformation".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         0u32,
+         Menu::Message,
+         Row::new("Text statistics", "CircleInformation").asking(),
+      )?;
       Ok(())
    }
 

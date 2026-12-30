@@ -1,28 +1,23 @@
-mod clock;
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Tree,
    Trouble,
    app,
    build,
+   clock,
    data::Kind,
+   menus,
    menus::{
-      self,
-      Choice,
       Menu,
       Row,
    },
    past,
    rest,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -39,7 +34,7 @@ use velacord_sdk::{
 const ROW: u32 = 1;
 const CLOSE: u32 = 2;
 const JUMP: u32 = 100;
-const MOST_STEPS: usize = 25;
+const STEPS_AT_MOST: usize = 25;
 const LONGEST_TEXT: usize = 300;
 
 struct Entry {
@@ -70,24 +65,12 @@ struct Shown {
    targets:  Vec<(u64, u64)>,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<menus::Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
-fn snowflake_of(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
-}
-
-fn field_id(value: &Tree, key: &str) -> Option<u64> {
-   value.field(key).as_ref().and_then(snowflake_of)
-}
-
-fn word(value: &Tree, key: &str) -> Option<String> {
-   value
-      .field(key)
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.trim().is_empty())
+fn id_in_field(value: &Tree, key: &str) -> Option<u64> {
+   value.field(key).as_ref().and_then(Tree::as_id)
 }
 
 fn shortened(text: &str) -> String {
@@ -107,7 +90,11 @@ fn entry_from(json: &Tree, id: u64, channel: u64) -> Entry {
    let author = json.at("author");
    let name = author
       .as_ref()
-      .and_then(|author| word(author, "global_name").or_else(|| word(author, "username")))
+      .and_then(|author| {
+         author
+            .word("global_name")
+            .or_else(|| author.word("username"))
+      })
       .unwrap_or_else(|| "Unknown user".to_owned());
    let mut extras = Vec::new();
    let files = count(json, "attachments");
@@ -119,13 +106,13 @@ fn entry_from(json: &Tree, id: u64, channel: u64) -> Entry {
    if count(json, "sticker_items") > 0 {
       extras.push("(sticker)".to_owned());
    }
-   let content = word(json, "content").unwrap_or_default();
+   let content = json.word("content").unwrap_or_default();
    if content.is_empty() && extras.is_empty() && count(json, "embeds") > 0 {
       extras.push("(embed)".to_owned());
    }
    Entry {
-      id: field_id(json, "id").unwrap_or(id),
-      channel: field_id(json, "channel_id").unwrap_or(channel),
+      id: id_in_field(json, "id").unwrap_or(id),
+      channel: id_in_field(json, "channel_id").unwrap_or(channel),
       author: name,
       text: shortened(&content),
       extras,
@@ -139,13 +126,13 @@ fn parent_in_json(json: &Tree, channel: u64) -> Option<Next> {
    if kind == 1 {
       return None;
    }
-   let id = field_id(&reference, "message_id")?;
+   let id = id_in_field(&reference, "message_id")?;
    let preloaded = json
       .at("referenced_message")
       .filter(|parent| parent.sort() == Kind::Object);
    Some(Next {
       id,
-      channel: field_id(&reference, "channel_id").unwrap_or(channel),
+      channel: id_in_field(&reference, "channel_id").unwrap_or(channel),
       preloaded,
    })
 }
@@ -167,7 +154,7 @@ async fn from_cache_or_api(id: u64, channel: u64, warned: &mut bool) -> Result<O
          Ok(list
             .items()
             .into_iter()
-            .find(|item| field_id(item, "id") == Some(id)))
+            .find(|item| id_in_field(item, "id") == Some(id)))
       },
       Ok(response) => {
          app::note(&format!(
@@ -222,7 +209,7 @@ async fn walk(message: &Message) -> (Vec<Entry>, Ending) {
    let mut warned = false;
    let mut ending = Ending::Complete;
    while let Some(step) = next.take() {
-      if entries.len() > MOST_STEPS {
+      if entries.len() > STEPS_AT_MOST {
          ending = Ending::TooLong;
          break;
       }
@@ -251,15 +238,15 @@ async fn walk(message: &Message) -> (Vec<Entry>, Ending) {
 }
 
 fn when(id: u64) -> String {
-   let at = clock::snowflake_ms(id);
-   if clock::date(at) == clock::date(app::clock()) {
+   let at = clock::made(id);
+   if clock::long_date(at) == clock::long_date(app::clock()) {
       clock::time(at)
    } else {
-      clock::full(at)
+      clock::long_stamp(at)
    }
 }
 
-fn entry_card(index: usize, entry: &Entry) -> Option<Node> {
+fn card_of_entry(index: usize, entry: &Entry) -> Option<Node> {
    let card = build::card(None, None)?;
    let head = build::row(0, Gap::Small)?;
    build::add(&head, build::text(&entry.author, Lettering::Label));
@@ -301,7 +288,7 @@ fn show(entries: &[Entry], ending: &Ending, guild: Option<u64>) -> Option<()> {
             &root,
             build::text(
                &format!(
-                  "The chain goes back further. Only the last {MOST_STEPS} replies are shown"
+                  "The chain goes back further. Only the last {STEPS_AT_MOST} replies are shown"
                ),
                Lettering::Quiet,
             ),
@@ -310,7 +297,7 @@ fn show(entries: &[Entry], ending: &Ending, guild: Option<u64>) -> Option<()> {
       Ending::Complete => {},
    }
    for (index, entry) in entries.iter().enumerate() {
-      build::add(&root, entry_card(index, entry));
+      build::add(&root, card_of_entry(index, entry));
    }
    let footer = build::row(0, Gap::Small)?;
    build::add(&footer, build::button(CLOSE, "Close", ButtonLook::Second));
@@ -381,18 +368,11 @@ struct ReplyChain;
 )]
 impl Plugin for ReplyChain {
    async fn start() -> Result<(), String> {
-      let action = menus::add(ROW, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Show reply chain".to_owned(),
-            icon:   Some(Icon::Named("Link".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         ROW,
+         Menu::Message,
+         Row::new("Show reply chain", "Link").asking(),
+      )?;
       Ok(())
    }
 

@@ -1,42 +1,31 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Tree,
    app,
-   data::Kind,
+   clock,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
-   past::{
-      self,
-      Cell,
-      Table,
-   },
+   names,
+   past,
    rest,
    screen,
 };
 
-const FRIEND: u64 = 1;
 const DIRECT_MESSAGE: u64 = 1;
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const NEW_ACCOUNT_DAYS: u64 = 30;
 const YOUNG_ACCOUNT_DAYS: u64 = 180;
 const WATCH_MS: u32 = 500;
@@ -46,15 +35,10 @@ const MAX_RETRY_MS: f64 = 60_000.0;
 const NEW_COLOR: u32 = 0xFFF0_B232;
 const PLAIN_COLOR: u32 = 0xFF94_9BA4;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "onlyStandsOut",
-      title = "Only when something stands out",
-      about = "Hide the line for older accounts you share servers and friends with",
-      usual = true
-   )]
-   only_stands_out: bool,
+velacord_sdk::options! {
+   only_stands_out = switch(on),
+      "Only when something stands out",
+      "Hide the line for older accounts you share servers and friends with";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -93,44 +77,17 @@ struct State {
    pending:   Vec<u64>,
    watching:  bool,
    decorator: Option<Marker>,
-   hooks:     Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static ONLY_STANDS_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+velacord_sdk::memory! {
+   STATE: State;
+   ONLY_STANDS_OUT: Cell<bool> = true;
 }
 
 fn stands_out(user: u64, clock: u64, info: Info) -> bool {
-   let created = (user >> 22) + DISCORD_EPOCH_MS;
-   let days = clock.saturating_sub(created) / DAY_MS;
+   let created = clock::made(user);
+   let days = clock.saturating_sub(created) / ONE_DAY;
    days < YOUNG_ACCOUNT_DAYS || info.mutual_servers == Some(0) || info.mutual_friends == Some(0)
-}
-
-fn snowflake(value: &Tree) -> Option<u64> {
-   match value.sort() {
-      Kind::Text => value.as_text()?.trim().parse().ok(),
-      _ => value.as_id(),
-   }
-   .filter(|id| *id != 0)
-}
-
-fn cell_text(rows: &Table, row: usize, column: usize) -> Option<String> {
-   match rows.rows.get(row)?.get(column)? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Number(_) | Cell::Nothing => None,
-   }
-}
-
-fn key_id(key: &str) -> Option<u64> {
-   key.rsplit(':')
-      .next()?
-      .trim()
-      .parse()
-      .ok()
-      .filter(|id| *id != 0)
 }
 
 fn invalidate(user: Option<u64>) {
@@ -159,8 +116,8 @@ fn age(days: u64) -> String {
 }
 
 fn line(user: u64, clock: u64, info: Info) -> Drawing {
-   let created = (user >> 22) + DISCORD_EPOCH_MS;
-   let days = clock.saturating_sub(created) / DAY_MS;
+   let created = clock::made(user);
+   let days = clock.saturating_sub(created) / ONE_DAY;
    let all = !ONLY_STANDS_OUT.get();
    let mut parts = vec!["Not a friend".to_owned()];
    if all || days < YOUNG_ACCOUNT_DAYS {
@@ -188,45 +145,22 @@ fn line(user: u64, clock: u64, info: Info) -> Drawing {
          _ => plural(friends, "shared friend", "shared friends"),
       });
    }
-   Drawing {
-      pieces: vec![Piece {
-         text:    parts.join(" · "),
-         color:   Some(if days < NEW_ACCOUNT_DAYS {
-            NEW_COLOR
-         } else {
-            PLAIN_COLOR
-         }),
-         symbols: Vec::new(),
-      }],
-      wash:   None,
-   }
+   Drawing::words(
+      parts.join(" · "),
+      if days < NEW_ACCOUNT_DAYS {
+         NEW_COLOR
+      } else {
+         PLAIN_COLOR
+      },
+   )
 }
 
 async fn load_friends() {
-   let rows = match past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.user_id'), k FROM relationships \
-       WHERE json_extract(CAST(v AS TEXT), '$.type') = CAST(? AS INTEGER)"
-         .to_owned(),
-      vec![FRIEND.to_string()],
-   )
-   .await
-   {
-      Ok(rows) => rows,
-      Err(err) => {
-         app::warn(&format!("could not read friends: {err}"));
-         return;
-      },
-   };
-   let friends: HashSet<u64> = (0..rows.rows.len())
-      .filter_map(|row| {
-         cell_text(&rows, row, 0)
-            .and_then(|id| id.parse().ok())
-            .or_else(|| cell_text(&rows, row, 1).and_then(|key| key_id(&key)))
-      })
-      .collect();
-   app::note(&format!("{} friends known", friends.len()));
-   STATE.with_borrow_mut(|state| state.friends = friends);
-   invalidate(None);
+   if let Some(friends) = names::friends().await {
+      app::note(&format!("{} friends known", friends.len()));
+      STATE.with_borrow_mut(|state| state.friends = friends);
+      invalidate(None);
+   }
 }
 
 async fn learn_peer(channel: u64, me: Option<u64>) {
@@ -238,15 +172,15 @@ async fn learn_peer(channel: u64, me: Option<u64>) {
    )
    .await;
    let peer = rows.ok().and_then(|rows| {
-      let kind = cell_text(&rows, 0, 0)?.parse::<u64>().ok()?;
+      let kind = rows.text(0, 0)?.parse::<u64>().ok()?;
       if kind != DIRECT_MESSAGE {
          return None;
       }
-      let recipients = Tree::parse(&cell_text(&rows, 0, 1)?)?;
+      let recipients = Tree::parse(&rows.text(0, 1)?)?;
       recipients
          .items()
          .iter()
-         .filter_map(snowflake)
+         .filter_map(Tree::as_id)
          .find(|id| Some(*id) != me)
    });
    STATE.with_borrow_mut(|state| {
@@ -334,7 +268,7 @@ async fn fetch(user: u64) -> Info {
       let flag = |key: &str| {
          body
             .at("user")
-            .and_then(|account| account.field(key)?.as_truth())
+            .and_then(|account| account.truth(key))
             .unwrap_or(false)
       };
       return Info {
@@ -377,24 +311,16 @@ struct StrangerInfo;
 )]
 impl Plugin for StrangerInfo {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::RelationshipAdd, Event::RelationshipAdd),
          (Hook::RelationshipUpdate, Event::RelationshipUpdate),
          (Hook::RelationshipRemove, Event::RelationshipRemove),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{} is not tracked: {}", event.name(), err.name())),
-         }
-      }
+      ]);
       let decorator = marks::add(Hook::Author, Place::AuthorName, 0).map_err(|err| err.name())?;
       ONLY_STANDS_OUT.set(Options::load().only_stands_out);
       STATE.with_borrow_mut(|state| {
          state.me = app::me();
          state.clock = app::clock();
-         state.hooks = hooks;
          state.decorator = Some(decorator);
       });
       app::later(Hook::Friends, 0);
@@ -430,11 +356,12 @@ impl Plugin for StrangerInfo {
    }
 
    async fn later(tag: Hook, _id: u64) {
-      match tag {
-         Hook::Watch => watch().await,
-         Hook::Fetch => fetch_pending().await,
-         Hook::Friends => load_friends().await,
-         _ => {},
+      if tag == Hook::Watch {
+         watch().await;
+      } else if tag == Hook::Fetch {
+         fetch_pending().await;
+      } else {
+         load_friends().await;
       }
    }
 

@@ -1,8 +1,7 @@
 mod words;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    typing::{
@@ -16,40 +15,25 @@ use crate::words::{
    protected,
 };
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "sentences",
-      title = "Capital letter at the start of sentences",
-      usual = true
-   )]
-   sentences:     bool,
-   #[option(
-      key = "pronoun",
-      title = "Write i as I",
-      about = "Also i'm, i'll, i've and i'd",
-      usual = true
-   )]
-   pronoun:       bool,
-   #[option(
-      key = "period",
-      title = "End with a period",
-      about = "Adds a period when the last sentence ends without punctuation",
-      usual = false
-   )]
-   period:        bool,
-   #[option(
-      key = "skipOneWord",
-      title = "Leave one-word messages alone",
-      about = "So lol stays lol and doesn't turn into Lol",
-      usual = true
-   )]
-   skip_one_word: bool,
+velacord_sdk::options! {
+   sentences = switch(on),
+      "Capital letter at the start of sentences";
+
+   pronoun = switch(on),
+      "Write i as I",
+      "Also i'm, i'll, i've and i'd";
+
+   period = switch(off),
+      "End with a period",
+      "Adds a period when the last sentence ends without punctuation";
+
+   skip_one_word = switch(on),
+      "Leave one-word messages alone",
+      "So lol stays lol and doesn't turn into Lol";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
 }
 
 fn options() -> Options {
@@ -163,7 +147,7 @@ struct AutoCapitalize;
 )]
 impl Plugin for AutoCapitalize {
    async fn start() -> Result<(), String> {
-      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
+      typing::follow(0u32, Moment::Send).hold()?;
       Ok(())
    }
 

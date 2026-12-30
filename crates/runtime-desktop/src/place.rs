@@ -147,13 +147,13 @@ pub fn shown(
    composer: Option<(u64, u64)>,
    list: Option<(u64, u64)>,
    selected: impl FnOnce() -> Option<Selected>,
-   guild_of: impl Fn(u64) -> Option<String>,
+   server_behind: impl Fn(u64) -> Option<String>,
 ) -> (Option<String>, Option<String>) {
    if let Some((channel, drawn)) = composer {
-      let guild = guild_of(channel);
+      let guild = server_behind(channel);
       let listed = list
          .filter(|&(_, at)| at > drawn)
-         .and_then(|(channel, _)| guild_of(channel));
+         .and_then(|(channel, _)| server_behind(channel));
       if listed.is_none() || listed == guild {
          return (Some(channel.to_string()), guild);
       }
@@ -164,11 +164,11 @@ pub fn shown(
       .as_deref()
       .and_then(|channel| channel.parse().ok());
    let open = composer.or_else(|| saved.map(|channel| (channel, 0)));
-   let guild = open.and_then(|(channel, _)| guild_of(channel));
+   let guild = open.and_then(|(channel, _)| server_behind(channel));
    let drawn = open.map_or(0, |(_, at)| at);
    let listed = list
       .filter(|&(_, at)| at > drawn && !selected.favorites)
-      .and_then(|(channel, _)| guild_of(channel));
+      .and_then(|(channel, _)| server_behind(channel));
    match listed {
       Some(listed) if guild.as_ref() != Some(&listed) => {
          let channel = selected
@@ -197,7 +197,7 @@ mod tests {
       assert!(!listed.is_new(10, later(2001)));
    }
 
-   fn guild_of(channel: u64) -> Option<String> {
+   fn server_behind(channel: u64) -> Option<String> {
       match channel {
          10..20 => Some("1".to_owned()),
          20..30 => Some("2".to_owned()),
@@ -221,17 +221,17 @@ mod tests {
    fn a_page_without_a_message_box_belongs_to_the_listed_server() {
       let stale = selected(Some("1"), "10", false);
       assert_eq!(
-         shown(Some((10, 1)), Some((20, 2)), || stale, guild_of),
+         shown(Some((10, 1)), Some((20, 2)), || stale, server_behind),
          place(None, Some("2"))
       );
       let voice = selected(Some("2"), "25", false);
       assert_eq!(
-         shown(Some((10, 1)), Some((20, 2)), || voice, guild_of),
+         shown(Some((10, 1)), Some((20, 2)), || voice, server_behind),
          place(Some("25"), Some("2"))
       );
       let from_dm = selected(None, "99", false);
       assert_eq!(
-         shown(Some((99, 1)), Some((20, 2)), || from_dm, guild_of),
+         shown(Some((99, 1)), Some((20, 2)), || from_dm, server_behind),
          place(None, Some("2"))
       );
    }
@@ -240,7 +240,7 @@ mod tests {
    fn the_message_box_wins_when_it_was_drawn_last() {
       let dm = selected(None, "99", false);
       assert_eq!(
-         shown(Some((99, 5)), Some((20, 2)), || dm, guild_of),
+         shown(Some((99, 5)), Some((20, 2)), || dm, server_behind),
          place(Some("99"), None)
       );
    }
@@ -249,7 +249,7 @@ mod tests {
    fn the_open_chat_stays_while_its_own_server_is_listed() {
       let open = selected(Some("1"), "10", false);
       assert_eq!(
-         shown(Some((12, 1)), Some((15, 2)), || open, guild_of),
+         shown(Some((12, 1)), Some((15, 2)), || open, server_behind),
          place(Some("12"), Some("1"))
       );
    }
@@ -258,19 +258,19 @@ mod tests {
    fn an_open_chat_needs_no_look_into_the_store() {
       let never = || -> Option<Selected> { panic!("the store was read") };
       assert_eq!(
-         shown(Some((12, 1)), Some((15, 2)), never, guild_of),
+         shown(Some((12, 1)), Some((15, 2)), never, server_behind),
          place(Some("12"), Some("1"))
       );
       assert_eq!(
-         shown(Some((12, 3)), Some((20, 2)), never, guild_of),
+         shown(Some((12, 3)), Some((20, 2)), never, server_behind),
          place(Some("12"), Some("1"))
       );
       assert_eq!(
-         shown(Some((99, 1)), None, never, guild_of),
+         shown(Some((99, 1)), None, never, server_behind),
          place(Some("99"), None)
       );
       assert_eq!(
-         shown(Some((99, 1)), Some((98, 2)), never, guild_of),
+         shown(Some((99, 1)), Some((98, 2)), never, server_behind),
          place(Some("99"), None)
       );
    }
@@ -299,7 +299,7 @@ mod tests {
    fn favorites_list_channels_of_many_servers() {
       let open = selected(Some("1"), "10", true);
       assert_eq!(
-         shown(Some((10, 1)), Some((20, 2)), || open, guild_of),
+         shown(Some((10, 1)), Some((20, 2)), || open, server_behind),
          place(Some("10"), Some("1"))
       );
    }
@@ -308,17 +308,17 @@ mod tests {
    fn before_anything_is_drawn_the_saved_channel_counts() {
       let saved = selected(Some("2"), "21", false);
       assert_eq!(
-         shown(None, None, || saved, guild_of),
+         shown(None, None, || saved, server_behind),
          place(Some("21"), Some("2"))
       );
-      assert_eq!(shown(None, None, || None, guild_of), place(None, None));
+      assert_eq!(shown(None, None, || None, server_behind), place(None, None));
       let stale = selected(Some("2"), "21", false);
       assert_eq!(
-         shown(None, Some((10, 1)), || stale, guild_of),
+         shown(None, Some((10, 1)), || stale, server_behind),
          place(None, Some("1"))
       );
       assert_eq!(
-         shown(None, Some((10, 1)), || None, guild_of),
+         shown(None, Some((10, 1)), || None, server_behind),
          place(None, Some("1"))
       );
    }

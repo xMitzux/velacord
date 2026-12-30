@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
    tweaks::{
@@ -9,19 +7,14 @@ use velacord_sdk::{
    },
 };
 
-thread_local! {
-   static LEVEL: RefCell<Option<Kept>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   LEVEL: Option<Kept>;
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "volume",
-      title = "Volume",
-      about = "Loudness of Discord's own sounds in percent. 0 is silent, 100 is Discord's normal volume",
-      usual = 50.0
-   )]
-   volume: f64,
+velacord_sdk::options! {
+   volume = number(50.0),
+      "Volume",
+      "Loudness of Discord's own sounds in percent. 0 is silent, 100 is Discord's normal volume";
 }
 
 impl Options {

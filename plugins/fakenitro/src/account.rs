@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    app,
@@ -23,7 +21,7 @@ use super::{
 };
 
 pub const NITRO: u64 = 2;
-const NO_NITRO: u64 = 0;
+const WITHOUT_NITRO: u64 = 0;
 const MYSELF: &str = "/users/@me";
 const SAVED_MYSELF: &str = "SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me' LIMIT 1";
 const PERK_BITS: [u32; 2] = [17, 27];
@@ -56,7 +54,7 @@ impl Account {
 
    fn learn(&mut self, user: u64, told: Option<u64>) {
       self.become_user(user);
-      self.tier = told.or(self.tier).or(Some(NO_NITRO));
+      self.tier = told.or(self.tier).or(Some(WITHOUT_NITRO));
    }
 
    fn start_asking(&mut self, always: bool) -> bool {
@@ -77,8 +75,8 @@ impl Account {
    }
 }
 
-thread_local! {
-   static ACCOUNT: RefCell<Account> = RefCell::new(Account::default());
+velacord_sdk::memory! {
+   ACCOUNT: Account;
 }
 
 pub fn user() -> Option<u64> {
@@ -86,15 +84,11 @@ pub fn user() -> Option<u64> {
 }
 
 pub fn has_nitro() -> bool {
-   ACCOUNT.with_borrow(|account| account.tier != Some(NO_NITRO))
+   ACCOUNT.with_borrow(|account| account.tier != Some(WITHOUT_NITRO))
 }
 
 pub fn has_full_nitro() -> bool {
    ACCOUNT.with_borrow(|account| account.tier == Some(NITRO))
-}
-
-fn number_in(value: &Tree, key: &str) -> Option<u64> {
-   value.field(key)?.as_id()
 }
 
 fn is_in_front(user: u64) -> bool {
@@ -111,11 +105,11 @@ fn meet(user: u64) -> bool {
 }
 
 pub fn seen(person: &Tree) {
-   let Some(user) = number_in(person, "id").filter(|user| is_in_front(*user)) else {
+   let Some(user) = person.id("id").filter(|user| is_in_front(*user)) else {
       return;
    };
    meet(user);
-   let told = number_in(person, "premium_type");
+   let told = person.id("premium_type");
    ACCOUNT.with_borrow_mut(|account| account.learn(user, told));
 }
 
@@ -127,7 +121,7 @@ fn keep_plain(person: &Tree, user: u64) {
 }
 
 pub fn before_change(person: &Tree) {
-   let Some(user) = number_in(person, "id").filter(|user| is_in_front(*user)) else {
+   let Some(user) = person.id("id").filter(|user| is_in_front(*user)) else {
       return;
    };
    keep_plain(person, user);
@@ -146,14 +140,14 @@ async fn saved_person() -> Option<Tree> {
    Tree::parse(&text)
 }
 
-pub async fn read_tier() {
+pub async fn tier_from() {
    let person = saved_person().await;
    let known = person.as_ref().and_then(|person| {
-      let user = number_in(person, "id").filter(|user| is_in_front(*user))?;
-      Some((person, user, number_in(person, "premium_type")))
+      let user = person.id("id").filter(|user| is_in_front(*user))?;
+      Some((person, user, person.id("premium_type")))
    });
    let Some((person, user, told)) = known else {
-      fetch_me(false).await;
+      ask_about_me(false).await;
       return;
    };
    meet(user);
@@ -182,18 +176,18 @@ async fn ask() {
       app::warn("asking for your account: the answer can't be read");
       return;
    };
-   let Some(user) = number_in(&person, "id").filter(|user| is_in_front(*user)) else {
+   let Some(user) = person.id("id").filter(|user| is_in_front(*user)) else {
       return;
    };
    meet(user);
-   let tier = number_in(&person, "premium_type").unwrap_or(NO_NITRO);
+   let tier = person.id("premium_type").unwrap_or(WITHOUT_NITRO);
    ACCOUNT.with_borrow_mut(|account| {
       account.become_user(user);
       account.tier = Some(tier);
    });
 }
 
-pub async fn fetch_me(always: bool) {
+pub async fn ask_about_me(always: bool) {
    if !ACCOUNT.with_borrow_mut(|account| account.start_asking(always)) {
       return;
    }
@@ -210,7 +204,7 @@ pub async fn switched(user: u64) {
       library::read_now();
    }
    ACCOUNT.with_borrow_mut(|account| account.become_user(user));
-   fetch_me(true).await;
+   ask_about_me(true).await;
 }
 
 fn with_perks(bits: u64) -> u64 {
@@ -263,7 +257,7 @@ pub fn unlock(person: &Tree) {
 }
 
 fn lock_again(person: &Tree, real: Option<u64>) {
-   if real == Some(NO_NITRO) {
+   if real == Some(WITHOUT_NITRO) {
       change_perks(person, without_perks);
    }
 }
@@ -273,7 +267,7 @@ pub async fn sync_own(appearance: bool, extras: bool) {
       if !appearance && !extras {
          return;
       }
-      read_tier().await;
+      tier_from().await;
    }
    let known = ACCOUNT.with_borrow(|account| {
       let (_, copy) = account.plain.as_ref()?;

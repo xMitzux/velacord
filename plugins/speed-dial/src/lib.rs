@@ -1,30 +1,22 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Tree,
    Trouble,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   screen,
    screen::{
-      self,
       Keys,
       Shown,
    },
@@ -38,15 +30,10 @@ const ADD_ROW: u32 = 1;
 const DIAL_COMMAND: u32 = 2;
 const KEY_BASE: u32 = 100;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "keys",
-      title = "Alt+number opens a slot",
-      about = "Alt+1 to Alt+9 open the chats saved in those slots",
-      usual = true
-   )]
-   keys: bool,
+velacord_sdk::options! {
+   keys = switch(on),
+      "Alt+number opens a slot",
+      "Alt+1 to Alt+9 open the chats saved in those slots";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,10 +42,8 @@ struct Slot {
    channel: u64,
 }
 
-thread_local! {
-   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static KEYS: RefCell<Vec<Shown>> = const { RefCell::new(Vec::new()) };
+velacord_sdk::memory! {
+   KEYS: Vec<Shown>;
 }
 
 fn slot_key(number: u8) -> String {
@@ -96,59 +81,33 @@ fn save_slot(number: u8, slot: Slot) -> bool {
    }
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-   .filter(|text| !text.trim().is_empty())
-}
-
-async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(rows) => rows.rows.into_iter().next().unwrap_or_default(),
-      Err(err) => {
-         app::warn(&format!("speed-dial: lookup: {err}"));
-         Vec::new()
-      },
-   }
-}
-
-async fn guild_of(channel: u64) -> Option<Option<u64>> {
-   let row = first_row("SELECT k FROM channels WHERE k LIKE ? LIMIT 1", vec![
+async fn server_it_is_on(channel: u64) -> Option<Option<u64>> {
+   let row = past::first("SELECT k FROM channels WHERE k LIKE ? LIMIT 1", vec![
       format!("%:{channel:020}"),
    ])
    .await;
-   let key = cell_text(row.first())?;
+   let key = row.text(0)?;
    let guild = key.split(':').next()?.parse::<u64>().ok()?;
    Some((guild != 0).then_some(guild))
 }
 
 async fn label_of(slot: Slot) -> String {
    let key = format!("{:020}:{:020}", slot.guild.unwrap_or(0), slot.channel);
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') FROM \
-       channels WHERE k = ? LIMIT 1",
-      vec![key],
-   )
+   let row = past::first("SELECT json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') FROM \
+       channels WHERE k = ? LIMIT 1", vec![key])
    .await;
-   if let Some(name) = cell_text(row.first()) {
+   if let Some(name) = row.text(0) {
       return if slot.guild.is_some() {
          format!("#{name}")
       } else {
          name
       };
    }
-   if let Some(user) = cell_text(row.get(1)).and_then(|id| id.parse::<u64>().ok()) {
-      let person = first_row(
-         "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM \
-          users WHERE k = ? LIMIT 1",
-         vec![format!("{user:020}")],
-      )
+   if let Some(user) = row.number::<u64>(1) {
+      let person = past::first("SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM \
+          users WHERE k = ? LIMIT 1", vec![format!("{user:020}")])
       .await;
-      if let Some(name) = cell_text(person.first()).or_else(|| cell_text(person.get(1))) {
+      if let Some(name) = person.text(0).or_else(|| person.text(1)) {
          return format!("your chat with {name}");
       }
    }
@@ -233,11 +192,8 @@ fn set_keys(on: bool) {
    }
    let mut keys = Vec::new();
    for number in 1..=SLOTS {
-      let shortcut = Keys {
-         key:   number.to_string(),
-         ctrl:  false,
-         shift: false,
-         alt:   true,
+      let Some(shortcut) = Keys::parse(&format!("Alt+{number}")) else {
+         break;
       };
       match screen::shortcut(KEY_BASE + u32::from(number), &shortcut) {
          Ok(held) => keys.push(held),
@@ -262,30 +218,9 @@ struct SpeedDial;
 )]
 impl Plugin for SpeedDial {
    async fn start() -> Result<(), String> {
-      let row = Row {
-         face:       Choice {
-            label:  "Add to speed dial".to_owned(),
-            icon:   Some(Icon::Named("PhoneCall".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      };
-      match menus::add(ADD_ROW, On::Channel, &row) {
-         Ok(action) => ROW.set(Some(action)),
-         Err(err) => app::note(&format!("speed-dial: no channel menu row: {}", err.name())),
-      }
-      match commands::add(
-         DIAL_COMMAND,
-         "dial",
-         "Open, save or list your speed dial chats",
-         None,
-         &Form::Words,
-      ) {
-         Ok(command) => COMMAND.set(Some(command)),
-         Err(err) => app::note(&format!("speed-dial: no command: {}", err.name())),
-      }
+      let row = Row::new("Add to speed dial", "PhoneCall");
+      menus::add(ADD_ROW, On::Channel, &row).offer("the menu of channels stays without its row");
+      Slash::new("dial", "Open, save or list your speed dial chats").offer(DIAL_COMMAND);
       set_keys(Options::load().keys);
       Ok(())
    }
@@ -293,7 +228,7 @@ impl Plugin for SpeedDial {
    async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       match free_slot(id) {
          Ok(number) => {
-            let Some(guild) = guild_of(id).await else {
+            let Some(guild) = server_it_is_on(id).await else {
                screen::toast("Couldn't find that channel");
                return;
             };

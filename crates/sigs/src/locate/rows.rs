@@ -23,32 +23,32 @@ use crate::{
          self,
          Val,
       },
-      last_write,
+      newest_write,
    },
    locate::{
       Frame,
-      entry_hookable,
+      arguments_on_stack,
+      check_entry_for_hook,
       gpui,
-      stack_arity,
    },
    pick::Pick,
 };
 
 mod dms;
 
-pub(super) use dms::dm_app_accessor;
+pub(super) use dms::app_in_direct;
 pub use dms::{
-   DmRow,
    Recipient,
-   dm_row,
+   RowOfDirect,
+   row_of_direct,
 };
 
-const MEMBER_ID: &[u8] = b"member-{}-{}";
-const MEMBER_LIST: &[u8] = b"member-list-scroller";
+const ID_OF_MEMBER: &[u8] = b"member-{}-{}";
+const LIST_OF_MEMBERS: &[u8] = b"member-list-scroller";
 const MEMBER_ROW_HOST: &[u8] = b"member-row-host-";
 const NEAR: usize = 12;
-const CALL_REACH: usize = 40;
-const CHILD_REACH: usize = 400;
+const CALL_SPAN: usize = 40;
+const CHILD_SPAN: usize = 400;
 const ARM_FRAME: Reg = 29;
 const SAVED: [(Reg, Register); 5] = [
    (15, Register::R15),
@@ -59,7 +59,7 @@ const SAVED: [(Reg, Register); 5] = [
 ];
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct PersonRow {
+pub struct RowOfPerson {
    pub func:  usize,
    pub name:  NameSpot,
    pub views: Vec<MemberView>,
@@ -163,12 +163,12 @@ fn names(op: Op, texts: &[usize]) -> bool {
 fn users<'ix>(ix: &'ix CodeMap<'ix>, texts: &[usize]) -> FuncList<'ix> {
    let users = texts
       .iter()
-      .flat_map(|&text| ix.flat_loaders(text..text + 1).starts());
+      .flat_map(|&text| ix.plain_loaders(text..text + 1).starts());
    ix.funcs(users)
 }
 
-pub fn member_row(ix: &CodeMap<'_>) -> Found<PersonRow> {
-   let texts = ix.text(MEMBER_ID);
+pub fn row_of_member(ix: &CodeMap<'_>) -> Found<RowOfPerson> {
+   let texts = ix.text(ID_OF_MEMBER);
    let formatters = users(ix, &texts);
    let row = formatters
       .iter()
@@ -185,34 +185,34 @@ fn builder_row(
    texts: &[usize],
    formatters: &FuncList<'_>,
    keyed: bool,
-) -> Found<PersonRow> {
-   let func = ix.func(name_builder(ix, texts, formatters, keyed)?)?;
+) -> Found<RowOfPerson> {
+   let func = ix.func(builds_name(ix, texts, formatters, keyed)?)?;
    let mut adds = Vec::new();
-   for row in func.flat_callers().iter() {
-      let code = Code::new(ix, row.flat_steps());
+   for row in func.plain_callers().iter() {
+      let code = Code::new(ix, row.plain_steps());
       let built = code
          .body
          .calls()
          .filter(|&(_, callee)| callee == func.start);
       for (line, _) in built {
-         let (add, callee) = adds_name(ix.isa, &code, line.at)
-            .ok_or_else(|| format!("no row adds the name built at {:#x}", line.step.at))?;
-         entry_hookable(ix, callee)?;
+         let (add, callee) = puts_name(ix.isa, &code, line.at)
+            .ok_or_else(|| format!("the name from {:#x} goes into no row", line.step.at))?;
+         check_entry_for_hook(ix, callee)?;
          adds.push(add.step.at);
       }
    }
-   let sites = func.flat_call_sites();
+   let sites = func.plain_call_places();
    let is_hookable = |site: usize| matches!(ix.bytes(site), Some([0xE8, _] | [0xFF, 0x15]));
    let mut hooked = sites.iter().chain(&adds);
    if matches!(ix.isa, Isa::X86_64 { .. })
       && let Some(site) = hooked.find(|&&site| !is_hookable(site))
    {
-      return Err(format!("member name call at {site:#x} cannot be hooked"));
+      return Err(format!("nothing fits over the member's name at {site:#x}"));
    }
-   entry_hookable(ix, func.start)?;
-   let stack_args = stack_arity(ix, &func).map_or(0, |args| args - ix.isa.arg_regs());
+   check_entry_for_hook(ix, func.start)?;
+   let stack_args = arguments_on_stack(ix, &func).map_or(0, |args| args - ix.isa.arg_regs());
    let views = [member_list_view(ix), member_row_host(ix)];
-   Ok(PersonRow {
+   Ok(RowOfPerson {
       func:  func.start,
       name:  NameSpot::Builder {
          sites,
@@ -223,7 +223,7 @@ fn builder_row(
    })
 }
 
-fn name_builder(
+fn builds_name(
    ix: &CodeMap<'_>,
    texts: &[usize],
    formatters: &FuncList<'_>,
@@ -234,15 +234,15 @@ fn name_builder(
    let callers = formatters
       .iter()
       .filter_map(|&formatter| ix.func(formatter).ok())
-      .flat_map(|func| func.flat_callers().starts());
+      .flat_map(|func| func.plain_callers().starts());
    let rows = ix.funcs(callers.chain(formatters.iter().copied()));
    let handed = rows
       .iter()
-      .flat_map(|row| handed_id(ix, row, texts, &formatters, keyed));
+      .flat_map(|row| id_passed_on(ix, row, texts, &formatters, keyed));
    let mut counted = handed.tally();
    let only_rows = |&(rows, builder): &(usize, usize)| {
       let func = ix.func(builder);
-      func.is_ok_and(|func| func.flat_call_sites().len() == rows)
+      func.is_ok_and(|func| func.plain_call_places().len() == rows)
    };
    counted.retain(|&(rows, _)| rows >= LEAST);
    if counted.iter().any(only_rows) {
@@ -252,14 +252,14 @@ fn name_builder(
    let leaders = counted.into_iter().filter(|&(rows, _)| rows == most);
    leaders
       .map(|(_, builder)| builder)
-      .single("member name builder")
+      .single("building a member's name")
 }
 
 fn member_row_host(ix: &CodeMap<'_>) -> Found<MemberView> {
-   let row = users(ix, &ix.text(MEMBER_ROW_HOST)).one("member row host")?;
-   let callers = row.flat_callers().into_iter();
+   let row = users(ix, &ix.text(MEMBER_ROW_HOST)).one("what holds a member's row")?;
+   let callers = row.plain_callers().into_iter();
    let hosts = std::iter::once(row).chain(callers).filter_map(|host| {
-      entry_hookable(ix, host.start).ok()?;
+      check_entry_for_hook(ix, host.start).ok()?;
       Some(MemberView {
          func:   host.start,
          window: gpui::shared_window_arg(ix, host.start).ok()?,
@@ -269,15 +269,15 @@ fn member_row_host(ix: &CodeMap<'_>) -> Found<MemberView> {
 }
 
 fn member_list_view(ix: &CodeMap<'_>) -> Found<MemberView> {
-   let list = users(ix, &ix.text(MEMBER_LIST)).one("member list render")?;
-   entry_hookable(ix, list.start)?;
+   let list = users(ix, &ix.text(LIST_OF_MEMBERS)).one("drawing the member list")?;
+   check_entry_for_hook(ix, list.start)?;
    Ok(MemberView {
       func:   list.start,
       window: gpui::window_arg(ix, list.start)?,
    })
 }
 
-fn handed_id(
+fn id_passed_on(
    ix: &CodeMap<'_>,
    row: &Func<'_>,
    texts: &[usize],
@@ -285,7 +285,7 @@ fn handed_id(
    keyed: bool,
 ) -> Vec<usize> {
    const KEY_REACH: usize = 96;
-   let code = Code::new(ix, row.flat_steps());
+   let code = Code::new(ix, row.plain_steps());
    let calls_formatter = |op: Op| {
       op.callee()
          .is_some_and(|callee| formatters.contains(&callee))
@@ -315,7 +315,7 @@ fn handed_id(
 fn hashed_slot(isa: Isa, code: &Code, at: usize) -> Option<isize> {
    let (first, second) = (isa.arg(0)?, isa.arg(1)?);
    let (reg, slot) = code.loads(code.body.line(at)?)?;
-   let mut next = code.body.after(at).take(CALL_REACH - 1);
+   let mut next = code.body.after(at).take(CALL_SPAN - 1);
    let call = next.find(|line| line.op().callee().is_some())?;
    if call.arg(1) == (Val::Parked { slot, shift_by: 0 }) {
       return Some(slot);
@@ -329,7 +329,7 @@ fn hashed_slot(isa: Isa, code: &Code, at: usize) -> Option<isize> {
    hashes.then_some(slot)
 }
 
-fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<(Line<'_>, usize)> {
+fn puts_name(isa: Isa, code: &Code, built: usize) -> Option<(Line<'_>, usize)> {
    const ELEMENT: isize = 0x40;
    let survives = |reg: Reg| {
       match isa {
@@ -339,7 +339,7 @@ fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<(Line<'_>, usize)> {
    };
    let spilled = || {
       let (spilled, slot) = code.stored_behind(built, NEAR, isa.ret())?;
-      let mut next = code.body.after(spilled).take(CHILD_REACH - 1);
+      let mut next = code.body.after(spilled).take(CHILD_SPAN - 1);
       let (loaded, reg) = next.find_map(|line| {
          let (reg, from) = code.loads(line)?;
          (from == slot).then_some((line.at, reg))
@@ -354,10 +354,10 @@ fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<(Line<'_>, usize)> {
             _ => None,
          }
       })?;
-      code.stored_behind(moved, CHILD_REACH, reg)
+      code.stored_behind(moved, CHILD_SPAN, reg)
    };
    let adds = |(copied, field): (usize, isize)| {
-      let mut next = code.body.after(copied).take(CALL_REACH - 1);
+      let mut next = code.body.after(copied).take(CALL_SPAN - 1);
       let (line, callee) = next.find_map(|line| Some((line, line.op().callee()?)))?;
       match line.arg(1) {
          Val::Stack(element) if (0..ELEMENT).contains(&(field - element)) => Some((line, callee)),
@@ -367,16 +367,16 @@ fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<(Line<'_>, usize)> {
    spilled().and_then(adds).or_else(|| kept().and_then(adds))
 }
 
-fn closure_row(ix: &CodeMap<'_>, func: &Func<'_>, texts: &[usize]) -> Found<PersonRow> {
+fn closure_row(ix: &CodeMap<'_>, func: &Func<'_>, texts: &[usize]) -> Found<RowOfPerson> {
    const ENV: std::ops::RangeInclusive<isize> = 1..=0x80;
    let env_arg = ix.isa.takes_after_slot(1)?;
    let id_arg = ix.isa.takes_after_slot(2)?;
-   let code = Code::new(ix, func.flat_steps());
+   let code = Code::new(ix, func.plain_steps());
    let template = code
       .names(texts)
       .ok_or("the id of a member row is never formatted")?;
    let near = template.at.saturating_sub(NEAR);
-   let id = last_write(&code.body.steps[near..template.at], id_arg)
+   let id = newest_write(&code.body.steps[near..template.at], id_arg)
       .and_then(|set| code.loads(code.body.line(near + set)?))
       .filter(|&(reg, _)| reg == id_arg);
    let (_, id) = id.ok_or("the id of a member row has no slot")?;
@@ -385,7 +385,7 @@ fn closure_row(ix: &CodeMap<'_>, func: &Func<'_>, texts: &[usize]) -> Found<Pers
       if line.reg(value) != Val::Stack(id) {
          return None;
       }
-      let mut next = code.body.after(line.at).take(CALL_REACH - 1);
+      let mut next = code.body.after(line.at).take(CALL_SPAN - 1);
       next.find_map(|call| {
          let closure = call.op().callee()?;
          let env = field - code.passed(call, env_arg)?;
@@ -393,15 +393,15 @@ fn closure_row(ix: &CodeMap<'_>, func: &Func<'_>, texts: &[usize]) -> Found<Pers
       })
    });
    let names = captured.settled().into_iter().filter_map(|(closure, env)| {
-      if let Isa::X86_64 { win64 } = ix.isa {
-         return name_calls(ix, closure, win64, env).ok();
+      if let Some(frame) = x86_frame(ix.isa) {
+         return calls_for_name(ix, closure, frame, env).ok();
       }
-      reads_user(ix, closure, env).then_some(NameSpot::Closure { closure, env })
+      looks_at_user(ix, closure, env).then_some(NameSpot::Closure { closure, env })
    });
    let name = names.single("closure that names a member")?;
    let window = || {
-      entry_hookable(ix, func.start).ok()?;
-      gpui::direct_arg(ix, &code.body.steps, gpui::current_view(ix).ok()?)
+      check_entry_for_hook(ix, func.start).ok()?;
+      gpui::argument_in_register(ix, &code.body.steps, gpui::view_in_use(ix).ok()?)
    };
    let view = window().map(|window| {
       MemberView {
@@ -409,7 +409,7 @@ fn closure_row(ix: &CodeMap<'_>, func: &Func<'_>, texts: &[usize]) -> Found<Pers
          window,
       }
    });
-   Ok(PersonRow {
+   Ok(RowOfPerson {
       func: func.start,
       name,
       views: view.into_iter().collect(),
@@ -423,11 +423,15 @@ struct Kept {
    slot:  Option<usize>,
 }
 
-fn name_calls(ix: &CodeMap<'_>, closure: usize, win64: bool, env: usize) -> Found<NameSpot> {
+fn calls_for_name(
+   ix: &CodeMap<'_>,
+   closure: usize,
+   (frame_reg, frame): (Reg, Frame),
+   env: usize,
+) -> Found<NameSpot> {
    const HEAD: usize = 16;
    const ELEMENT_HALF: isize = 16;
    let env_arg = ix.isa.takes_after_slot(1)?;
-   let (frame_reg, frame) = x86_frame(win64);
    let code = Code::new(ix, ix.func(closure)?.steps());
    let kept = code.body.lines().take(HEAD).find_map(|line| {
       if let Op::Move { dst, src } = line.op()
@@ -451,7 +455,7 @@ fn name_calls(ix: &CodeMap<'_>, closure: usize, win64: bool, env: usize) -> Foun
          slot: Some(slot),
       })
    });
-   let kept = kept.ok_or("the closure keeps no environment")?;
+   let kept = kept.ok_or("a closure without an environment")?;
    let written_near = |at: usize, slot: isize| {
       let mut before = code.body.lines().take(at).skip(at.saturating_sub(NEAR));
       before.any(|line| {
@@ -468,17 +472,17 @@ fn name_calls(ix: &CodeMap<'_>, closure: usize, win64: bool, env: usize) -> Foun
    let adds = adds.collect::<Vec<_>>();
    let &(_, child, _) = adds.first().ok_or("the closure adds no element")?;
    let named = adds.into_iter().filter(|&(line, callee, element)| {
-      (callee == child || same_code(ix, callee, child))
+      (callee == child || has_same_code(ix, callee, child))
          && hookable(ix, line.step)
-         && returned_into(ix, &code, 0..line.at, element).is_some()
+         && where_it_returns(ix, &code, 0..line.at, element).is_some()
    });
    let named = named.map(|(line, ..)| line).collect::<Vec<_>>();
    let last = named.last().ok_or("the closure adds no name")?;
    if let Some(reg) = kept.reg {
       let between = code.body.steps.get(kept.at + 1..last.at);
       let between = between.ok_or("the closure adds a name before it keeps its environment")?;
-      if last_write(between, reg).is_some() {
-         return Err("the closure overwrites its environment".to_owned());
+      if newest_write(between, reg).is_some() {
+         return Err("a closure that writes over its environment".to_owned());
       }
    }
    Ok(NameSpot::Calls {
@@ -489,14 +493,14 @@ fn name_calls(ix: &CodeMap<'_>, closure: usize, win64: bool, env: usize) -> Foun
    })
 }
 
-fn reads_user(ix: &CodeMap<'_>, closure: usize, env: usize) -> bool {
+fn looks_at_user(ix: &CodeMap<'_>, closure: usize, env: usize) -> bool {
    const ENV: Reg = 1;
    const LEAST: usize = 400;
    const REACH: usize = 4;
    let Some(func) = ix.func(closure).ok().filter(|func| func.size() >= LEAST) else {
       return false;
    };
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    let held = RegSet::along(ix.isa, &steps, ENV);
    let mut lines = steps.iter().zip(held).enumerate();
    lines.any(|(at, (step, held))| {
@@ -519,36 +523,30 @@ fn reads_user(ix: &CodeMap<'_>, closure: usize, env: usize) -> bool {
    })
 }
 
-pub fn node_row(ix: &CodeMap<'_>, view_row: usize) -> Found<TreeRow> {
-   let Isa::X86_64 { win64 } = ix.isa else {
-      return Err("node rows are located on x86 only".to_owned());
+pub fn row_as_node(ix: &CodeMap<'_>, view_row: usize) -> Found<TreeRow> {
+   let x86 = x86_frame(ix.isa);
+   let (frame_reg, frame) = x86.ok_or("rows made of nodes are only looked up on x86")?;
+   let texts = ix.text(ID_OF_MEMBER);
+   let row = users(ix, &texts).filter(|func| func.start != view_row);
+   let code = Code::new(ix, row.one("a member's row made of nodes")?.plain_steps());
+   let id = id_of_node_row(ix.isa, &code, &texts)?;
+   let call = adds_node_row(ix.isa, &code)?;
+   let add = call.step.at;
+   let base = match call.reg(frame_reg) {
+      _ if !hookable(ix, call.step) => {
+         return Err(format!("nothing fits over adding the name at {add:#x}"));
+      },
+      Val::Stack(base) => base,
+      _ => {
+         return Err(format!("no frame is known at the node name add {add:#x}"));
+      },
    };
-   let texts = ix.text(MEMBER_ID);
-   let rows = users(ix, &texts).filter(|func| func.start != view_row);
-   let code = Code::new(ix, rows.one("member node row")?.flat_steps());
-   let id = node_row_id(ix.isa, &code, &texts)?;
-   let add = node_row_add(ix.isa, &code)?;
-   if !hookable(ix, add.step) {
-      return Err(format!(
-         "node name add at {:#x} cannot be hooked",
-         add.step.at
-      ));
-   }
-   let (frame_reg, frame) = x86_frame(win64);
-   let Val::Stack(base) = add.reg(frame_reg) else {
-      return Err(format!(
-         "no frame is known at the node name add {:#x}",
-         add.step.at
-      ));
-   };
-   Ok(TreeRow {
-      add: add.step.at,
-      frame,
-      id: usize::try_from(id - base).map_err(|_| "the id of a node row lies below its frame")?,
-   })
+   let id = usize::try_from(id - base);
+   let id = id.map_err(|_| "the id of a node row lies below its frame")?;
+   Ok(TreeRow { add, frame, id })
 }
 
-fn node_row_id(isa: Isa, code: &Code, texts: &[usize]) -> Found<isize> {
+fn id_of_node_row(isa: Isa, code: &Code, texts: &[usize]) -> Found<isize> {
    const ARGS: usize = 6;
    let template = code
       .names(texts)
@@ -557,14 +555,14 @@ fn node_row_id(isa: Isa, code: &Code, texts: &[usize]) -> Found<isize> {
    let is_call = |step: &Step| step.op.callee().is_some();
    let steps = &code.body.steps;
    let call = steps[template..].iter().position(is_call);
-   let call = template + call.ok_or("a node row formats nothing")?;
+   let call = template + call.ok_or("a row made of nodes writes no text")?;
    let near = template.saturating_sub(NEAR);
    let before = steps[near..template].iter().rposition(is_call);
    let start = before.map_or(near, |last| near + last + 1);
    let setup = &steps[start..call];
    let handed = (0..ARGS).filter_map(|index| {
       let reg = isa.arg(index)?;
-      let set = code.body.line(start + last_write(setup, reg)?)?;
+      let set = code.body.line(start + newest_write(setup, reg)?)?;
       let (into, slot) = code.loads(set)?;
       (into == reg).then_some(slot)
    });
@@ -579,17 +577,17 @@ fn node_row_id(isa: Isa, code: &Code, texts: &[usize]) -> Found<isize> {
    handed.chain(stored).agreed("slot of a node row's id")
 }
 
-fn node_row_add(isa: Isa, code: &Code) -> Found<Line<'_>> {
-   const NAME_STYLE: Val = Val::Imm(19);
+fn adds_node_row(isa: Isa, code: &Code) -> Found<Line<'_>> {
+   const STYLE_FOR_NAME: Val = Val::Imm(19);
    let (first, second) = (isa.takes(0)?, isa.takes(1)?);
    let styled = code
       .body
       .calls()
-      .filter(|(line, _)| line.arg(1) == NAME_STYLE);
+      .filter(|(line, _)| line.arg(1) == STYLE_FOR_NAME);
    let (styled, _) = styled.single("style of a node's name")?;
    let mut held = RegSet::of(isa.ret());
    let mut spills = Vec::new();
-   for line in code.body.after(styled.at).take(CHILD_REACH - 1) {
+   for line in code.body.after(styled.at).take(CHILD_SPAN - 1) {
       if line.op().callee().is_some() {
          let returns = held.has(first);
          if !returns && held.has(second) {
@@ -667,7 +665,7 @@ impl Copied {
    }
 }
 
-fn returned_into(
+fn where_it_returns(
    ix: &CodeMap<'_>,
    code: &Code,
    mut within: std::ops::Range<usize>,
@@ -700,7 +698,7 @@ fn returned_into(
    None
 }
 
-pub(crate) fn same_code(ix: &CodeMap<'_>, first: usize, second: usize) -> bool {
+pub(crate) fn has_same_code(ix: &CodeMap<'_>, first: usize, second: usize) -> bool {
    matches!(ix.isa, Isa::X86_64 { .. }) && same_body(ix, first, second)
 }
 
@@ -743,17 +741,17 @@ pub(crate) fn hookable(ix: &CodeMap<'_>, step: &Step) -> bool {
    )
 }
 
-const fn x86_frame(win64: bool) -> (Reg, Frame) {
+const fn x86_frame(isa: Isa) -> Option<(Reg, Frame)> {
    const RSP: Reg = 4;
    const RBP: Reg = 5;
-   if win64 {
-      (RBP, Frame::Reg(Register::RBP))
-   } else {
-      (RSP, Frame::Stack)
+   match isa {
+      Isa::X86_64 { win64: true } => Some((RBP, Frame::Reg(Register::RBP))),
+      Isa::X86_64 { win64: false } => Some((RSP, Frame::Stack)),
+      Isa::Aarch64 => None,
    }
 }
 
-pub fn list_row(ix: &CodeMap<'_>) -> Found<usize> {
+pub fn line_in_list(ix: &CodeMap<'_>) -> Found<usize> {
    const NAMES: [&[u8]; 2] = [
       b"leyline::gpui_fields::ListRow",
       b"mana_html::gpui_fields::ListRow",

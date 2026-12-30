@@ -1,29 +1,23 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Trouble,
    app,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -46,41 +40,27 @@ use velacord_sdk::{
 };
 
 const ZONES_KEY: &str = "zones";
-const DAY_MS: u64 = 86_400_000;
-const MINUTE_MS: u64 = 60_000;
+const ONE_DAY: u64 = 86_400_000;
+const ONE_MINUTE: u64 = 60_000;
 const MUTED: u32 = 0xff94_9ba4;
 const EXTRA_OFFSETS: [i32; 4] = [-570, 345, 525, 765];
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "twenty_four_hours",
-      title = "24-hour clock",
-      about = "Show times like 18:30 instead of 6:30 PM",
-      usual = true
-   )]
-   twenty_four_hours: bool,
-   #[option(
-      key = "message_headers",
-      title = "Show in messages",
-      about = "Show each person's local time next to their name in chat",
-      usual = true
-   )]
-   message_headers:   bool,
-   #[option(
-      key = "profiles",
-      title = "Show in profiles",
-      about = "Show each person's local time in their profile",
-      usual = true
-   )]
-   profiles:          bool,
-   #[option(
-      key = "show_own",
-      title = "Show my own time",
-      about = "Also show your own local time, taken from this computer",
-      usual = false
-   )]
-   show_own:          bool,
+velacord_sdk::options! {
+   twenty_four_hours as "twenty_four_hours" = switch(on),
+      "24-hour clock",
+      "Show times like 18:30 instead of 6:30 PM";
+
+   message_headers as "message_headers" = switch(on),
+      "Show in messages",
+      "Show each person's local time next to their name in chat";
+
+   profiles = switch(on),
+      "Show in profiles",
+      "Show each person's local time in their profile";
+
+   show_own as "show_own" = switch(off),
+      "Your own time too",
+      "Also show your own local time, taken from this computer";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -99,7 +79,6 @@ enum Hook {
 struct State {
    header:  Option<Marker>,
    profile: Option<Marker>,
-   menu:    Option<Entry>,
    zones:   BTreeMap<String, f64>,
 }
 
@@ -109,9 +88,9 @@ struct Editing {
    picked:   i32,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static EDITING: RefCell<Option<Editing>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: State;
+   EDITING: Option<Editing>;
 }
 
 fn load_zones() -> BTreeMap<String, f64> {
@@ -166,7 +145,7 @@ fn offset_label(minutes: i32) -> String {
 }
 
 fn clock(at: u64, twenty_four_hours: bool) -> String {
-   let minutes = (at % DAY_MS) / MINUTE_MS;
+   let minutes = (at % ONE_DAY) / ONE_MINUTE;
    let (hour, minute) = (minutes / 60, minutes % 60);
    if twenty_four_hours {
       return format!("{hour:02}:{minute:02}");
@@ -180,7 +159,7 @@ fn clock(at: u64, twenty_four_hours: bool) -> String {
 }
 
 fn day_word(their_local: u64, my_local: u64) -> &'static str {
-   let (theirs, mine) = (their_local / DAY_MS, my_local / DAY_MS);
+   let (theirs, mine) = (their_local / ONE_DAY, my_local / ONE_DAY);
    if theirs > mine {
       "tomorrow, "
    } else if theirs < mine {
@@ -191,14 +170,7 @@ fn day_word(their_local: u64, my_local: u64) -> &'static str {
 }
 
 fn rendered(text: String) -> Drawing {
-   Drawing {
-      pieces: vec![Piece {
-         text,
-         color: Some(MUTED),
-         symbols: Vec::new(),
-      }],
-      wash:   None,
-   }
+   Drawing::words(text, MUTED)
 }
 
 fn render_for(tag: Hook, user: u64) -> Option<Drawing> {
@@ -281,35 +253,20 @@ fn part(component: &Part) -> Result<Node, Trouble> {
 }
 
 const fn stack(align: Align) -> Stack {
-   Stack {
-      gap: Gap::Small,
-      align,
-      wraps: false,
-   }
+   Stack::new(Gap::Small, align)
 }
 
 fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   Node::new(
-      tag.into(),
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   Node::new(tag.into(), &Part::from(Button::new(label, style)))
 }
 
-fn open_editor(user: u64) -> Result<(), Trouble> {
+fn show_editor(user: u64) -> Result<(), Trouble> {
    let stored = stored_offset(user);
    let picked = stored.unwrap_or_else(|| my_offset(app::clock()));
-   let hint = part(&Part::Words(Words {
-      text:      "Pick the time zone this person lives in. It is only saved on this computer."
-         .to_owned(),
-      lettering: Lettering::Quiet,
-      color:     None,
-   }))?;
+   let hint = part(&Part::from(Words::new(
+      "Pick the time zone this person lives in. It is only saved on this computer.",
+      Lettering::Quiet,
+   )))?;
    let zones = Node::new(Hook::Pick.into(), &Part::Dropdown(zone_select(picked)))?;
    let root = part(&Part::Column(stack(Align::Stretch)))?;
    root.put(&hint, None);
@@ -375,19 +332,9 @@ struct Timezones;
 impl Plugin for Timezones {
    async fn start() -> Result<(), String> {
       let options = Options::load();
-      let menu = menus::add(Hook::Menu, On::Person, &Row {
-         face:       Choice {
-            label:  "Set time zone".to_owned(),
-            icon:   Some(Icon::Named("Clock".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      })?;
+      menus::add(Hook::Menu, On::Person, &Row::new("Set time zone", "Clock")).hold()?;
       STATE.with_borrow_mut(|state| {
          state.zones = load_zones();
-         state.menu = Some(menu);
          place_decorators(state, &options);
       });
       app::later(0u32, 0);
@@ -396,7 +343,7 @@ impl Plugin for Timezones {
 
    async fn later(_tag: Hook, _id: u64) {
       loop {
-         let wait = MINUTE_MS - app::clock() % MINUTE_MS + 50;
+         let wait = ONE_MINUTE - app::clock() % ONE_MINUTE + 50;
          app::sleep(u32::try_from(wait).unwrap_or(60_000)).await;
          refresh(None);
       }
@@ -412,7 +359,7 @@ impl Plugin for Timezones {
    }
 
    async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {
-      if open_editor(id).is_err() {
+      if show_editor(id).is_err() {
          screen::toast("Couldn't open the time zone picker");
       }
    }

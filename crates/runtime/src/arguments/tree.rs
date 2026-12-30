@@ -1,7 +1,7 @@
 use super::{
    ArgumentRule,
+   KindOfBranch,
    Subcommand,
-   SubcommandKind,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,8 +33,8 @@ pub fn leaves(level: &[Subcommand]) -> Vec<Leaf> {
    let mut found = Vec::new();
    for subcommand in level {
       match &subcommand.kind {
-         SubcommandKind::Leaf(parameters) => found.push(subcommand.leaf(parameters)),
-         SubcommandKind::Group(inner) => {
+         KindOfBranch::Leaf(parameters) => found.push(subcommand.leaf(parameters)),
+         KindOfBranch::Group(inner) => {
             let inner = leaves(inner).into_iter();
             found.extend(inner.map(|leaf| leaf.under(&subcommand.name)));
          },
@@ -48,13 +48,13 @@ fn named<'a>(level: &'a [Subcommand], name: &str) -> Option<&'a Subcommand> {
    level.find(|subcommand| subcommand.name.eq_ignore_ascii_case(name))
 }
 
-pub(super) fn leaf_at(level: &[Subcommand], path: &[String]) -> Option<Leaf> {
+pub(super) fn end_of_path(level: &[Subcommand], path: &[String]) -> Option<Leaf> {
    let (first, further) = path.split_first()?;
    let subcommand = named(level, first)?;
    match &subcommand.kind {
-      SubcommandKind::Leaf(parameters) => further.is_empty().then(|| subcommand.leaf(parameters)),
-      SubcommandKind::Group(inner) => {
-         leaf_at(inner, further).map(|leaf| leaf.under(&subcommand.name))
+      KindOfBranch::Leaf(parameters) => further.is_empty().then(|| subcommand.leaf(parameters)),
+      KindOfBranch::Group(inner) => {
+         end_of_path(inner, further).map(|leaf| leaf.under(&subcommand.name))
       },
    }
 }
@@ -69,8 +69,8 @@ pub(super) fn follow<'a>(level: &[Subcommand], text: &'a str) -> Result<(Leaf, &
       return Err(pick_one(names));
    };
    match &subcommand.kind {
-      SubcommandKind::Leaf(parameters) => Ok((subcommand.leaf(parameters), rest)),
-      SubcommandKind::Group(inner) => {
+      KindOfBranch::Leaf(parameters) => Ok((subcommand.leaf(parameters), rest)),
+      KindOfBranch::Group(inner) => {
          let (leaf, rest) = follow(inner, rest)?;
          Ok((leaf.under(&subcommand.name), rest))
       },
@@ -78,7 +78,7 @@ pub(super) fn follow<'a>(level: &[Subcommand], text: &'a str) -> Result<(Leaf, &
 }
 
 pub(super) fn pick_one<S: AsRef<str>>(names: impl Iterator<Item = S>) -> String {
-   let mut message = "pick one of ".to_owned();
+   let mut message = "say which one: ".to_owned();
    for (at, name) in names.enumerate() {
       if at > 0 {
          message += ", ";
@@ -97,12 +97,12 @@ pub fn rules_at(
    match (subcommands, path) {
       ([], []) => Some(parameters.to_vec()),
       ([], _) => None,
-      (level, path) => Some(leaf_at(level, path)?.parameters),
+      (level, path) => Some(end_of_path(level, path)?.parameters),
    }
 }
 
 #[must_use]
-pub fn split_name(name: &str) -> (String, Vec<String>) {
+pub fn name_in_two(name: &str) -> (String, Vec<String>) {
    let name = name.trim().trim_start_matches('/').to_lowercase();
    let mut words = name.split_whitespace().map(str::to_owned);
    (words.next().unwrap_or_default(), words.collect())

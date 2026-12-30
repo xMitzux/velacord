@@ -1,27 +1,19 @@
 mod words;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
+   chance::Dice,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Literal,
-      Offered,
-      Takes,
+      Slash,
    },
    screen,
 };
 
-use crate::words::{
-   Dice,
-   map_words,
-};
+use crate::words::map_words;
 
 const LONGEST_INPUT: usize = 500;
 const LONGEST_MESSAGE: usize = 2000;
@@ -114,10 +106,6 @@ const FLIPPED: [(char, char); 45] = [
    ('&', '⅋'),
 ];
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
-
 fn mock(text: &str) -> String {
    let mut upper = false;
    text
@@ -152,7 +140,7 @@ fn upside_down(text: &str) -> String {
 }
 
 fn zalgo(text: &str) -> String {
-   let mut dice = Dice::new(app::clock());
+   let mut dice = Dice::default();
    let mut out = String::with_capacity(text.len() * 4);
    for letter in text.chars() {
       out.push(letter);
@@ -282,7 +270,7 @@ fn apply(effect: Effect, text: &str) -> String {
    }
 }
 
-fn text_of(invocation: &Call, name: &str) -> Option<String> {
+fn its_text(invocation: &Call, name: &str) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
          Given::Text(text) if argument.0 == name => Some(text.clone()),
@@ -291,33 +279,15 @@ fn text_of(invocation: &Call, name: &str) -> Option<String> {
    })
 }
 
-fn shape() -> Form {
-   Form::Fields(vec![
-      Field {
-         name: "text".to_owned(),
-         about: "The text to change".to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         longest: Some(LONGEST_INPUT as u32),
-         ..Default::default()
-      },
-      Field {
-         name: "effect".to_owned(),
-         about: "Which effect to use".to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         offers: EFFECTS
-            .iter()
-            .map(|(_, value, label)| {
-               Offered {
-                  name:  (*label).to_owned(),
-                  value: Literal::Text((*value).to_owned()),
-               }
-            })
-            .collect(),
-         ..Default::default()
-      },
-   ])
+fn shape() -> Vec<Field> {
+   vec![
+      Field::text("text", "The text to change")
+         .needed()
+         .up_to(LONGEST_INPUT as u32),
+      Field::text("effect", "Which effect to use")
+         .needed()
+         .one_of(EFFECTS.iter().map(|(_, value, label)| (*label, *value))),
+   ]
 }
 
 struct TextEffects;
@@ -329,18 +299,18 @@ struct TextEffects;
 )]
 impl Plugin for TextEffects {
    async fn start() -> Result<(), String> {
-      let command = commands::add(0u32, "fx", "Put a fun effect on text", None, &shape())
-         .map_err(|err| format!("no /fx: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("fx", "Put a fun effect on text")
+         .asks(shape())
+         .needed(0u32)?;
       Ok(())
    }
 
    async fn run(_tag: u32, invocation: Call) -> commands::Answer {
-      let Some(text) = text_of(&invocation, "text").filter(|text| !text.trim().is_empty()) else {
+      let Some(text) = its_text(&invocation, "text").filter(|text| !text.trim().is_empty()) else {
          screen::toast("Type the text you want to change");
          return commands::Answer::Nothing;
       };
-      let picked = text_of(&invocation, "effect").unwrap_or_default();
+      let picked = its_text(&invocation, "effect").unwrap_or_default();
       let Some((effect, _, _)) = EFFECTS.iter().find(|(_, value, _)| *value == picked) else {
          screen::toast("Pick an effect from the list");
          return commands::Answer::Nothing;

@@ -1,25 +1,31 @@
-use std::sync::{
-   Mutex,
-   MutexGuard,
-   OnceLock,
-   PoisonError,
-   atomic::{
-      AtomicBool,
-      AtomicU32,
-      Ordering,
+use std::{
+   cell::Cell,
+   sync::{
+      Mutex,
+      MutexGuard,
+      OnceLock,
+      PoisonError,
+      atomic::{
+         AtomicBool,
+         AtomicU8,
+         AtomicU32,
+         AtomicU64,
+         Ordering,
+      },
    },
+   thread::LocalKey,
 };
 
 use phoenix_sigs::{
    Found,
    locate::{
-      CodePatch,
+      PatchOfCode,
       apply_patches,
-      composer::composer_gift,
+      composer::gift_button,
       forward,
-      profile_roles,
+      link_to_person,
+      roles_in_profile,
       spotify,
-      user_link,
    },
 };
 
@@ -45,6 +51,100 @@ impl Flag {
 
    pub fn turn(&self, on: bool) -> bool {
       self.0.swap(on, Ordering::AcqRel) != on
+   }
+}
+
+pub struct Chosen(AtomicU8);
+
+impl Chosen {
+   pub const fn none() -> Self {
+      Self(AtomicU8::new(0))
+   }
+
+   pub fn choose(&self, bits: impl Iterator<Item = u8>) -> bool {
+      let chosen = bits.fold(0, |all, bit| all | bit);
+      self.0.swap(chosen, Ordering::AcqRel) != chosen
+   }
+
+   pub fn is_empty(&self) -> bool {
+      self.0.load(Ordering::Acquire) == 0
+   }
+
+   pub fn has(&self, bit: u8) -> bool {
+      self.0.load(Ordering::Acquire) & bit != 0
+   }
+}
+
+pub struct ForNow<T: Copy + 'static>(&'static LocalKey<Cell<T>>, T);
+
+impl<T: Copy> ForNow<T> {
+   pub fn set(place: &'static LocalKey<Cell<T>>, value: T) -> Self {
+      Self(place, place.replace(value))
+   }
+}
+
+impl<T: Copy> Drop for ForNow<T> {
+   fn drop(&mut self) {
+      self.0.set(self.1);
+   }
+}
+
+pub struct Counter(AtomicU64);
+
+impl Counter {
+   pub const fn from(start: u64) -> Self {
+      Self(AtomicU64::new(start))
+   }
+
+   pub fn now(&self) -> u64 {
+      self.0.load(Ordering::Acquire)
+   }
+
+   pub fn step(&self) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+   }
+}
+
+pub trait Owned {
+   fn id(&self) -> u64;
+}
+
+pub struct Added<T> {
+   items: Mutex<Vec<T>>,
+   some:  Flag,
+}
+
+impl<T: Owned> Added<T> {
+   pub const fn none() -> Self {
+      Self {
+         items: Mutex::new(Vec::new()),
+         some:  Flag::off(),
+      }
+   }
+
+   pub fn is_empty(&self) -> bool {
+      !self.some.is_on()
+   }
+
+   pub fn items(&self) -> MutexGuard<'_, Vec<T>> {
+      locked(&self.items)
+   }
+
+   pub fn put(&self, item: T, fit: impl FnOnce(&[T]) -> bool) -> bool {
+      let mut items = self.items();
+      items.push(item);
+      let fit = fit(&items);
+      if !fit {
+         items.pop();
+      }
+      self.some.turn(!items.is_empty());
+      fit
+   }
+
+   pub fn remove(&self, id: u64) {
+      let mut items = self.items();
+      items.retain(|item| item.id() != id);
+      self.some.turn(!items.is_empty());
    }
 }
 
@@ -89,7 +189,7 @@ impl Users {
 
 pub struct CodeSwitch {
    what:   &'static str,
-   places: OnceLock<Vec<CodePatch>>,
+   places: OnceLock<Vec<PatchOfCode>>,
    users:  Users,
 }
 
@@ -102,7 +202,7 @@ impl CodeSwitch {
       }
    }
 
-   pub fn found(&self, places: Found<Vec<CodePatch>>, without: &str) {
+   pub fn found(&self, places: Found<Vec<PatchOfCode>>, without: &str) {
       match places {
          Ok(places) => {
             self.places.get_or_init(|| places);
@@ -135,7 +235,7 @@ impl CodeSwitch {
    }
 }
 
-pub static STAY_AFTER_FORWARD: CodeSwitch = CodeSwitch::new("stay after forward");
+pub static KEEP_PLACE: CodeSwitch = CodeSwitch::new("staying put after forwarding");
 pub static UNLOADED_USERS: CodeSwitch = CodeSwitch::new("unloaded users");
 pub static ALL_ROLES: CodeSwitch = CodeSwitch::new("profile roles");
 pub static NO_GIFT_BUTTON: CodeSwitch = CodeSwitch::new("composer gift");
@@ -157,40 +257,42 @@ impl Music {
    }
 }
 
-fn one(place: CodePatch) -> Vec<CodePatch> {
+fn one(place: PatchOfCode) -> Vec<PatchOfCode> {
    vec![place]
 }
 
 pub fn find_forward(ix: &LazyMap<'_>) {
-   let place = located::get("forward::stay_after_forward", || {
-      forward::stay_after_forward(ix)
-   });
-   STAY_AFTER_FORWARD.found(place.map(one), "a forward still opens its channel");
+   let place = located::get("forward::keep_place", || forward::keep_place(ix));
+   KEEP_PLACE.found(place.map(one), "a forward still opens its channel");
 }
 
 pub fn find_unloaded_users(ix: &LazyMap<'_>) {
-   let place = located::get("user_link::open_unloaded_users", || {
-      user_link::open_unloaded_users(ix)
+   let place = located::get("link_to_person::opens_unknown_people", || {
+      link_to_person::opens_unknown_people(ix)
    });
    UNLOADED_USERS.found(place.map(one), "mentions of unknown people stay plain text");
 }
 
 pub fn find_gift(ix: &LazyMap<'_>) {
-   let place = located::get("composer::composer_gift", || composer_gift(ix));
-   NO_GIFT_BUTTON.found(place.map(one), "the gift button stays");
+   let place = located::get("composer::gift_button", || gift_button(ix));
+   NO_GIFT_BUTTON.found(place.map(one), "the gift button can't be hidden");
 }
 
 pub fn find_roles(ix: &LazyMap<'_>) {
-   let places = located::get("profile_roles::expand_roles", || {
-      profile_roles::expand_roles(ix)
+   let places = located::get("roles_in_profile::shows_all_roles", || {
+      roles_in_profile::shows_all_roles(ix)
    });
    ALL_ROLES.found(places, "profiles keep their short role list");
 }
 
 pub fn find_spotify(ix: &LazyMap<'_>) {
-   let pause = located::get("spotify::auto_pause", || spotify::auto_pause(ix));
+   let pause = located::get("spotify::pauses_by_itself", || {
+      spotify::pauses_by_itself(ix)
+   });
    MUSIC_IN_CALLS.found(pause.map(one), "Discord keeps pausing the music");
-   let idle = located::get("spotify::idle_activity", || spotify::idle_activity(ix));
+   let idle = located::get("spotify::activity_when_idle", || {
+      spotify::activity_when_idle(ix)
+   });
    MUSIC_WHILE_IDLE.found(idle.map(one), "the song leaves the profile while idle");
 }
 

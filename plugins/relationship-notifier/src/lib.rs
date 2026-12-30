@@ -3,41 +3,35 @@ mod history;
 mod lists;
 mod own;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      VecDeque,
-   },
+use std::collections::{
+   BTreeSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
    Tree,
    Verdict,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
       Listener,
       Only,
    },
+   options,
    options::{
-      self,
       OptionRow,
-      Switch,
       Value,
    },
+   rest,
    rest::{
-      self,
       Method,
       Request,
       Route,
    },
-   screen::{
-      self,
-      PictureShape,
-   },
+   screen,
+   screen::PictureShape,
 };
 
 use crate::{
@@ -59,7 +53,7 @@ const CLEAR: &str = "clearHistory";
 const ENTRY: &str = "entry-";
 const RECIPIENT_GONE: &str = "CHANNEL_RECIPIENT_REMOVE";
 
-const SETTLE_MS: u32 = 2_000;
+const CALM_DOWN: u32 = 2_000;
 const FIRST_LOOK_MS: u32 = 8_000;
 const SECOND_LOOK_MS: u32 = 50_000;
 const SAVE_EVERY_MS: u32 = 60 * 60 * 1000;
@@ -192,24 +186,12 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: Option<State>;
 }
 
 fn with_state<T>(run: impl FnOnce(&mut State) -> T) -> Option<T> {
    STATE.with_borrow_mut(|state| state.as_mut().map(run))
-}
-
-fn number(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
-}
-
-fn integer(json: &Tree, key: &str) -> Option<i64> {
-   json.field(key)?.as_whole()
-}
-
-fn text(json: &Tree, key: &str) -> Option<String> {
-   json.field(key)?.as_text()
 }
 
 const fn switch_of(kind: Kind) -> &'static str {
@@ -225,17 +207,9 @@ fn is_on(key: &str) -> bool {
    !matches!(options::read(key), Value::Switch(false))
 }
 
-fn show_settings() {
+fn bring_settings() {
    let switch = |key: &str, title: &str, description: &str| {
-      OptionRow {
-         key:     key.to_owned(),
-         title:   title.to_owned(),
-         about:   Some(description.to_owned()),
-         control: options::Control::Switch(Switch {
-            on:    true,
-            holds: None,
-         }),
-      }
+      OptionRow::switch([key, title, description], true)
    };
    let notes = app::me().map(history::load).unwrap_or_default();
    let title = if notes.is_empty() {
@@ -252,51 +226,45 @@ fn show_settings() {
       switch(
          "requests",
          "Friend requests",
-         "Someone takes back a friend request they sent you",
+         "If someone withdraws the friend request they sent you",
       ),
       switch(
          "servers",
          "Servers",
          "You were removed from a server, or it was deleted",
       ),
-      switch("groups", "Groups", "You were removed from a group chat"),
+      switch("groups", "Groups", "You're no longer in a group chat"),
       switch(
          OFFLINE,
-         "While Discord was closed",
+         "When Discord wasn't open",
          "Compares your lists with the last time when Discord starts",
       ),
-      OptionRow {
-         key: CLEAR.to_owned(),
-         title,
-         about: Some("The last 50 entries, newest first. Press here to clear the list".to_owned()),
-         control: options::Control::Button(None),
-      },
+      OptionRow::button([
+         CLEAR,
+         &title,
+         "The last 50 entries, newest first. Press here to clear the list",
+      ]),
    ];
    rows.extend(notes.iter().enumerate().map(|(place, note)| {
-      OptionRow {
-         key:     format!("{ENTRY}{place}"),
-         title:   note.name.clone(),
-         about:   Some(note.describe()),
-         control: options::Control::Button(None),
-      }
+      OptionRow::button([&format!("{ENTRY}{place}"), &note.name, &note.describe()])
    }));
    options::show(&rows);
 }
 
 fn words(kind: Kind, name: &str, offline: bool) -> (&'static str, String) {
-   let closed = "while Discord was closed";
+   let closed = "when Discord wasn't open";
    match (kind, offline) {
       (Kind::Friend, false) => {
          (
-            "A friend is gone",
+            "One friend less",
             format!(
-               "{name} is no longer on your friends list. They removed or blocked you, or you did it on another device."
+               "{name} isn't your friend any more. Either they removed or blocked you, or it was you on another device."
             ),
          )
       },
       (Kind::Friend, true) => {
          (
-            "A friend is gone",
+            "One friend less",
             format!(
                "{name} left your friends list {closed}. They removed or blocked you, or you did it on another device."
             ),
@@ -354,7 +322,7 @@ fn remember(losses: &[Loss], offline: bool) {
          Note::new(loss.kind, &loss.entry.name, app::clock(), offline),
       );
    }
-   show_settings();
+   bring_settings();
 }
 
 fn announce(loss: &Loss, offline: bool) {
@@ -386,7 +354,7 @@ fn report(losses: Vec<Loss>, offline: bool) {
    let more = losses.len().saturating_sub(MOST_NOTICES);
    if more > 0 {
       let body = format!("{more} more are in the plugin's settings under History.");
-      screen::notify(&screen::Note::new("More is gone", &body).stay());
+      screen::notify(&screen::Note::new("Even more changed", &body).stay());
    }
 }
 
@@ -444,7 +412,7 @@ async fn learn_names() {
          }
       });
    }
-   show_settings();
+   bring_settings();
 }
 
 fn look_soon() {
@@ -460,14 +428,14 @@ fn person_in(event: &Tree, id: u64) -> Option<Entry> {
    let user = event.at("user")?;
    Some(lists::person(
       id,
-      text(&user, "global_name"),
-      text(&user, "username"),
-      text(&user, "avatar"),
+      user.text("global_name"),
+      user.text("username"),
+      user.text("avatar"),
    ))
 }
 
 fn person_added(state: &mut State, event: &Tree) {
-   let (Some(id), Some(kind)) = (number(event, "id"), integer(event, "type")) else {
+   let (Some(id), Some(kind)) = (event.id("id"), event.whole("type")) else {
       return;
    };
    let known = |state: &State, kind: Kind| state.lists.of(kind).get(&id).cloned();
@@ -495,11 +463,11 @@ fn person_added(state: &mut State, event: &Tree) {
 }
 
 fn person_removed(state: &mut State, event: &Tree) {
-   let Some(id) = number(event, "id") else {
+   let Some(id) = event.id("id") else {
       return;
    };
    state.blocked.remove(&id);
-   match integer(event, "type") {
+   match event.whole("type") {
       Some(FRIEND) => {
          let unknown = lists::person(id, None, None, None);
          state.lose(Kind::Friend, id, Some(unknown));
@@ -521,8 +489,8 @@ fn server_in(event: &Tree, id: u64) -> Entry {
    let find = |key: &str| {
       about
          .as_ref()
-         .and_then(|about| text(about, key))
-         .or_else(|| text(event, key))
+         .and_then(|about| about.text(key))
+         .or_else(|| event.text(key))
    };
    lists::server(id, find("name"), find("icon"))
 }
@@ -531,10 +499,14 @@ fn group_in(event: &Tree, id: u64) -> Entry {
    let people = event
       .list("recipients")
       .iter()
-      .filter_map(|person| text(person, "global_name").or_else(|| text(person, "username")))
+      .filter_map(|person| {
+         person
+            .text("global_name")
+            .or_else(|| person.text("username"))
+      })
       .collect::<Vec<_>>()
       .join(", ");
-   lists::group(id, text(event, "name"), text(event, "icon"), Some(people))
+   lists::group(id, event.text("name"), event.text("icon"), Some(people))
 }
 
 fn follow(state: &mut State, tag: Hook, event: &Tree) {
@@ -542,21 +514,21 @@ fn follow(state: &mut State, tag: Hook, event: &Tree) {
       Hook::PersonAdded => person_added(state, event),
       Hook::PersonRemoved => person_removed(state, event),
       Hook::ServerAdded => {
-         if let Some(id) = number(event, "id") {
+         if let Some(id) = event.id("id") {
             state.put(Kind::Server, id, server_in(event, id));
          }
       },
       Hook::ServerGone => {
          let unreachable = event.truth("unavailable").unwrap_or(false);
-         if let Some(id) = number(event, "id").filter(|_| !unreachable) {
+         if let Some(id) = event.id("id").filter(|_| !unreachable) {
             state.lose(Kind::Server, id, None);
          }
       },
       Hook::ChannelKnown | Hook::ChannelGone => {
-         let Some(id) = number(event, "id") else {
+         let Some(id) = event.id("id") else {
             return;
          };
-         if integer(event, "type") != Some(GROUP_CHANNEL) {
+         if event.whole("type") != Some(GROUP_CHANNEL) {
             return;
          }
          if tag == Hook::ChannelKnown {
@@ -566,9 +538,10 @@ fn follow(state: &mut State, tag: Hook, event: &Tree) {
          }
       },
       Hook::RecipientGone => {
-         let gone = event.at("user").and_then(|user| number(&user, "id"));
-         if let Some(id) =
-            number(event, "channel_id").filter(|_| gone.is_some() && gone == state.me)
+         let gone = event.id("user/id");
+         if let Some(id) = event
+            .channel()
+            .filter(|_| gone.is_some() && gone == state.me)
          {
             state.lose(Kind::Group, id, Some(lists::group(id, None, None, None)));
          }
@@ -602,7 +575,7 @@ struct RelationshipNotifier;
 )]
 impl Plugin for RelationshipNotifier {
    async fn start() -> Result<(), String> {
-      show_settings();
+      bring_settings();
       let mut answers = Vec::new();
       for route in routes() {
          answers.push(rest::hold_requests(Hook::Deed, &route));
@@ -687,7 +660,7 @@ impl Plugin for RelationshipNotifier {
       let current = || with_state(|state| state.round == id).unwrap_or(false);
       match tag {
          Hook::Report => {
-            app::sleep(SETTLE_MS).await;
+            app::sleep(CALM_DOWN).await;
             let lost = with_state(|state| {
                let loss = state.waiting.pop_front()?;
                state.save();
@@ -733,7 +706,7 @@ impl Plugin for RelationshipNotifier {
       };
       if key == CLEAR {
          history::clear(me);
-         show_settings();
+         bring_settings();
          screen::toast("History cleared");
          return;
       }

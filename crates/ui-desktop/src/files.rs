@@ -14,12 +14,16 @@ pub struct Pick {
 }
 
 impl Pick {
-   pub const ANY: Self = Self::new("Choose a File for the Command", "All Files", &[]);
+   pub const ANY: Self = Self::new(
+      "Which file do you want to send with the command?",
+      "All Files",
+      &[],
+   );
    pub const DESIGN: Self = Self::new("Open a Velacord Design", "Velacord Designs", &["velatheme"]);
    pub const PICTURE: Self = Self::new("Choose a Background Picture", "Pictures", &[
       "png", "jpg", "jpeg", "webp",
    ]);
-   pub const PLUGIN: Self = Self::new("Install Velacord Plugin (.wasm)", "Velacord Plugins", &[
+   pub const PLUGIN: Self = Self::new("Pick a plugin for Velacord (.wasm)", "Velacord Plugins", &[
       "wasm",
    ]);
    pub const SAVE_DESIGN: Self = Self::new(
@@ -27,7 +31,7 @@ impl Pick {
       Self::DESIGN.label,
       Self::DESIGN.suffixes,
    );
-   pub const THEME: Self = Self::new("Import Velacord Theme (.css, .json)", "Themes", &[
+   pub const THEME: Self = Self::new("Pick a theme for Velacord (.css, .json)", "Themes", &[
       "css", "json",
    ]);
 
@@ -59,18 +63,18 @@ impl Pick {
 }
 
 #[must_use]
-pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
+pub fn choose_path(pick: &Pick) -> Option<PathBuf> {
    system::pick(pick, None)
 }
 
 #[must_use]
-pub fn save_path(pick: &Pick, name: &str) -> Option<PathBuf> {
+pub fn choose_target(pick: &Pick, name: &str) -> Option<PathBuf> {
    system::pick(pick, Some(name))
 }
 
 #[must_use]
-pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
-   let path = pick_path(&Pick::PLUGIN)?;
+pub fn choose_plugin_file() -> Option<(String, Vec<u8>)> {
+   let path = choose_path(&Pick::PLUGIN)?;
    let name = path.file_name()?.to_string_lossy().into_owned();
    match std::fs::read(&path) {
       Ok(bytes) => Some((name, bytes)),
@@ -81,11 +85,13 @@ pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
    }
 }
 
-pub fn open_url(url: &str) -> Result<(), Error> {
+pub fn follow_link(url: &str) -> Result<(), Error> {
    if WEB.iter().any(|start| url.starts_with(start)) {
       system::open(url)
    } else {
-      Err(Error::new(format!("refusing to open non-web URL: {url}")))
+      Err(Error::new(format!(
+         "{url} doesn't lead to the web, so it isn't opened"
+      )))
    }
 }
 
@@ -93,7 +99,7 @@ pub fn open_url(url: &str) -> Result<(), Error> {
 mod tests {
    use super::{
       Pick,
-      open_url,
+      follow_link,
    };
 
    #[test]
@@ -104,7 +110,7 @@ mod tests {
          "calc.exe",
          "",
       ] {
-         assert!(open_url(url).is_err(), "{url}");
+         assert!(follow_link(url).is_err(), "{url}");
       }
    }
 

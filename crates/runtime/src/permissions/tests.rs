@@ -83,7 +83,7 @@ fn a_changed_message_may_only_gain_links_with_web_requests() {
    let refused = |permissions: &Permissions| permissions.added(&before, &after, |_| false);
    assert_eq!(refused(&with(&[])), Some(LinkHost::Named("x.y".to_owned())));
    for permissions in [with(&[Permission::Http]), with(&[Permission::Hooks])] {
-      assert!(permissions.points_anywhere());
+      assert!(permissions.reaches_everything());
       assert_eq!(refused(&permissions), None);
    }
    assert_eq!(with(&[]).added(&before, &after, |_| true), None);
@@ -130,31 +130,38 @@ fn links_are_found_wherever_a_payload_hides_them() {
    assert_eq!(urls(&format!("[\"<:phx_u_{hidden}:1>\"]")), [
       "https://e.f/"
    ]);
-   assert_eq!(badge_target(&hidden).as_deref(), Some("https://e.f/"));
-   assert_eq!(badge_target(&hidden[1..]), None);
-   assert_eq!(badge_target(""), None);
-   assert!(Links::in_payload("https://a.b/").urls().next().is_none());
+   assert_eq!(where_badge_leads(&hidden).as_deref(), Some("https://e.f/"));
+   assert_eq!(where_badge_leads(&hidden[1..]), None);
+   assert_eq!(where_badge_leads(""), None);
+   assert!(
+      Links::inside_payload("https://a.b/")
+         .urls()
+         .next()
+         .is_none()
+   );
 }
 
 #[test]
 fn a_repeated_field_does_not_count_as_known() {
    let twice = r#"{"content": "https://a.b/", "content": "x"}"#;
-   assert!(Links::in_payload(twice).urls().next().is_none());
+   assert!(Links::inside_payload(twice).urls().next().is_none());
    assert!(Links::scan(twice).urls().next().is_some());
 }
 
 #[test]
 fn only_a_whole_address_counts_as_a_web_address() {
-   for url in ["https://example.org/a.png", "HTTP://example.org/a.png"] {
-      assert!(web_url(url), "{url}");
-      assert_eq!(url_host(url).as_deref(), Some("example.org"));
-   }
-   for url in [
-      "//example.org/a.png",
-      "images/folder.png",
-      "http:",
-      "xhttp://a.b",
+   for (address, host) in [
+      ("https://pins.example/icon.webp", Some("pins.example")),
+      ("HTTP://Pins.Example:8443", Some("pins.example")),
+      ("shttps://pins.example", None),
+      ("pins.example/icon.webp", None),
+      ("//pins.example/icon.webp", None),
+      ("https:pins.example", None),
+      ("", None),
    ] {
-      assert!(!web_url(url), "{url}");
+      assert_eq!(is_web_address(address), host.is_some(), "{address}");
+      if host.is_some() {
+         assert_eq!(host_in_url(address).as_deref(), host);
+      }
    }
 }

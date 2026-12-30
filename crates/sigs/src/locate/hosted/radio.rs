@@ -5,7 +5,7 @@ use crate::{
       flow::Val,
    },
    locate::{
-      gpui_layout::handler_store,
+      gpui_layout::where_handler_goes,
       hosted::{
          Built,
          Call,
@@ -59,12 +59,12 @@ fn named_id(id: &Built, bytes: usize) -> Found<NamedId> {
 }
 
 pub fn radio(ix: &CodeMap<'_>) -> Found<Option<Radio>> {
-   const OPTION_LEAST: usize = 0x30;
+   const OPTION_MINIMUM: usize = 0x30;
    let Some(page) = Page::anchored(ix, b"report-radio")? else {
       return Ok(None);
    };
    let end = Call::first_located(ix, &page.calls)?;
-   let id = page.builder("the radio's ElementId")?;
+   let id = page.builder("which ElementId a radio has")?;
    let calls = page
       .calls
       .get(id..end)
@@ -75,29 +75,29 @@ pub fn radio(ix: &CodeMap<'_>) -> Found<Option<Radio>> {
    let id = Built::by(ix, id.callee)?;
    let id_bytes = id.extent(8)?;
 
-   let options_in = |call: &Call| Built::by(ix, call.callee)?.empty_vec(8);
+   let options_in = |call: &Call| Built::by(ix, call.callee)?.vec_without_items(8);
    let (new, options) = calls
       .iter()
       .enumerate()
       .find_map(|(at, call)| Some((at, options_in(call).ok()?)))
-      .ok_or("RadioGroup::new not found")?;
+      .ok_or("nothing looks like RadioGroup::new")?;
    let (change, (changed, bytes)) = calls
       .iter()
       .enumerate()
       .rev()
-      .find_map(|(at, call)| Some((at, handler_store(ix, call.callee)?)))
-      .ok_or("RadioGroup::on_change not found")?;
+      .find_map(|(at, call)| Some((at, where_handler_goes(ix, call.callee)?)))
+      .ok_or("nothing looks like RadioGroup::on_change")?;
    let Some([setter, choose]) = calls.get(new + 1..change) else {
       return Err("RadioGroup::new and on_change are not two calls apart".to_owned());
    };
-   let make = option_new(ix, setter.callee)?;
+   let make = makes_option(ix, setter.callee)?;
    let option = Choice {
       make,
       bytes: Built::by(ix, make)?.extent(8)?,
    };
-   if option.bytes < OPTION_LEAST {
+   if option.bytes < OPTION_MINIMUM {
       return Err(format!(
-         "{make:#x} builds a {:#x}-byte RadioOption",
+         "{make:#x} makes a RadioOption of {:#x} bytes",
          option.bytes
       ));
    }
@@ -119,7 +119,7 @@ pub fn radio(ix: &CodeMap<'_>) -> Found<Option<Radio>> {
    }))
 }
 
-fn option_new(ix: &CodeMap<'_>, options: usize) -> Found<usize> {
+fn makes_option(ix: &CodeMap<'_>, options: usize) -> Found<usize> {
    const DEPTH: usize = 3;
    let mut level = vec![options];
    for _ in 0..DEPTH {
@@ -138,5 +138,5 @@ fn option_new(ix: &CodeMap<'_>, options: usize) -> Found<usize> {
          }
       }
    }
-   Err(format!("no RadioOption::new under {options:#x}"))
+   Err(format!("{options:#x} never calls RadioOption::new"))
 }

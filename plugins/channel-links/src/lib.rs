@@ -1,10 +1,6 @@
-mod clock;
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
@@ -12,16 +8,14 @@ use velacord_sdk::{
    Tree,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   past::Record,
    screen,
    view::{
       ButtonLook,
@@ -57,19 +51,8 @@ struct Shown {
    all:      Vec<String>,
 }
 
-thread_local! {
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Number(_) | Cell::Nothing => None,
-   }
-   .filter(|text| !text.is_empty())
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
 fn trim_link(raw: &str) -> &str {
@@ -126,22 +109,12 @@ fn shortened(link: &str) -> String {
    format!("{}…", link.chars().take(LONGEST_SHOWN).collect::<String>())
 }
 
-async fn rows(query: &str, args: Vec<String>) -> Vec<Vec<Cell>> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(found) => found.rows,
-      Err(err) => {
-         app::warn(&format!("channel-links: reading the cache: {err}"));
-         Vec::new()
-      },
-   }
-}
-
 const COLUMNS: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.content'), \
    json_extract(CAST(v AS TEXT), '$.author.global_name'), json_extract(CAST(v AS TEXT), '$.author.username'), \
    json_extract(CAST(v AS TEXT), '$.embeds'), json_extract(CAST(v AS TEXT), '$.id') FROM messages";
 
-async fn cached_messages(channel: u64) -> Vec<Vec<Cell>> {
-   let by_key = rows(
+async fn cached_messages(channel: u64) -> Vec<Record> {
+   let by_key = past::rows(
       &format!("{COLUMNS} WHERE k > ? AND k < ? ORDER BY k DESC LIMIT {MOST_SCANNED}"),
       vec![format!("{channel:020}:"), format!("{channel:020};")],
    )
@@ -149,7 +122,7 @@ async fn cached_messages(channel: u64) -> Vec<Vec<Cell>> {
    if !by_key.is_empty() {
       return by_key;
    }
-   rows(
+   past::rows(
       &format!(
          "{COLUMNS} WHERE CAST(json_extract(CAST(v AS TEXT), '$.channel_id') AS TEXT) = ? \
           ORDER BY k DESC LIMIT {MOST_SCANNED}"
@@ -159,11 +132,10 @@ async fn cached_messages(channel: u64) -> Vec<Vec<Cell>> {
    .await
 }
 
-fn message_id(row: &[Cell]) -> u64 {
-   cell_text(row.get(5))
-      .and_then(|id| id.parse().ok())
+fn message_id(row: &Record) -> u64 {
+   row.number(5)
       .or_else(|| {
-         let key = cell_text(row.first())?;
+         let key = row.text(0)?;
          key.rsplit(':').next()?.parse().ok()
       })
       .unwrap_or(0)
@@ -176,10 +148,10 @@ async fn gather(channel: u64) -> (Vec<Found>, usize) {
    for batch in scanned.chunks(BATCH) {
       for row in batch {
          let mut links = Vec::new();
-         if let Some(content) = cell_text(row.get(1)) {
+         if let Some(content) = row.text(1) {
             links_in(&content, &mut links);
          }
-         if let Some(embeds) = cell_text(row.get(4)).filter(|text| text.contains("http"))
+         if let Some(embeds) = row.text(4).filter(|text| text.contains("http"))
             && let Some(list) = Tree::parse(&embeds)
          {
             for embed in list.items() {
@@ -191,10 +163,11 @@ async fn gather(channel: u64) -> (Vec<Found>, usize) {
          if links.is_empty() {
             continue;
          }
-         let author = cell_text(row.get(2))
-            .or_else(|| cell_text(row.get(3)))
+         let author = row
+            .text(2)
+            .or_else(|| row.text(3))
             .unwrap_or_else(|| "Unknown user".to_owned());
-         let at = clock::snowflake_ms(message_id(row));
+         let at = clock::made(message_id(row));
          for url in links {
             if found.len() >= MOST_LINKS {
                break;
@@ -215,15 +188,15 @@ async fn gather(channel: u64) -> (Vec<Found>, usize) {
 }
 
 async fn place_title(channel: u64) -> String {
-   let found = rows(
+   let found = past::rows(
       "SELECT json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.type') \
        FROM channels WHERE k LIKE ? LIMIT 1",
       vec![format!("%:{channel:020}")],
    )
    .await;
    let row = found.into_iter().next().unwrap_or_default();
-   let kind = cell_text(row.get(1)).and_then(|kind| kind.parse::<i64>().ok());
-   match (cell_text(row.first()), kind) {
+   let kind = row.number::<i64>(1);
+   match (row.text(0), kind) {
       (_, Some(1 | 3)) | (None, _) => "Links in this chat".to_owned(),
       (Some(name), _) => format!("Links in #{name}"),
    }
@@ -287,7 +260,7 @@ fn build(title: &str, found: &[Found], scanned: usize) -> Option<(Node, screen::
       build::add(
          &site_card,
          build::text(
-            &format!("and {} more sites", sites.len() - MOST_SITES),
+            &format!("and {} other sites", sites.len() - MOST_SITES),
             Lettering::Quiet,
          ),
       );
@@ -308,7 +281,7 @@ fn build(title: &str, found: &[Found], scanned: usize) -> Option<(Node, screen::
                "{} · {} · {}",
                item.site,
                item.author,
-               clock::short(item.at)
+               clock::long_recent(item.at)
             ),
             Lettering::Quiet,
          ),
@@ -385,22 +358,14 @@ struct ChannelLinks;
 )]
 impl Plugin for ChannelLinks {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
-         "links",
-         "List the links shared in this channel",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /links command: {}", err.name()))?;
-      SLASH.set(Some(command));
+      Slash::new("links", "List the links shared in this channel").needed(COMMAND)?;
       Ok(())
    }
 
    async fn run(_tag: u32, Call { spot: place, .. }: Call) -> commands::Answer {
       match place.channel {
          Some(channel) => show_links(channel).await,
-         None => screen::toast("Open a channel first"),
+         None => screen::toast("Go to a channel before you do this"),
       }
       commands::Answer::Nothing
    }

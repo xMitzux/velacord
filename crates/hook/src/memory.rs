@@ -19,16 +19,16 @@ use crate::{
 
 const WORD: usize = size_of::<usize>();
 
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+static TAKE_TURNS: Mutex<()> = Mutex::new(());
 
-pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, Error> {
+pub unsafe fn exchange_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, Error> {
    let page = process::page_size();
    let mut pages: Vec<usize> = writes.iter().map(|(slot, _)| slot - slot % page).collect();
    pages.sort_unstable();
    pages.dedup();
    let mut before = Vec::with_capacity(writes.len());
 
-   let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+   let _turn = TAKE_TURNS.lock().unwrap_or_else(PoisonError::into_inner);
    let open = process::Writable::open(&pages, page)?;
    before.extend(writes.iter().map(|&(slot, value)| {
       let slot = unsafe { AtomicUsize::from_ptr(slot as *mut usize) };
@@ -78,7 +78,7 @@ pub unsafe fn place(patches: &[Patch]) -> Result<(), Error> {
    pages.dedup();
    let steps: Vec<(usize, usize)> = patches.iter().flat_map(|patch| patch.steps.iter().copied()).collect();
 
-   let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+   let _turn = TAKE_TURNS.lock().unwrap_or_else(PoisonError::into_inner);
    let open = process::Writable::open(&pages, page)?;
    if patches.len() > 1 || !unsafe { first.write_at_once() } {
       let write = || patches.iter().for_each(|patch| unsafe { patch.write() });
@@ -89,8 +89,8 @@ pub unsafe fn place(patches: &[Patch]) -> Result<(), Error> {
 }
 
 impl Image<'static> {
-   pub unsafe fn swap_words(&self, writes: &[(usize, usize)]) -> Result<Vec<usize>, Error> {
-      unsafe { swap_words(writes) }
+   pub unsafe fn exchange_words(&self, writes: &[(usize, usize)]) -> Result<Vec<usize>, Error> {
+      unsafe { exchange_words(writes) }
    }
 
    pub unsafe fn write_code(&self, addr: usize, code: &[u8]) -> Result<(), Error> {
@@ -104,7 +104,7 @@ impl Image<'static> {
 
       let words = around.as_chunks::<WORD>().0.iter().map(|word| usize::from_le_bytes(*word));
       let writes: Vec<(usize, usize)> = (first..end).step_by(WORD).zip(words).collect();
-      unsafe { self.swap_words(&writes) }?;
+      unsafe { self.exchange_words(&writes) }?;
       process::code_changed(addr, code.len());
       Ok(())
    }
@@ -120,12 +120,12 @@ mod tests {
       let slots = [3, 900].map(|at| (&raw const WORDS[at]).addr());
       let read = || slots.map(|slot| unsafe { (slot as *const usize).read_volatile() });
       assert_eq!(read(), [7, 7]);
-      assert_eq!(unsafe { swap_words(&[(slots[0], 1), (slots[1], 2)]) }.unwrap(), [7, 7]);
+      assert_eq!(unsafe { exchange_words(&[(slots[0], 1), (slots[1], 2)]) }.unwrap(), [7, 7]);
       assert_eq!(read(), [1, 2]);
-      assert_eq!(unsafe { swap_words(&[(slots[1], 7), (slots[0], 7)]) }.unwrap(), [2, 1]);
+      assert_eq!(unsafe { exchange_words(&[(slots[1], 7), (slots[0], 7)]) }.unwrap(), [2, 1]);
       assert_eq!(read(), [7, 7]);
-      assert_eq!(unsafe { swap_words(&[]) }.unwrap(), []);
-      assert!(unsafe { swap_words(&[(0x10, 1)]) }.is_err(), "nothing is mapped there");
+      assert_eq!(unsafe { exchange_words(&[]) }.unwrap(), []);
+      assert!(unsafe { exchange_words(&[(0x10, 1)]) }.is_err(), "nothing is mapped there");
    }
 
    #[test]
@@ -137,7 +137,7 @@ mod tests {
       let call = std::hint::black_box(answer as extern "C" fn() -> u32);
       let at = call as usize;
       let images = unsafe { Image::loaded() };
-      let image = images.iter().find(|image| image.is_code(at)).unwrap();
+      let image = images.iter().find(|image| image.is_made_of_code(at)).unwrap();
       let two: &[u8] = if cfg!(target_arch = "aarch64") {
          &[0x40, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6]
       } else {

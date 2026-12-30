@@ -25,7 +25,7 @@ use wasmtime::component::{
 
 use crate::{
    CoverLook,
-   ShortcutSpec,
+   ShortcutPlan,
    wasm::{
       Guest,
       bindings::velacord::api::{
@@ -51,7 +51,7 @@ use crate::{
       },
       ui::{
          hold,
-         let_go,
+         release_hold,
       },
    },
 };
@@ -124,7 +124,7 @@ impl Host for Guest {
          return Err(Trouble::Failed);
       }
       let id = next_id();
-      platform.add_global_shortcut(id, ShortcutSpec {
+      platform.claim_global_shortcut(id, ShortcutPlan {
          key:   keys.key.to_ascii_lowercase().into(),
          ctrl:  keys.ctrl,
          shift: keys.shift,
@@ -148,7 +148,7 @@ impl Host for Guest {
       let id = next_id();
       hold(id, self.target(tag));
       if let Err(refused) = platform.show_cover(id, look) {
-         let_go(id);
+         release_hold(id);
          return Err(refused.into());
       }
       self.keep(Cover(id))
@@ -181,7 +181,7 @@ impl Host for Guest {
 
 impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
    async fn clean_logs(accessor: &Accessor<T, Self>, ids: Vec<String>) -> u32 {
-      let Some(files) = crate::state().map(|state| state.files_dir()) else {
+      let Some(files) = crate::state().map(|state| state.folder_for_files()) else {
          return 0;
       };
       let mut wanted = ids
@@ -202,7 +202,7 @@ impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
 
    async fn clear_pictures(accessor: &Accessor<T, Self>) -> Result<(), Trouble> {
       let files = crate::state()
-         .map(|state| state.files_dir())
+         .map(|state| state.folder_for_files())
          .ok_or(Trouble::OtherSystem)?;
       aside(&owner(accessor), move || clear_media(&files.join("media")))
          .await
@@ -218,9 +218,9 @@ pub struct Hotkey(u64);
 
 impl Drop for Hotkey {
    fn drop(&mut self) {
-      let_go(self.0);
+      release_hold(self.0);
       if let Some(platform) = crate::platform() {
-         platform.remove_global_shortcut(self.0);
+         platform.free_global_shortcut(self.0);
       }
    }
 }
@@ -229,7 +229,7 @@ pub struct Cover(u64);
 
 impl Drop for Cover {
    fn drop(&mut self) {
-      let_go(self.0);
+      release_hold(self.0);
       if let Some(platform) = crate::platform() {
          platform.close_cover(self.0);
       }
@@ -257,22 +257,19 @@ impl HostTextScreen for Guest {
    }
 
    fn drop(&mut self, screen: Resource<TextScreen>) -> wasmtime::Result<()> {
-      self.table.delete(screen)?;
-      Ok(())
+      self.release(screen)
    }
 }
 
 impl HostHotkey for Guest {
    fn drop(&mut self, hotkey: Resource<Hotkey>) -> wasmtime::Result<()> {
-      self.table.delete(hotkey)?;
-      Ok(())
+      self.release(hotkey)
    }
 }
 
 impl HostCover for Guest {
    fn drop(&mut self, cover: Resource<Cover>) -> wasmtime::Result<()> {
-      self.table.delete(cover)?;
-      Ok(())
+      self.release(cover)
    }
 }
 
@@ -286,8 +283,7 @@ impl HostShade for Guest {
    }
 
    fn drop(&mut self, shade: Resource<Shade>) -> wasmtime::Result<()> {
-      self.table.delete(shade)?;
-      Ok(())
+      self.release(shade)
    }
 }
 

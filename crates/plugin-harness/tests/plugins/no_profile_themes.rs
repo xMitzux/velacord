@@ -5,8 +5,8 @@ use plugin_harness::{
 };
 
 fn frame_stays(app: &App, author: u64) -> bool {
-   let shown = app.passes_on(&Message::new(900).author(author).framed());
-   let shown = shown.expect("Discord takes the message");
+   let shown = app.send_in(&Message::new(900).author(author).framed());
+   let shown = shown.expect("Discord lets the message in");
    shown.maybe("/author/avatar_decoration_data").is_some()
 }
 

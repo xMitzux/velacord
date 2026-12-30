@@ -14,7 +14,7 @@ use crate::{
    pick::Pick,
 };
 
-pub const STREAM_FEATURES: [u8; 2] = [0x0D, 0x0E];
+pub const FEATURES_OF_STREAM: [u8; 2] = [0x0D, 0x0E];
 
 const QUALITY_ROW: usize = 16;
 const QUALITY_ROWS: usize = 18;
@@ -46,16 +46,16 @@ pub fn stream_quality(ix: &CodeMap<'_>) -> Found<QualityGates> {
    let tier = users
       .iter()
       .filter_map(|&at| tier_check(ix, ix.func(at).ok()?))
-      .single("stream quality check")?;
+      .single("checking how good a stream may be")?;
    Ok(QualityGates {
-      hd:          hd_gate(ix)?,
+      hd:          gate_for_hd(ix)?,
       perks:       perks_builder(ix, &users, tier.check)?,
       stream_mid:  tier.mid,
       stream_high: tier.high,
    })
 }
 
-pub(super) fn has_imms(func: Func<'_>, imms: &[u64]) -> bool {
+pub(super) fn uses_numbers(func: Func<'_>, imms: &[u64]) -> bool {
    let steps = func.steps();
    let set = steps
       .iter()
@@ -66,12 +66,12 @@ pub(super) fn has_imms(func: Func<'_>, imms: &[u64]) -> bool {
       .all(|imm| set.clone().any(|value| value == *imm))
 }
 
-fn hd_gate(ix: &CodeMap<'_>) -> Found<HdCheck> {
+fn gate_for_hd(ix: &CodeMap<'_>) -> Found<HdCheck> {
    const FIRST_CALLS: usize = 3;
    const DEPTH: usize = 4;
    let banner = ix
       .literal(b"Stream in HD resolution")
-      .one("HD stream banner")?;
+      .one("banner about HD streams")?;
    let feature = ix.isa.takes(1)?;
    let inside = |near: &BTreeSet<usize>| {
       let funcs = near.iter().filter_map(|&at| ix.func(at).ok());
@@ -87,17 +87,17 @@ fn hd_gate(ix: &CodeMap<'_>) -> Found<HdCheck> {
       near.extend(inside(&near));
       let funcs = || near.iter().filter_map(|&at| ix.func(at).ok());
       let checks = funcs()
-         .filter(|func| checks_both_features(func) || offsets_feature(func, feature))
+         .filter(|func| checks_both_features(func) || moves_feature(func, feature))
          .collect::<Vec<_>>();
       if !checks.is_empty() {
-         let check = checks.into_iter().single("stream HD check")?;
+         let check = checks.into_iter().single("checking for HD streams")?;
          return Ok(HdCheck::Check(check.start));
       }
       let asks = funcs()
          .filter_map(|func| asks_for_high(&func, feature))
          .settled();
       if !asks.is_empty() {
-         let ask = asks.into_iter().single("stream feature check")?;
+         let ask = asks.into_iter().single("checking a feature for streams")?;
          return Ok(HdCheck::Feature(ask));
       }
    }
@@ -110,11 +110,11 @@ fn checks_both_features(func: &Func<'_>) -> bool {
    let mut calls = func.calls();
    calls.sort_unstable();
    calls.windows(2).any(|pair| pair[0] == pair[1])
-      && has_imms(*func, &STREAM_FEATURES.map(u64::from))
+      && uses_numbers(*func, &FEATURES_OF_STREAM.map(u64::from))
 }
 
-fn offsets_feature(func: &Func<'_>, arg: Reg) -> bool {
-   let [mid, _] = STREAM_FEATURES;
+fn moves_feature(func: &Func<'_>, arg: Reg) -> bool {
+   let [mid, _] = FEATURES_OF_STREAM;
    let (mut passes_feature, mut holds_mid) = (false, None);
    for step in func.steps() {
       match step.op {
@@ -134,7 +134,7 @@ fn offsets_feature(func: &Func<'_>, arg: Reg) -> bool {
 }
 
 fn asks_for_high(func: &Func<'_>, arg: Reg) -> Option<usize> {
-   let high = u64::from(STREAM_FEATURES[1]);
+   let high = u64::from(FEATURES_OF_STREAM[1]);
    let mut passes_high = false;
    func.steps().iter().find_map(|step| {
       match step.op {
@@ -208,7 +208,10 @@ fn perks_builder(ix: &CodeMap<'_>, users: &[usize], check: usize) -> Found<usize
       .flat_map(|func| func.calls())
       .settled()
       .into_iter()
-      .filter(|&at| ix.func(at).is_ok_and(|func| has_imms(func, &PERK_FLAGS)))
+      .filter(|&at| {
+         ix.func(at)
+            .is_ok_and(|func| uses_numbers(func, &PERK_FLAGS))
+      })
       .map(|at| (ix.call_sites(at).len(), at))
       .collect::<Vec<_>>();
    builders.sort_unstable();

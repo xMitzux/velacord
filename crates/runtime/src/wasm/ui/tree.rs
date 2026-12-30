@@ -15,7 +15,7 @@ use std::{
 
 use crate::{
    ButtonParts,
-   MenuEntry,
+   EntryInMenu,
    Person,
    wasm::{
       bindings::velacord::api::view::Part,
@@ -56,7 +56,7 @@ impl Data {
 }
 
 #[derive(Clone)]
-pub(super) struct Tree(Arc<Mutex<Data>>);
+pub struct Tree(Arc<Mutex<Data>>);
 
 pub(super) type Keys = BTreeMap<u32, WeakTree>;
 
@@ -165,12 +165,12 @@ impl Tree {
       Ok(old)
    }
 
-   fn menu_entry(&self) -> Option<MenuEntry> {
+   fn entry_in_menu(&self) -> Option<EntryInMenu> {
       let data = self.data();
       let Part::Toggle(toggle) = &data.part else {
          return None;
       };
-      Some(MenuEntry {
+      Some(EntryInMenu {
          label: toggle.label.clone(),
          on:    toggle.on,
          tag:   data.tag,
@@ -181,7 +181,7 @@ impl Tree {
       let menu = self
          .children()
          .iter()
-         .filter_map(Self::menu_entry)
+         .filter_map(Self::entry_in_menu)
          .collect();
       let data = self.data();
       let Part::Button(button) = &data.part else {
@@ -197,7 +197,7 @@ impl Tree {
       })
    }
 
-   pub(super) fn update_button(&self) {
+   pub(super) fn refresh_button(&self) {
       let mounted = self.upwards().find_map(|tree| {
          let id = tree.data().mounted?;
          Some((id, tree))
@@ -206,7 +206,7 @@ impl Tree {
          && let Some(button) = tree.button()
          && let Some(platform) = crate::platform()
       {
-         platform.update_button(id, &button);
+         platform.refresh_button(id, &button);
       }
    }
 }

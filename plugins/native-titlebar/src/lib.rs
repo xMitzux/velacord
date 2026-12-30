@@ -1,14 +1,8 @@
-use std::cell::RefCell;
-
-use velacord_sdk::tweaks::{
-   self,
-   Kept,
-   Tweak,
+use velacord_sdk::{
+   Hold,
+   tweaks,
+   tweaks::Tweak,
 };
-
-thread_local! {
-   static FRAME: RefCell<Option<Kept>> = const { RefCell::new(None) };
-}
 
 struct NativeTitlebar;
 
@@ -20,13 +14,8 @@ struct NativeTitlebar;
 )]
 impl Plugin for NativeTitlebar {
    async fn start() -> Result<(), String> {
-      let held = tweaks::take(Tweak::NativeTitlebar).map_err(|err| {
-         format!(
-            "The window frame of your system can't be used: {}",
-            err.name()
-         )
-      })?;
-      FRAME.set(Some(held));
+      tweaks::take(Tweak::NativeTitlebar)
+         .needed("The window frame of your system can't be used")?;
       Ok(())
    }
 }

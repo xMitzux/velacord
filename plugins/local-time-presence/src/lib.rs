@@ -1,5 +1,3 @@
-use std::cell::Cell as Counter;
-
 use velacord_sdk::{
    Trouble,
    app,
@@ -12,46 +10,33 @@ use velacord_sdk::{
 };
 
 const TICK: u32 = 1;
-const SETTLE_MS: u32 = 1500;
-const MINUTE_MS: u64 = 60_000;
-const DAY_MS: i64 = 86_400_000;
+const CALM_DOWN: u32 = 1500;
+const ONE_MINUTE: u64 = 60_000;
+const ONE_DAY: i64 = 86_400_000;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "application",
-      title = "Application ID",
-      about = "From discord.com/developers/applications. Its name becomes the activity name. Only one activity of your own shows at a time",
-      usual = ""
-   )]
-   application: String,
-   #[option(
-      key = "place",
-      title = "Your place",
-      about = "Optional, like Berlin. Shown next to the time",
-      usual = ""
-   )]
-   place:       String,
-   #[option(
-      key = "offset",
-      title = "Show the UTC offset",
-      about = "Adds UTC+1 or similar, handy for friends in other time zones",
-      usual = true
-   )]
-   offset:      bool,
-   #[option(key = "twelve", title = "Use the 12-hour clock", usual = false)]
-   twelve:      bool,
-   #[option(
-      key = "largeImage",
-      title = "Big picture",
-      about = "An image link or an art asset name of the application",
-      usual = ""
-   )]
-   large_image: String,
+velacord_sdk::options! {
+   application = line,
+      "Application ID",
+      "From discord.com/developers/applications. Its name becomes the activity name. Only one activity of your own shows at a time";
+
+   place = line,
+      "Your place",
+      "Optional, like Berlin. Shown next to the time";
+
+   offset = switch(on),
+      "Show the UTC offset",
+      "Adds UTC+1 or similar, handy for friends in other time zones";
+
+   twelve = switch(off),
+      "Use the 12-hour clock";
+
+   large_image = line,
+      "Big picture",
+      "An image link or an art asset name of the application";
 }
 
-thread_local! {
-   static ROUND: Counter<u64> = const { Counter::new(0) };
+velacord_sdk::memory! {
+   ROUND: Cell<u64>;
 }
 
 fn text(value: &str) -> Option<String> {
@@ -70,7 +55,7 @@ fn application(options: &Options) -> Option<u64> {
 
 fn clock(at: u64, offset_seconds: i32, twelve: bool) -> String {
    let local = i64::try_from(at).unwrap_or(0) + i64::from(offset_seconds) * 1000;
-   let minutes_today = local.rem_euclid(DAY_MS) / 60_000;
+   let minutes_today = local.rem_euclid(ONE_DAY) / 60_000;
    let hour = minutes_today / 60;
    let minute = minutes_today % 60;
    if twelve {
@@ -129,7 +114,7 @@ fn problem(err: Trouble) -> &'static str {
 
 async fn run(round: u64, asked: bool) {
    if asked {
-      app::sleep(SETTLE_MS).await;
+      app::sleep(CALM_DOWN).await;
       if ROUND.get() != round {
          return;
       }
@@ -162,7 +147,7 @@ async fn run(round: u64, asked: bool) {
          },
       }
       first = false;
-      let until_next_minute = MINUTE_MS - app::clock() % MINUTE_MS + 200;
+      let until_next_minute = ONE_MINUTE - app::clock() % ONE_MINUTE + 200;
       let mut waited = 0_u64;
       while waited < until_next_minute && ROUND.get() == round {
          let step = (until_next_minute - waited).min(1000);

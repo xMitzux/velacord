@@ -1,4 +1,4 @@
-use phoenix_runtime::MenuTarget;
+use phoenix_runtime::WhereInMenu;
 use plugin_harness::{
    App,
    Message,
@@ -11,7 +11,7 @@ fn search(app: &App, files: &[&str]) -> Vec<String> {
    let message = files
       .iter()
       .fold(Message::new(900), |message, file| message.file(file));
-   app.row(MenuTarget::Message).press_child(TINEYE, &message);
+   app.row(WhereInMenu::Message).press_child(TINEYE, &message);
    app.opened()
 }
 
@@ -23,7 +23,7 @@ fn tineye(file: &str) -> String {
 #[test]
 fn shows_only_on_a_message_with_an_image() {
    with_plugin(|app| {
-      let row = app.row(MenuTarget::Message);
+      let row = app.row(WhereInMenu::Message);
       let shows = |message: Message| row.shows_on(&message);
       assert!(shows(Message::new(900).file("cat.png")));
       assert!(!shows(Message::new(901).file("notes.txt")) && !shows(Message::new(902)));

@@ -1,12 +1,8 @@
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
    Tree,
    Trouble,
    app,
+   coding,
    presence::{
       self,
       Activity,
@@ -25,27 +21,20 @@ enum Hook {
    Poll,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "application",
-      title = "Application ID",
-      about = "From discord.com/developers/applications. Its name becomes the activity name",
-      usual = ""
-   )]
-   application: String,
-   #[option(key = "user", title = "Last.fm username", usual = "")]
-   user:        String,
-   #[option(
-      key = "key",
-      title = "Last.fm API key",
-      about = "Create one for free at last.fm/api/account/create",
-      usual = "",
-      secret
-   )]
-   key:         String,
-   #[option(key = "button", title = "Show a button to the song", usual = true)]
-   button:      bool,
+velacord_sdk::options! {
+   application = line,
+      "Application ID",
+      "From discord.com/developers/applications. Its name becomes the activity name";
+
+   user = line,
+      "Last.fm username";
+
+   key = secret,
+      "Last.fm API key",
+      "Create one for free at last.fm/api/account/create";
+
+   button = switch(on),
+      "Show a button to the song";
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -57,28 +46,11 @@ struct Track {
    url:    Option<String>,
 }
 
-thread_local! {
-   static SHOWN: RefCell<Option<Track>> = const { RefCell::new(None) };
-   static SINCE: Flag<u64> = const { Flag::new(0) };
-   static GENERATION: Flag<u64> = const { Flag::new(0) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
-}
-
-fn encoded(text: &str) -> String {
-   text
-      .bytes()
-      .map(|byte| {
-         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            char::from(byte).to_string()
-         } else {
-            format!("%{byte:02X}")
-         }
-      })
-      .collect()
-}
-
-fn text_of(value: Option<Tree>) -> Option<String> {
-   value?.as_text().filter(|text| !text.trim().is_empty())
+velacord_sdk::memory! {
+   SHOWN: Option<Track>;
+   SINCE: Cell<u64>;
+   GENERATION: Cell<u64>;
+   WARNED: Cell<bool>;
 }
 
 fn playing(body: &[u8]) -> Option<Track> {
@@ -100,19 +72,16 @@ fn playing(body: &[u8]) -> Option<Track> {
       .list("image")
       .into_iter()
       .rev()
-      .find_map(|image| text_of(image.at("#text")))
+      .find_map(|image| image.word("#text"))
       .filter(|url| url.starts_with("https://"));
    Some(Track {
-      name: text_of(track.at("name"))?,
+      name: track.word("name")?,
       artist: track
-         .at("artist")
-         .and_then(|artist| text_of(artist.at("#text")))
+         .word("artist/#text")
          .unwrap_or_else(|| "Unknown artist".to_owned()),
-      album: track
-         .at("album")
-         .and_then(|album| text_of(album.at("#text"))),
+      album: track.word("album/#text"),
       cover,
-      url: text_of(track.at("url")).filter(|url| url.starts_with("https://")),
+      url: track.word("url").filter(|url| url.starts_with("https://")),
    })
 }
 
@@ -125,8 +94,8 @@ fn complain(text: &str) {
 async fn current(options: &Options) -> Result<Option<Track>, ()> {
    let url = format!(
       "https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&user={}&api_key={}&format=json&limit=1",
-      encoded(options.user.trim()),
-      encoded(options.key.trim()),
+      coding::percent(options.user.trim()),
+      coding::percent(options.key.trim()),
    );
    let response = web::fetch(web::Request {
       method: web::Method::Get,

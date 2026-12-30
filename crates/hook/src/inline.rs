@@ -60,7 +60,7 @@ impl HookWatch {
 }
 
 impl Inline {
-   pub unsafe fn attach_into(
+   pub unsafe fn attach_within(
       target: NonNull<c_void>,
       detour: NonNull<c_void>,
       original: &AtomicPtr<c_void>,
@@ -103,7 +103,7 @@ impl Inline {
    pub unsafe fn detach(self) -> Result<(), Error> {
       let Self { target, jump, before, .. } = self;
       if !never_placed(target) {
-         let now = process::read_memory(target, JUMP);
+         let now = process::copy_from_process(target, JUMP);
          if now.is_none_or(|now| now != jump) {
             return Err(Error::Detach { target, reason: "something else changed it".to_owned() });
          }
@@ -120,7 +120,7 @@ fn hooked() -> std::sync::MutexGuard<'static, BTreeSet<usize>> {
 }
 
 fn place(image: Option<&Image<'_>>, target: usize, detour: usize) -> Result<(Inline, Patch), String> {
-   let before = process::read_memory(target, JUMP).and_then(|bytes| bytes.try_into().ok());
+   let before = process::copy_from_process(target, JUMP).and_then(|bytes| bytes.try_into().ok());
    let before = before.ok_or("nothing is mapped there")?;
    let Moved { original, jump, steps } = opening::moved(image, target, detour)?;
    let original = NonZeroUsize::new(original).ok_or("there is no way back")?;
@@ -306,7 +306,7 @@ mod tests {
          let (page, run) = written(&code);
          let inputs = [0, 1, 2, 7, 64];
          let before = inputs.map(|input| run(input));
-         let hook = unsafe { Inline::attach_into(at(page), at(more as *const () as usize), &ORIGINAL) };
+         let hook = unsafe { Inline::attach_within(at(page), at(more as *const () as usize), &ORIGINAL) };
          let hook = hook.unwrap_or_else(|refused| panic!("{name}: {refused}"));
          assert_eq!(inputs.map(|input| run(input)), before.map(|result| result + 1000), "{name}");
          unsafe { hook.detach() }.unwrap();
@@ -341,7 +341,7 @@ mod tests {
       };
       let threads: Vec<_> = (0..4).map(|_| thread::spawn(busy)).collect();
       for _ in 0..ROUNDS {
-         let hook = unsafe { Inline::attach_into(at(page), at(more as *const () as usize), &ORIGINAL) }.unwrap();
+         let hook = unsafe { Inline::attach_within(at(page), at(more as *const () as usize), &ORIGINAL) }.unwrap();
          thread::yield_now();
          unsafe { hook.detach() }.unwrap();
       }
@@ -360,14 +360,14 @@ mod tests {
       let ((first, run_first), (second, run_second)) = (written(&code), written(&code));
       let plain = run_first(1);
       let attach = |page: usize, detour: usize, slot: &AtomicPtr<c_void>| {
-         unsafe { Inline::attach_into(at(page), at(detour), slot) }.unwrap()
+         unsafe { Inline::attach_within(at(page), at(detour), slot) }.unwrap()
       };
       let (kept, refused) = together(|| {
          let kept = attach(first, more as *const () as usize, &ORIGINAL);
          let (dropped, inner) = together(|| attach(second, much_more as *const () as usize, &OTHER));
          assert!(inner.is_empty());
          assert_eq!((run_first(1), run_second(1)), (plain, plain));
-         let again = unsafe { Inline::attach_into(at(first), at(more as *const () as usize), &OTHER) };
+         let again = unsafe { Inline::attach_within(at(first), at(more as *const () as usize), &OTHER) };
          assert!(matches!(again, Err(Error::Attach { .. })));
          unsafe { dropped.detach() }.unwrap();
          kept
@@ -388,7 +388,7 @@ mod tests {
       let (hook, refused) = together(|| {
          let nowhere = Patch { at: 0x10, code: [0; JUMP], steps: Vec::new() };
          assert!(unsafe { now_or_together(nowhere) }.is_ok());
-         unsafe { Inline::attach_into(at(page), at(more as *const () as usize), &ORIGINAL) }.unwrap()
+         unsafe { Inline::attach_within(at(page), at(more as *const () as usize), &ORIGINAL) }.unwrap()
       });
       assert_eq!((refused.len(), run(1)), (1, plain + 1000));
       unsafe { hook.detach() }.unwrap();
@@ -419,9 +419,9 @@ mod tests {
          let Some(target) = NonNull::new(target.cast_mut()) else {
             continue;
          };
-         let bytes = || process::read_memory(target.addr().get(), 16).unwrap();
+         let bytes = || process::copy_from_process(target.addr().get(), 16).unwrap();
          let (before, slot) = (bytes(), AtomicPtr::new(ptr::null_mut()));
-         let hook = unsafe { Inline::attach_into(target, at(never as *const () as usize), &slot) };
+         let hook = unsafe { Inline::attach_within(target, at(never as *const () as usize), &slot) };
          let hook = hook.unwrap_or_else(|refused| panic!("{name}: {refused}"));
          assert_ne!(bytes(), before);
          unsafe { hook.detach() }.unwrap();
@@ -453,10 +453,10 @@ mod tests {
       let at = |function: Sum| NonNull::new(function as *mut c_void).unwrap();
       assert_eq!(call(2, 3), 5);
 
-      let hook = unsafe { Inline::attach_into(at(sum), at(counted), &ORIGINAL) }.unwrap();
+      let hook = unsafe { Inline::attach_within(at(sum), at(counted), &ORIGINAL) }.unwrap();
       assert_eq!((call(2, 3), CALLED.load(Ordering::Relaxed)), (105, 1));
       assert_eq!(hook.original().as_ptr(), ORIGINAL.load(Ordering::Acquire));
-      let again = unsafe { Inline::attach_into(at(sum), at(counted), &ORIGINAL) };
+      let again = unsafe { Inline::attach_within(at(sum), at(counted), &ORIGINAL) };
       assert!(matches!(again, Err(Error::Attach { .. })), "one address takes one hook");
 
       unsafe { hook.detach() }.unwrap();

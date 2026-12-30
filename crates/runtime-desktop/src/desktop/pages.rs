@@ -8,15 +8,15 @@ use std::{
 };
 
 use phoenix_runtime::{
-   ButtonStyle,
    Denied,
-   DialogSpec,
-   PageControl,
-   PageKind,
-   PageNode,
-   PageSpec,
+   DialogPlan,
+   KindOfPage,
+   LookOfButton,
+   LookOfRow,
+   NodeOnPage,
+   PageCommand,
+   PagePlan,
    PageTouch,
-   RowLook,
 };
 
 use super::found;
@@ -30,8 +30,8 @@ use crate::{
       ChoiceRow,
       DialogButton,
       DialogSection,
-      OnPress,
       PageDialogSpec,
+      WhenPressed,
    },
    switches::locked,
 };
@@ -40,17 +40,18 @@ const WAIT_FOR_A_CHOICE: Duration = Duration::from_secs(600);
 
 static OPEN: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
-pub fn open(id: u64, page: &PageSpec) -> Result<(), Denied> {
+pub fn open(id: u64, page: &PagePlan) -> Result<(), Denied> {
    found(modal::hooked())?;
-   let window = modal::open_page_closing(window(id, page), Some(Arc::new(move || dismissed(id))));
+   let window =
+      modal::open_page_instead_of(window(id, page), Some(Arc::new(move || dismissed(id))));
    locked(&OPEN).insert(id, window);
    Ok(())
 }
 
-pub fn update(id: u64, page: &PageSpec) {
+pub fn update(id: u64, page: &PagePlan) {
    let open = locked(&OPEN).get(&id).copied();
    if let Some(open) = open {
-      modal::replace_page(open, window(id, page));
+      modal::swap_page(open, window(id, page));
       modal::recycle_replaced(id, &page.root);
    }
 }
@@ -58,7 +59,7 @@ pub fn update(id: u64, page: &PageSpec) {
 pub fn close(id: u64) {
    let open = locked(&OPEN).remove(&id);
    if let Some(open) = open {
-      modal::close_page(open);
+      modal::take_page_down(open);
    }
    modal::recycle_page(id);
 }
@@ -69,7 +70,7 @@ fn dismissed(id: u64) {
    phoenix_runtime::wasm_page_event(id, PageTouch::Dismissed);
 }
 
-fn window(id: u64, page: &PageSpec) -> PageDialogSpec {
+fn window(id: u64, page: &PagePlan) -> PageDialogSpec {
    let mut root = page.root.clone();
    let below = page.dialog.as_ref().map_or_else(
       || {
@@ -90,14 +91,14 @@ fn window(id: u64, page: &PageSpec) -> PageDialogSpec {
    }
 }
 
-fn press(id: u64, key: u32) -> OnPress {
+fn press(id: u64, key: u32) -> WhenPressed {
    Arc::new(move || phoenix_runtime::wasm_page_event(id, PageTouch::Pressed(key)))
 }
 
-fn take_main_button(id: u64, root: &mut PageNode) -> Option<DialogButton> {
-   let is_main = |node: &mut PageNode| {
-      matches!(node.kind, PageKind::Button {
-         style: ButtonStyle::Primary,
+fn take_main_button(id: u64, root: &mut NodeOnPage) -> Option<DialogButton> {
+   let is_main = |node: &mut NodeOnPage| {
+      matches!(node.kind, KindOfPage::Button {
+         style: LookOfButton::Primary,
          disabled: false,
          ..
       })
@@ -106,7 +107,7 @@ fn take_main_button(id: u64, root: &mut PageNode) -> Option<DialogButton> {
    footer_button(id, &main)
 }
 
-fn dialog_parts(id: u64, dialog: &DialogSpec) -> Vec<DialogSection> {
+fn dialog_parts(id: u64, dialog: &DialogPlan) -> Vec<DialogSection> {
    let mut buttons = Vec::new();
    if let Some(footer) = &dialog.footer {
       gather_buttons(id, footer, &mut buttons);
@@ -118,15 +119,15 @@ fn dialog_parts(id: u64, dialog: &DialogSpec) -> Vec<DialogSection> {
    vec![about, DialogSection::Footer(buttons)]
 }
 
-fn gather_buttons(id: u64, node: &PageNode, buttons: &mut Vec<DialogButton>) {
+fn gather_buttons(id: u64, node: &NodeOnPage, buttons: &mut Vec<DialogButton>) {
    buttons.extend(footer_button(id, node));
    for child in &node.children {
       gather_buttons(id, child, buttons);
    }
 }
 
-fn footer_button(id: u64, node: &PageNode) -> Option<DialogButton> {
-   let PageKind::Button {
+fn footer_button(id: u64, node: &NodeOnPage) -> Option<DialogButton> {
+   let KindOfPage::Button {
       label,
       style,
       active,
@@ -139,8 +140,8 @@ fn footer_button(id: u64, node: &PageNode) -> Option<DialogButton> {
    let usable = !disabled;
    Some(DialogButton {
       label:    label.clone(),
-      danger:   usable && *style == ButtonStyle::Danger,
-      primary:  usable && (*active || *style == ButtonStyle::Primary),
+      danger:   usable && *style == LookOfButton::Danger,
+      primary:  usable && (*active || *style == LookOfButton::Primary),
       on_press: if usable {
          press(id, node.key)
       } else {
@@ -149,7 +150,7 @@ fn footer_button(id: u64, node: &PageNode) -> Option<DialogButton> {
    })
 }
 
-pub fn choose(title: Option<&str>, message: Option<&str>, choices: &[RowLook]) -> Option<u32> {
+pub fn choose(title: Option<&str>, message: Option<&str>, choices: &[LookOfRow]) -> Option<u32> {
    let text = message.map(|text| {
       DialogSection::Text {
          title: None,
@@ -167,17 +168,17 @@ pub fn choose(title: Option<&str>, message: Option<&str>, choices: &[RowLook]) -
    u32::try_from(picked).ok()
 }
 
-pub fn can_draw(control: PageControl) -> Result<(), Denied> {
+pub fn can_draw(control: PageCommand) -> Result<(), Denied> {
    let is_there = match control {
-      PageControl::Badge => hosted::has_badge(),
-      PageControl::Checkbox => hosted::has_checkbox(),
-      PageControl::Progress => hosted::has_progress(),
-      PageControl::Radio => hosted::has_radio(),
-      PageControl::Segmented => hosted::has_segmented(),
-      PageControl::Slider => hosted::has_slider() && modal::has_entities(),
-      PageControl::Card | PageControl::ListItem | PageControl::Split | PageControl::Stat => true,
+      PageCommand::Badge => hosted::can_draw_badge(),
+      PageCommand::Checkbox => hosted::can_draw_checkbox(),
+      PageCommand::Progress => hosted::can_draw_progress(),
+      PageCommand::Radio => hosted::can_draw_radio(),
+      PageCommand::Segmented => hosted::can_draw_segments(),
+      PageCommand::Slider => hosted::can_draw_slider() && modal::has_fields(),
+      PageCommand::Card | PageCommand::ListItem | PageCommand::Split | PageCommand::Stat => true,
    };
-   found(is_there && modal::hooked() && gpui::supports_push_any())
+   found(is_there && modal::hooked() && gpui::can_append_any())
 }
 
 #[cfg(test)]
@@ -190,11 +191,11 @@ mod tests {
 
    use super::*;
 
-   fn button(key: u32, style: ButtonStyle, disabled: bool) -> PageNode {
-      PageNode {
+   fn button(key: u32, style: LookOfButton, disabled: bool) -> NodeOnPage {
+      NodeOnPage {
          key,
          children: Vec::new(),
-         kind: PageKind::Button {
+         kind: KindOfPage::Button {
             label: format!("button {key}"),
             style,
             disabled,
@@ -204,11 +205,11 @@ mod tests {
       }
    }
 
-   fn column(children: Vec<PageNode>) -> PageNode {
-      PageNode {
+   fn column(children: Vec<NodeOnPage>) -> NodeOnPage {
+      NodeOnPage {
          key: 0,
          children,
-         kind: PageKind::Column {
+         kind: KindOfPage::Column {
             align: Align::Start,
             gap:   Space::Md,
          },
@@ -241,18 +242,18 @@ mod tests {
    #[test]
    fn the_last_primary_button_moves_below_the_page() {
       let page = |last| {
-         PageSpec {
+         PagePlan {
             title:  "Page".to_owned(),
             dialog: None,
-            root:   column(vec![button(1, ButtonStyle::Secondary, false), last]),
+            root:   column(vec![button(1, LookOfButton::Secondary, false), last]),
          }
       };
-      let moved = window(7, &page(button(2, ButtonStyle::Primary, false)));
+      let moved = window(7, &page(button(2, LookOfButton::Primary, false)));
       assert_eq!(footer(&moved), Some(vec![("button 2", true, false)]));
       assert_eq!(left_in_the_page(&moved), 1);
       for stays in [
-         button(2, ButtonStyle::Primary, true),
-         button(2, ButtonStyle::Danger, false),
+         button(2, LookOfButton::Primary, true),
+         button(2, LookOfButton::Danger, false),
          column(Vec::new()),
       ] {
          let kept = window(7, &page(stays));
@@ -263,18 +264,18 @@ mod tests {
 
    #[test]
    fn a_dialog_keeps_its_page_and_brings_its_own_footer() {
-      let page = PageSpec {
+      let page = PagePlan {
          title:  "Dialog".to_owned(),
-         dialog: Some(DialogSpec {
+         dialog: Some(DialogPlan {
             size:     DialogSize::Small,
             subtitle: None,
             footer:   Some(column(vec![
-               button(3, ButtonStyle::Danger, false),
-               column(vec![button(4, ButtonStyle::Primary, true)]),
-               button(5, ButtonStyle::Primary, false),
+               button(3, LookOfButton::Danger, false),
+               column(vec![button(4, LookOfButton::Primary, true)]),
+               button(5, LookOfButton::Primary, false),
             ])),
          }),
-         root:   column(vec![button(2, ButtonStyle::Primary, false)]),
+         root:   column(vec![button(2, LookOfButton::Primary, false)]),
       };
       let spec = window(7, &page);
       assert_eq!(left_in_the_page(&spec), 1);

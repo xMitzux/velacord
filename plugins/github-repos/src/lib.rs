@@ -1,7 +1,4 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Icon,
@@ -33,11 +30,11 @@ use velacord_sdk::{
 
 const TAB: u32 = 0;
 const PART: u32 = 1;
-const OPEN_PROFILE: u32 = 2;
+const SHOW_PROFILE: u32 = 2;
 const RELOAD: u32 = 3;
 const FIRST_REPO: u32 = 100;
 const SHOWN_REPOS: usize = 8;
-const FRESH_MS: u64 = 30 * 60_000;
+const FRESH_FOR: u64 = 30 * 60_000;
 const REMEMBERED: usize = 200;
 const LONGEST_DESCRIPTION: usize = 160;
 const RED: u32 = 0xED_4245;
@@ -67,11 +64,11 @@ struct Shown {
    _mounted: screen::Shown,
 }
 
-thread_local! {
-   static PROFILE_TAB: RefCell<Option<Tab>> = const { RefCell::new(None) };
-   static CACHE: RefCell<HashMap<u64, (Found, u64)>> = RefCell::new(HashMap::new());
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static LAST_USER: RefCell<Option<u64>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PROFILE_TAB: Option<Tab>;
+   CACHE: HashMap<u64, (Found, u64)>;
+   SHOWN: Option<Shown>;
+   LAST_USER: Option<u64>;
 }
 
 async fn github_account(user: u64) -> Result<Option<(String, Option<String>)>, &'static str> {
@@ -83,7 +80,7 @@ async fn github_account(user: u64) -> Result<Option<(String, Option<String>)>, &
    if response.status != 200 {
       return Err("Couldn't load this profile. Please try again.");
    }
-   let profile = response.body.tree().ok_or("Couldn't read this profile")?;
+   let profile = response.body.tree().ok_or("This profile can't be read")?;
    let accounts = profile.list("connected_accounts");
    Ok(accounts.iter().find_map(|account| {
       if account.text("type")? != "github" {
@@ -143,7 +140,7 @@ fn read_repos(body: &[u8]) -> Option<Vec<Repo>> {
    Some(repos)
 }
 
-async fn look_up(user: u64) -> Found {
+async fn search_for(user: u64) -> Found {
    let (login, id) = match github_account(user).await {
       Ok(Some(account)) => account,
       Ok(None) => return Found::NoAccount,
@@ -177,11 +174,11 @@ async fn cached(user: u64, again: bool) -> Found {
    let known = CACHE.with_borrow(|cache| cache.get(&user).cloned());
    if !again
       && let Some((found, at)) = known
-      && app::clock().saturating_sub(at) < FRESH_MS
+      && app::clock().saturating_sub(at) < FRESH_FOR
    {
       return found;
    }
-   let found = look_up(user).await;
+   let found = search_for(user).await;
    if !matches!(found, Found::Problem(_)) {
       CACHE.with_borrow_mut(|cache| {
          if cache.len() >= REMEMBERED {
@@ -198,35 +195,15 @@ fn node(tag: u32, component: &Part) -> Result<Node, Trouble> {
 }
 
 fn text(value: &str, style: Lettering) -> Result<Node, Trouble> {
-   node(
-      PART,
-      &Part::Words(Words {
-         text:      value.to_owned(),
-         lettering: style,
-         color:     None,
-      }),
-   )
+   node(PART, &Part::from(Words::new(value, style)))
 }
 
 fn button(tag: u32, label: &str) -> Result<Node, Trouble> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     ButtonLook::Second,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, ButtonLook::Second)))
 }
 
 fn stack(gap: Gap, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wraps: false,
-   }
+   Stack::new(gap, align)
 }
 
 fn card(title: Option<&str>, accent: Option<u32>) -> Result<Node, Trouble> {
@@ -323,11 +300,7 @@ fn render(user: u64, found: &Found) -> Result<(), Trouble> {
             }
             let facts = node(
                PART,
-               &Part::Row(Stack {
-                  gap:   Gap::Tiny,
-                  align: Align::Middle,
-                  wraps: true,
-               }),
+               &Part::Row(Stack::new(Gap::Tiny, Align::Middle).wrapping()),
             )?;
             let mut chips = vec![badge(&stars(repo), GOLD)?];
             if let Some(language) = &repo.language {
@@ -349,7 +322,7 @@ fn render(user: u64, found: &Found) -> Result<(), Trouble> {
          }
          let url = format!("https://github.com/{login}");
          let footer = node(PART, &Part::Row(stack(Gap::Small, Align::Middle)))?;
-         let open = button(OPEN_PROFILE, &format!("Open {login}'s GitHub profile"))?;
+         let open = button(SHOW_PROFILE, &format!("Open {login}'s GitHub profile"))?;
          footer.put(&open, None);
          nodes.push(open);
          add(footer, &mut nodes);
@@ -419,7 +392,7 @@ impl Plugin for GithubRepos {
                open_for(user, true).await;
             }
          },
-         (OPEN_PROFILE, Touch::Pressed) => {
+         (SHOW_PROFILE, Touch::Pressed) => {
             let url =
                SHOWN.with_borrow(|shown| shown.as_ref().and_then(|shown| shown.profile.clone()));
             open_link(url, "their profile");

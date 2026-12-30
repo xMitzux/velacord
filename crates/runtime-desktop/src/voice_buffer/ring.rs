@@ -12,7 +12,9 @@ pub struct Ring {
 
 impl Ring {
    pub fn new(seconds: u32, start: u64) -> Self {
-      let frames = usize::try_from(u64::from(seconds) * RATE).unwrap_or(0).max(1);
+      let frames = usize::try_from(u64::from(seconds) * RATE)
+         .unwrap_or(0)
+         .max(1);
       Self {
          samples: vec![0; frames * CHANNELS],
          first:   start,
@@ -69,7 +71,7 @@ impl Ring {
    }
 }
 
-pub fn frame_at(ticks: u64) -> u64 {
+pub fn nth_frame(ticks: u64) -> u64 {
    u64::try_from(u128::from(ticks) * u128::from(RATE) / TICKS_A_SECOND).unwrap_or(u64::MAX)
 }
 
@@ -139,7 +141,10 @@ mod tests {
       assert_eq!(sound.len(), second * CHANNELS);
       assert_eq!(sound[0], 1);
       assert_eq!(sound[sound.len() - 1], 2);
-      assert_eq!(sound.iter().filter(|&&sample| sample == 2).count(), second / 2 * CHANNELS);
+      assert_eq!(
+         sound.iter().filter(|&&sample| sample == 2).count(),
+         second / 2 * CHANNELS
+      );
    }
 
    #[test]
@@ -177,6 +182,6 @@ mod tests {
       assert_eq!(file.len(), 44 + 40);
       assert_eq!(&file[..4], b"RIFF");
       assert_eq!(file[40..44], 40_u32.to_le_bytes());
-      assert_eq!(frame_at(10_000_000), RATE);
+      assert_eq!(nth_frame(10_000_000), RATE);
    }
 }

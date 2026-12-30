@@ -1,6 +1,6 @@
 use super::{
    DAY,
-   utc,
+   NOVEMBER_23,
 };
 use crate::detect::invites::{
    InviteAssessment,
@@ -12,9 +12,9 @@ use crate::detect::invites::{
 };
 
 fn invite(name: &str, age_days: i64, sent_days_ago: i64, verified: bool) -> InviteAssessment {
-   let now = utc(2026, 11, 23);
+   let now = NOVEMBER_23;
    assess_invite(&InviteInput {
-      guild_name: name,
+      how_server_is_called: name,
       guild_created_at: now - age_days * DAY,
       message_sent_at: now - sent_days_ago * DAY,
       verified,

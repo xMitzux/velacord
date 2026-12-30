@@ -42,27 +42,35 @@ impl Asked {
    ) -> Result<Self> {
       let mut given = Given(given.into_iter().peekable());
       let wait_for = given
-         .value("--wait-pid", "--wait-pid needs a process id")?
+         .value(
+            "--wait-pid",
+            "--wait-pid comes with the number of a process",
+         )?
          .map(|pid| {
             pid.to_str()
                .and_then(|pid| pid.parse().ok())
-               .ok_or("--wait-pid needs a process id")
+               .ok_or("--wait-pid comes with the number of a process")
          })
          .transpose()?;
-      let channel = given.value("--channel", "--channel needs stable or prerelease")?;
+      let channel = given.value(
+         "--channel",
+         "stable and prerelease are the values for --channel",
+      )?;
       let channel = channel
          .as_ref()
          .map(|name| name.to_string_lossy())
          .or(channel_outside.map(Into::into))
          .map(|name| {
             Channel::named(&name).ok_or_else(|| {
-               format!("There is no Velacord channel named {name:?}. Use stable or prerelease.")
+               format!(
+                  "{name:?} isn't one of Velacord's channels, those are stable and prerelease."
+               )
             })
          })
          .transpose()?;
       let discord = given.value(
          "--discord",
-         "--discord needs the folder Discord Phoenix is installed in",
+         "--discord comes with the folder of your Discord Phoenix",
       )?;
       Ok(Self {
          wait_for,
@@ -208,28 +216,40 @@ mod tests {
    #[test]
    fn says_what_is_missing() {
       for (words, outside, told) in [
-         (&["--wait-pid"][..], None, "--wait-pid needs a process id"),
-         (&["--wait-pid", "x"], None, "--wait-pid needs a process id"),
-         (&["--channel"], None, "--channel needs stable or prerelease"),
+         (
+            &["--wait-pid"][..],
+            None,
+            "--wait-pid comes with the number of a process",
+         ),
+         (
+            &["--wait-pid", "x"],
+            None,
+            "--wait-pid comes with the number of a process",
+         ),
+         (
+            &["--channel"],
+            None,
+            "stable and prerelease are the values for --channel",
+         ),
          (
             &["--discord"],
             None,
-            "--discord needs the folder Discord Phoenix is installed in",
+            "--discord comes with the folder of your Discord Phoenix",
          ),
          (
             &["--discord", ""],
             None,
-            "--discord needs the folder Discord Phoenix is installed in",
+            "--discord comes with the folder of your Discord Phoenix",
          ),
          (
             &["--channel", "beta"],
             None,
-            "There is no Velacord channel named \"beta\". Use stable or prerelease.",
+            "\"beta\" isn't one of Velacord's channels, those are stable and prerelease.",
          ),
          (
             &[],
             Some("beta"),
-            "There is no Velacord channel named \"beta\". Use stable or prerelease.",
+            "\"beta\" isn't one of Velacord's channels, those are stable and prerelease.",
          ),
       ] {
          assert_eq!(

@@ -1,5 +1,4 @@
 use std::{
-   cell::RefCell,
    collections::hash_map::DefaultHasher,
    hash::{
       Hash,
@@ -8,9 +7,11 @@ use std::{
 };
 
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
+   coding,
    screen,
    typing::{
       self,
@@ -20,29 +21,18 @@ use velacord_sdk::{
 
 const CONFIRM_MS: u64 = 15_000;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "tokens",
-      title = "Login tokens",
-      about = "Discord tokens and other login tokens that let someone into an account",
-      usual = true
-   )]
-   tokens:   bool,
-   #[option(
-      key = "keys",
-      title = "Private and API keys",
-      about = "Private key blocks and keys for services like GitHub, AWS, Stripe, Slack or Google",
-      usual = true
-   )]
-   keys:     bool,
-   #[option(
-      key = "webhooks",
-      title = "Webhook links",
-      about = "A Discord webhook link lets anyone post into that channel",
-      usual = true
-   )]
-   webhooks: bool,
+velacord_sdk::options! {
+   tokens = switch(on),
+      "Login tokens",
+      "Discord tokens and other login tokens that let someone into an account";
+
+   keys = switch(on),
+      "Private and API keys",
+      "Private key blocks and keys for services like GitHub, AWS, Stripe, Slack or Google";
+
+   webhooks = switch(on),
+      "Webhook links",
+      "A Discord webhook link lets anyone post into that channel";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,29 +45,20 @@ enum Secret {
 }
 
 impl Secret {
-   const fn words(self) -> &'static str {
+   const fn about(self, options: &Options) -> (bool, &'static str) {
       match self {
-         Self::DiscordToken => "a Discord login token",
-         Self::LoginToken => "a login token",
-         Self::PrivateKey => "a private key",
-         Self::ServiceKey => "a secret service key",
-         Self::Webhook => "a webhook link",
-      }
-   }
-
-   const fn wanted(self, options: &Options) -> bool {
-      match self {
-         Self::DiscordToken | Self::LoginToken => options.tokens,
-         Self::PrivateKey | Self::ServiceKey => options.keys,
-         Self::Webhook => options.webhooks,
+         Self::DiscordToken => (options.tokens, "a Discord login token"),
+         Self::LoginToken => (options.tokens, "a login token"),
+         Self::PrivateKey => (options.keys, "a private key"),
+         Self::ServiceKey => (options.keys, "a secret service key"),
+         Self::Webhook => (options.webhooks, "a webhook link"),
       }
    }
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<(u64, u64)>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   HELD: Option<(u64, u64)>;
 }
 
 fn options() -> Options {
@@ -98,32 +79,6 @@ fn all_url_safe(part: &str) -> bool {
    !part.is_empty() && part.bytes().all(url_safe)
 }
 
-fn sextet(byte: u8) -> Option<u32> {
-   match byte {
-      b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-      b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-      b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-      b'-' | b'+' => Some(62),
-      b'_' | b'/' => Some(63),
-      _ => None,
-   }
-}
-
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-   let mut out = Vec::with_capacity(text.len() * 3 / 4);
-   let mut buffer = 0_u32;
-   let mut bits = 0_u32;
-   for byte in text.trim_end_matches('=').bytes() {
-      buffer = (buffer << 6) | sextet(byte)?;
-      bits += 6;
-      if bits >= 8 {
-         bits -= 8;
-         out.push(u8::try_from((buffer >> bits) & 0xFF).ok()?);
-      }
-   }
-   Some(out)
-}
-
 fn discord_token(word: &str) -> bool {
    let parts = word.split('.').collect::<Vec<_>>();
    let [user, stamp, signature] = parts.as_slice() else {
@@ -135,7 +90,7 @@ fn discord_token(word: &str) -> bool {
    if !(16..=32).contains(&user.len()) || !(5..=8).contains(&stamp.len()) || signature.len() < 25 {
       return false;
    }
-   decode_base64(user)
+   coding::from_base64(user)
       .is_some_and(|id| (17..=20).contains(&id.len()) && id.iter().all(u8::is_ascii_digit))
 }
 
@@ -283,25 +238,15 @@ struct PasteGuard;
 )]
 impl Plugin for PasteGuard {
    async fn start() -> Result<(), String> {
-      match typing::follow(0u32, Moment::Paste) {
-         Ok(hook) => HOOK.set(Some(hook)),
-         Err(err) => {
-            app::note(&format!(
-               "paste-guard: no paste hook in this build: {}",
-               err.name()
-            ))
-         },
-      }
+      typing::follow(0u32, Moment::Paste).offer("pasting can't be followed here");
       Ok(())
    }
 
    fn before_paste(_tag: u32, text: String, _place: Spot) -> Verdict {
       let options = options();
-      let found = scan(&text)
-         .into_iter()
-         .filter(|secret| secret.wanted(&options))
-         .collect::<Vec<_>>();
-      let Some(first) = found.first() else {
+      let found = scan(&text);
+      let mut stopped = found.into_iter().map(|secret| secret.about(&options));
+      let Some((_, words)) = stopped.find(|(wanted, _)| *wanted) else {
          return Verdict::Keep;
       };
       let print = fingerprint(&text);
@@ -312,8 +257,7 @@ impl Plugin for PasteGuard {
       }
       HELD.set(Some((print, at)));
       screen::toast(&format!(
-         "Paste stopped: that looks like {}. Paste again within 15 seconds to paste it anyway",
-         first.words()
+         "Paste stopped: that looks like {words}. Paste again within 15 seconds to paste it anyway"
       ));
       Verdict::Drop
    }

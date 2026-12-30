@@ -1,62 +1,42 @@
-use std::cell::{
-   Cell as StdCell,
-   RefCell,
-};
-
 use velacord_sdk::{
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   rest,
    rest::{
-      self,
       Method,
       Request,
       Route,
       Target,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
+   stay,
    store,
 };
 
 const SNAPSHOT: &str = "account:";
 const OWN_CHANGE_MS: u64 = 120_000;
-const NOT_READY_RETRY_MS: u32 = 10_000;
+const UNTIL_ACCOUNT_IS_THERE: u32 = 10_000;
 const OWN_RESPONSE_WAIT_MS: u32 = 3_000;
 const SPAMMER: u64 = 1 << 20;
 const QUARANTINED: u64 = 1 << 44;
-const RESET_HINT: &str =
-   "If you didn't do this, reset your password with \"Forgot your password?\" on the login screen right away and contact Discord support.";
+const RESET_HINT: &str = "If you didn't do this, reset your password with \"Forgot your password?\" on the login screen right away and contact Discord support.";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "username",
-      title = "Username changes",
-      about = "Tell you when your username changes",
-      usual = true
-   )]
-   username: bool,
-   #[option(
-      key = "standing",
-      title = "Account limits",
-      about = "Tell you when Discord marks your account as spam or limits it",
-      usual = true
-   )]
-   standing: bool,
+velacord_sdk::options! {
+   username = switch(on),
+      "Username changes",
+      "Tell you when your username changes";
+
+   standing = switch(on),
+      "Account limits",
+      "Tell you when Discord marks your account as spam or limits it";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -78,14 +58,12 @@ struct Snapshot {
 
 #[derive(Default)]
 struct State {
-   hooks:      Vec<Listener>,
-   observers:  Vec<rest::Watch>,
    own_change: u64,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static LEARNED: StdCell<bool> = const { StdCell::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   LEARNED: Cell<bool>;
 }
 
 fn fingerprint(text: &str) -> String {
@@ -97,7 +75,7 @@ fn fingerprint(text: &str) -> String {
    format!("{hash:016x}")
 }
 
-fn text_field(user: &Tree, key: &str) -> Option<Option<String>> {
+fn field_with_text(user: &Tree, key: &str) -> Option<Option<String>> {
    let field = user.field(key)?;
    match field.sort() {
       Kind::Nothing => Some(None),
@@ -106,24 +84,20 @@ fn text_field(user: &Tree, key: &str) -> Option<Option<String>> {
    }
 }
 
-fn number(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
-}
-
 fn snapshot_of(user: &Tree) -> Snapshot {
    Snapshot {
-      username: text_field(user, "username").flatten(),
-      email:    text_field(user, "email")
+      username: field_with_text(user, "username").flatten(),
+      email:    field_with_text(user, "email")
          .map(|email| email.map_or_else(String::new, |email| fingerprint(&email))),
-      phone:    text_field(user, "phone")
+      phone:    field_with_text(user, "phone")
          .map(|phone| phone.map_or_else(String::new, |phone| fingerprint(&phone))),
       mfa:      user.truth("mfa_enabled"),
-      flags:    user.at("flags").and_then(|flags| number(&flags)),
+      flags:    user.id("flags"),
    }
 }
 
 fn user_id(user: &Tree) -> Option<u64> {
-   user.at("id").and_then(|id| number(&id))
+   user.id("id")
 }
 
 fn key_for(user: u64) -> String {
@@ -160,7 +134,7 @@ fn compare(before: &Snapshot, after: &Snapshot, offline: bool) {
    let options = Options::load();
    let own = changed_here_recently();
    let when = if offline {
-      " while Discord was closed here"
+      " while your Discord wasn't open"
    } else {
       ""
    };
@@ -250,14 +224,6 @@ fn observed(user: &Tree, offline: bool) {
    save(me, &merged(before, &fresh));
 }
 
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
 async fn learn_silently() {
    loop {
       if let Some(me) = app::me() {
@@ -271,7 +237,7 @@ async fn learn_silently() {
          .await;
          let user = rows
             .ok()
-            .and_then(|rows| text_of(rows.rows.first()?.first()))
+            .and_then(|rows| rows.rows.first()?.any_text(0))
             .and_then(|text| Tree::parse(&text));
          if let Some(user) = user
             && user_id(&user) == Some(me)
@@ -282,7 +248,7 @@ async fn learn_silently() {
             return;
          }
       }
-      app::sleep(NOT_READY_RETRY_MS).await;
+      app::sleep(UNTIL_ACCOUNT_IS_THERE).await;
    }
 }
 
@@ -302,33 +268,20 @@ struct AccountGuard;
 )]
 impl Plugin for AccountGuard {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      if !events::watch([
          (Hook::Ready, Event::Ready),
          (Hook::UserUpdate, Event::UserUpdate),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("account-guard: no {}: {err:?}", event.name())),
-         }
-      }
-      if hooks.is_empty() {
+      ]) {
          return Err("no account events".to_owned());
       }
-      let mut observers = Vec::new();
       for (prefix, method) in [
          ("/users/@me", Method::Patch),
          ("/users/@me/mfa", Method::Post),
          ("/users/@me/phone", Method::Post),
          ("/users/@me/phone", Method::Delete),
       ] {
-         observers.push(rest::follow(Hook::OwnChange, &own_route(prefix, method)));
+         stay(rest::follow(Hook::OwnChange, &own_route(prefix, method)));
       }
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.observers = observers;
-      });
       app::later(Hook::Learn, 0);
       Ok(())
    }

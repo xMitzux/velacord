@@ -214,15 +214,41 @@ impl<T: FromJson> FromJson for Vec<T> {
    }
 }
 
-impl<T: FromJson> FromJson for BTreeMap<String, T> {
+pub trait Name: Ord + Sized {
+   fn from_name(name: String) -> Option<Self>;
+
+   fn put_name(&self, out: &mut String);
+}
+
+impl Name for String {
+   fn from_name(name: String) -> Option<Self> {
+      Some(name)
+   }
+
+   fn put_name(&self, out: &mut String) {
+      self.put_json(out);
+   }
+}
+
+impl Name for u64 {
+   fn from_name(name: String) -> Option<Self> {
+      name.parse().ok()
+   }
+
+   fn put_name(&self, out: &mut String) {
+      out.push('"');
+      put_digits(*self, out);
+      out.push('"');
+   }
+}
+
+impl<K: Name, T: FromJson> FromJson for BTreeMap<K, T> {
    const SHAPE: &'static Shape = &Shape::Named(T::SHAPE);
 
    fn unpack(from: &mut Reader) -> Self {
-      from
-         .many(|from| {
-            let name = from.text();
-            (name, T::unpack(from))
-         })
+      let entries = from.many(|from| (from.text(), T::unpack(from)));
+      entries
+         .filter_map(|(name, value)| Some((K::from_name(name)?, value)))
          .collect()
    }
 }
@@ -396,10 +422,10 @@ impl<T: ToJson> ToJson for Vec<T> {
    }
 }
 
-impl<T: ToJson> ToJson for BTreeMap<String, T> {
+impl<K: Name, T: ToJson> ToJson for BTreeMap<K, T> {
    fn put_json(&self, out: &mut String) {
       put_all(('{', '}'), self, out, |(name, value), out| {
-         name.put_json(out);
+         name.put_name(out);
          out.push(':');
          value.put_json(out);
       });
@@ -454,5 +480,23 @@ mod tests {
       assert_eq!([Some(true), None].as_slice().to_json(), "[true,null]");
       assert_eq!(Vec::<u8>::new().to_json(), "[]");
       assert_eq!(BTreeMap::<String, u8>::new().to_json(), "{}");
+      let ids = BTreeMap::from([(80_351_110_224_678_912u64, true)]);
+      assert_eq!(ids.to_json(), r#"{"80351110224678912":true}"#);
+   }
+
+   #[test]
+   fn entries_without_a_number_as_name_are_left_out() {
+      let mut bytes = vec![2, 0, 0, 0];
+      for (name, value) in [("12", 1), ("me", 0)] {
+         bytes.extend((name.len() as u32).to_le_bytes());
+         bytes.extend(name.bytes());
+         bytes.push(value);
+      }
+      let mut from = Reader::new(Packed {
+         bytes,
+         trees: Vec::new(),
+      });
+      let read = BTreeMap::<u64, bool>::unpack(&mut from);
+      assert_eq!(read, BTreeMap::from([(12, true)]));
    }
 }

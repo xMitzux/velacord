@@ -1,48 +1,41 @@
 use velacord_sdk::{
+   Hold,
    ToJson as _,
    build,
+   clock,
+   clock::Date,
+   screen::{
+      Fixed,
+      Fixture,
+   },
+   view::Button,
 };
-mod clock;
 mod kit;
 
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Icon,
    Spot,
    Tree,
-   app::{
-      self,
-      Level,
-   },
+   app,
    data,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   options,
    options::{
-      self,
       Control,
       OptionRow,
-      Switch,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -72,14 +65,14 @@ const SAVE_DELAY_MS: u32 = 3000;
 const ACTIVITY_SHOWN: usize = 120;
 
 const HOOK_VOICE: u32 = 1;
-const HOOK_CALL: u32 = 2;
+const ON_CALL: u32 = 2;
 const HOOK_GUILD: u32 = 3;
 const HOOK_SUPPLEMENTAL: u32 = 4;
 const HOOK_PASSIVE: u32 = 5;
 const HOOK_CALL_DELETE: u32 = 6;
 const HOOK_SAVE: u32 = 10;
-const HOOK_TITLE: u32 = 11;
-const HOOK_NAMES: u32 = 12;
+const ON_TITLE: u32 = 11;
+const ON_NAMES: u32 = 12;
 const CHAT_BUTTON: u32 = 20;
 const CALL_BUTTON: u32 = 21;
 const PAGE_ROOT: u32 = 30;
@@ -123,7 +116,7 @@ struct Session {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-struct VoiceState {
+struct StateOfVoice {
    channel: u64,
    guild:   Option<u64>,
    mute:    bool,
@@ -169,22 +162,16 @@ struct Page {
    rows:     Vec<u64>,
 }
 
-struct HeaderButton {
-   _node:    Node,
-   _mounted: Shown,
-}
-
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static STATES: RefCell<HashMap<u64, VoiceState>> = RefCell::default();
-   static CURRENT: RefCell<Option<Session>> = const { RefCell::new(None) };
-   static PAST: RefCell<Option<Vec<Session>>> = const { RefCell::new(None) };
-   static NAMES: RefCell<HashMap<u64, (String, Option<String>)>> = RefCell::default();
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static BUTTON: RefCell<Option<HeaderButton>> = const { RefCell::new(None) };
-   static CALL_BUTTON_SHOWN: RefCell<Option<HeaderButton>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   STATES: HashMap<u64, StateOfVoice>;
+   CURRENT: Option<Session>;
+   PAST: Option<Vec<Session>>;
+   NAMES: HashMap<u64, (String, Option<String>)>;
+   SAVING: Cell<bool>;
+   PAGE: Option<Page>;
+   static BUTTON: Fixture = Fixture::new(Slot::ComposerActions, CHAT_BUTTON);
+   static CALL_BUTTON_SHOWN: Fixture = Fixture::new(Slot::AccountActions, CALL_BUTTON);
 }
 
 fn switch(key: &str, default: bool) -> bool {
@@ -211,18 +198,10 @@ fn options() -> Options {
    OPTIONS.with_borrow_mut(|options| options.get_or_insert_with(load_options).clone())
 }
 
-fn define_settings() {
+fn set_up_settings() {
    let (sessions, events) = counts();
    let switch_spec = |key: &str, title: &str, description: &str| {
-      OptionRow {
-         key:     key.to_owned(),
-         title:   title.to_owned(),
-         about:   Some(description.to_owned()),
-         control: Control::Switch(Switch {
-            on:    true,
-            holds: None,
-         }),
-      }
+      OptionRow::switch([key, title, description], true)
    };
    options::show(&[
       switch_spec(
@@ -247,47 +226,31 @@ fn define_settings() {
          "Show the small toggle handle on the right edge of the screen while you are in a voice \
           call.",
       ),
-      OptionRow {
-         key:     "dateFormat".to_owned(),
-         title:   "Date Format".to_owned(),
-         about:   Some(
-            "How dates are displayed in dividers, history groupings and session details."
-               .to_owned(),
-         ),
-         control: Control::Choice(options::Choice {
-            offers: [
-               ("auto", "Auto (your system locale)"),
-               ("de", "24.05.2026 (German short)"),
-               ("us", "05/24/2026 (US short)"),
-               ("iso", "2026-05-24 (ISO)"),
-               ("long-en", "24 May 2026 (English long)"),
-               ("long-de", "24. Mai 2026 (German long)"),
-            ]
-            .into_iter()
-            .map(|(value, label)| {
-               options::Offer {
-                  value: value.to_owned(),
-                  label: label.to_owned(),
-               }
-            })
-            .collect(),
-            usual:  "auto".to_owned(),
-         }),
-      },
-      OptionRow {
-         key:     "open".to_owned(),
-         title:   "Open Voice Timeline".to_owned(),
-         about:   None,
-         control: Control::Button(Some(Icon::Drawn(TIMELINE_ICON.to_owned()))),
-      },
-      OptionRow {
-         key:     "wipe".to_owned(),
-         title:   "Delete history".to_owned(),
-         about:   Some(format!(
-            "Voice history storage: {sessions} sessions \u{b7} {events} events recorded"
-         )),
-         control: Control::Button(None),
-      },
+      OptionRow::one_of(
+         [
+            "dateFormat",
+            "Date Format",
+            "How dates are displayed in dividers, history groupings and session details.",
+         ],
+         "auto",
+         &[
+            ["auto", "Auto (your system locale)"],
+            ["de", "24.05.2026 (German short)"],
+            ["us", "05/24/2026 (US short)"],
+            ["iso", "2026-05-24 (ISO)"],
+            ["long-en", "24 May 2026 (English long)"],
+            ["long-de", "24. Mai 2026 (German long)"],
+         ],
+      ),
+      OptionRow::of(
+         ["open", "Open Voice Timeline", ""],
+         Control::Button(Some(Icon::Drawn(TIMELINE_ICON.to_owned()))),
+      ),
+      OptionRow::button([
+         "wipe",
+         "Delete history",
+         &format!("Voice history storage: {sessions} sessions \u{b7} {events} events recorded"),
+      ]),
    ]);
 }
 
@@ -309,20 +272,6 @@ fn counts() -> (usize, usize) {
    })
 }
 
-const MONTHS_EN: [&str; 12] = [
-   "January",
-   "February",
-   "March",
-   "April",
-   "May",
-   "June",
-   "July",
-   "August",
-   "September",
-   "October",
-   "November",
-   "December",
-];
 const MONTHS_DE: [&str; 12] = [
    "Januar",
    "Februar",
@@ -339,15 +288,20 @@ const MONTHS_DE: [&str; 12] = [
 ];
 
 fn full_date(at: u64) -> String {
-   let (year, month, day) = clock::civil(clock::day(at));
+   let date = clock::Moment::here(at).date();
+   let Date { year, month, day } = date;
    match options().date_style.as_str() {
-      "de" => format!("{day:02}.{:02}.{year}", month + 1),
-      "us" => format!("{:02}/{day:02}/{year}", month + 1),
-      "iso" => format!("{year}-{:02}-{day:02}", month + 1),
-      "long-de" => format!("{day:02}. {} {year}", MONTHS_DE[month]),
-      "long-en" => format!("{day:02} {} {year}", MONTHS_EN[month]),
-      _ => clock::date(at),
+      "de" => format!("{day:02}.{month:02}.{year}"),
+      "us" => format!("{month:02}/{day:02}/{year}"),
+      "iso" => date.iso(),
+      "long-de" => format!("{day:02}. {} {year}", german_month(month)),
+      "long-en" => format!("{day:02} {} {year}", date.month_name()),
+      _ => date.short(),
    }
+}
+
+fn german_month(month: i64) -> &'static str {
+   usize::try_from(month - 1).map_or("", |place| MONTHS_DE[place])
 }
 
 fn day_text(at: u64) -> String {
@@ -406,7 +360,7 @@ fn save_now() {
    }
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -465,7 +419,7 @@ fn push(user: u64, kind: u8, at: u64) {
       Some(())
    });
    if pushed.is_some() {
-      save_soon();
+      write_shortly();
    }
 }
 
@@ -499,7 +453,7 @@ fn end_session(at: u64) {
    sync_call_button();
 }
 
-fn push_flags(user: u64, state: &VoiceState, at: u64) {
+fn push_flags(user: u64, state: &StateOfVoice, at: u64) {
    if state.mute {
       push(user, MUTE, at);
    }
@@ -535,11 +489,11 @@ fn start_session(channel: u64, guild: Option<u64>, me: u64, at: u64) {
       push(user, JOIN, at);
       push_flags(user, &state, at);
    }
-   app::later(HOOK_TITLE, channel);
+   app::later(ON_TITLE, channel);
    sync_call_button();
 }
 
-fn diff(user: u64, next: Option<VoiceState>, at: u64) {
+fn diff(user: u64, next: Option<StateOfVoice>, at: u64) {
    let previous = STATES.with_borrow(|states| states.get(&user).copied());
    if previous == next {
       return;
@@ -597,7 +551,7 @@ fn diff(user: u64, next: Option<VoiceState>, at: u64) {
    refresh_page();
 }
 
-fn store_state(user: u64, next: Option<VoiceState>) {
+fn store_state(user: u64, next: Option<StateOfVoice>) {
    STATES.with_borrow_mut(|states| {
       match next {
          Some(state) => states.insert(user, state),
@@ -606,21 +560,14 @@ fn store_state(user: u64, next: Option<VoiceState>) {
    });
 }
 
-fn flag(json: &Tree, key: &str) -> bool {
-   json
-      .field(key)
-      .and_then(|value| value.as_truth())
-      .unwrap_or(false)
-}
-
-fn state_from(json: &Tree, guild: Option<u64>) -> Option<VoiceState> {
-   Some(VoiceState {
-      channel: json.id("channel_id")?,
-      guild:   json.id("guild_id").or(guild),
-      mute:    flag(json, "self_mute"),
-      deaf:    flag(json, "self_deaf"),
-      stream:  flag(json, "self_stream"),
-      video:   flag(json, "self_video"),
+fn state_from(json: &Tree, guild: Option<u64>) -> Option<StateOfVoice> {
+   Some(StateOfVoice {
+      channel: json.channel()?,
+      guild:   json.guild().or(guild),
+      mute:    json.yes("self_mute"),
+      deaf:    json.yes("self_deaf"),
+      stream:  json.yes("self_stream"),
+      video:   json.yes("self_video"),
    })
 }
 
@@ -632,7 +579,7 @@ fn read(json: &Tree, guild: Option<u64>, at: u64) {
          }
       },
       data::Kind::Object => {
-         let guild = json.id("guild_id").or(guild);
+         let guild = json.guild().or(guild);
          if let Some(user) = json.id("user_id") {
             diff(user, state_from(json, guild), at);
             return;
@@ -650,7 +597,7 @@ fn read(json: &Tree, guild: Option<u64>, at: u64) {
 }
 
 fn read_passive(json: &Tree, at: u64) {
-   let Some(guild) = json.id("guild_id") else {
+   let Some(guild) = json.guild() else {
       return;
    };
    if let Some(updated) = json.at("updated_voice_states") {
@@ -672,40 +619,20 @@ fn read_passive(json: &Tree, at: u64) {
    }
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-async fn query_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(found) => found.rows.into_iter().next().unwrap_or_default(),
-      Err(err) => {
-         app::log(Level::Debug, &format!("reading the cache: {err}"));
-         Vec::new()
-      },
-   }
-}
-
 async fn user_info(user: u64) -> Option<(String, Option<String>)> {
-   let row = query_row(
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
        json_extract(CAST(v AS TEXT), '$.username'), json_extract(CAST(v AS TEXT), '$.avatar') \
        FROM users WHERE k = ? LIMIT 1",
       vec![format!("{user:020}")],
    )
    .await;
-   let name = cell_text(row.first()).or_else(|| cell_text(row.get(1)))?;
-   Some((name, cell_text(row.get(2))))
+   let name = row.text(0).or_else(|| row.text(1))?;
+   Some((name, row.text(2)))
 }
 
 async fn title_for(channel: u64) -> Option<(String, Option<String>)> {
-   let row = query_row(
+   let row = past::first(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.type'), \
        json_extract(CAST(v AS TEXT), '$.recipient_ids[0]'), \
        json_extract(CAST(v AS TEXT), '$.recipients[0].id') \
@@ -713,14 +640,16 @@ async fn title_for(channel: u64) -> Option<(String, Option<String>)> {
       vec![format!("%:{channel:020}")],
    )
    .await;
-   let guild = cell_text(row.first())
+   let guild = row
+      .text(0)
       .and_then(|key| key.split_once(':')?.0.parse::<u64>().ok())
       .filter(|&guild| guild != 0);
-   let name = cell_text(row.get(1));
-   let kind = cell_text(row.get(2)).and_then(|kind| kind.parse::<i64>().ok());
+   let name = row.text(1);
+   let kind = row.number::<i64>(2);
    if kind == Some(1) {
-      let partner = cell_text(row.get(3))
-         .or_else(|| cell_text(row.get(4)))
+      let partner = row
+         .text(3)
+         .or_else(|| row.text(4))
          .and_then(|id| id.parse::<u64>().ok());
       let who = match partner {
          Some(partner) => user_info(partner).await.map(|(name, _)| name),
@@ -736,16 +665,14 @@ async fn title_for(channel: u64) -> Option<(String, Option<String>)> {
    }
    let server = match guild {
       Some(guild) => {
-         cell_text(
-            query_row(
-               "SELECT COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), \
+         past::first(
+            "SELECT COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), \
                 json_extract(CAST(v AS TEXT), '$.name')) \
                 FROM guilds WHERE k = ? LIMIT 1",
-               vec![format!("{guild:020}")],
-            )
-            .await
-            .first(),
+            vec![format!("{guild:020}")],
          )
+         .await
+         .text(0)
       },
       None => None,
    };
@@ -765,7 +692,7 @@ async fn resolve_title(channel: u64) {
          session.server = server;
       }
    });
-   save_soon();
+   write_shortly();
    refresh_page();
 }
 
@@ -794,7 +721,7 @@ fn shown_sessions() -> Vec<Session> {
    }
 }
 
-async fn resolve_names() {
+async fn find_names() {
    let wanted = shown_sessions()
       .iter()
       .flat_map(|session| session.moments.iter().map(|moment| moment.user))
@@ -1009,15 +936,7 @@ fn segment_list(column: &Node, list: &[Segment]) {
 }
 
 fn person_node(user: u64, still_in: bool, parts: &str, list: &[Segment]) -> Option<Node> {
-   let row = Node::new(
-      0,
-      &Part::Row(Stack {
-         gap:   Gap::Medium,
-         align: Align::Start,
-         wraps: false,
-      }),
-   )
-   .ok()?;
+   let row = Node::new(0, &Part::Row(Stack::new(Gap::Medium, Align::Start))).ok()?;
    build::add(&row, image(&avatar(user), 24));
    let info = build::column(0, Gap::Tiny)?;
    let head = build::row(0, Gap::Small)?;
@@ -1069,15 +988,7 @@ fn event_list(column: &Node, moments: &[Moment], newest_first: bool) {
 }
 
 fn empty_node(title: &str, hint: Option<&str>) -> Option<Node> {
-   let column = Node::new(
-      0,
-      &Part::Column(Stack {
-         gap:   Gap::Tiny,
-         align: Align::Middle,
-         wraps: false,
-      }),
-   )
-   .ok()?;
+   let column = Node::new(0, &Part::Column(Stack::new(Gap::Tiny, Align::Middle))).ok()?;
    build::add(&column, build::text(title, Lettering::Normal));
    if let Some(hint) = hint {
       build::add(&column, build::text(hint, Lettering::Quiet));
@@ -1404,7 +1315,7 @@ fn show(view: View) {
       }
    });
    refresh_page();
-   app::later(HOOK_NAMES, 0);
+   app::later(ON_NAMES, 0);
 }
 
 fn tab_select(view: View) -> Pick {
@@ -1484,7 +1395,7 @@ fn open_page(side: bool) {
       Some(page) => {
          PAGE.set(Some(page));
          refresh_page();
-         app::later(HOOK_NAMES, 0);
+         app::later(ON_NAMES, 0);
       },
       None => screen::toast("Couldn't open the voice timeline"),
    }
@@ -1498,7 +1409,7 @@ fn delete_session(start: u64) {
    });
    if removed {
       save_now();
-      define_settings();
+      set_up_settings();
       screen::toast("Session deleted");
    } else {
       screen::toast("That session is already gone");
@@ -1521,7 +1432,7 @@ async fn wipe_all() {
    }
    with_past(Vec::clear);
    save_now();
-   define_settings();
+   set_up_settings();
    refresh_page();
    screen::toast("Voice history deleted");
 }
@@ -1538,55 +1449,11 @@ fn row_start(tag: u32, base: u32) -> Option<u64> {
 
 fn sync_call_button() {
    let wanted = options().side_handle && CURRENT.with_borrow(Option::is_some);
-   if !wanted {
-      CALL_BUTTON_SHOWN.set(None);
-      return;
-   }
-   if CALL_BUTTON_SHOWN.with_borrow(Option::is_some) {
-      return;
-   }
-   let made = Node::new(
-      CALL_BUTTON,
-      &build::face(
-         "Timeline",
-         ButtonLook::Pill,
-         Some(Icon::Drawn(TIMELINE_ICON.to_owned())),
-      ),
-   )
-   .and_then(|node| Ok((screen::place(Slot::AccountActions, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         CALL_BUTTON_SHOWN.set(Some(HeaderButton {
-            _node:    node,
-            _mounted: mounted,
-         }));
-      },
-      Err(err) => app::note(&format!("no call button: {}", err.name())),
-   }
+   CALL_BUTTON_SHOWN.show(wanted, || opener("Timeline", ButtonLook::Pill));
 }
 
-fn sync_button() {
-   if BUTTON.with_borrow(Option::is_some) {
-      return;
-   }
-   let made = Node::new(
-      CHAT_BUTTON,
-      &build::face(
-         "Voice Activity Timeline",
-         ButtonLook::Symbol,
-         Some(Icon::Drawn(TIMELINE_ICON.to_owned())),
-      ),
-   )
-   .and_then(|node| Ok((screen::place(Slot::ComposerActions, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         BUTTON.set(Some(HeaderButton {
-            _node:    node,
-            _mounted: mounted,
-         }));
-      },
-      Err(err) => app::note(&format!("no chat button: {}", err.name())),
-   }
+fn opener(label: &str, look: ButtonLook) -> Part {
+   Button::new(label, look).drawn(TIMELINE_ICON).into()
 }
 
 struct VoiceTimeline;
@@ -1599,29 +1466,21 @@ struct VoiceTimeline;
 )]
 impl Plugin for VoiceTimeline {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       OPTIONS.set(Some(load_options()));
       repair_saved();
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(
-         HOOK_VOICE,
-         events::Event::VoiceStateUpdate,
-         all,
-      )?];
-      for (hook, event) in [
-         (HOOK_CALL, events::Event::CallCreate.name()),
+      events::listen(HOOK_VOICE, events::Event::VoiceStateUpdate, all).hold()?;
+      events::watch([
+         (ON_CALL, events::Event::CallCreate.name()),
          (HOOK_CALL_DELETE, events::Event::CallDelete.name()),
          (HOOK_GUILD, events::Event::GuildCreate.name()),
          (HOOK_SUPPLEMENTAL, events::Event::ReadySupplemental.name()),
          (HOOK_PASSIVE, events::Event::PassiveUpdateV2.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      HOOKS.set(hooks);
-      sync_button();
+      ]);
+      BUTTON.show(true, || {
+         opener("Voice Activity Timeline", ButtonLook::Symbol)
+      });
       Ok(())
    }
 
@@ -1631,7 +1490,7 @@ impl Plugin for VoiceTimeline {
       match tag {
          HOOK_PASSIVE => read_passive(&json, at),
          HOOK_CALL_DELETE => {
-            let Some(channel) = json.id("channel_id") else {
+            let Some(channel) = json.channel() else {
                return;
             };
             if json.truth("unavailable") == Some(true) {
@@ -1651,7 +1510,7 @@ impl Plugin for VoiceTimeline {
          _ => read(&json, None, at),
       }
       if CURRENT.with_borrow(Option::is_some) {
-         app::later(HOOK_NAMES, 0);
+         app::later(ON_NAMES, 0);
       }
    }
 
@@ -1662,8 +1521,8 @@ impl Plugin for VoiceTimeline {
             SAVING.set(false);
             save_now();
          },
-         HOOK_TITLE => resolve_title(id).await,
-         HOOK_NAMES => resolve_names().await,
+         ON_TITLE => resolve_title(id).await,
+         ON_NAMES => find_names().await,
          _ => {},
       }
    }
@@ -1677,10 +1536,10 @@ impl Plugin for VoiceTimeline {
    }
 
    async fn pressed(key: String) {
-      match key.as_str() {
-         "open" => open_page(false),
-         "wipe" => wipe_all().await,
-         _ => {},
+      if key == "wipe" {
+         wipe_all().await;
+      } else {
+         open_page(false);
       }
    }
 

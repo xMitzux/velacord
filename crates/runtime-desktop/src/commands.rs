@@ -1,11 +1,5 @@
 use std::{
-   sync::{
-      Mutex,
-      atomic::{
-         AtomicU64,
-         Ordering,
-      },
-   },
+   sync::Mutex,
    thread,
 };
 
@@ -27,7 +21,10 @@ use phoenix_runtime::{
 
 use crate::{
    discord,
-   switches::locked,
+   switches::{
+      Counter,
+      locked,
+   },
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,22 +48,14 @@ impl From<&PluginCommand> for Entry {
    }
 }
 
-pub enum Outcome {
-   Unknown,
-   Nothing,
-   Send(String),
-}
+pub struct Unknown;
 
 static ADDED: Mutex<Vec<(u64, Entry)>> = Mutex::new(Vec::new());
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-
-pub fn generation() -> u64 {
-   GENERATION.load(Ordering::Acquire)
-}
+pub static GENERATION: Counter = Counter::from(0);
 
 pub fn add(command: &PluginCommand) -> Result<(), CommandDenied> {
    put(&mut locked(&ADDED), command.id, command.into())?;
-   GENERATION.fetch_add(1, Ordering::AcqRel);
+   GENERATION.step();
    Ok(())
 }
 
@@ -80,7 +69,7 @@ fn put(added: &mut Vec<(u64, Entry)>, id: u64, new: Entry) -> Result<(), Command
 
 pub fn remove(id: u64) {
    locked(&ADDED).retain(|(known, _)| *known != id);
-   GENERATION.fetch_add(1, Ordering::AcqRel);
+   GENERATION.step();
 }
 
 pub fn entries() -> Vec<Entry> {
@@ -105,16 +94,16 @@ pub fn typed(text: &str) -> Option<(&str, &str)> {
    Some((name, arguments.trim()))
 }
 
-pub fn run(name: &str, input: Input<'_>, channel: &str) -> Outcome {
+pub fn run(name: &str, input: Input<'_>, channel: &str) -> Result<Option<String>, Unknown> {
    if name.eq_ignore_ascii_case(debug::COMMAND) {
       let channel = channel.to_owned();
       thread::spawn(move || debug::send(&channel));
-      return Outcome::Nothing;
+      return Ok(None);
    }
    match wasm::commands::run(name, input, channel.parse().ok()) {
-      None => Outcome::Unknown,
-      Some(CommandEnd::Nothing) => Outcome::Nothing,
-      Some(CommandEnd::Send(text)) => Outcome::Send(text),
+      Some(CommandEnd::Send(text)) => Ok(Some(text)),
+      Some(CommandEnd::Nothing) => Ok(None),
+      None => Err(Unknown),
    }
 }
 
@@ -126,7 +115,7 @@ pub fn hints_for(
    wasm::commands::hints_for(command, channel, Vec::new(), parameter, typed.to_owned())
 }
 
-pub fn send_late(name: &str, text: String, channel: &str) {
+pub fn answer_later(name: &str, text: String, channel: &str) {
    let Some(text) = phoenix_runtime::wasm_on_send(text, Some(channel)) else {
       return;
    };

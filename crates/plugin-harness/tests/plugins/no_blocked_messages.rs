@@ -15,7 +15,7 @@ fn now_is(app: &App, event: &'static str, (kind, ignored): (u64, bool)) {
 }
 
 fn reaches_me(app: &App) -> bool {
-   app.passes_on(&Message::new(900).author(THEM)).is_some()
+   app.send_in(&Message::new(900).author(THEM)).is_some()
 }
 
 #[test]

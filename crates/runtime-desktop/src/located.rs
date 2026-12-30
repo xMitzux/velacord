@@ -2,6 +2,7 @@ mod places;
 mod saved;
 
 use std::{
+   fmt::Display,
    num::NonZero,
    ops::Deref,
    sync::{
@@ -42,6 +43,21 @@ use crate::switches::locked;
 
 const SLOW: Duration = Duration::from_millis(300);
 
+pub trait OrWarn<T> {
+   fn or_warn(self, what: &str, without: &str) -> Option<T>;
+}
+
+impl<T, E: Display> OrWarn<T> for Result<T, E> {
+   fn or_warn(self, what: &str, without: &str) -> Option<T> {
+      self
+         .inspect_err(|err| {
+            let comma = if without.is_empty() { "" } else { ", " };
+            log::warn!("{what}: {err}{comma}{without}");
+         })
+         .ok()
+   }
+}
+
 pub struct LazyMap<'img> {
    image: &'img Image<'img>,
    index: OnceLock<CodeMap<'img>>,
@@ -57,17 +73,17 @@ impl<'img> LazyMap<'img> {
 
    #[cfg(target_arch = "x86_64")]
    pub fn hookable(&self, func: usize) -> Found<String> {
-      let moved = locate::entry_moved(self.image, func)?;
-      Ok(format!("{func:#x} ({moved} bytes moved)"))
+      let moved = locate::entry_bytes_to_move(self.image, func)?;
+      Ok(format!("{func:#x}, moved by {moved} bytes"))
    }
 
    #[cfg(not(target_arch = "x86_64"))]
    pub fn hookable(&self, func: usize) -> Found<String> {
-      let bounds = self.image.function_bounds(func);
+      let bounds = self.image.ends_of_function(func);
       let Some((_, end)) = bounds.filter(|&(start, _)| start == func) else {
          return locate::hookable(self, func);
       };
-      locate::opening_hookable(self.image, func, end)?;
+      locate::check_opening_for_hook(self.image, func, end)?;
       Ok(format!("{func:#x}"))
    }
 }
@@ -79,7 +95,7 @@ impl<'img> Deref for LazyMap<'img> {
       self.index.get_or_init(|| {
          let begun = Instant::now();
          let index = CodeMap::new(self.image, Isa::HOST);
-         log::info!("locators: indexed Discord's code in {:?}", begun.elapsed());
+         log::info!("places: read Discord's code in {:?}", begun.elapsed());
          index
       })
    }

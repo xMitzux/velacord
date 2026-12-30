@@ -2,6 +2,60 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 42
+
+More of the rewrite, no more missing server after a start, a "What's new" button, your own picture for your stream, and fixes for macOS.
+
+### More of the rewrite
+- Update 41 left some places that were still built like before. Almost all of them are rewritten now, in the core and in the plugins.
+- You shouldn't notice any of it. Start time and memory use are about the same as before. If something behaves differently than you're used to, post it in #bug-reports.
+
+### What's new, right in Discord
+- **Settings, Velacord, Updater** has a "What's new" button next to "Apply Updates". It shows what the update changes before you install it, and you can open it any time later too.
+- **After an update** Velacord tells you once, with the same button. Nothing opens by itself.
+- The text comes from the same place as the updates, and it is only loaded when you press the button.
+
+### New plugin: Quest Completer
+- It does the Discord quests you accepted, one after the other: videos, activities and games. /questcomplete shows the progress and has a button to stop it.
+- **Discord doesn't allow this.** It can take quests away from an account or suspend it, so don't use the plugin on an account you want to keep.
+- You still accept quests and claim the rewards yourself. It only works on the account you started it with, also when you switch accounts.
+- It's off until you turn it on.
+
+### Your own picture for your stream
+- **Stream Panel** lets you pick the picture people see before they join your stream. Discord shows it instead of its own preview, from the first second on. Every profile can have its own picture.
+- Take a JPG, PNG or WebP from your PC, or a link to a JPG or PNG. Big pictures are made smaller on your PC, because Discord doesn't take more than 200 kB.
+- Whoever joins still sees your stream. If you change the picture while you stream, it can take up to 5 minutes until Discord shows the new one.
+- Stream Panel now sends that picture to Discord and loads the links you give it. If you already have it, Velacord asks you once if you allow that. With "Not Now" you keep the version you have. Like before, it only works on Windows.
+
+### Uninstall single plugins
+- **Every plugin's page has an "Uninstall" button now.** It removes only that plugin. Before, only plugins you added yourself had this button, all others could just be turned off.
+- Your settings for it stay on your PC. If you want the plugin back, get it from the Plugin Catalog.
+
+### Risky plugins say so in red
+- A plugin that can get your account into trouble now has a red "Use at your own risk" in the catalog, and a red box on its page that says what can happen.
+
+### A server was missing after Discord started
+- With Fake Nitro on, the server you had open last could be gone from the server list after a start. After a reload it was back, and another one was gone instead. All servers stay in the list now.
+- You never left that server, Discord just didn't show it. It's back the next time Discord starts with this update.
+
+### macOS
+All of these came in as reports. If one of them still shows up after this update, post it in #bug-reports.
+- **Plugin catalog:** the search field was missing on Macs with an Apple chip. It should be back.
+- **Plugin windows and settings:** they didn't open on Macs with an Apple chip, and a "Patch Error" showed up instead. They should open now.
+- **Plugins in the menus** on people, channels and servers were missing on Macs with an Apple chip, and some plugins like Bigger Stream Preview didn't start because of that. Now they get their menu entry there too.
+- **Velacord's own windows** let hovering and scrolling through to what's behind them. They shouldn't anymore.
+- **Screen recording:** macOS asked for the permission again after every Discord update, even if it was already on. It should ask one more time after this update, and then keep it.
+- If a plugin needs something your system doesn't have, it now says so in a full sentence.
+
+### Smaller changes
+- **Search:** in Plugins and in the Plugin Catalog, plugins with your words in their name come first now.
+- **Platform Indicators** has new device icons with smooth edges. They're the same height everywhere and sit closer together if someone uses two devices. The gap between a badge and a device icon next to a name is smaller too. In chats and lists they no longer have to be downloaded, only the badges on profiles still come from velacord.dev.
+- **More than one account:** if you turned on a plugin while Discord was running, it only knew the friends of the account that connected last. Now it knows those of all your accounts.
+- **Theme Studio:** if "Edit with the mouse" can't open, it says why now. Most of the time, Discord's settings are still open and have to be closed first.
+- **Safe mode:** if Discord ran fine for half an hour and its window froze later, that counted together with an older crash. Now it doesn't.
+- **New wording:** many buttons, settings and messages say it in other words now, for example "Others don't see you type" at the message box. What they do is the same, and your settings stay as they are.
+- **Emoji Spam** starts with other emojis and words in its lists. If you changed the lists yourself, yours stay.
+
 ## Beta, Update 41
 
 The last part of the big rewrite. Velacord should look and feel like before, and your plugins, settings and saved data stay as they are. If something behaves differently than you're used to, post it in #bug-reports.

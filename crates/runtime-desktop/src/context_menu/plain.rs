@@ -11,34 +11,35 @@ use super::{
       Click,
       Entry,
       Target,
+      entries_for,
       inline_rows,
-      shown_on,
    },
    native::{
       CLICKED,
       CLICKS,
       Item,
       Mark,
-      PushFn,
+      Rows,
+      held_token,
    },
 };
 use crate::{
    detour::{
       Original,
       function_at,
+      with_result_place,
    },
-   gpui::alloc_rc_u64,
    host::{
       Parts,
-      text_at,
+      words_at,
    },
 };
 
 type Text = [u64; 3];
-type TextFn = unsafe extern "C" fn(*mut Text, *const u8, usize) -> *mut Text;
-type ItemFn = unsafe extern "C" fn(*mut Item, *const u8, usize, *const Text) -> *mut Item;
+type TextCall = unsafe extern "C" fn(*mut Text, *const u8, usize) -> *mut Text;
+type ItemCall = unsafe extern "C" fn(*mut Item, *const u8, usize, *const Text) -> *mut Item;
 type Picked = [usize; 3];
-type PickFn = unsafe extern "C" fn(
+type PickCall = unsafe extern "C" fn(
    *mut Picked,
    *const c_void,
    *const u8,
@@ -53,18 +54,18 @@ const ACTION: &str = "sb-";
 const SUBMENU: &str = "sm-";
 
 pub(super) struct Plain {
-   pub(super) push: PushFn,
-   new:             ItemFn,
-   text:            TextFn,
+   pub(super) rows: Rows,
+   new:             ItemCall,
+   text:            TextCall,
 }
 
 impl Plain {
-   pub(super) const fn new(menu: &ItemMenu) -> Self {
-      Self {
-         push: function_at(menu.add),
-         new:  function_at(menu.make),
-         text: function_at(menu.label),
-      }
+   pub(super) fn new(menu: &ItemMenu) -> Result<Self, &'static str> {
+      Ok(Self {
+         rows: Rows::new(menu.add, menu.bytes),
+         new:  function_at(with_result_place(menu.make)?),
+         text: function_at(with_result_place(menu.label)?),
+      })
    }
 
    fn row(&self, id: &str, label: &str) -> Item {
@@ -85,17 +86,17 @@ impl Plain {
       if let (Some(at), Some(mark)) = (mark_at, Mark::of(&entry.look)) {
          item.put(at, [mark.kind, mark.on.into()]);
       }
-      unsafe { (self.push)(list, &raw mut item) };
+      unsafe { self.rows.add(list, &mut item) };
    }
 
    pub(super) unsafe fn push_submenu(&self, list: *mut Parts, entry: &Entry, flag_at: usize) {
       let mut item = self.row(&format!("{SUBMENU}{}", entry.id), &entry.look.label);
       item.put(flag_at, 1_u8);
-      unsafe { (self.push)(list, &raw mut item) };
+      unsafe { self.rows.add(list, &mut item) };
    }
 
    pub(super) unsafe fn add(&self, list: *mut Parts, target: Target) {
-      let rows = shown_on(target).into_iter().flat_map(|shown| {
+      let rows = entries_for(target).into_iter().flat_map(|shown| {
          if shown.children.is_empty() {
             vec![shown.entry]
          } else {
@@ -109,7 +110,7 @@ impl Plain {
    }
 }
 
-fn number_of(kind: &str, id: &str) -> Option<u64> {
+fn number_in_text(kind: &str, id: &str) -> Option<u64> {
    let is_short = id.len() < size_of::<Text>();
    let number = id.strip_prefix(kind).filter(|_| is_short)?;
    number.parse().ok()
@@ -119,11 +120,11 @@ pub(super) unsafe fn opened_submenu(id: *const u8, len: usize) -> Option<u64> {
    if len >= size_of::<Text>() {
       return None;
    }
-   number_of(SUBMENU, unsafe { text_at(id, len) }?)
+   number_in_text(SUBMENU, unsafe { words_at(id, len) }?)
 }
 
 pub(super) struct Picks {
-   original: Original<PickFn>,
+   original: Original<PickCall>,
    tag:      OnceLock<u64>,
 }
 
@@ -147,8 +148,8 @@ pub(super) fn answer_picks<const MENU: usize>(
       return true;
    }
    picks.tag.get_or_init(|| action_tag);
-   let what = "desktop context menu: menu click hook failed";
-   unsafe { picks.original.at_entry(image, at, picked::<MENU>, what) }
+   let what = "menus: can't follow clicks";
+   unsafe { picks.original.at_builder(image, at, picked::<MENU>, what) }
 }
 
 unsafe fn own_token(id: *const u8) -> Option<u64> {
@@ -156,7 +157,7 @@ unsafe fn own_token(id: *const u8) -> Option<u64> {
    if len >= size_of::<Text>() {
       return None;
    }
-   let token = number_of(ACTION, unsafe { text_at(id.wrapping_add(1), len) }?)?;
+   let token = number_in_text(ACTION, unsafe { words_at(id.wrapping_add(1), len) }?)?;
    CLICKS.get(token).map(|_| token)
 }
 
@@ -171,7 +172,7 @@ unsafe extern "C" fn picked<const MENU: usize>(
    s3: u64,
 ) -> *mut Picked {
    let picks = &PICKS[MENU];
-   let held = unsafe { own_token(id) }.and_then(alloc_rc_u64);
+   let held = unsafe { own_token(id) }.and_then(held_token);
    if let (Some(held), Some(tag)) = (held, picks.tag.get()) {
       let table = &raw const CLICKED;
       let words = [
@@ -191,8 +192,8 @@ mod tests {
 
    #[test]
    fn only_our_own_short_ids_are_read() {
-      assert_eq!(number_of(ACTION, "sb-12"), Some(12));
-      assert_eq!(number_of(SUBMENU, "sm-281474976710656"), Some(1 << 48));
+      assert_eq!(number_in_text(ACTION, "sb-12"), Some(12));
+      assert_eq!(number_in_text(SUBMENU, "sm-281474976710656"), Some(1 << 48));
       for id in [
          "",
          "sb-",
@@ -201,7 +202,7 @@ mod tests {
          "leave-server",
          "sb-000000000000000000001",
       ] {
-         assert_eq!(number_of(ACTION, id), None, "{id}");
+         assert_eq!(number_in_text(ACTION, id), None, "{id}");
       }
    }
 

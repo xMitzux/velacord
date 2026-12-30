@@ -1,45 +1,28 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      BTreeMap,
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   BTreeMap,
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
+   Hold,
    Spot,
+   ToJson as _,
    Tree,
    app,
+   build,
+   clock,
    data,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-      Switch,
-   },
-   past::{
-      self,
-      Cell,
-   },
-   screen::{
-      self,
-      Shown,
-   },
+   names,
+   options,
+   options::OptionRow,
+   screen,
+   screen::Shown,
    store,
    view::{
       ButtonLook,
@@ -102,7 +85,6 @@ struct State {
    friends: HashSet<u64>,
    names:   HashMap<u64, String>,
    open:    HashMap<u64, (String, u64)>,
-   hooks:   Vec<Listener>,
 }
 
 struct Page {
@@ -111,37 +93,34 @@ struct Page {
    content:  Option<Node>,
 }
 
-thread_local! {
-   static SAVED: RefCell<Option<Saved>> = const { RefCell::new(None) };
-   static STATE: RefCell<State> = RefCell::default();
-   static MINE: Flag<bool> = const { Flag::new(true) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SAVED: Option<Saved>;
+   STATE: State;
+   MINE: Cell<bool> = true;
+   SAVING: Cell<bool>;
+   PAGE: Option<Page>;
 }
 
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:     COUNT_MINE.to_owned(),
-         title:   "Count my own games".to_owned(),
-         about:   Some("Also count how long you play, not only your friends".to_owned()),
-         control: Control::Switch(Switch {
-            on:    true,
-            holds: None,
-         }),
-      },
-      OptionRow {
-         key:     "open".to_owned(),
-         title:   "Open game stats".to_owned(),
-         about:   Some("See which games you and your friends play most.".to_owned()),
-         control: Control::Button(None),
-      },
-      OptionRow {
-         key:     "wipe".to_owned(),
-         title:   "Delete all game stats".to_owned(),
-         about:   Some("Start counting from zero. You are asked first.".to_owned()),
-         control: Control::Button(None),
-      },
+      OptionRow::switch(
+         [
+            COUNT_MINE,
+            "Count my own games",
+            "Also count how long you play, not only your friends",
+         ],
+         true,
+      ),
+      OptionRow::button([
+         "open",
+         "Open game stats",
+         "See which games you and your friends play most.",
+      ]),
+      OptionRow::button([
+         "wipe",
+         "Delete all game stats",
+         "Start counting from zero. You are asked first.",
+      ]),
    ]);
 }
 
@@ -152,7 +131,7 @@ fn load_mine() -> bool {
    }
 }
 
-fn with_saved<R>(work: impl FnOnce(&mut Saved) -> R) -> R {
+fn on_saved<R>(work: impl FnOnce(&mut Saved) -> R) -> R {
    SAVED.with_borrow_mut(|saved| {
       let saved = saved.get_or_insert_with(|| store::load::<Saved>(SAVED_KEY).unwrap_or_default());
       if saved.since == 0 {
@@ -162,7 +141,7 @@ fn with_saved<R>(work: impl FnOnce(&mut Saved) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -176,7 +155,7 @@ async fn save_later() {
 }
 
 fn save_now() {
-   let json = with_saved(|saved| {
+   let json = on_saved(|saved| {
       let today = clock::day(app::clock());
       for play in &mut saved.plays {
          play.days.retain(|entry| entry.day > today - MONTH_DAYS);
@@ -201,7 +180,7 @@ fn add_time(user: u64, game: &str, ms: u64) {
       return;
    }
    let today = clock::day(app::clock());
-   with_saved(|saved| {
+   on_saved(|saved| {
       let index = match saved
          .plays
          .iter()
@@ -223,7 +202,7 @@ fn add_time(user: u64, game: &str, ms: u64) {
          None => play.days.push(DayTime { day: today, ms }),
       }
    });
-   save_soon();
+   write_shortly();
 }
 
 fn counted(since: u64, at: u64) -> u64 {
@@ -284,7 +263,7 @@ fn game_in(activities: Option<Tree>) -> Option<String> {
       })
 }
 
-fn user_of(presence: &Tree) -> Option<u64> {
+fn person_of(presence: &Tree) -> Option<u64> {
    presence.id("user_id").or_else(|| presence.id("user/id"))
 }
 
@@ -297,8 +276,8 @@ fn name_in(user: &Tree) -> Option<String> {
    })
 }
 
-fn read_presence(presence: &Tree) {
-   let Some(user) = user_of(presence) else {
+fn presence_from(presence: &Tree) {
+   let Some(user) = person_of(presence) else {
       return;
    };
    if Some(user) == app::me() {
@@ -325,7 +304,7 @@ fn read_presence(presence: &Tree) {
 fn read_presences(json: &Tree) {
    if json.sort() == data::Kind::List {
       for presence in json.items() {
-         read_presence(&presence);
+         presence_from(&presence);
       }
       return;
    }
@@ -334,12 +313,12 @@ fn read_presences(json: &Tree) {
    };
    if let Some(friends) = merged.at("friends") {
       for presence in friends.items() {
-         read_presence(&presence);
+         presence_from(&presence);
       }
    }
 }
 
-fn read_sessions(sessions: &Tree) {
+fn sessions_out_of(sessions: &Tree) {
    let Some(me) = app::me() else {
       return;
    };
@@ -393,50 +372,11 @@ fn read_friends(list: &Tree) {
    });
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
 async fn load_friends() {
-   let rows = match past::ask(
-      "SELECT r.k, json_extract(CAST(r.v AS TEXT), '$.type'), \
-       json_extract(CAST(u.v AS TEXT), '$.global_name'), json_extract(CAST(u.v AS TEXT), '$.username') \
-       FROM relationships r LEFT JOIN users u ON u.k = r.k"
-         .to_owned(),
-      Vec::new(),
-   )
-   .await
-   {
-      Ok(rows) => rows,
-      Err(err) => {
-         app::note(&format!("reading friends: {err}"));
-         return;
-      },
-   };
-   let mut friends = Vec::new();
-   for row in &rows.rows {
-      if cell_text(row.get(1)).and_then(|kind| kind.parse::<i64>().ok()) != Some(FRIEND) {
-         continue;
-      }
-      let Some(id) = cell_text(row.first()).and_then(|key| key.parse::<u64>().ok()) else {
-         continue;
-      };
-      friends.push((id, cell_text(row.get(2)).or_else(|| cell_text(row.get(3)))));
+   if let Some(friends) = names::friends().await {
+      STATE.with_borrow_mut(|state| state.friends.extend(friends.iter().copied()));
+      learn_names(friends.into_iter().collect()).await;
    }
-   STATE.with_borrow_mut(|state| {
-      for (id, name) in friends {
-         state.friends.insert(id);
-         if let Some(name) = name {
-            state.names.entry(id).or_insert(name);
-         }
-      }
-   });
 }
 
 async fn learn_names(users: Vec<u64>) {
@@ -449,31 +389,14 @@ async fn learn_names(users: Vec<u64>) {
    if missing.is_empty() {
       return;
    }
-   let marks = vec!["?"; missing.len()].join(",");
-   let query = format!(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k IN ({marks})"
-   );
-   let Ok(rows) = past::ask(
-      query,
-      missing.iter().map(|id| format!("{id:020}")).collect(),
-   )
-   .await
-   else {
-      return;
-   };
-   let found = rows
-      .rows
-      .iter()
-      .filter_map(|row| {
-         let id = cell_text(row.first())?.parse::<u64>().ok()?;
-         Some((id, cell_text(row.get(1)).or_else(|| cell_text(row.get(2)))?))
-      })
-      .collect::<Vec<_>>();
-   STATE.with_borrow_mut(|state| state.names.extend(found));
+   for person in names::people(&missing).await {
+      if let Some((id, name)) = person.id.zip(person.name()) {
+         STATE.with_borrow_mut(|state| state.names.insert(id, name));
+      }
+   }
 }
 
-fn name_of(user: u64) -> String {
+fn its_name(user: u64) -> String {
    STATE
       .with_borrow(|state| state.names.get(&user).cloned())
       .unwrap_or_else(|| "Someone".to_owned())
@@ -537,7 +460,7 @@ fn people(count: usize) -> String {
 }
 
 fn content_node() -> Option<Node> {
-   let saved = with_saved(|saved| saved.clone());
+   let saved = on_saved(|saved| saved.clone());
    let me = app::me();
    let column = build::column(0, Gap::Medium)?;
    let friends = friend_games(&saved.plays, me);
@@ -573,7 +496,7 @@ fn content_node() -> Option<Node> {
          "Most played by friends",
          &top_friend_game.map_or_else(|| "\u{2014}".to_owned(), |row| row.game.clone()),
          Some(&top_friend_game.map_or_else(
-            || "nothing seen yet".to_owned(),
+            || "nothing so far".to_owned(),
             |row| {
                format!(
                   "{} by {}",
@@ -592,7 +515,7 @@ fn content_node() -> Option<Node> {
          "Your top game",
          &top_mine.map_or_else(|| "\u{2014}".to_owned(), |play| play.game.clone()),
          Some(&top_mine.map_or_else(
-            || "nothing seen yet".to_owned(),
+            || "nothing so far".to_owned(),
             |play| format!("{} in 30 days", clock::span(within(play, MONTH_DAYS))),
          )),
          Some(BLUE),
@@ -618,7 +541,7 @@ fn content_node() -> Option<Node> {
          &format!(
             "Only counts while your Discord is open, so real play times are higher. Counting since {}, \
              keeps the last 30 days.",
-            clock::date(saved.since)
+            clock::short_date(saved.since)
          ),
          Lettering::Quiet,
       ),
@@ -640,7 +563,7 @@ fn content_node() -> Option<Node> {
          .players
          .iter()
          .take(4)
-         .map(|(user, ms)| format!("{} {}", name_of(*user), clock::span(*ms)))
+         .map(|(user, ms)| format!("{} {}", its_name(*user), clock::span(*ms)))
          .collect::<Vec<_>>()
          .join(", ");
       let more = row.players.len().saturating_sub(4);
@@ -653,7 +576,7 @@ fn content_node() -> Option<Node> {
          &words,
          build::text(
             &format!(
-               "{} in 30 days by {} \u{b7} {who}",
+               "{} over 30 days from {} \u{b7} {who}",
                clock::span(row.total),
                people(row.players.len())
             ),
@@ -720,7 +643,7 @@ fn refresh_page() {
 
 async fn open_stats() {
    tick();
-   let users = with_saved(|saved| {
+   let users = on_saved(|saved| {
       saved
          .plays
          .iter()
@@ -757,7 +680,7 @@ async fn wipe_all() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    let at = app::clock();
@@ -785,26 +708,20 @@ struct GameStats;
 )]
 impl Plugin for GameStats {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       MINE.set(load_mine());
       let all = Only::ALL;
-      let presence = events::listen(HOOK_PRESENCE, "PRESENCE_UPDATE", all)
-         .map_err(|_| "This Discord version doesn't share what friends are playing".to_owned())?;
-      let mut hooks = vec![presence];
-      for (hook, event) in [
+      events::listen(HOOK_PRESENCE, "PRESENCE_UPDATE", all)
+         .needed("This Discord version doesn't share what friends are playing")?;
+
+      events::watch([
          (HOOK_READY, events::Event::Ready.name()),
          (HOOK_SUPPLEMENTAL, events::Event::ReadySupplemental.name()),
          (HOOK_PRESENCES, "PRESENCES_REPLACE"),
          (HOOK_SESSIONS, "SESSIONS_REPLACE"),
          (HOOK_FRIEND_ADD, events::Event::RelationshipAdd.name()),
          (HOOK_FRIEND_REMOVE, events::Event::RelationshipRemove.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
+      ]);
       load_friends().await;
       app::later(HOOK_TICK, 0);
       Ok(())
@@ -819,14 +736,14 @@ impl Plugin for GameStats {
                read_friends(&list);
             }
             if let Some(sessions) = json.at("sessions") {
-               read_sessions(&sessions);
+               sessions_out_of(&sessions);
             }
          },
          HOOK_SUPPLEMENTAL | HOOK_PRESENCES => read_presences(&json),
-         HOOK_PRESENCE => read_presence(&json),
+         HOOK_PRESENCE => presence_from(&json),
          HOOK_SESSIONS => {
             if json.sort() == data::Kind::List {
-               read_sessions(&json);
+               sessions_out_of(&json);
             }
          },
          HOOK_FRIEND_ADD => {
@@ -881,10 +798,10 @@ impl Plugin for GameStats {
    }
 
    async fn pressed(key: String) {
-      match key.as_str() {
-         "open" => open_stats().await,
-         "wipe" => wipe_all().await,
-         _ => {},
+      if key == "wipe" {
+         wipe_all().await;
+      } else {
+         open_stats().await;
       }
    }
 

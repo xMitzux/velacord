@@ -13,15 +13,16 @@ use std::{
          Sender,
       },
    },
-   thread,
 };
 
 use crate::{
    cache::{
-      BoundedCache,
+      SmallStore,
       batch,
    },
    detour::guarded,
+   located::OrWarn as _,
+   threads,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -38,7 +39,7 @@ struct Answer<V> {
    value: V,
 }
 
-type Known<V> = BoundedCache<Answer<V>>;
+type Known<V> = SmallStore<Answer<V>>;
 
 pub struct Answers<V: 'static, const MOST: usize = 2048> {
    thread: &'static str,
@@ -52,7 +53,7 @@ impl<V: Default + PartialEq, const MOST: usize> Answers<V, MOST> {
       Self {
          thread,
          find,
-         known: LazyLock::new(|| RwLock::new(BoundedCache::new(MOST))),
+         known: LazyLock::new(|| RwLock::new(SmallStore::new(MOST))),
          asks: OnceLock::new(),
       }
    }
@@ -94,7 +95,7 @@ impl<V: Default + PartialEq, const MOST: usize> Answers<V, MOST> {
       self.send(id);
    }
 
-   pub fn ask_again(&self, id: u64) -> bool {
+   pub fn request_anew(&self, id: u64) -> bool {
       let mut known = self.change();
       let answer = known.get(id);
       let was_asked = answer.is_some_and(|answer| answer.state != State::Outdated);
@@ -172,17 +173,13 @@ impl<V: Default + PartialEq, const MOST: usize> Answers<V, MOST> {
    fn start(&self) -> Option<Sender<u64>> {
       let (asks, asked) = mpsc::channel();
       let find = self.find;
-      let work = move || {
+      threads::spawn(self.thread, move || {
          while let Ok(first) = asked.recv() {
             guarded(|| find(batch(first, &asked)));
          }
-      };
-      let thread = thread::Builder::new().name(self.thread.to_owned());
-      let started = thread.spawn(work);
-      started
-         .inspect_err(|err| log::warn!("{}: {err}", self.thread))
-         .is_ok()
-         .then_some(asks)
+      })
+      .or_warn(self.thread, "")?;
+      Some(asks)
    }
 }
 
@@ -196,6 +193,7 @@ fn wait_for<V>(known: &mut Known<V>, id: u64) {
 mod tests {
    use std::{
       sync::Mutex,
+      thread,
       time::{
          Duration,
          Instant,
@@ -229,7 +227,7 @@ mod tests {
    fn the_same_answer_changes_nothing() {
       let numbers = silent();
       numbers.put(1, 7);
-      assert!(numbers.ask_again(1));
+      assert!(numbers.request_anew(1));
       let turn = numbers.turn(1).unwrap();
       assert!(!numbers.settle(1, turn, 7));
       assert_eq!(numbers.turn(1), None);
@@ -239,12 +237,12 @@ mod tests {
    fn the_last_answer_stays_until_the_next_one_comes() {
       let numbers = silent();
       numbers.put(1, 7);
-      assert!(numbers.ask_again(1));
+      assert!(numbers.request_anew(1));
       let first = numbers.turn(1).unwrap();
       assert_eq!(numbers.peek(1, |&number| number), Some(7));
       assert!(numbers.show_for_now(1, first, 8));
       assert_eq!(numbers.turn(1), Some(first));
-      assert!(numbers.ask_again(1));
+      assert!(numbers.request_anew(1));
       assert!(!numbers.settle(1, first, 9));
       assert_eq!(numbers.peek(1, |&number| number), Some(8));
    }
@@ -258,7 +256,7 @@ mod tests {
       assert_eq!(numbers.turn(1), None);
       assert!(numbers.turn(2).is_some());
       assert_eq!(numbers.peek(3, |&number| number), None);
-      assert!(!numbers.ask_again(1));
+      assert!(!numbers.request_anew(1));
       assert_eq!(numbers.get(1, |&number| number), Some(7));
       assert!(numbers.turn(1).is_some());
       assert!(!numbers.outdate(&HashSet::new()));
@@ -270,7 +268,7 @@ mod tests {
       numbers.put(1, 7);
       numbers.put(2, 8);
       numbers.forget(Some(1));
-      assert!(!numbers.ask_again(1));
+      assert!(!numbers.request_anew(1));
       assert_eq!(numbers.peek(1, |&number| number), None);
       numbers.forget(None);
       assert_eq!(numbers.peek(2, |&number| number), None);

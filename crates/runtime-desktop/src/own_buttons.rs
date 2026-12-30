@@ -9,23 +9,24 @@ use phoenix_sigs::locate::own_buttons::{
    own_buttons,
 };
 
+use crate::located::{
+   self,
+   LazyMap,
+   OrWarn,
+};
+
 static SHOWN: AtomicBool = AtomicBool::new(false);
 
 pub fn set(shown: bool) {
    SHOWN.store(shown, Ordering::Release);
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::get("own_buttons::own_buttons", || own_buttons(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("own activity buttons: {err}");
-         return;
-      },
-   };
-   for (place, check) in [("card", found.card), ("profile", found.profile)] {
-      if let Err(err) = open(image, &check, found.count) {
-         log::warn!("own activity buttons on the {place}: {err}");
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::get("own_buttons::own_buttons", || own_buttons(ix));
+   if let Some(found) = found.or_warn("own activity buttons", "") {
+      for (place, check) in [("card", found.card), ("profile", found.profile)] {
+         let place = format!("own activity buttons on the {place}");
+         open(image, &check, found.count).or_warn(&place, "");
       }
    }
 }
@@ -33,7 +34,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
 fn open(image: &Image<'static>, check: &OwnCheck, count: i32) -> Result<(), String> {
    let displaced = image
       .read(check.site, check.displaced)
-      .ok_or_else(|| format!("{:#x} is unmapped", check.site))?;
+      .ok_or_else(|| format!("there's no code at {:#x}", check.site))?;
    let (code, exits) = branch(displaced, check, count, SHOWN.as_ptr() as usize)
       .ok_or("the activity is out of the frame")?;
    unsafe { image.hook_branch(check.site, check.len, &code, &exits) }.map_err(|err| err.to_string())

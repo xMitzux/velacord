@@ -1,5 +1,4 @@
 use std::{
-   cell::RefCell,
    collections::{
       HashMap,
       VecDeque,
@@ -12,26 +11,25 @@ use std::{
 };
 
 use velacord_sdk::{
+   Hold,
    Spot,
    Tree,
    Verdict,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   names,
+   screen,
    screen::{
-      self,
       Note,
       PictureShape,
    },
-   typing::{
-      self,
-      Moment,
-   },
+   typing,
+   typing::Moment,
 };
 
 const WINDOW_MS: u64 = 10 * 60_000;
@@ -39,16 +37,6 @@ const SENT_LIMIT: usize = 200;
 const WAVE_LIMIT: usize = 2_000;
 const SNIPPET_CHARS: usize = 90;
 const MIN_TEXT_CHARS: usize = 8;
-
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Spread {
-   #[offer(value = "3", label = "3 channels")]
-   Three,
-   #[offer(value = "4", label = "4 channels")]
-   Four,
-   #[offer(value = "5", label = "5 channels")]
-   Five,
-}
 
 impl Spread {
    const fn count(self) -> usize {
@@ -60,36 +48,26 @@ impl Spread {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "spread",
-      title = "Alert after the same message in",
-      about = "How many different channels or chats within 10 minutes count as a spam wave",
-      usual = Spread::Three
-   )]
-   spread:     Spread,
-   #[option(
-      key = "linksOnly",
-      title = "Only messages with links or files",
-      about = "Hacked accounts almost always spread links or files. Turn off to also catch plain text",
-      usual = true
-   )]
-   links_only: bool,
-   #[option(
-      key = "others",
-      title = "Watch other people",
-      about = "Alert when someone else posts the same message in many channels",
-      usual = true
-   )]
-   others:     bool,
-   #[option(
-      key = "mine",
-      title = "Watch my own account",
-      about = "Alert when your account posts the same message in many chats and it wasn't sent from this device",
-      usual = true
-   )]
-   mine:       bool,
+velacord_sdk::options! {
+   spread = one_of Spread {
+      *Three as "3" "3 channels",
+      Four as "4" "4 channels",
+      Five as "5" "5 channels",
+   },
+      "Alert after the same message in",
+      "How many different channels or chats within 10 minutes count as a spam wave";
+
+   links_only = switch(on),
+      "Only messages with links or files",
+      "Hacked accounts almost always spread links or files. Turn off to also catch plain text";
+
+   others = switch(on),
+      "Watch other people",
+      "Alert when someone else posts the same message in many channels";
+
+   mine = switch(on),
+      "Watch my own account",
+      "Alert when your account posts the same message in many chats and it wasn't sent from this device";
 }
 
 #[derive(Clone, Copy)]
@@ -123,12 +101,10 @@ struct State {
    options: Option<Cached>,
    waves:   HashMap<(u64, u64), Wave>,
    sent:    VecDeque<(u64, u64)>,
-   hooks:   Vec<Listener>,
-   send:    Option<typing::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn options() -> Cached {
@@ -201,16 +177,6 @@ fn snippet(text: &str) -> String {
    format!("{}…", cut.trim_end())
 }
 
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   value.and_then(|value| value.as_id())
-}
-
-fn text_of(value: Option<Tree>) -> Option<String> {
-   value
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.is_empty())
-}
-
 fn files_key(json: &Tree) -> String {
    json
       .list("attachments")
@@ -218,7 +184,7 @@ fn files_key(json: &Tree) -> String {
       .map(|file| {
          format!(
             "{}:{}",
-            text_of(file.at("filename")).unwrap_or_default(),
+            file.word("filename").unwrap_or_default(),
             file.id("size").unwrap_or(0)
          )
       })
@@ -288,11 +254,6 @@ fn minutes(ms: u64) -> String {
    }
 }
 
-fn avatar_of(author: &Tree, user: u64) -> Option<String> {
-   text_of(author.at("avatar"))
-      .map(|hash| format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=128"))
-}
-
 fn on_message(json: &Tree) {
    let options = options();
    let Some(author) = json.at("author") else {
@@ -309,14 +270,14 @@ fn on_message(json: &Tree) {
    if flags & 0b11 != 0 {
       return;
    }
-   let (Some(user), Some(channel)) = (id_of(author.at("id")), id_of(json.at("channel_id"))) else {
+   let (Some(user), Some(channel)) = (author.id("id"), json.channel()) else {
       return;
    };
    let mine = app::me() == Some(user);
    if (mine && !options.mine) || (!mine && !options.others) {
       return;
    }
-   let content = text_of(json.at("content")).unwrap_or_default();
+   let content = json.word("content").unwrap_or_default();
    let text = normalized(&content);
    let files = files_key(json);
    if mine && text.is_empty() {
@@ -353,15 +314,19 @@ fn on_message(json: &Tree) {
          )).stay());
       return;
    }
-   let name = text_of(author.at("global_name"))
-      .or_else(|| text_of(author.at("username")))
+   let name = author
+      .word("global_name")
+      .or_else(|| author.word("username"))
       .unwrap_or_else(|| "Someone".to_owned());
    let title = format!("{name} is posting the same message everywhere");
    let body = format!(
       "Seen in {count} channels within {}: {quote}. Their account may be hacked, so don't open links or files from it.",
       minutes(span)
    );
-   match avatar_of(&author, user) {
+   match author
+      .read::<names::Person>()
+      .and_then(|person| person.picture())
+   {
       Some(url) => screen::notify(&Note::new(&title, &body).with(&url, PictureShape::Circle)),
       None => screen::notify(&Note::new(&title, &body)),
    }
@@ -378,12 +343,9 @@ struct SpamWaveAlert;
 impl Plugin for SpamWaveAlert {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hook = events::listen(0u32, Event::MessageCreate, all)
-         .inspect_err(|err| app::warn(&format!("spam-wave-alert: no messages: {err:?}")))?;
-      let send = typing::follow(0u32, Moment::Send)?;
+      events::listen(0u32, Event::MessageCreate, all).hold()?;
+      typing::follow(0u32, Moment::Send).hold()?;
       STATE.with_borrow_mut(|state| {
-         state.hooks = vec![hook];
-         state.send = Some(send);
          state.options = Some(Options::load().into());
       });
       Ok(())

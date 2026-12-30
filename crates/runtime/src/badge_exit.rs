@@ -39,7 +39,7 @@ fn run() {
    if wanted() {
       return;
    }
-   let Some(tokens) = tokens(&state.storage_path(PLUGIN)) else {
+   let Some(tokens) = tokens(&state.file_in_storage(PLUGIN)) else {
       return;
    };
    let sent = state.home.join(SENT);

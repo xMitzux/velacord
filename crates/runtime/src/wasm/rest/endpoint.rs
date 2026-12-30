@@ -1,6 +1,6 @@
 use crate::{
    discord::CallFilter,
-   remote::percent_decode,
+   remote::undo_percent,
    wasm::bindings::velacord::api::rest::{
       Method,
       Request,
@@ -101,7 +101,7 @@ impl Place {
 }
 
 fn myself() -> Option<u64> {
-   crate::store::current_user(&crate::state()?.files_dir())
+   crate::store::person_signed_in(&crate::state()?.folder_for_files())
 }
 
 fn asked(query: &str) -> Vec<(String, String)> {
@@ -109,7 +109,7 @@ fn asked(query: &str) -> Vec<(String, String)> {
    pairs
       .map(|pair| {
          let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-         (percent_decode(name), percent_decode(value))
+         (undo_percent(name), undo_percent(value))
       })
       .collect()
 }

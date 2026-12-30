@@ -64,20 +64,16 @@ impl Pool {
          .name("velacord-wasm-io".to_owned())
          .spawn(|| self.work());
       if let Err(err) = hired {
-         log::error!("wasm: no I/O thread: {err}");
+         log::error!("plugins: no thread for files and the network: {err}");
          drop(self.lose_worker());
       }
    }
 
-   fn lose_worker(&self) -> VecDeque<Task> {
+   fn lose_worker(&self) -> Option<VecDeque<Task>> {
       let mut crew = lock(&self.crew);
       crew.workers -= 1;
       crew.free -= 1;
-      if crew.workers == 0 {
-         std::mem::take(&mut crew.tasks)
-      } else {
-         VecDeque::new()
-      }
+      (crew.workers == 0).then(|| std::mem::take(&mut crew.tasks))
    }
 
    fn work(&self) {

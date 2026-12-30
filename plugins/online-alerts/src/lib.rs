@@ -1,36 +1,27 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   screen,
    screen::{
-      self,
       Note,
       PictureShape,
    },
@@ -38,25 +29,17 @@ use velacord_sdk::{
 };
 
 const PICKED_KEY: &str = "picked";
-const SETTLE_MS: u64 = 30_000;
+const CALM_DOWN: u64 = 30_000;
 const QUIET_MS: u64 = 180_000;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "users",
-      title = "People to watch (user IDs)",
-      about = "User IDs separated by commas. You can also right-click someone and pick Online alerts",
-      usual = ""
-   )]
-   users:   String,
-   #[option(
-      key = "offline",
-      title = "Also when they go offline",
-      about = "Get an alert when someone you watch goes offline too",
-      usual = false
-   )]
-   offline: bool,
+velacord_sdk::options! {
+   users = line,
+      "People to watch (user IDs)",
+      "User IDs separated by commas. You can also right-click someone and pick Online alerts";
+
+   offline = switch(off),
+      "Also when they go offline",
+      "Get an alert when someone you watch goes offline too";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -72,12 +55,10 @@ struct State {
    last_alert: HashMap<u64, u64>,
    started:    u64,
    seeded:     bool,
-   hooks:      Vec<Listener>,
-   menu:       Option<Entry>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn ids_in(text: &str) -> BTreeSet<u64> {
@@ -121,43 +102,12 @@ fn watched(user: u64) -> bool {
       || STATE.with_borrow(|state| state.picked.contains(&user))
 }
 
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value
-      .as_text()
-      .and_then(|id| id.parse().ok())
-      .or_else(|| value.as_id())
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()).filter(|text| !text.is_empty()),
-      Cell::Bytes(bytes) => {
-         String::from_utf8(bytes.clone())
-            .ok()
-            .filter(|text| !text.is_empty())
-      },
-      _ => None,
-   }
-}
-
 async fn who(user: u64) -> (String, Option<String>) {
-   let rows = past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), \
-       '$.username'), json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{user:020}")],
-   )
-   .await
-   .ok();
-   let row = rows.as_ref().and_then(|rows| rows.rows.first());
-   let name = row
-      .and_then(|row| cell_text(row.first()).or_else(|| cell_text(row.get(1))))
+   let person = names::profile(user).await.unwrap_or_default();
+   let name = person
+      .name()
       .unwrap_or_else(|| "Someone you watch".to_owned());
-   let avatar = row
-      .and_then(|row| cell_text(row.get(2)))
-      .map(|hash| format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=128"));
-   (name, avatar)
+   (name, person.picture())
 }
 
 fn status_words(status: &str) -> &'static str {
@@ -190,7 +140,7 @@ fn change(user: u64, status: String) -> Option<String> {
    let offline_too = Options::load().offline;
    let is_watched = watched(user);
    STATE.with_borrow_mut(|state| {
-      let settled = state.seeded || app::clock().saturating_sub(state.started) > SETTLE_MS;
+      let settled = state.seeded || app::clock().saturating_sub(state.started) > CALM_DOWN;
       let previous = state.statuses.insert(user, status.clone());
       if !is_watched {
          return None;
@@ -219,8 +169,12 @@ fn change(user: u64, status: String) -> Option<String> {
 }
 
 fn seed(presence: &Tree) {
-   let user = id_of(presence.at("user_id"))
-      .or_else(|| id_of(presence.at("user").and_then(|user| user.at("id"))));
+   let user = presence.id("user_id").or_else(|| {
+      presence
+         .at("user")
+         .and_then(|user| user.at("id"))
+         .and_then(|value| value.id(""))
+   });
    let status = presence.text("status");
    if let (Some(user), Some(status)) = (user, status) {
       STATE.with_borrow_mut(|state| {
@@ -254,21 +208,10 @@ fn seed_all(json: &Tree) {
    STATE.with_borrow_mut(|state| state.seeded = true);
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Online alerts".to_owned(),
-         icon:   Some(Icon::Named("UserStatus".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   vec![Choice {
-         label:  "Alert me when they come online".to_owned(),
-         icon:   None,
-         danger: false,
-      }],
-   }
+fn row_for_menu() -> Row {
+   Row::new("Online alerts", "UserStatus")
+      .asking()
+      .with(vec![Choice::new("Alert me when they come online")])
 }
 
 struct OnlineAlerts;
@@ -283,31 +226,21 @@ struct OnlineAlerts;
 )]
 impl Plugin for OnlineAlerts {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let hooks = [
-         "PRESENCE_UPDATE",
-         "PRESENCES_REPLACE",
-         Event::ReadySupplemental.name(),
-      ]
-      .into_iter()
-      .filter_map(|event| {
-         events::listen(Hook::Presence, event, all)
-            .inspect_err(|err| app::note(&format!("online-alerts: no {event}: {err:?}")))
-            .ok()
-      })
-      .collect::<Vec<_>>();
-      if hooks.is_empty() {
-         return Err("no presence events in this build".to_owned());
+      if !events::watch(
+         [
+            "PRESENCE_UPDATE",
+            "PRESENCES_REPLACE",
+            Event::ReadySupplemental.name(),
+         ]
+         .map(|event| (Hook::Presence, event)),
+      ) {
+         return Err("who comes online can't be followed here".to_owned());
       }
-      let menu = menus::add(Hook::Menu, On::Person, &menu_row())
-         .inspect_err(|err| app::note(&format!("online-alerts: no menu row: {}", err.name())))
-         .ok();
+      menus::add(Hook::Menu, On::Person, &row_for_menu()).offer("the menu stays without its row");
       let picked = load_picked();
       STATE.with_borrow_mut(|state| {
          state.picked = picked;
          state.started = app::clock();
-         state.hooks = hooks;
-         state.menu = menu;
       });
       Ok(())
    }
@@ -318,7 +251,11 @@ impl Plugin for OnlineAlerts {
          seed_all(&json);
          return;
       }
-      let Some(user) = id_of(json.at("user").and_then(|user| user.at("id"))) else {
+      let Some(user) = json
+         .at("user")
+         .and_then(|user| user.at("id"))
+         .and_then(|value| value.id(""))
+      else {
          return;
       };
       let Some(status) = json.text("status") else {
@@ -339,11 +276,7 @@ impl Plugin for OnlineAlerts {
       } else {
          "Alert me when they come online"
       };
-      vec![Choice {
-         label:  label.to_owned(),
-         icon:   None,
-         danger: false,
-      }]
+      vec![Choice::new(label)]
    }
 
    async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {

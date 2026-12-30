@@ -1,49 +1,40 @@
-mod cache;
-
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Tree,
    Verdict,
    app,
    chat,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
       Entry,
       On,
       Row,
    },
+   past,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
-   screen::{
-      self,
-   },
+   screen,
+   stay,
    store,
-   typing::{
-      self,
-      Moment,
-   },
+   typing,
+   typing::Moment,
+   wording,
 };
 
 const PICKED: &str = "picked";
@@ -62,51 +53,30 @@ enum Hook {
    Send,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "servers",
-      title = "Lurk in these servers",
-      about = "In these servers typing, messages, reactions and voice joins are stopped",
-      usual = "",
-      ids = "servers"
-   )]
-   servers:   String,
-   #[option(
-      key = "typing",
-      title = "Hide typing",
-      about = "Nobody sees you typing in these servers",
-      usual = true
-   )]
-   typing:    bool,
-   #[option(
-      key = "messages",
-      title = "Stop messages and files",
-      about = "Messages and uploads are not sent, so a slip of the Enter key can't give you away",
-      usual = true
-   )]
-   messages:  bool,
-   #[option(
-      key = "reactions",
-      title = "Stop reactions",
-      about = "Reactions you click are not added",
-      usual = true
-   )]
-   reactions: bool,
-   #[option(
-      key = "voice",
-      title = "Stop joining voice",
-      about = "Clicking a voice channel in these servers doesn't join it",
-      usual = true
-   )]
-   voice:     bool,
-   #[option(
-      key = "menu",
-      title = "Rows in the server menu",
-      about = "Show Start lurking and Stop lurking in the right-click menu of a server",
-      usual = true
-   )]
-   menu:      bool,
+velacord_sdk::options! {
+   servers = servers,
+      "Lurk in these servers",
+      "In these servers typing, messages, reactions and voice joins are stopped";
+
+   typing = switch(on),
+      "Hide typing",
+      "Nobody sees you typing in these servers";
+
+   messages = switch(on),
+      "Stop messages and files",
+      "Messages and uploads are not sent, so a slip of the Enter key can't give you away";
+
+   reactions = switch(on),
+      "Stop reactions",
+      "Reactions you click are not added";
+
+   voice = switch(on),
+      "Stop joining voice",
+      "Clicking a voice channel in these servers doesn't join it";
+
+   menu = switch(on),
+      "Rows in the server menu",
+      "Show Start lurking and Stop lurking in the right-click menu of a server";
 }
 
 #[derive(Default)]
@@ -115,15 +85,12 @@ struct State {
    picked:        BTreeSet<u64>,
    channels:      HashMap<u64, u64>,
    last_toast:    u64,
-   held:          Vec<rest::Watch>,
-   hooks:         Vec<Listener>,
    rows:          Vec<Entry>,
-   send:          Option<typing::Watch>,
    join:          Option<chat::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn lurking(guild: u64) -> bool {
@@ -134,20 +101,15 @@ fn lurked() -> BTreeSet<u64> {
    STATE.with_borrow(|state| state.from_settings.union(&state.picked).copied().collect())
 }
 
-fn guild_of(channel: u64) -> Option<u64> {
+fn server_it_is_on(channel: u64) -> Option<u64> {
    STATE.with_borrow(|state| state.channels.get(&channel).copied())
 }
 
 fn quiet_toast(text: &str) {
-   let show = STATE.with_borrow_mut(|state| {
-      let at = app::clock();
-      let show = at.saturating_sub(state.last_toast) > TOAST_GAP_MS;
-      if show {
-         state.last_toast = at;
-      }
-      show
-   });
-   if show {
+   let at = app::clock();
+   let last = STATE.with_borrow(|state| state.last_toast);
+   if at.saturating_sub(last) > TOAST_GAP_MS {
+      STATE.with_borrow_mut(|state| state.last_toast = at);
       screen::toast(text);
    }
 }
@@ -175,11 +137,11 @@ fn save_picked() {
 async fn load_channels() {
    let mut found = HashMap::new();
    for guild in lurked() {
-      let rows = cache::rows("SELECT k FROM channels WHERE k LIKE ?", vec![format!(
+      let rows = past::rows("SELECT k FROM channels WHERE k LIKE ?", vec![format!(
          "{guild:020}:%"
       )])
       .await;
-      for key in rows.iter().filter_map(|row| cache::cell_text(row.first())) {
+      for key in rows.iter().filter_map(|row| row.text(0)) {
          if let Some(channel) = key.rsplit(':').next().and_then(|id| id.parse::<u64>().ok()) {
             found.insert(channel, guild);
          }
@@ -189,16 +151,7 @@ async fn load_channels() {
 }
 
 fn row(label: &str, icon: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+   Row::new(label, icon).asking()
 }
 
 fn sync_rows(on: bool) {
@@ -216,7 +169,12 @@ fn sync_rows(on: bool) {
    ] {
       match menus::add(hook, On::Guild, &row(label, "EyeSlash")) {
          Ok(action) => rows.push(action),
-         Err(err) => app::note(&format!("lurk-mode: no server menu row: {}", err.name())),
+         Err(err) => {
+            app::note(&format!(
+               "lurk-mode: the menu of servers stays without its row: {}",
+               err.name()
+            ))
+         },
       }
    }
    STATE.with_borrow_mut(|state| state.rows = rows);
@@ -226,7 +184,7 @@ fn verdict_for(channel: Option<u64>, wanted: bool, what: &str) -> Verdict {
    if !wanted {
       return Verdict::Keep;
    }
-   let Some(guild) = channel.and_then(guild_of) else {
+   let Some(guild) = channel.and_then(server_it_is_on) else {
       return Verdict::Keep;
    };
    if !lurking(guild) {
@@ -258,18 +216,13 @@ impl Plugin for LurkMode {
          (Hook::Reaction, Method::Put, Endpoint::Reaction),
          (Hook::Upload, Method::Post, Endpoint::Attachments),
       ];
-      let held = routes
-         .into_iter()
-         .map(|(hook, method, api)| rest::hold_requests(hook, &Route::to(api).only(method)))
-         .collect::<Vec<_>>();
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in [Event::ChannelCreate.name(), "THREAD_CREATE"] {
-         match events::listen(Hook::Channels, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("lurk-mode: no {event} events: {}", err.name())),
-         }
+      for (hook, method, api) in routes {
+         stay(rest::hold_requests(hook, &Route::to(api).only(method)));
       }
+      events::watch([
+         (Hook::Channels, Event::ChannelCreate.name()),
+         (Hook::Channels, "THREAD_CREATE"),
+      ]);
       let join = match chat::watch_joins(Hook::Voice) {
          Ok(mounted) => Some(mounted),
          Err(err) => {
@@ -277,13 +230,10 @@ impl Plugin for LurkMode {
             None
          },
       };
-      let send = typing::follow(Hook::Send, Moment::Send)?;
+      typing::follow(Hook::Send, Moment::Send).hold()?;
       STATE.with_borrow_mut(|state| {
-         state.from_settings = cache::id_list(&options.servers).into_iter().collect();
+         state.from_settings = wording::ids(&options.servers);
          state.picked = load_picked();
-         state.held = held;
-         state.hooks = hooks;
-         state.send = Some(send);
          state.join = join;
       });
       sync_rows(options.menu);
@@ -322,7 +272,9 @@ impl Plugin for LurkMode {
    }
 
    fn before_send(_tag: Hook, _text: String, place: Spot) -> Verdict {
-      let guild = place.guild.or_else(|| place.channel.and_then(guild_of));
+      let guild = place
+         .guild
+         .or_else(|| place.channel.and_then(server_it_is_on));
       if guild.is_some_and(lurking) && Options::load().messages {
          quiet_toast("Lurk mode is on in this server, so nothing was sent");
          return Verdict::Drop;
@@ -334,7 +286,7 @@ impl Plugin for LurkMode {
       if !Options::load().voice {
          return true;
       }
-      if guild_of(channel).is_some_and(lurking) {
+      if server_it_is_on(channel).is_some_and(lurking) {
          quiet_toast("Lurk mode is on in this server, so you stayed out of voice");
          return false;
       }
@@ -374,9 +326,7 @@ impl Plugin for LurkMode {
    async fn changed(key: OptionsKey, options: Options) {
       match key {
          OptionsKey::Servers => {
-            STATE.with_borrow_mut(|state| {
-               state.from_settings = cache::id_list(&options.servers).into_iter().collect()
-            });
+            STATE.with_borrow_mut(|state| state.from_settings = wording::ids(&options.servers));
             load_channels().await;
          },
          OptionsKey::Menu => sync_rows(options.menu),

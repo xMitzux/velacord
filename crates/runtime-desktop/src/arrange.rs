@@ -42,22 +42,24 @@ use phoenix_sigs::locate::{
 };
 
 use crate::{
+   detour::Original,
    gpui::{
-      RawDiv,
+      BareBox,
+      FULL_WIDTH,
       RawElement,
       Style,
-      W_FULL,
-      argb_to_hsla,
+      append_any,
+      argb_as_hsla,
+      bare_box,
+      box_as_any,
+      chrome::faded,
       color_behind,
-      div_any,
+      dress_box,
       gpui_px,
       image_behind,
       image_over,
       image_within,
-      push_any,
-      raw_div,
       share_done,
-      style_div,
    },
    layout::{
       self,
@@ -66,8 +68,22 @@ use crate::{
       Solved,
       Usual,
    },
+   located::{
+      self,
+      LazyMap,
+      OrWarn as _,
+   },
    switches::locked,
 };
+
+const WHAT: &str = "arrange";
+const PICTURE_PARTS: [(&[u8], ScreenPart); 5] = [
+   (b"rail", ScreenPart::Servers),
+   (b"sidebar-nav", ScreenPart::Channels),
+   (PANEL, ScreenPart::Panel),
+   (b"title-bar", ScreenPart::TitleBar),
+   (b"composer-area", ScreenPart::MessageBox),
+];
 
 struct Seen {
    place: usize,
@@ -75,13 +91,9 @@ struct Seen {
    style: *mut u8,
 }
 
-struct Watched {
-   seen: Vec<Seen>,
-}
-
-type RailFn = unsafe extern "C" fn() -> f32;
-type DivNewFn = unsafe extern "C" fn(*mut RawDiv, *const c_void) -> *mut RawDiv;
-type RowFn = unsafe extern "C" fn(*mut u8, *const c_void, *const c_void) -> *mut u8;
+type RailCall = unsafe extern "C" fn() -> f32;
+type DivNewCall = unsafe extern "C" fn(*mut BareBox, *const c_void) -> *mut BareBox;
+type RowCall = unsafe extern "C" fn(*mut u8, *const c_void, *const c_void) -> *mut u8;
 
 const IN_ROW: u8 = 0;
 const AUTO: u64 = 0xFFFF_FFFF;
@@ -90,16 +102,16 @@ const COLUMN: u8 = 1;
 const COLUMN_REVERSE: u8 = 3;
 const AT_BOTTOM: u8 = 1;
 const AT_TOP: u8 = 2;
-const ICON_PX: f32 = 40.0;
+const ICON_SIDE_PX: f32 = 40.0;
 const FOLDER_ROUND: f32 = 16.0;
 const BAR_PARTS: u8 = 2;
 const SCROLLBAR_PX: f32 = 24.0;
 const ROOMY_PX: f32 = 24000.0;
 const TILE_PX: f32 = 72.0;
 const AROUND_FOLDER: f32 = 8.0;
-const ALIGN_CENTER: u8 = 4;
+const CENTERED_ITEMS: u8 = 4;
 const FOLDER_PX: f32 = 48.0;
-const ICON_NAME: usize = 0xc0;
+const ICON_LABEL: usize = 0xc0;
 const ICON_TILE: usize = 0x150;
 const ICON_SHAPE: usize = 0x1a4;
 const BUTTON_ICONS: [&[u8]; 3] = [
@@ -115,11 +127,11 @@ const ICONS_LEAST: f32 = 0.6;
 const ICONS_MOST: f32 = 2.0;
 const SPACING_MOST: f32 = 60.0;
 const TILE_SOURCE: &[u8] = b"native.rs";
-const LIST_SOURCE: &[u8] = b"rail.rs";
-const DRAG_SOURCE: &[u8] = b"tile_view.rs";
+const LIST_FROM: &[u8] = b"rail.rs";
+const GRAB_FROM: &[u8] = b"tile_view.rs";
 const SCROLLER_SOURCE: &[u8] = b"scroller.rs";
 const FOLDER_SOURCE: &[u8] = b"items.rs";
-const OVERFLOW_HIDDEN: u8 = 1;
+const CLIPS_OVERFLOW: u8 = 1;
 const LONGEST_PATH: usize = 400;
 const JUMP_MARK: &[u8] = b"rail_unread.rs";
 const ABSOLUTE: u8 = 1;
@@ -158,29 +170,27 @@ thread_local! {
    static CLIPS: RefCell<Vec<(*mut u8, bool)>> = const { RefCell::new(Vec::new()) };
    static MEMBERS_DRAWN: Cell<bool> = const { Cell::new(false) };
    static MEMBERS_STYLE: Cell<Option<*mut u8>> = const { Cell::new(None) };
-   static PAGE_OPEN: Cell<bool> = const { Cell::new(false) };
+   static PAGE_IS_UP: Cell<bool> = const { Cell::new(false) };
    static MEMBERS_OUT: Cell<bool> = const { Cell::new(false) };
    static APPLIED: Cell<Option<[f32; 2]>> = const { Cell::new(None) };
    static ZONE_PARTS: RefCell<Option<Vec<*mut u8>>> = const { RefCell::new(None) };
    static DRAWING_BAR: Cell<bool> = const { Cell::new(false) };
    static SPARE: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
-   static WATCHED: Cell<Option<Watched>> = const { Cell::new(None) };
+   static WATCHED: RefCell<Option<Vec<Seen>>> = const { RefCell::new(None) };
    static SIZES: RefCell<Vec<(usize, [f32; 2])>> = const { RefCell::new(Vec::new()) };
    static BAR_PART: Cell<u8> = const { Cell::new(0) };
-   static WATCHING: Cell<bool> = const { Cell::new(false) };
    static AFTER_TILE: Cell<bool> = const { Cell::new(false) };
-   static KNOWN: RefCell<Vec<(usize, Part)>> = const { RefCell::new(Vec::new()) };
 }
 
-type PageFn =
+type PageCall =
    unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize, usize, usize) -> *mut u8;
 
-static PAGE: OnceLock<PageFn> = OnceLock::new();
-static ROW: OnceLock<RowFn> = OnceLock::new();
+static PAGE: Original<PageCall> = Original::new();
+static ROW: Original<RowCall> = Original::new();
 static PICTURE: Mutex<Option<Picture>> = Mutex::new(None);
-static RAIL: OnceLock<RailFn> = OnceLock::new();
+static RAIL: Original<RailCall> = Original::new();
 static FOUND: OnceLock<BodyLayout> = OnceLock::new();
-static DIV_NEW: OnceLock<DivNewFn> = OnceLock::new();
+static DIV_NEW: Original<DivNewCall> = Original::new();
 static SIDE: OnceLock<SidePanel> = OnceLock::new();
 static MEMBERS_LEFT: AtomicBool = AtomicBool::new(false);
 static SERVERS_RIGHT: AtomicBool = AtomicBool::new(false);
@@ -193,39 +203,33 @@ static OWN: AtomicBool = AtomicBool::new(false);
 static ROUND: AtomicBool = AtomicBool::new(false);
 static CHANNELS_RIGHT: AtomicBool = AtomicBool::new(false);
 static PANEL_ON_TOP: AtomicBool = AtomicBool::new(false);
-static PANEL_HEIGHT: AtomicU32 = AtomicU32::new(USUAL_PANEL_HEIGHT.to_bits());
+static HEIGHT_OF_PANEL: AtomicU32 = AtomicU32::new(USUAL_PANEL_HEIGHT.to_bits());
 static WINDOW_WIDTH: AtomicU32 = AtomicU32::new(0);
-static WINDOW_HEIGHT: AtomicU32 = AtomicU32::new(0);
+static HEIGHT_OF_WINDOW: AtomicU32 = AtomicU32::new(0);
 static BODY_HEIGHT: AtomicU32 = AtomicU32::new(0);
 static SURFACES: Mutex<Option<Surfaces>> = Mutex::new(None);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    install_bars(image, ix);
-   install_members(image, ix);
-   install_icons(image, ix);
-   install_zones(image, ix);
+   let members = located::SIDE_PANEL.get(ix);
+   if let Some(found) = members.or_warn(WHAT, "the member list stays where Discord puts it") {
+      SIDE.get_or_init(|| found);
+      unsafe { DIV_NEW.at_builder(image, found.div_new, div_detour, "arrange members") };
+   }
+   let icons = located::BLOB_MASK.get(ix);
+   if let Some(found) = icons.or_warn(WHAT, "server icons keep their size and shape") {
+      ICON_BYTES.get_or_init(|| found.size);
+      unsafe { ICON_BUILD.at_builder(image, found.build, icon_detour, "shape of server icons") };
+   }
+   let zone = located::RAIL_ZONE.get(ix);
+   if let Some(zone) = zone.or_warn(WHAT, "servers are dropped above and below an icon") {
+      unsafe { ZONE.at_builder(image, zone, zone_detour, "server list drop zones") };
+   }
    #[cfg(all(windows, x86_desktop))]
    tips::install(image, ix);
-   install_page(image, ix);
-}
-
-fn install_page(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let page = match crate::located::PAGE.get(ix) {
-      Ok(page) => page,
-      Err(err) => {
-         log::warn!("arrange: {err}, the member list can't leave the chat");
-         return;
-      },
-   };
-   if let Some(original) = unsafe {
-      crate::hook_sret::<PageFn>(
-         image,
-         page,
-         page_detour as *const () as usize,
-         "arrange page",
-      )
-   } {
-      let _ = PAGE.set(original);
+   let page = located::PAGE.get(ix);
+   if let Some(page) = page.or_warn(WHAT, "the member list can't leave the chat") {
+      unsafe { PAGE.at_builder(image, page, page_detour, "arrange page") };
    }
 }
 
@@ -241,15 +245,15 @@ unsafe extern "C" fn page_detour(
    a7: usize,
 ) -> *mut u8 {
    if !layout::used() {
-      return unsafe { PAGE.wait()(out, a1, a2, a3, a4, a5, a6, a7) };
+      return unsafe { PAGE.function()(out, a1, a2, a3, a4, a5, a6, a7) };
    }
    CLIPS.with_borrow_mut(Vec::clear);
    MEMBERS_OUT.set(members_out());
    MEMBERS_DRAWN.set(false);
    MEMBERS_STYLE.set(None);
-   PAGE_OPEN.set(true);
-   let built = unsafe { PAGE.wait()(out, a1, a2, a3, a4, a5, a6, a7) };
-   PAGE_OPEN.set(false);
+   PAGE_IS_UP.set(true);
+   let built = unsafe { PAGE.function()(out, a1, a2, a3, a4, a5, a6, a7) };
+   PAGE_IS_UP.set(false);
    MEMBERS_OUT.set(false);
    let clips = CLIPS.take();
    if members_out() {
@@ -277,59 +281,39 @@ unsafe extern "C" fn page_detour(
 }
 
 fn members_out() -> bool {
-   PAGE.get().is_some() && layout::solved().is_some() && layout::is_moved(ScreenPart::Members)
+   PAGE.is_hooked() && layout::solved().is_some() && layout::is_moved(ScreenPart::Members)
 }
 
-fn install_members(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::SIDE_PANEL.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("arrange: {err}, the member list stays where Discord puts it");
-         return;
-      },
-   };
-   let _ = SIDE.set(found);
-   if let Some(original) = unsafe {
-      crate::hook_sret::<DivNewFn>(
-         image,
-         found.div_new,
-         div_detour as *const () as usize,
-         "arrange members",
-      )
-   } {
-      let _ = DIV_NEW.set(original);
-   }
-}
-
-unsafe extern "C" fn div_detour(out: *mut RawDiv, place: *const c_void) -> *mut RawDiv {
-   let new = *DIV_NEW.wait();
-   let built = unsafe { new(out, place) };
+unsafe extern "C" fn div_detour(out: *mut BareBox, place: *const c_void) -> *mut BareBox {
+   let built = unsafe { DIV_NEW.function()(out, place) };
    if !built.is_null() && !place.is_null() {
       size_part(unsafe { &mut *built }, place);
       ZONE_PARTS.with_borrow_mut(|parts| {
          if let Some(parts) = parts {
-            style_div(unsafe { &mut *built }, |style| parts.push(style.start()));
+            dress_box(unsafe { &mut *built }, |style| parts.push(style.start()));
          }
       });
-      if PAGE_OPEN.get() && source_of(place).ends_with(PAGE_SOURCES[0]) && is_page(source_of(place))
+      if PAGE_IS_UP.get()
+         && source_of(place).ends_with(PAGE_SOURCES[0])
+         && shows_page(source_of(place))
       {
-         PAGE_OPEN.set(false);
+         PAGE_IS_UP.set(false);
          shape(unsafe { &mut *built }, ScreenPart::Chat);
       }
-      if MEMBERS_OUT.get() && is_page(source_of(place)) {
-         style_div(unsafe { &mut *built }, |style| {
+      if MEMBERS_OUT.get() && shows_page(source_of(place)) {
+         dress_box(unsafe { &mut *built }, |style| {
             CLIPS.with_borrow_mut(|clips| clips.push((style.start(), false)))
          });
       }
    }
-   if DRAWING_BAR.get() && !WATCHING.get() && !built.is_null() {
+   if DRAWING_BAR.get() && !watching() && !built.is_null() {
       shape_list(unsafe { &mut *built }, place);
    }
    if own_bar() && is_jump_mark(place) && !built.is_null() {
-      style_div(unsafe { &mut *built }, |style| {
+      dress_box(unsafe { &mut *built }, |style| {
          style.lengths(&style.at.max_size, gpui_px(0.0));
-         style.set(style.at.overflow.x, OVERFLOW_HIDDEN);
-         style.set(style.at.overflow.y, OVERFLOW_HIDDEN);
+         style.set(style.at.overflow.x, CLIPS_OVERFLOW);
+         style.set(style.at.overflow.y, CLIPS_OVERFLOW);
          style.float(style.at.opacity, 0.0);
       });
    }
@@ -344,12 +328,12 @@ unsafe extern "C" fn div_detour(out: *mut RawDiv, place: *const c_void) -> *mut 
       layout::watch_part(built, ScreenPart::Members);
       shape(built, ScreenPart::Members);
       if members_out() {
-         style_div(built, |style| MEMBERS_STYLE.set(Some(style.start())));
+         dress_box(built, |style| MEMBERS_STYLE.set(Some(style.start())));
       }
    }
    let left = MEMBERS_LEFT.load(Ordering::Relaxed);
    let gap = half_gap();
-   style_div(unsafe { &mut *built }, |style| {
+   dress_box(unsafe { &mut *built }, |style| {
       if place.addr() == side.panel {
          if left {
             style.length(style.at.inset[3], gpui_px(0.0));
@@ -364,9 +348,9 @@ unsafe extern "C" fn div_detour(out: *mut RawDiv, place: *const c_void) -> *mut 
    built
 }
 
-type ZoneFn = unsafe extern "C" fn(*mut u8, usize, u32, usize, f32, f32, usize, usize) -> *mut u8;
+type ZoneCall = unsafe extern "C" fn(*mut u8, usize, u32, usize, f32, f32, usize, usize) -> *mut u8;
 
-static ZONE: OnceLock<ZoneFn> = OnceLock::new();
+static ZONE: Original<ZoneCall> = Original::new();
 
 #[expect(clippy::too_many_arguments, reason = "a drop zone takes eight")]
 unsafe extern "C" fn zone_detour(
@@ -380,7 +364,7 @@ unsafe extern "C" fn zone_detour(
    cx: usize,
 ) -> *mut u8 {
    let outer = ZONE_PARTS.replace(own_bar().then(Vec::new));
-   let built = unsafe { ZONE.wait()(out, rail, side, target, top, tall, click, cx) };
+   let built = unsafe { ZONE.function()(out, rail, side, target, top, tall, click, cx) };
    if let Some(parts) = ZONE_PARTS.replace(outer) {
       let mut parts = parts.into_iter().filter_map(Style::over);
       if let Some(zone) = parts.next() {
@@ -388,7 +372,7 @@ unsafe extern "C" fn zone_detour(
          for mark in parts {
             if top < 0.0
                && px_of(mark.read_length(mark.at.size[1]))
-                  .is_some_and(|thick| thick < ICON_PX / 4.0)
+                  .is_some_and(|thick| thick < ICON_SIDE_PX / 4.0)
             {
                let middle = -spacing() / 2.0 - DROP_LINE / 2.0;
                mark.length(mark.at.inset[0], gpui_px((middle - start).max(0.0)));
@@ -403,16 +387,16 @@ unsafe extern "C" fn zone_detour(
 }
 
 fn shape_zone(zone: &Style, top: f32, tall: f32) -> f32 {
-   let icon = (ICON_PX * icons()).round();
+   let icon = (ICON_SIDE_PX * icons()).round();
    let gap = spacing();
    let usual = ServerBar::default().spacing;
    let edge = |at: f32| {
       if at < 0.0 {
          at * ((gap + usual) / (2.0 * usual)).max(0.5)
-      } else if at > ICON_PX {
-         icon + (at - ICON_PX) * gap / usual
+      } else if at > ICON_SIDE_PX {
+         icon + (at - ICON_SIDE_PX) * gap / usual
       } else {
-         at * icon / ICON_PX
+         at * icon / ICON_SIDE_PX
       }
    };
    let [from, to] = [edge(top), edge(top + tall)].map(f32::round);
@@ -424,7 +408,7 @@ fn shape_zone(zone: &Style, top: f32, tall: f32) -> f32 {
       zone.length(zone.at.size[1], gpui_px(icon));
    } else {
       zone.length(up, gpui_px(from));
-      zone.length(zone.at.size[0], gpui_px(bar_px()));
+      zone.length(zone.at.size[0], gpui_px(bar_height()));
       zone.length(zone.at.size[1], gpui_px(to - from));
    }
    from
@@ -441,20 +425,20 @@ fn turn_mark(mark: &Style) {
    mark.length(mark.at.size[1], wide);
 }
 
-fn shape_list(div: &mut RawDiv, place: *const c_void) {
+fn shape_list(div: &mut BareBox, place: *const c_void) {
    let file = source_of(place);
    let wide = gpui_px(bar_wide() + SCROLLBAR_PX);
    if flat() && file.ends_with(SCROLLER_SOURCE) {
-      style_div(div, |style| style.length(style.at.min_size[0], wide));
+      dress_box(div, |style| style.length(style.at.min_size[0], wide));
    }
-   if !file.ends_with(LIST_SOURCE) {
+   if !file.ends_with(LIST_FROM) {
       return;
    }
    let part = BAR_PART.replace(BAR_PART.get() + 1);
    if part == 0 {
       crate::server_list::track_end(div);
    }
-   style_div(div, |style| {
+   dress_box(div, |style| {
       if part == 0 && flat() {
          style.lengths(&style.at.max_size, gpui_px(0.0));
          style.float(style.at.opacity, 0.0);
@@ -471,7 +455,7 @@ fn shape_list(div: &mut RawDiv, place: *const c_void) {
    });
 }
 
-fn is_page(file: &[u8]) -> bool {
+fn shows_page(file: &[u8]) -> bool {
    PAGE_SOURCES.iter().any(|name| {
       file.ends_with(name)
          && matches!(
@@ -496,33 +480,39 @@ fn is_jump_mark(place: *const c_void) -> bool {
    found
 }
 
-fn fit(div: &mut RawDiv, id: &[u8]) {
-   if let Some(part) = layout::part_of_id(id) {
-      layout::watch_part(div, part);
-   }
+fn fit(div: &mut BareBox, id: &[u8]) {
    match id {
+      b"rail" => layout::watch_part(div, ScreenPart::Servers),
+      b"channels" => layout::watch_part(div, ScreenPart::Channels),
+      b"chat-pane" => layout::watch_part(div, ScreenPart::Chat),
+      b"friends-main" | b"forum-page" => {
+         layout::watch_part(div, ScreenPart::Chat);
+         layout::forget(ScreenPart::MessageBox);
+      },
+      PANEL => layout::watch_part(div, ScreenPart::Panel),
+      b"title-bar" => layout::watch_part(div, ScreenPart::TitleBar),
+      b"composer-area" => layout::watch_part(div, ScreenPart::MessageBox),
       b"side-panel-members" => {
          MEMBERS_DRAWN.set(true);
          if members_out() {
-            style_div(div, |style| {
+            dress_box(div, |style| {
                CLIPS.with_borrow_mut(|clips| clips.push((style.start(), true)))
             });
          }
       },
       b"app-body" => layout::watch_body(div),
-      b"friends-main" | b"forum-page" => layout::forget(ScreenPart::MessageBox),
       WORKSPACE => layout::watch_window(div),
       _ => {},
    }
    if let Some(solved) = layout::solved() {
       place_part(div, id, &solved);
    }
-   if let Some(part) = picture_part(id) {
-      shape(div, part);
+   if let Some((_, part)) = PICTURE_PARTS.iter().find(|(name, _)| *name == id) {
+      shape(div, *part);
    }
 }
 
-pub fn dress(div: &mut RawDiv, id: &[u8]) {
+pub fn dress(div: &mut BareBox, id: &[u8]) {
    if id == WORKSPACE && layout::active() {
       layout::follow_window(live_window());
    }
@@ -534,8 +524,8 @@ pub fn dress(div: &mut RawDiv, id: &[u8]) {
       return;
    }
    if flat() && (id == b"rail" || id == b"rail-nav") {
-      style_div(div, |style| {
-         style.length(style.at.min_size[0], crate::gpui::W_FULL)
+      dress_box(div, |style| {
+         style.length(style.at.min_size[0], crate::gpui::FULL_WIDTH)
       });
       return;
    }
@@ -545,19 +535,19 @@ pub fn dress(div: &mut RawDiv, id: &[u8]) {
    }
    if id != PANEL {
       paint(div, id);
-      make_room(div, id);
+      free_a_slot(div, id);
       return;
    }
    if layout::solved().is_some() {
       return;
    }
-   let room = panel_width();
+   let room = width_of_panel();
    if apart() && room > 0.0 {
-      style_div(div, |style| {
+      dress_box(div, |style| {
          style.length(style.at.max_size[0], gpui_px(room))
       });
    } else if second_bar() > 0.0 && room > 0.0 {
-      style_div(div, |style| {
+      dress_box(div, |style| {
          style.lengths(
             &[style.at.size[0], style.at.min_size[0], style.at.max_size[0]],
             gpui_px(room),
@@ -576,9 +566,12 @@ const fn second_bar() -> f32 {
    0.0
 }
 
-#[cfg(all(windows, x86_desktop))]
+fn usual_rail() -> Option<f32> {
+   RAIL.known().map(|rail| unsafe { rail() })
+}
+
 pub fn rail_wide() -> f32 {
-   RAIL.get().map_or(0.0, |rail| unsafe { rail() })
+   usual_rail().unwrap_or(0.0)
 }
 
 #[cfg(all(windows, x86_desktop))]
@@ -604,9 +597,9 @@ unsafe extern "C" fn rail_detour() -> f32 {
       return wide;
    }
    if scaled() && !flat() {
-      return bar_px();
+      return bar_height();
    }
-   unsafe { RAIL.wait()() }
+   unsafe { RAIL.function()() }
 }
 
 pub fn own_bar() -> bool {
@@ -614,7 +607,7 @@ pub fn own_bar() -> bool {
 }
 
 pub fn bar_wide() -> f32 {
-   if flat() { window_width() } else { bar_px() }
+   if flat() { window_width() } else { bar_height() }
 }
 
 pub fn draw_bar<T>(draw: impl FnOnce() -> T) -> T {
@@ -638,7 +631,7 @@ pub fn icons() -> f32 {
    f32::from_bits(ICONS.load(Ordering::Acquire))
 }
 
-pub fn bar_px() -> f32 {
+pub fn bar_height() -> f32 {
    if let Some(bar) = layout::solved().and_then(|solved| solved.rect(ScreenPart::Servers))
       && bar.wide > bar.tall
    {
@@ -648,7 +641,7 @@ pub fn bar_px() -> f32 {
 }
 
 fn usual_bar_px() -> f32 {
-   ICON_PX.mul_add(icons(), AROUND_ICON).round()
+   ICON_SIDE_PX.mul_add(icons(), AROUND_ICON).round()
 }
 
 pub fn server_bar() -> ServerBar {
@@ -659,7 +652,7 @@ pub fn bar_place() -> Edge {
    let Some(bar) = layout::solved().and_then(|solved| solved.rect(ScreenPart::Servers)) else {
       return server_bar().place;
    };
-   let window = layout::window_size();
+   let window = layout::size_of_window();
    let middle = [bar.left + bar.wide / 2.0, bar.top + bar.tall / 2.0];
    match (
       bar.wide > bar.tall,
@@ -706,7 +699,7 @@ pub fn set_server_bar(bar: &ServerBar) -> bool {
       ..ServerBar::default()
    };
    let own = sideways || bar != plain && crate::server_list::measures();
-   let icons = if own && ICON_BUILD.get().is_some() {
+   let icons = if own && ICON_BUILD.is_hooked() {
       bar.icons
    } else {
       1.0
@@ -721,7 +714,7 @@ pub fn set_server_bar(bar: &ServerBar) -> bool {
       SERVERS_RIGHT.store(bar.place == Edge::Right, Ordering::Release);
    }
    crate::server_list::refilter();
-   crate::accessories::invalidate_discord_windows();
+   crate::accessories::redraw_all_windows();
    true
 }
 
@@ -740,14 +733,14 @@ pub struct Entry {
    pub folder: bool,
 }
 
+fn watching() -> bool {
+   WATCHED.with_borrow(Option::is_some)
+}
+
 pub fn watch_entry<T>(draw: impl FnOnce() -> T) -> (T, Entry) {
-   let outer = WATCHED.replace(Some(Watched { seen: SPARE.take() }));
-   let inside = WATCHING.replace(true);
+   let outer = WATCHED.replace(Some(SPARE.take()));
    let drawn = draw();
-   WATCHING.set(inside);
-   let mut seen = WATCHED
-      .replace(outer)
-      .map_or_else(Vec::new, |watched| watched.seen);
+   let mut seen = WATCHED.replace(outer).unwrap_or_default();
    let line = seen.iter().all(|seen| seen.part == Part::List);
    let folder = own_bar()
       && seen
@@ -767,13 +760,13 @@ pub fn watch_entry<T>(draw: impl FnOnce() -> T) -> (T, Entry) {
          let [wide, tall] = style.at.size.map(|side| px_of(style.read_length(side)));
          match (wide, tall) {
             (Some(wide), None) if wide >= TILE_PX => {
-               style.length(style.at.size[0], gpui_px(bar_px()))
+               style.length(style.at.size[0], gpui_px(bar_height()))
             },
             (Some(wide), None) if folder => {
                style.length(style.at.size[0], gpui_px((wide * icons()).round()))
             },
             (None, None) if folder && style.read(style.at.flex.direction) == COLUMN => {
-               let grown = (ICON_PX * icons()).round() - ICON_PX;
+               let grown = (ICON_SIDE_PX * icons()).round() - ICON_SIDE_PX;
                style.lengths(
                   &style.at.flex.gap,
                   gpui_px(AROUND_FOLDER + extra_room() + grown),
@@ -785,7 +778,7 @@ pub fn watch_entry<T>(draw: impl FnOnce() -> T) -> (T, Entry) {
       }
    }
    if folder && flat() {
-      let icon = (ICON_PX * icons()).round();
+      let icon = (ICON_SIDE_PX * icons()).round();
       let mut icon_done = false;
       for (part, style) in seen
          .iter()
@@ -803,12 +796,12 @@ pub fn watch_entry<T>(draw: impl FnOnce() -> T) -> (T, Entry) {
             if wide.is_some() {
                style.lengths(&style.at.flex.gap, gpui_px(0.0));
                style.length(style.at.min_size[1], gpui_px(icon + AROUND_FOLDER));
-               style.set(style.at.flex.align, ALIGN_CENTER);
+               style.set(style.at.flex.align, CENTERED_ITEMS);
             } else {
                let closer = gpui_px(icon + spacing() - TILE_PX);
                style.lengths(&style.at.flex.gap, closer);
                style.length(style.at.margin[1], closer);
-               style.length(style.at.inset[0], gpui_px((ICON_PX - icon) / 2.0));
+               style.length(style.at.inset[0], gpui_px((ICON_SIDE_PX - icon) / 2.0));
             }
          }
          if wide.is_some() && tall.is_none() {
@@ -859,9 +852,10 @@ pub fn watch_entry<T>(draw: impl FnOnce() -> T) -> (T, Entry) {
    })
 }
 
-type BuildMenuFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
+type BuildMenuCall = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 
-static ICON_BUILD: OnceLock<(BuildMenuFn, usize)> = OnceLock::new();
+static ICON_BUILD: Original<BuildMenuCall> = Original::new();
+static ICON_BYTES: OnceLock<usize> = OnceLock::new();
 
 fn is_button(name: [u8; 24]) -> Option<usize> {
    let [length, name @ ..] = &name;
@@ -878,13 +872,15 @@ fn clear_tile(tile: &mut [f32; 9]) {
 }
 
 unsafe extern "C" fn icon_detour(out: *mut u8, icon: *mut u8) -> *mut u8 {
-   let (build, size) = *ICON_BUILD.wait();
    let bare = crate::mana_theme::bare_buttons();
-   if bare.contains(&true) && size >= ICON_SHAPE + size_of::<[u8; 9]>() {
+   let has_shape = ICON_BYTES
+      .get()
+      .is_some_and(|&size| size >= ICON_SHAPE + size_of::<[u8; 9]>());
+   if bare.contains(&true) && has_shape {
       unsafe {
          let shape = icon.add(ICON_SHAPE).cast::<[u8; 9]>().read();
          if shape[4..8] == RAIL_SHAPE
-            && is_button(icon.add(ICON_NAME).cast::<[u8; 24]>().read()).is_some_and(|at| bare[at])
+            && is_button(icon.add(ICON_LABEL).cast::<[u8; 24]>().read()).is_some_and(|at| bare[at])
          {
             let at = icon.add(ICON_TILE).cast::<[f32; 9]>();
             let mut tile = at.read_unaligned();
@@ -897,7 +893,7 @@ unsafe extern "C" fn icon_detour(out: *mut u8, icon: *mut u8) -> *mut u8 {
    if scaled() || round {
       let shape = unsafe { icon.add(ICON_SHAPE).cast::<[u8; 9]>().read() };
       let side = f32::from(u16::from_le_bytes([shape[0], shape[1]]));
-      if shape[4..8] == RAIL_SHAPE && (ICON_PX..=FOLDER_PX).contains(&side) {
+      if shape[4..8] == RAIL_SHAPE && (ICON_SIDE_PX..=FOLDER_PX).contains(&side) {
          unsafe {
             icon
                .add(ICON_SHAPE)
@@ -909,22 +905,19 @@ unsafe extern "C" fn icon_detour(out: *mut u8, icon: *mut u8) -> *mut u8 {
          }
       }
    }
-   unsafe { build(out, icon) }
+   unsafe { ICON_BUILD.function()(out, icon) }
 }
 
 #[cfg(all(windows, x86_desktop))]
 mod tips {
    use std::{
       ptr,
-      sync::{
-         OnceLock,
-         atomic::Ordering,
-      },
+      sync::atomic::Ordering,
    };
 
    use phoenix_hook::{
       image::Image,
-      x86::read_memory,
+      x86::copy_from_process,
    };
    use phoenix_runtime::{
       Edge,
@@ -932,54 +925,48 @@ mod tips {
    };
 
    use super::{
+      super::located::OrWarn as _,
       HEADER_HEIGHT,
-      WINDOW_HEIGHT,
+      HEIGHT_OF_WINDOW,
+      LazyMap,
+      Original,
+      WHAT,
+      bar_height,
       bar_place,
-      bar_px,
       flat,
       layout,
+      located,
    };
 
-   const TIP_SHOWN_AT: [usize; 2] = [0x138, 0x140];
-   const TIP_MOVED_AT: [usize; 2] = [0x30, 0x20];
-   const TIP_SHAPE: usize = 0xba;
+   const SHOWN: usize = 0;
+   const MOVED: usize = 1;
+   const TIP_AT: [([usize; 2], Option<usize>); 2] =
+      [([0x138, 0x140], Some(0xba)), ([0x30, 0x20], None)];
    const TIP_REACH: usize = 0x1000;
    const TIP_LEFT: u8 = 2;
    const TIP_ABOVE: u8 = 0;
    const TIP_BELOW: u8 = 1;
    const TIP_RIGHT: u8 = 3;
 
-   type TipsFn = unsafe extern "C" fn(*const usize, usize, usize, usize) -> usize;
+   type TipsCall = unsafe extern "C" fn(*const usize, usize, usize, usize) -> usize;
 
-   static TIP_SHOWN: OnceLock<TipsFn> = OnceLock::new();
-   static TIP_MOVED: OnceLock<TipsFn> = OnceLock::new();
+   static TIPS: [Original<TipsCall>; 2] = [const { Original::new() }; 2];
 
-   unsafe extern "C" fn tip_shown(
+   unsafe extern "C" fn tip<const WHEN: usize>(
       asked: *const usize,
       layer: usize,
       kind: usize,
       cx: usize,
    ) -> usize {
       if flat() {
-         unsafe { turn_tip(asked, TIP_SHOWN_AT, Some(TIP_SHAPE)) };
+         let (places, shape) = TIP_AT[WHEN];
+         unsafe { turn_tip(asked, places, shape) };
       }
-      unsafe { TIP_SHOWN.wait()(asked, layer, kind, cx) }
-   }
-
-   unsafe extern "C" fn tip_moved(
-      asked: *const usize,
-      layer: usize,
-      kind: usize,
-      cx: usize,
-   ) -> usize {
-      if flat() {
-         unsafe { turn_tip(asked, TIP_MOVED_AT, None) };
-      }
-      unsafe { TIP_MOVED.wait()(asked, layer, kind, cx) }
+      unsafe { TIPS[WHEN].function()(asked, layer, kind, cx) }
    }
 
    fn held_bytes<const N: usize>(at: usize) -> Option<[u8; N]> {
-      read_memory(at, N)?.try_into().ok()
+      copy_from_process(at, N)?.try_into().ok()
    }
 
    fn held_word(at: usize) -> Option<usize> {
@@ -1014,15 +1001,15 @@ mod tips {
       }
       let place = bar_place();
       let window =
-         layout::window_size()[1].max(f32::from_bits(WINDOW_HEIGHT.load(Ordering::Acquire)));
+         layout::size_of_window()[1].max(f32::from_bits(HEIGHT_OF_WINDOW.load(Ordering::Acquire)));
       let [first, last] = layout::solved()
          .and_then(|solved| solved.rect(ScreenPart::Servers))
          .map_or_else(
             || {
                if place == Edge::Top {
-                  [0.0, bar_px() + HEADER_HEIGHT]
+                  [0.0, bar_height() + HEADER_HEIGHT]
                } else {
-                  [window - bar_px(), window]
+                  [window - bar_height(), window]
                }
             },
             |bar| [bar.top, bar.bottom()],
@@ -1039,80 +1026,20 @@ mod tips {
       }
    }
 
-   pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-      let found = match crate::located::RAIL_TIPS.get(ix) {
-         Ok(found) => found,
-         Err(err) => {
-            log::warn!("arrange: {err}, server names open beside the icon");
-            return;
-         },
-      };
-      for (at, detour, held, name) in [
-         (
-            found.shown,
-            tip_shown as TipsFn,
-            &TIP_SHOWN,
-            "server names shown",
-         ),
-         (
-            found.moved,
-            tip_moved as TipsFn,
-            &TIP_MOVED,
-            "server names moved",
-         ),
-      ] {
-         if let Some(original) =
-            unsafe { crate::hook::<TipsFn>(image, at, detour as *const () as usize, name) }
-         {
-            let _ = held.set(original);
+   pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+      let tips = located::RAIL_TIPS.get(ix);
+      if let Some(found) = tips.or_warn(WHAT, "server names open beside the icon") {
+         unsafe {
+            TIPS[SHOWN].at_entry(image, found.shown, tip::<SHOWN>, "server names shown");
+            TIPS[MOVED].at_entry(image, found.moved, tip::<MOVED>, "server names moved");
          }
       }
    }
 }
 
-fn install_zones(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let zone = match crate::located::RAIL_ZONE.get(ix) {
-      Ok(zone) => zone,
-      Err(err) => {
-         log::warn!("arrange: {err}, servers are dropped above and below an icon");
-         return;
-      },
-   };
-   if let Some(original) = unsafe {
-      crate::hook_sret::<ZoneFn>(
-         image,
-         zone,
-         zone_detour as *const () as usize,
-         "server list drop zones",
-      )
-   } {
-      let _ = ZONE.set(original);
-   }
-}
-
-fn install_icons(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::BLOB_MASK.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("arrange: {err}, server icons keep their size and shape");
-         return;
-      },
-   };
-   if let Some(build) = unsafe {
-      crate::hook_sret::<BuildMenuFn>(
-         image,
-         found.build,
-         icon_detour as *const () as usize,
-         "server icon shape",
-      )
-   } {
-      let _ = ICON_BUILD.set((build, found.size));
-   }
-}
-
-fn size_part(div: &mut RawDiv, place: *const c_void) {
-   let mut watched = WATCHED.take();
-   if watched.is_none() && !own_bar() {
+fn size_part(div: &mut BareBox, place: *const c_void) {
+   let watching = watching();
+   if !watching && !own_bar() {
       return;
    }
    let known = SIZES.with_borrow(|sizes| {
@@ -1121,13 +1048,12 @@ fn size_part(div: &mut RawDiv, place: *const c_void) {
          .find(|(known, _)| *known == place.addr())
          .map(|(_, size)| *size)
    });
-   if watched.is_none() {
-      if known.is_none()
-         && AFTER_TILE.get()
-         && (source_of(place).ends_with(FOLDER_SOURCE) || source_of(place).ends_with(DRAG_SOURCE))
+   if !watching && known.is_none() {
+      if AFTER_TILE.get()
+         && (source_of(place).ends_with(FOLDER_SOURCE) || source_of(place).ends_with(GRAB_FROM))
       {
-         style_div(div, |style| {
-            let icon = (ICON_PX * icons()).round();
+         dress_box(div, |style| {
+            let icon = (ICON_SIDE_PX * icons()).round();
             if flat() {
                style.length(style.at.max_size[0], gpui_px(icon + spacing()));
             } else {
@@ -1136,21 +1062,19 @@ fn size_part(div: &mut RawDiv, place: *const c_void) {
             }
          });
       }
-      if known.is_none() {
-         return;
-      }
+      return;
    }
    let wide = known.is_some_and(|[wide, tall]| wide > tall);
-   style_div(div, |style| {
+   dress_box(div, |style| {
       if let Some(size) = known
          && own_bar()
       {
          for (side, px) in size.into_iter().enumerate() {
             let px = if wide && side == 0 {
                gpui_px(if flat() {
-                  (ICON_PX * icons()).round() + spacing()
+                  (ICON_SIDE_PX * icons()).round() + spacing()
                } else {
-                  bar_px()
+                  bar_height()
                })
             } else {
                gpui_px((px * icons()).round())
@@ -1159,21 +1083,22 @@ fn size_part(div: &mut RawDiv, place: *const c_void) {
             style.length(style.at.max_size[side], px);
          }
       }
-      if let Some(watched) = &mut watched {
-         watched.seen.push(Seen {
-            place: place.addr(),
-            part:  part_of(place),
-            style: style.start(),
-         });
-      }
+      WATCHED.with_borrow_mut(|watched| {
+         if let Some(watched) = watched {
+            watched.push(Seen {
+               place: place.addr(),
+               part:  part_of(place),
+               style: style.start(),
+            });
+         }
+      });
    });
-   if watched.is_none() {
+   if !watching {
       if !wide {
          crate::server_list::mark_loose(div);
       }
       AFTER_TILE.set(true);
    }
-   WATCHED.set(watched);
 }
 
 pub fn extra_room() -> f32 {
@@ -1196,26 +1121,15 @@ fn px_of(length: u64) -> Option<f32> {
 }
 
 fn part_of(place: *const c_void) -> Part {
-   let known = KNOWN.with_borrow(|known| {
-      known
-         .iter()
-         .find(|(at, _)| *at == place.addr())
-         .map(|(_, part)| *part)
-   });
-   known.unwrap_or_else(|| {
-      let file = source_of(place);
-      let part = if file.ends_with(TILE_SOURCE) {
-         Part::Tile
-      } else if file.ends_with(LIST_SOURCE) {
-         Part::List
-      } else if file.ends_with(FOLDER_SOURCE) {
-         Part::Folder
-      } else {
-         Part::Other
-      };
-      KNOWN.with_borrow_mut(|known| known.push((place.addr(), part)));
-      part
-   })
+   let file = source_of(place);
+   [
+      (TILE_SOURCE, Part::Tile),
+      (LIST_FROM, Part::List),
+      (FOLDER_SOURCE, Part::Folder),
+   ]
+   .into_iter()
+   .find_map(|(source, part)| file.ends_with(source).then_some(part))
+   .unwrap_or(Part::Other)
 }
 
 fn source_of(place: *const c_void) -> &'static [u8] {
@@ -1249,7 +1163,7 @@ pub fn follow_bar(bar: Option<Rect>) {
    );
 }
 
-fn dress_window(div: &mut RawDiv) {
+fn dress_window(div: &mut BareBox) {
    let frame = locked(&SURFACES)
       .map(|surfaces| surfaces.frame)
       .filter(|frame| *frame != 0);
@@ -1259,7 +1173,7 @@ fn dress_window(div: &mut RawDiv) {
             image_within(
                &shown.url,
                shown.strength,
-               [W_FULL; 2],
+               [FULL_WIDTH; 2],
                place.map(share_done),
             )
          },
@@ -1267,42 +1181,38 @@ fn dress_window(div: &mut RawDiv) {
       }
    });
    if let Some(frame) = frame
-      && let Some(mut behind) = color_behind(argb_to_hsla(frame | SOLID), [0.0; 4], 0.0)
+      && let Some(mut behind) = color_behind(argb_as_hsla(frame | SOLID), [0.0; 4], 0.0)
    {
-      push_any(div, &mut behind);
+      append_any(div, &mut behind);
    }
    if let Some(mut picture) = picture {
-      push_any(div, &mut picture);
+      append_any(div, &mut picture);
       if let Some(frame) = frame.filter(|frame| frame & SOLID != 0)
-         && let Some(mut tint) = color_behind(argb_to_hsla(frame), [0.0; 4], 0.0)
+         && let Some(mut tint) = color_behind(argb_as_hsla(frame), [0.0; 4], 0.0)
       {
-         push_any(div, &mut tint);
+         append_any(div, &mut tint);
       }
    }
 }
 
-fn panel_width() -> f32 {
-   let rail = if apart() {
-      RAIL.get().map_or(0.0, |rail| unsafe { rail() })
-   } else {
-      0.0
-   };
+fn width_of_panel() -> f32 {
+   let rail = if apart() { rail_wide() } else { 0.0 };
    crate::sidebar::last_width() + second_bar() - rail - 2.0 * PANEL_MARGIN
 }
 
-fn panel_height() -> f32 {
+fn height_of_panel() -> f32 {
    if let Some(panel) = layout::solved().and_then(|_| layout::measured(ScreenPart::Panel)) {
       return panel.tall;
    }
-   f32::from_bits(PANEL_HEIGHT.load(Ordering::Acquire))
+   f32::from_bits(HEIGHT_OF_PANEL.load(Ordering::Acquire))
 }
 
 fn list_reserve() -> f32 {
-   panel_height() - PANEL_MARGIN
+   height_of_panel() - PANEL_MARGIN
 }
 
 fn past_panel() -> f32 {
-   panel_height() + 0.75 * PANEL_MARGIN - list_reserve()
+   height_of_panel() + 0.75 * PANEL_MARGIN - list_reserve()
 }
 
 fn half_gap() -> f32 {
@@ -1318,24 +1228,24 @@ pub fn measure(window: usize, bounds: [f32; 4], behavior: u64) {
    }
    let [left, top, wide, tall] = bounds;
    if left == 0.0 && top == 0.0 && tall > SMALLEST_WINDOW {
-      WINDOW_HEIGHT.store(tall.to_bits(), Ordering::Release);
+      HEIGHT_OF_WINDOW.store(tall.to_bits(), Ordering::Release);
       remember(&WINDOW_WIDTH, wide);
    }
    if close(wide, DIVIDER_WIDTH)
       && top < HEADER_HEIGHT
       && close(
          top + tall,
-         f32::from_bits(WINDOW_HEIGHT.load(Ordering::Acquire)),
+         f32::from_bits(HEIGHT_OF_WINDOW.load(Ordering::Acquire)),
       )
    {
       remember(&BODY_HEIGHT, tall);
    }
    if behavior == BLOCKS_MOUSE
-      && close(wide, panel_width())
+      && close(wide, width_of_panel())
       && tall < MOST_PANEL_HEIGHT
       && let Some(tall) = whole_panel(bounds)
    {
-      remember(&PANEL_HEIGHT, tall);
+      remember(&HEIGHT_OF_PANEL, tall);
    }
 }
 
@@ -1343,7 +1253,7 @@ fn remember(held: &AtomicU32, tall: f32) {
    static REDRAWS: Mutex<layout::Redraws> = Mutex::new(layout::Redraws::new());
    let before = f32::from_bits(held.swap(tall.to_bits(), Ordering::AcqRel));
    if !close(before, tall) && locked(&REDRAWS).allow(Instant::now()) {
-      crate::accessories::invalidate_discord_windows();
+      crate::accessories::redraw_all_windows();
    }
 }
 
@@ -1375,17 +1285,17 @@ fn under_panel() -> bool {
 
 fn lowered_by(rail: bool, gap: f32) -> f32 {
    let header = if rail { HEADER_HEIGHT } else { 0.0 };
-   header + panel_height() + 1.5 * PANEL_MARGIN + gap
+   header + height_of_panel() + 1.5 * PANEL_MARGIN + gap
 }
 
-fn make_room(div: &mut RawDiv, id: &[u8]) {
+fn free_a_slot(div: &mut BareBox, id: &[u8]) {
    if let Some(solved) = layout::solved() {
       if id != b"channels" {
          return;
       }
       let covered = covers(&solved, ScreenPart::Channels);
       let gap = half_gap();
-      style_div(div, |style| {
+      dress_box(div, |style| {
          let [top, _, bottom, _] = style.at.margin;
          if covered && under_panel() {
             style.length(top, gpui_px(lowered_by(false, gap)));
@@ -1401,7 +1311,7 @@ fn make_room(div: &mut RawDiv, id: &[u8]) {
       return;
    }
    let gap = half_gap();
-   style_div(div, |style| {
+   dress_box(div, |style| {
       let [top, _, bottom, _] = style.at.margin;
       style.length(top, gpui_px(lowered_by(rail, gap)));
       if !rail {
@@ -1410,7 +1320,7 @@ fn make_room(div: &mut RawDiv, id: &[u8]) {
    });
 }
 
-fn dress_rail(div: &mut RawDiv) {
+fn dress_rail(div: &mut BareBox) {
    let gap = half_gap();
    let (top, below) = if under_panel() && !apart() {
       (lowered_by(true, gap), -list_reserve())
@@ -1431,14 +1341,14 @@ fn dress_rail(div: &mut RawDiv) {
    if let Some(surfaces) = surfaces
       && surfaces.servers >> 24 > 0
       && let Some(mut behind) = color_behind(
-         argb_to_hsla(surfaces.servers),
+         argb_as_hsla(surfaces.servers),
          [top, gap, end, gap],
          limited(surfaces.round, MOST_ROUND),
       )
    {
-      push_any(div, &mut behind);
+      append_any(div, &mut behind);
    }
-   style_div(div, |style| {
+   dress_box(div, |style| {
       if longer {
          style.length(style.at.min_size[1], gpui_px(tall));
       }
@@ -1455,16 +1365,16 @@ fn dress_rail(div: &mut RawDiv) {
    });
 }
 
-fn paint_page(div: &mut RawDiv, color: u32, gap: f32, round: f32) {
+fn paint_page(div: &mut BareBox, color: u32, gap: f32, round: f32) {
    if color >> 24 > 0
       && let Some(mut behind) =
-         color_behind(argb_to_hsla(color), [gap; 4], limited(round, MOST_ROUND))
+         color_behind(argb_as_hsla(color), [gap; 4], limited(round, MOST_ROUND))
    {
-      push_any(div, &mut behind);
+      append_any(div, &mut behind);
    }
 }
 
-fn paint(div: &mut RawDiv, id: &[u8]) {
+fn paint(div: &mut BareBox, id: &[u8]) {
    if !matches!(
       id,
       b"rail"
@@ -1484,7 +1394,7 @@ fn paint(div: &mut RawDiv, id: &[u8]) {
    let color = match id {
       b"rail" if gap <= 0.0 => return,
       b"rail" => {
-         style_div(div, |style| {
+         dress_box(div, |style| {
             let [top, _, bottom, _] = style.at.margin;
             style.lengths(&[top, bottom], gpui_px(gap));
          });
@@ -1499,8 +1409,10 @@ fn paint(div: &mut RawDiv, id: &[u8]) {
       },
       b"profile-popout" if surfaces.profile == 0 => return,
       b"profile-popout" => {
-         style_div(div, |style| {
-            style.solid_background(argb_to_hsla(crate::gpui_theme::card_mark(surfaces.profile)))
+         dress_box(div, |style| {
+            style.plain_ground(argb_as_hsla(crate::window_theme::card_mark(
+               surfaces.profile,
+            )))
          });
          return;
       },
@@ -1511,13 +1423,13 @@ fn paint(div: &mut RawDiv, id: &[u8]) {
    if longer
       && color >> 24 > 0
       && let Some(mut behind) =
-         color_behind(argb_to_hsla(color), [0.0, 0.0, list_reserve(), 0.0], round)
+         color_behind(argb_as_hsla(color), [0.0, 0.0, list_reserve(), 0.0], round)
    {
-      push_any(div, &mut behind);
+      append_any(div, &mut behind);
    }
-   style_div(div, |style| {
+   dress_box(div, |style| {
       if color >> 24 > 0 && !longer {
-         style.solid_background(argb_to_hsla(color));
+         style.plain_ground(argb_as_hsla(color));
       }
       if round > 0.0 {
          style.lengths(&style.at.border.corners, gpui_px(round));
@@ -1539,42 +1451,21 @@ const fn limited(value: f32, most: f32) -> f32 {
    }
 }
 
-fn install_bars(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::BODY_LAYOUT.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("arrange: {err}, the bars stay where Discord puts them");
-         return;
-      },
+fn install_bars(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let body = located::BODY_LAYOUT.get(ix);
+   let Some(body) = body.or_warn(WHAT, "the bars stay where Discord puts them") else {
+      return;
    };
-   let _ = FOUND.set(found);
-   if let Some(original) = unsafe {
-      crate::hook::<RowFn>(
-         image,
-         found.func,
-         row_detour as *const () as usize,
-         "arrange",
-      )
-   } {
-      let _ = ROW.set(original);
-      log::info!("arrange: hooked the window row @ {:#x}", found.func);
+   let row = FOUND.get_or_init(|| body).func;
+   if unsafe { ROW.at_entry(image, row, row_detour, WHAT) } {
+      log::info!("arrange: hooked the window row @ {row:#x}");
    }
-   let rail = match crate::located::CHANNEL_SIDEBAR.get(ix) {
-      Ok(sidebar) => sidebar.rail,
-      Err(err) => {
-         log::warn!("arrange: {err}, your panel stays where Discord puts it");
-         return;
-      },
-   };
-   let usual = unsafe {
-      crate::hook::<RailFn>(
-         image,
-         rail,
-         rail_detour as *const () as usize,
-         "server bar width",
-      )
-   };
-   let _ = RAIL.set(usual.unwrap_or_else(|| unsafe { std::mem::transmute::<usize, RailFn>(rail) }));
+   let sidebar = located::CHANNEL_SIDEBAR.get(ix);
+   if let Some(found) = sidebar.or_warn(WHAT, "your panel stays where Discord puts it")
+      && !unsafe { RAIL.at_entry(image, found.rail, rail_detour, "server bar width") }
+   {
+      RAIL.point_at(found.rail);
+   }
 }
 
 fn covers(solved: &Solved, part: ScreenPart) -> bool {
@@ -1622,7 +1513,7 @@ pub fn set_surfaces(surfaces: Option<Surfaces>) {
    if *held != surfaces {
       *held = surfaces;
       drop(held);
-      crate::accessories::invalidate_discord_windows();
+      crate::accessories::redraw_all_windows();
    }
 }
 
@@ -1638,20 +1529,19 @@ pub fn set_sides(
    let members = MEMBERS_LEFT.swap(members_left, Ordering::AcqRel) != members_left;
    let panel = PANEL_ON_TOP.swap(panel_on_top, Ordering::AcqRel) != panel_on_top;
    if servers || channels || members || panel {
-      crate::accessories::invalidate_discord_windows();
+      crate::accessories::redraw_all_windows();
    }
 }
 
 unsafe extern "C" fn row_detour(root: *mut u8, slots: *const c_void, cx: *const c_void) -> *mut u8 {
    #[cfg(all(windows, x86_desktop))]
    crate::redraw::capture_listed(crate::redraw::Target::WindowRow);
-   let row = *ROW.wait();
-   let built = unsafe { row(root, slots, cx) };
+   let built = unsafe { ROW.function()(root, slots, cx) };
    if !built.is_null() {
       let free = panic::catch_unwind(AssertUnwindSafe(|| unsafe { rearrange(built) }));
       if free.unwrap_or(false) {
          #[cfg(all(windows, x86_desktop))]
-         crate::folders::make_room(None);
+         crate::folders::free_a_slot(None);
          return built;
       }
    }
@@ -1668,15 +1558,10 @@ unsafe extern "C" fn row_detour(root: *mut u8, slots: *const c_void, cx: *const 
       let plain = !turned && !own_bar() && !layout::active();
       let widened = panic::catch_unwind(AssertUnwindSafe(|| unsafe { widen(built, plain) }));
       if widened.is_err() {
-         crate::folders::make_room(None);
+         crate::folders::free_a_slot(None);
       }
    }
    built
-}
-
-#[cfg(all(windows, x86_desktop))]
-pub fn redraw_row() {
-   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::WindowRow]);
 }
 
 #[cfg(all(windows, x86_desktop))]
@@ -1684,7 +1569,7 @@ unsafe fn widen(root: *mut u8, plain: bool) {
    let found = FOUND.get().filter(|_| plain);
    let slot = found.and_then(|found| Some((found, unsafe { bar_style(root, found) }?)));
    let rail = rail_wide();
-   let room = crate::folders::make_room(slot.as_ref().map(|_| rail));
+   let room = crate::folders::free_a_slot(slot.as_ref().map(|_| rail));
    let Some((found, slot)) = slot.filter(|_| room > 0.0) else {
       return;
    };
@@ -1724,14 +1609,13 @@ fn widen_panel(style: &Style, room: f32) {
 }
 
 fn rail_px() -> f32 {
-   let usual = RAIL.get().map_or(0.0, |rail| unsafe { rail() });
-   if flat() { usual } else { usual_bar_px() }
+   if flat() { rail_wide() } else { usual_bar_px() }
 }
 
 fn live_window() -> [f32; 2] {
-   let measured = layout::window_size();
+   let measured = layout::size_of_window();
    #[cfg(windows)]
-   if let Some(live) = crate::system::client_size()
+   if let Some(live) = crate::system::size_inside()
       && measured[0] >= 1.0
       && (live[0] - measured[0]).abs() < LIVE_REACH
       && (live[1] - measured[1]).abs() < LIVE_REACH
@@ -1745,13 +1629,13 @@ fn live_window() -> [f32; 2] {
 
 fn scene(channels: bool) -> Option<Scene> {
    let window = live_window();
-   if window[0] < 1.0 || RAIL.get().is_none() {
+   if window[0] < 1.0 {
       return None;
    }
-   let usual = unsafe { RAIL.get()?() };
+   let usual = usual_rail()?;
    let mut present = [true; ScreenPart::ALL.len()];
    present[ScreenPart::Channels as usize] = channels;
-   present[ScreenPart::Members as usize] = layout::members_shown() && PAGE.get().is_some();
+   present[ScreenPart::Members as usize] = layout::members_shown() && PAGE.is_hooked();
    let tall = |part, otherwise| layout::measured(part).map_or(otherwise, |rect: Rect| rect.tall);
    Some(Scene {
       window,
@@ -1916,17 +1800,6 @@ unsafe fn draw_last_first(node: *mut u8, found: &BodyLayout) {
    }
 }
 
-fn picture_part(id: &[u8]) -> Option<ScreenPart> {
-   Some(match id {
-      b"rail" => ScreenPart::Servers,
-      b"sidebar-nav" => ScreenPart::Channels,
-      PANEL => ScreenPart::Panel,
-      b"title-bar" => ScreenPart::TitleBar,
-      b"composer-area" => ScreenPart::MessageBox,
-      _ => return None,
-   })
-}
-
 #[derive(Default)]
 pub struct Areas {
    list:  [[f32; 4]; ScreenPart::ALL.len()],
@@ -1999,11 +1872,10 @@ pub fn picture_areas() -> Areas {
 fn backing(frame: u32) -> [f32; 4] {
    const NEARLY_SOLID: u32 = 0xFE00_0000;
    if frame != 0 {
-      return argb_to_hsla(frame & !SOLID | NEARLY_SOLID);
+      return argb_as_hsla(frame & !SOLID | NEARLY_SOLID);
    }
-   let [hue, saturation, lightness, _] =
-      crate::mana_theme::color_to_hsla(crate::mana_theme::velacord_palette().raised_back, None);
-   [hue, saturation, lightness, 254.0 / 255.0]
+   let back = crate::mana_theme::velacord_palette().raised_back;
+   faded(crate::mana_theme::color_as_hsla(back), 254.0 / 255.0)
 }
 
 fn window_behind(
@@ -2020,27 +1892,27 @@ fn window_behind(
    ]
 }
 
-fn lay_under(div: &mut RawDiv, corner: [f32; 2], size: [f32; 2], round: f32) {
+fn lay_under(div: &mut BareBox, corner: [f32; 2], size: [f32; 2], round: f32) {
    let frame = surfaces().map_or(0, |surfaces| surfaces.frame);
    if let Some(mut behind) = shield(backing(frame), size, round) {
-      push_any(div, &mut behind);
+      append_any(div, &mut behind);
    }
    let Some(shown) = crate::picture::shown(None) else {
       return;
    };
-   let place = window_behind(corner, layout::window_size(), shown.window_place());
+   let place = window_behind(corner, layout::size_of_window(), shown.window_place());
    if let Some(mut picture) = image_within(
       &shown.url,
       shown.strength,
       size.map(gpui_px),
       place.map(gpui_px),
    ) {
-      push_any(div, &mut picture);
+      append_any(div, &mut picture);
    }
    if frame & SOLID != 0
-      && let Some(mut tint) = shield(argb_to_hsla(frame), size, round)
+      && let Some(mut tint) = shield(argb_as_hsla(frame), size, round)
    {
-      push_any(div, &mut tint);
+      append_any(div, &mut tint);
    }
 }
 
@@ -2050,8 +1922,8 @@ const BAR_SHADOW_PX: f32 = 2.0;
 #[cfg(x86_desktop)]
 pub fn chat_backdrop() -> Option<RawElement> {
    let surfaces = surfaces()?;
-   let mut root = raw_div()?;
-   style_div(&mut root, |style| {
+   let mut root = bare_box()?;
+   dress_box(&mut root, |style| {
       style.lengths(&style.at.size, crate::gpui::share_done(1.0))
    });
    layout::watch_bar(&mut root);
@@ -2060,9 +1932,9 @@ pub fn chat_backdrop() -> Option<RawElement> {
       let size = [bar.wide, bar.tall + BAR_SHADOW_PX];
       lay_under(&mut root, corner, size, 0.0);
       if surfaces.chat >> 24 > 0
-         && let Some(mut tint) = shield(argb_to_hsla(surfaces.chat), size, 0.0)
+         && let Some(mut tint) = shield(argb_as_hsla(surfaces.chat), size, 0.0)
       {
-         push_any(&mut root, &mut tint);
+         append_any(&mut root, &mut tint);
       }
       if layout::piece(ScreenPart::Chat).is_some_and(|piece| piece.pictured)
          && let Some(chat) = layout::rect_of(ScreenPart::Chat)
@@ -2083,11 +1955,11 @@ pub fn chat_backdrop() -> Option<RawElement> {
             size.map(gpui_px),
             place.map(gpui_px),
          ) {
-            push_any(&mut root, &mut picture);
+            append_any(&mut root, &mut picture);
          }
       }
    }
-   div_any(root)
+   box_as_any(root)
 }
 
 #[cfg(x86_desktop)]
@@ -2096,20 +1968,20 @@ pub fn frame_color() -> Option<[f32; 4]> {
 }
 
 fn shield(color: [f32; 4], size: [f32; 2], round: f32) -> Option<RawElement> {
-   let mut shield = raw_div()?;
-   style_div(&mut shield, |style| {
+   let mut shield = bare_box()?;
+   dress_box(&mut shield, |style| {
       style.set(style.at.position, ABSOLUTE);
       style.lengths(&[style.at.inset[0], style.at.inset[3]], gpui_px(0.0));
       style.length(style.at.size[0], gpui_px(size[0]));
       style.length(style.at.size[1], gpui_px(size[1]));
       style.lengths(&style.at.border.corners, gpui_px(round));
-      style.solid_background(color);
+      style.plain_ground(color);
    });
    crate::modal::block_mouse(&mut shield);
-   div_any(shield)
+   box_as_any(shield)
 }
 
-fn shape(div: &mut RawDiv, part: ScreenPart) {
+fn shape(div: &mut BareBox, part: ScreenPart) {
    let Some(piece) = layout::piece(part) else {
       return;
    };
@@ -2134,7 +2006,7 @@ fn shape(div: &mut RawDiv, part: ScreenPart) {
       );
    }
    if let Some(round) = round {
-      style_div(div, |style| {
+      dress_box(div, |style| {
          style.lengths(&style.at.border.corners, gpui_px(round))
       });
    }
@@ -2148,7 +2020,7 @@ fn shape(div: &mut RawDiv, part: ScreenPart) {
          }
       }
    {
-      push_any(div, &mut picture);
+      append_any(div, &mut picture);
    }
 }
 
@@ -2171,15 +2043,15 @@ fn put(style: &Style, rect: Option<Rect>, origin: [f32; 2]) {
    }
 }
 
-fn place_part(div: &mut RawDiv, id: &[u8], solved: &Solved) {
+fn place_part(div: &mut BareBox, id: &[u8], solved: &Solved) {
    match id {
       b"title-bar" => {
          let rect = solved.rect(ScreenPart::TitleBar).unwrap_or(Rect {
             top: OUTSIDE,
-            wide: layout::window_size()[0],
+            wide: layout::size_of_window()[0],
             ..Rect::default()
          });
-         style_div(div, |style| {
+         dress_box(div, |style| {
             let [top, _, bottom, left] = style.at.margin;
             style.length(top, gpui_px(rect.top));
             style.length(bottom, gpui_px(-rect.top));
@@ -2193,7 +2065,7 @@ fn place_part(div: &mut RawDiv, id: &[u8], solved: &Solved) {
       PANEL => {
          if let Some(rect) = solved.rect(ScreenPart::Panel) {
             let wide = gpui_px(2.0f32.mul_add(-PANEL_MARGIN, rect.wide));
-            style_div(div, |style| {
+            dress_box(div, |style| {
                style.lengths(
                   &[style.at.size[0], style.at.min_size[0], style.at.max_size[0]],
                   wide,
@@ -2203,8 +2075,8 @@ fn place_part(div: &mut RawDiv, id: &[u8], solved: &Solved) {
       },
       b"window-controls" => {
          let title = solved.rect(ScreenPart::TitleBar);
-         let right = layout::window_size()[0];
-         style_div(div, |style| {
+         let right = layout::size_of_window()[0];
+         dress_box(div, |style| {
             let [top, side, ..] = style.at.margin;
             style.length(top, gpui_px(title.map_or(0.0, |title| title.top)));
             style.length(
@@ -2215,10 +2087,10 @@ fn place_part(div: &mut RawDiv, id: &[u8], solved: &Solved) {
       },
       b"rail" if solved.flat() => {
          if let Some(bar) = solved.rect(ScreenPart::Servers) {
-            style_div(div, |style| {
+            dress_box(div, |style| {
                style.length(style.at.max_size[1], gpui_px(bar.tall));
-               style.set(style.at.overflow.x, OVERFLOW_HIDDEN);
-               style.set(style.at.overflow.y, OVERFLOW_HIDDEN);
+               style.set(style.at.overflow.x, CLIPS_OVERFLOW);
+               style.set(style.at.overflow.y, CLIPS_OVERFLOW);
             });
          }
       },
@@ -2226,7 +2098,7 @@ fn place_part(div: &mut RawDiv, id: &[u8], solved: &Solved) {
       b"member-list-aside" => {
          if let Some(rect) = layout::rect_of(ScreenPart::Members) {
             let round = layout::piece(ScreenPart::Members).and_then(|piece| piece.round);
-            style_div(div, |style| {
+            dress_box(div, |style| {
                if members_out() {
                   style.length(style.at.min_size[0], gpui_px(rect.wide));
                }
@@ -2245,7 +2117,7 @@ fn place_part(div: &mut RawDiv, id: &[u8], solved: &Solved) {
                && matches!(piece.place, ScreenPlace::Docked(dock) if dock.edge == Edge::Top)
          });
          if let Some(message) = solved.rect(ScreenPart::MessageBox).filter(|_| docked_up) {
-            style_div(div, |style| {
+            dress_box(div, |style| {
                style.length(style.at.padding[0], gpui_px(message.tall))
             });
          }
@@ -2262,9 +2134,9 @@ fn members_origin(solved: &Solved) -> [f32; 2] {
    [chat.right(), chat.top + HEADER_HEIGHT]
 }
 
-fn place_message(div: &mut RawDiv, solved: &Solved) {
+fn place_message(div: &mut BareBox, solved: &Solved) {
    if layout::is_hidden(ScreenPart::MessageBox) {
-      style_div(div, |style| put(style, None, [0.0; 2]));
+      dress_box(div, |style| put(style, None, [0.0; 2]));
       return;
    }
    let (Some(rect), Some(pane)) = (
@@ -2274,7 +2146,7 @@ fn place_message(div: &mut RawDiv, solved: &Solved) {
       return;
    };
    let flows = close(rect.bottom(), pane.bottom()) && !layout::is_free(ScreenPart::MessageBox);
-   style_div(div, |style| {
+   dress_box(div, |style| {
       if flows {
          style.length(style.at.margin[3], gpui_px(rect.left - pane.left));
       } else {
@@ -2308,15 +2180,15 @@ unsafe fn turn(root: *mut u8, servers: bool, channels: bool) {
       };
       unsafe { styled(root, found, |style| style.set(style.at.flex.direction, way)) };
       if let Some(bar) = unsafe { bar_style(root, found) } {
-         bar.length(bar.at.size[0], crate::gpui::W_FULL);
-         bar.length(bar.at.size[1], gpui_px(bar_px()));
+         bar.length(bar.at.size[0], crate::gpui::FULL_WIDTH);
+         bar.length(bar.at.size[1], gpui_px(bar_height()));
          bar.float(bar.at.flex.shrink, 0.0);
       }
       if let Some(&column) = unsafe { children(root, found) }.last() {
          unsafe {
             styled(column, found, |style| {
-               style.length(style.at.size[1], crate::gpui::W_FULL);
-               style.length(style.at.size[0], crate::gpui::W_FULL);
+               style.length(style.at.size[1], crate::gpui::FULL_WIDTH);
+               style.length(style.at.size[0], crate::gpui::FULL_WIDTH);
                style.length(style.at.min_size[1], gpui_px(0.0));
                style.float(style.at.flex.shrink, 1.0);
             })
@@ -2336,17 +2208,17 @@ unsafe fn turn(root: *mut u8, servers: bool, channels: bool) {
          })
       };
    }
-   let rail = RAIL.get().map_or(0.0, |rail| unsafe { rail() });
+   let rail = rail_wide();
    for child in unsafe { children(body, found) } {
       let _ = unsafe {
          styled(child, found, |style| {
-            place_panel(style, servers, channels, rail)
+            put_panel(style, servers, channels, rail)
          })
       };
    }
 }
 
-fn place_panel(style: &Style, servers: bool, channels: bool, rail: f32) {
+fn put_panel(style: &Style, servers: bool, channels: bool, rail: f32) {
    if style.read(style.at.position) != ABSOLUTE {
       return;
    }
@@ -2355,7 +2227,7 @@ fn place_panel(style: &Style, servers: bool, channels: bool, rail: f32) {
       style.length(bottom, style.read_length(right));
       style.length(
          style.at.size[1],
-         gpui_px(HEADER_HEIGHT + panel_height() + 2.0 * PANEL_MARGIN),
+         gpui_px(HEADER_HEIGHT + height_of_panel() + 2.0 * PANEL_MARGIN),
       );
    }
    let reach = gpui_px(if !flat() && servers == channels {
@@ -2422,7 +2294,7 @@ unsafe fn bar_style(root: *mut u8, found: &BodyLayout) -> Option<Style> {
       return None;
    }
    let style = Style::over(unsafe { held.add(found.shared) })?;
-   let usual = unsafe { RAIL.get()?() };
+   let usual = usual_rail()?;
    px_of(style.read_length(style.at.size[0]))
       .is_some_and(|wide| {
          [usual, (usual * icons()).round()]

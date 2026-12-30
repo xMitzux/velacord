@@ -1,6 +1,5 @@
 use std::{
    borrow::Cow,
-   cell::RefCell,
    collections::HashMap,
    hash::{
       DefaultHasher,
@@ -20,23 +19,23 @@ use velacord_sdk::{
 use crate::{
    Options,
    copies,
+   entry_left_out,
    excluded,
-   excluded_entry,
    memory::{
       Change,
       Disk,
       Entries,
       Entry,
       File,
-      has_history,
-      last_at,
+      keeps_history,
+      when_last,
    },
 };
 
 pub const PREFIX: &str = "history:";
 const MOST_ROWS: usize = 512;
 const MOST_BYTES: usize = 1_000_000;
-const DAY_MS: f64 = 86_400_000.0;
+const ONE_DAY: f64 = 86_400_000.0;
 const USUAL_DAYS: f64 = 30.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -85,7 +84,7 @@ impl Row {
          bot:        self.bot.or(fits.map(|copy| copy.bot)),
          message:    self.message.filter(|_| fits.is_some()),
       };
-      has_history(&entry).then_some((self.id, entry))
+      keeps_history(&entry).then_some((self.id, entry))
    }
 }
 
@@ -98,7 +97,7 @@ fn oldest_allowed(days: f64, now: u64) -> u64 {
    if days == 0.0 {
       return 0;
    }
-   now.saturating_sub((days * DAY_MS) as u64)
+   now.saturating_sub((days * ONE_DAY) as u64)
 }
 
 struct SavedText {
@@ -112,8 +111,8 @@ struct List {
    rows: HashMap<u64, SavedText>,
 }
 
-thread_local! {
-   static LAST: RefCell<List> = RefCell::default();
+velacord_sdk::memory! {
+   LAST: List;
 }
 
 fn fingerprint(entry: &Entry) -> u64 {
@@ -134,8 +133,8 @@ impl List {
    fn next(&self, entries: &Entries, oldest: u64, allowed: impl Fn(&Entry) -> bool) -> Self {
       let mut newest = entries
          .iter()
-         .filter(|(_, entry)| has_history(entry) && last_at(entry) >= oldest && allowed(entry))
-         .map(|(id, entry)| (last_at(entry), *id, entry))
+         .filter(|(_, entry)| keeps_history(entry) && when_last(entry) >= oldest && allowed(entry))
+         .map(|(id, entry)| (when_last(entry), *id, entry))
          .collect::<Vec<_>>();
       newest.sort_unstable_by_key(|(at, id, _)| std::cmp::Reverse((*at, *id)));
       let mut size = 1;
@@ -199,7 +198,7 @@ impl Disk for Saved<'_> {
             row.entry(copy)
          })
          .filter(|(_, entry)| {
-            last_at(entry) >= oldest
+            when_last(entry) >= oldest
                && !excluded(self.0, entry.bot, entry.author, entry.channel, entry.guild)
          })
          .collect()
@@ -210,7 +209,7 @@ impl Disk for Saved<'_> {
          return true;
       }
       let oldest = oldest_allowed(self.0.days_to_keep, app::clock());
-      let allowed = |entry: &Entry| !excluded_entry(self.0, entry, Some(account));
+      let allowed = |entry: &Entry| !entry_left_out(self.0, entry, Some(account));
       let list = LAST.with_borrow(|last| last.next(entries, oldest, allowed));
       let saved = if list.rows.is_empty() {
          store::forget(&key(account));
@@ -288,7 +287,7 @@ mod tests {
    #[test]
    fn a_full_row_comes_back_the_way_it_was_saved() {
       let (id, entry) = row().entry(about(row().id, 333, false)).unwrap();
-      assert_eq!(last_at(&entry), 1_766_700_100_000);
+      assert_eq!(when_last(&entry), 1_766_700_100_000);
       let saved = list(&Entries::from([(id, entry)]), 0, |_| true).unwrap();
       let copy = COPY.replace('"', "\\\"");
       assert_eq!(

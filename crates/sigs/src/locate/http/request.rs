@@ -12,11 +12,11 @@ use iced_x86::{
 use phoenix_hook::arm64::Insn;
 
 use super::{
-   BODY_SIZE,
+   BODY_BYTES,
    BodyLayout,
    HEADERS_SIZE,
-   RequestLayout,
-   STRING_SIZE,
+   STRING_BYTES,
+   ShapeOfRequest,
 };
 use crate::{
    Found,
@@ -82,7 +82,7 @@ struct Reader<'ix> {
    compared:   BTreeMap<(usize, u64), HashSet<u64>>,
 }
 
-pub(super) fn request_layout(ix: &CodeMap<'_>, steps: &[Step]) -> Found<RequestLayout> {
+pub(super) fn shape_of_request(ix: &CodeMap<'_>, steps: &[Step]) -> Found<ShapeOfRequest> {
    let mut reader = Reader::new(ix)?;
    for at in 0..steps.len() {
       reader.read(steps, at);
@@ -134,13 +134,13 @@ impl<'ix> Reader<'ix> {
 
    fn read(&mut self, steps: &[Step], at: usize) {
       let step = &steps[at];
-      if self.copies_headers(step) {
+      if self.duplicates_headers(step) {
          self.named.get_or_insert(self.called);
       }
       if flow::calls(step) {
          self.called = self.method_url.map(|reg| self.field_behind(reg));
          self.blocks.clear();
-         if !flow::probes_stack(self.ix.isa, steps, at) {
+         if !flow::checks_stack(self.ix.isa, steps, at) {
             self.vectors = [None; 32];
             for reg in 0..32 {
                if self.ix.isa.caller_saved() & 1 << reg != 0 {
@@ -155,7 +155,7 @@ impl<'ix> Reader<'ix> {
       self.advance(step);
    }
 
-   fn copies_headers(&self, step: &Step) -> bool {
+   fn duplicates_headers(&self, step: &Step) -> bool {
       const RSI: Reg = 6;
       const RCX: Reg = 1;
       let isa = self.ix.isa;
@@ -253,7 +253,7 @@ impl<'ix> Reader<'ix> {
       for (reg, place) in step.op.loads() {
          let from = self.at(place);
          self.reach(from, place.size);
-         if isa.zero() != Some(reg) {
+         if !isa.is_zero(Value::Reg(reg)) {
             set(reg, match from {
                Some(Held::Request(at)) => Some(Held::Word(at)),
                Some(Held::Stack(slot)) => self.stack.get(&slot).copied(),
@@ -318,7 +318,7 @@ impl<'ix> Reader<'ix> {
       }
    }
 
-   fn layout(self) -> Found<RequestLayout> {
+   fn layout(self) -> Found<ShapeOfRequest> {
       const DISPATCH: usize = 2;
       let Some([Some(method), Some(url)]) = self.named else {
          return Err(format!(
@@ -335,9 +335,9 @@ impl<'ix> Reader<'ix> {
       let size = self.end.next_multiple_of(8);
       let mut fields = [
          (0, HEADERS_SIZE),
-         (body, BODY_SIZE),
-         (url, STRING_SIZE),
-         (method, STRING_SIZE),
+         (body, BODY_BYTES),
+         (url, STRING_BYTES),
+         (method, STRING_BYTES),
          (size, 0),
       ];
       fields[..4].sort_unstable();
@@ -347,7 +347,7 @@ impl<'ix> Reader<'ix> {
             "the request's fields do not fit its {size:#x} bytes: {fields:x?}"
          ));
       }
-      Ok(RequestLayout {
+      Ok(ShapeOfRequest {
          bytes: size,
          body: BodyLayout { at: body, empty },
          url,

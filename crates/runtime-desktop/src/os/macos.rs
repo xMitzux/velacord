@@ -15,8 +15,8 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::TapKeys;
 use phoenix_sigs::locate::macos::{
-   RELAUNCH_SCRIPT,
    RestartWay,
+   SCRIPT_TO_COME_BACK,
    relaunch,
 };
 
@@ -26,6 +26,7 @@ use crate::{
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
 };
 
@@ -43,7 +44,7 @@ unsafe extern "C" {
    ) -> *mut u8;
 }
 
-pub fn tap_modifiers() -> TapKeys {
+pub fn modifiers_held() -> TapKeys {
    const HARDWARE: i32 = 1;
    const SHIFT: u64 = 1 << 17;
    const COMMAND: u64 = 1 << 20;
@@ -56,44 +57,46 @@ pub fn tap_modifiers() -> TapKeys {
 }
 
 pub fn force_redraw(_: usize) {
-   phoenix_ui_desktop::redraw_windows();
+   phoenix_ui_desktop::repaint_windows();
 }
 
 pub fn system() -> String {
-   let mut text = [0; 32];
-   let mut len = text.len();
-   let failed = unsafe {
-      libc::sysctlbyname(
-         c"kern.osproductversion".as_ptr(),
-         text.as_mut_ptr().cast(),
-         &raw mut len,
-         ptr::null_mut(),
-         0,
-      )
-   };
+   let mut text = [0_u8; 32];
+   let mut room = text.len();
+   let (name, place) = (c"kern.osproductversion".as_ptr(), text.as_mut_ptr().cast());
+   let failed = unsafe { libc::sysctlbyname(name, place, &raw mut room, ptr::null_mut(), 0) };
    let version = CStr::from_bytes_until_nul(&text).ok();
    let version = version.filter(|_| failed == 0).unwrap_or_default();
    format!("macOS {}", version.to_string_lossy())
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   match located::get("macos::relaunch", || relaunch(ix)) {
-      Ok(RestartWay::Script(at)) => replace_script(image, at),
-      Ok(RestartWay::Helper(_)) => replace_helper(image),
-      Err(err) => log::warn!("relaunch: {err}, an update restarts without Velacord"),
+   let way = located::get("macos::relaunch", || relaunch(ix));
+   let replaced = match way.or_warn(
+      "relaunch",
+      "after an update Discord starts without Velacord",
+   ) {
+      Some(RestartWay::Script(at)) => replace_script(image, at),
+      Some(RestartWay::Helper(_)) => replace_helper(image),
+      None => return,
+   };
+   match replaced {
+      Ok(news) => log::info!("relaunch: {news}"),
+      Err(err) => log::warn!("relaunch: {err}"),
    }
 }
 
-fn replace_script(image: &Image<'static>, at: usize) {
-   const OURS: &[u8] =
-      br#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${VELACORD:-$1}";rm -rf "$2""#;
+type Replaced = Result<&'static str, String>;
 
-   let mut script = OURS.to_vec();
-   script.resize(RELAUNCH_SCRIPT.len(), b' ');
-   match unsafe { image.write_code(at, &script) } {
-      Ok(()) => log::info!("relaunch: Discord's updater restarts through Velacord"),
-      Err(err) => log::warn!("relaunch: {err}"),
-   }
+fn replace_script(image: &Image<'static>, at: usize) -> Replaced {
+   const LEN: usize = SCRIPT_TO_COME_BACK.len();
+   const OURS: &str =
+      r#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${VELACORD:-$1}";rm -rf "$2""#;
+   const { assert!(OURS.len() <= LEN) };
+
+   let script = format!("{OURS:<LEN$}");
+   unsafe { image.write_code(at, script.as_bytes()) }.map_err(|err| err.to_string())?;
+   Ok("Discord's updater now starts Velacord")
 }
 
 pub fn image_base(image: &Image<'_>) -> usize {
@@ -133,32 +136,25 @@ fn imports(image: &Image<'static>) -> Option<(usize, usize)> {
    unsafe { import_table(ptr::with_exposed_provenance(header)) }
 }
 
-fn replace_helper(image: &Image<'static>) {
-   if env::var_os("VELACORD").is_none() {
-      log::warn!("relaunch: no VELACORD launcher, an update restarts without Velacord");
-      return;
+fn replace_helper(image: &Image<'static>) -> Replaced {
+   env::var_os("VELACORD")
+      .ok_or("no launcher in VELACORD, after an update Discord starts without it")?;
+   let got =
+      imports(image).ok_or("no __got in Discord, after an update it starts without Velacord")?;
+   let [system, ours] = [libc::posix_spawnp, on_spawn].map(|spawn: Spawn| address_of(spawn));
+   let mut slots = Vec::new();
+   for slot in (got.0..got.0 + got.1).step_by(WORD) {
+      if image.one_word_from(slot) == Some(system) {
+         slots.push((slot, ours));
+      }
    }
-   let Some((start, len)) = imports(image) else {
-      log::warn!("relaunch: Discord has no __got, an update restarts without Velacord");
-      return;
-   };
-   let system = address_of(libc::posix_spawnp as Spawn);
-   let ours = address_of(on_spawn as Spawn);
-   let slots = (start..start + len)
-      .step_by(WORD)
-      .filter(|&slot| image.read_usize(slot) == Some(system))
-      .map(|slot| (slot, ours))
-      .collect::<Vec<_>>();
    if slots.is_empty() {
-      log::warn!(
-         "relaunch: Discord doesn't import posix_spawnp, an update restarts without Velacord"
+      return Err(
+         "posix_spawnp isn't imported, after an update Discord starts without Velacord".to_owned(),
       );
-      return;
    }
-   match unsafe { image.swap_words(&slots) } {
-      Ok(_) => log::info!("relaunch: Discord's relaunch helper restarts through Velacord"),
-      Err(err) => log::warn!("relaunch: {err}"),
-   }
+   unsafe { image.exchange_words(&slots) }.map_err(|err| err.to_string())?;
+   Ok("Discord's helper now starts Velacord")
 }
 
 unsafe extern "C" fn on_spawn(
@@ -181,7 +177,7 @@ unsafe extern "C" fn on_spawn(
       [shell, option, script, discord, ptr::null_mut()]
    });
    let (file, arguments) = waiter.as_ref().map_or((file, arguments), |waiter| {
-      log::info!("relaunch: Discord restarts through Velacord's launcher");
+      log::info!("relaunch: Velacord's launcher takes over");
       (SHELL.as_ptr(), waiter.as_ptr())
    });
    unsafe { libc::posix_spawnp(pid, file, actions, attributes, arguments, environment) }

@@ -1,43 +1,36 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Message,
    Spot,
    Trouble,
    app,
    build,
-   events::{
-      self,
-      Only,
-   },
+   clock,
+   events,
+   events::Only,
+   marks,
    marks::{
-      self,
       Drawing,
       Place,
    },
+   menus,
    menus::{
-      self,
       Choice,
       Menu,
       On,
       Row,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-      Switch,
-   },
+   options,
+   options::OptionRow,
    past,
+   screen,
    screen::{
-      self,
       Note,
       Shown,
       Slot,
    },
    store,
+   view,
    view::{
-      self,
       Align,
       ButtonLook,
       Gap,
@@ -50,12 +43,8 @@ use velacord_sdk::{
 
 const REPORT_KEY: &str = "report";
 const FIRST_CHECK_MS: u32 = 20_000;
-const DAY_MS: i64 = 86_400_000;
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
 const OPEN: &str = "open";
-const CHECK_NOW: &str = "checkNow";
+const LOOK_NOW: &str = "checkNow";
 const FIXED_TOO: &str = "fixedToo";
 const NOTIFY_PROBLEMS: &str = "notifyProblems";
 const PROBE_TAG: u32 = 900;
@@ -78,10 +67,10 @@ const DECORATIONS: [(Place, &str); 9] = [
    (Place::MessageContentMarkup, "Message formatting"),
    (Place::MessageHeader, "Message headers"),
    (Place::MessageText, "Message text"),
-   (Place::MemberName, "Names in the member list"),
+   (Place::MemberName, "Next to names in the member list"),
    (Place::AuthorName, "Names in chat"),
-   (Place::ChannelStart, "Channel list icons"),
-   (Place::ChannelEnd, "Channel list badges"),
+   (Place::ChannelStart, "Icons in the channel list"),
+   (Place::ChannelEnd, "Badges in the channel list"),
    (Place::ServerTooltip, "Server tooltips"),
 ];
 
@@ -118,7 +107,7 @@ struct Report {
 
 const WORKS: &str = "works";
 const MISSING: &str = "missing";
-const ELSEWHERE: &str = "not on this device";
+const ELSEWHERE: &str = "missing on this device";
 
 struct Page {
    _mounted: Shown,
@@ -126,9 +115,9 @@ struct Page {
    content:  Option<Node>,
 }
 
-thread_local! {
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static RUNNING: RefCell<bool> = const { RefCell::new(false) };
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
+   RUNNING: bool;
 }
 
 fn status_of<T>(result: Result<T, Trouble>) -> &'static str {
@@ -156,25 +145,12 @@ fn surface(id: &str, name: &str, status: &str) -> Surface {
 fn empty_column() -> Result<Node, Trouble> {
    Node::new(
       PROBE_TAG,
-      &Part::Column(Stack {
-         gap:   Gap::None,
-         align: Align::Start,
-         wraps: false,
-      }),
+      &Part::Column(Stack::new(Gap::None, Align::Start)),
    )
 }
 
 fn hidden_row(label: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   None,
-         danger: false,
-      },
-      order:      -1000,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+   Row::of(Choice::new(label)).at(-1000).asking()
 }
 
 async fn probe() -> Vec<Surface> {
@@ -330,50 +306,12 @@ async fn check(announce: bool) {
    refresh_page();
 }
 
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn civil_from_days(days: i64) -> (i64, usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
-}
-
-fn stamp(at: u64) -> String {
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   let local = i64::try_from(at).unwrap_or(0) + offset;
-   let (year, month, day) = civil_from_days(local.div_euclid(DAY_MS));
-   let month_name = MONTHS.get(month).copied().unwrap_or("");
-   let ms = local.rem_euclid(DAY_MS);
-   format!(
-      "{day} {month_name} {year}, {:02}:{:02}",
-      ms / 3_600_000,
-      ms / 60_000 % 60
-   )
-}
-
 fn report_text(report: &Report) -> String {
    let mut lines = vec![
       format!(
          "Velacord {}, checked {}",
          report.version,
-         stamp(report.checked)
+         clock::short_stamp(report.checked)
       ),
       String::new(),
    ];
@@ -402,9 +340,9 @@ fn fill(content: &Node, report: Option<&Report>) {
       content,
       build::text(
          &format!(
-            "Velacord {} \u{b7} checked {}",
+            "Velacord {} \u{b7} looked at {}",
             report.version,
-            stamp(report.checked)
+            clock::short_stamp(report.checked)
          ),
          Lettering::Quiet,
       ),
@@ -426,7 +364,7 @@ fn fill(content: &Node, report: Option<&Report>) {
          content.put(&card, None);
       }
    } else {
-      if let Some(card) = build::card(Some("Not found anymore"), Some(RED)) {
+      if let Some(card) = build::card(Some("It's gone"), Some(RED)) {
          for item in &missing {
             if let Some(line) = build::row(0, Gap::Small) {
                build::add(&line, build::text(&item.name, Lettering::Normal));
@@ -504,42 +442,35 @@ fn open_report() {
    }
 }
 
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:     OPEN.to_owned(),
-         title:   "Open update report".to_owned(),
-         about:   Some("See which parts of Discord Velacord found at the last check.".to_owned()),
-         control: Control::Button(None),
-      },
-      OptionRow {
-         key:     CHECK_NOW.to_owned(),
-         title:   "Check now".to_owned(),
-         about:   Some("Look for the parts again without restarting Discord.".to_owned()),
-         control: Control::Button(None),
-      },
-      OptionRow {
-         key:     NOTIFY_PROBLEMS.to_owned(),
-         title:   "Notify problems".to_owned(),
-         about:   Some(
+      OptionRow::button([
+         OPEN,
+         "Open update report",
+         "See which parts of Discord Velacord found at the last check.",
+      ]),
+      OptionRow::button([
+         LOOK_NOW,
+         "Check now",
+         "Look for the parts again without restarting Discord.",
+      ]),
+      OptionRow::switch(
+         [
+            NOTIFY_PROBLEMS,
+            "Notify problems",
             "Show a notice when a part of Discord that Velacord hooks into breaks, e.g. after a \
-             Discord update."
-               .to_owned(),
-         ),
-         control: Control::Switch(Switch {
-            on:    true,
-            holds: None,
-         }),
-      },
-      OptionRow {
-         key:     FIXED_TOO.to_owned(),
-         title:   "Tell me when things work again".to_owned(),
-         about:   Some("Also notify you when a part that was missing is found again.".to_owned()),
-         control: Control::Switch(Switch {
-            on:    true,
-            holds: None,
-         }),
-      },
+             Discord update.",
+         ],
+         true,
+      ),
+      OptionRow::switch(
+         [
+            FIXED_TOO,
+            "Tell me when things work again",
+            "Also notify you when a part that was missing is found again.",
+         ],
+         true,
+      ),
    ]);
 }
 
@@ -552,7 +483,7 @@ struct UpdateWatcher;
 )]
 impl Plugin for UpdateWatcher {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       app::later(0u32, 0);
       Ok(())
    }
@@ -565,7 +496,7 @@ impl Plugin for UpdateWatcher {
    async fn pressed(key: String) {
       match key.as_str() {
          OPEN => open_report(),
-         CHECK_NOW => check(true).await,
+         LOOK_NOW => check(true).await,
          _ => {},
       }
    }

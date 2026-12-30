@@ -101,35 +101,35 @@ mod tests {
 
    #[test]
    fn pictures_come_from_known_hosts_only() {
-      for good in [
-         "https://velacord.dev/badges/owner.png",
-         "HTTPS://velacord.dev/badges/owner.png",
-         "https://velacord.dev:443/a.png",
-         "https://velacord.dev?a",
-         "https://badges.equicord.org/a.png",
-         "https://a.b.equicord.org/a@b.png",
-         "https://codeberg.org#a",
-      ] {
-         assert!(allowed(good), "{good}");
-      }
-      for bad in [
-         "",
-         "https://",
-         "http://velacord.dev/a.png",
-         "https://velacord.dev",
-         "https://velacord.dev:x@other.site/a.png",
-         "https://velacord.dev@other.site/a.png",
-         "https://velacord.dev.other.site/a.png",
-         "https://notvelacord.dev/a.png",
-         "https://equicord.org/a.png",
-         "https://.equicord.org/a.png",
-         "https://notequicord.org/a.png",
-         "https://other.site\\.equicord.org/a.png",
-         "https://example.com/https://velacord.dev/a.png",
-         "\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}",
-      ] {
-         assert!(!allowed(bad), "{bad}");
-      }
+      let wrong = |list: &str, wanted: bool| {
+         let mut links = list.lines().map(str::trim);
+         links
+            .find(|link| allowed(link) != wanted)
+            .map(str::to_owned)
+      };
+      let known = "https://velacord.dev/badges/owner.png
+                   HTTPS://velacord.dev/badges/owner.png
+                   https://velacord.dev:443/a.png
+                   https://velacord.dev?a
+                   https://badges.equicord.org/a.png
+                   https://a.b.equicord.org/a@b.png
+                   https://codeberg.org#a";
+      let other = "
+                   https://
+                   http://velacord.dev/a.png
+                   https://velacord.dev
+                   https://velacord.dev:x@other.site/a.png
+                   https://velacord.dev@other.site/a.png
+                   https://velacord.dev.other.site/a.png
+                   https://notvelacord.dev/a.png
+                   https://equicord.org/a.png
+                   https://.equicord.org/a.png
+                   https://notequicord.org/a.png
+                   https://other.site\\.equicord.org/a.png
+                   https://example.com/https://velacord.dev/a.png
+                   \u{e4}\u{e4}\u{e4}\u{e4}\u{e4}";
+      assert_eq!(wrong(known, true), None);
+      assert_eq!(wrong(other, false), None);
    }
 
    #[test]
@@ -143,25 +143,12 @@ mod tests {
 
    #[test]
    fn only_moving_pictures_get_a_second_address() {
-      assert_eq!(
-         moving_address("a.gif").as_deref(),
-         Some("https://cdn.discordapp.com/badge-icons/phx_u_612e676966.gif")
-      );
-      for moving in [
-         "https://a/b.WEBP?size=128",
-         "https://a/b.gif#c",
-         "https://a/b.webp/c.gif",
-      ] {
-         assert!(moving_address(moving).is_some(), "{moving}");
-      }
-      for still in [
-         "https://a/b.png",
-         "https://a/b.gifs",
-         "https://a/b.webp/c.png",
-         "",
-      ] {
-         assert_eq!(moving_address(still), None);
-      }
+      let address = "https://cdn.discordapp.com/badge-icons/phx_u_612e676966.gif";
+      assert_eq!(moving_address("a.gif").as_deref(), Some(address));
+      let moves = |end: &str| moving_address(&format!("https://a/{end}")).is_some();
+      assert!(moves("b.WEBP?size=128") && moves("b.gif#c") && moves("b.webp/c.gif"));
+      assert!(!moves("b.png") && !moves("b.gifs") && !moves("b.webp/c.png"));
+      assert_eq!(moving_address(""), None);
    }
 
    #[test]

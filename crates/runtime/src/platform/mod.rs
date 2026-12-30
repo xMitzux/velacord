@@ -12,13 +12,14 @@ use phoenix_hook::image::Image;
 use serde_json::Value as Json;
 
 use crate::{
-   account::FrontAccount,
+   account::AccountInFront,
    discord::{
       ApiFault,
       AppConsent,
    },
    fetch::{
-      FetchError,
+      FetchTrouble,
+      Headers,
       Request,
       Response,
    },
@@ -31,10 +32,10 @@ use crate::{
    remote,
    store::{
       Rows,
-      StoreError,
+      StoreTrouble,
    },
    update::{
-      LoaderUpdates,
+      CoreUpdates,
       Slot,
       Update,
    },
@@ -59,7 +60,7 @@ pub use self::{
 };
 
 #[derive(Clone, Debug)]
-pub enum SoundSource {
+pub enum WhereSoundIs {
    File(PathBuf),
    Bytes(Vec<u8>),
 }
@@ -87,8 +88,6 @@ pub struct BannerImage<'a> {
    pub url:   &'a str,
 }
 
-type Headers = Vec<(String, String)>;
-
 macro_rules! refused_unless_built {
    ($(fn $name:ident($($arg:ident: $kind:ty),*) -> Result<$good:ty, $why:ty>;)*) => {$(
       fn $name(&self, $(_: $kind),*) -> Result<$good, $why> {
@@ -106,8 +105,8 @@ macro_rules! nothing_unless_built {
 }
 
 pub trait Platform: Sync {
-   fn send(&self, request: &Request) -> Result<Response, FetchError>;
-   fn query(&self, file: &Path, sql: &str, values: &[String]) -> Result<Rows, StoreError>;
+   fn send(&self, request: &Request) -> Result<Response, FetchTrouble>;
+   fn query(&self, file: &Path, sql: &str, values: &[String]) -> Result<Rows, StoreTrouble>;
    fn discord(
       &self,
       method: &str,
@@ -133,16 +132,16 @@ pub trait Platform: Sync {
       (consts::OS, consts::ARCH)
    }
 
-   fn front_account(&self) -> FrontAccount {
-      FrontAccount::Untracked
+   fn account_in_front(&self) -> AccountInFront {
+      AccountInFront::Untracked
    }
 
-   fn loader_updates(&self) -> LoaderUpdates {
-      LoaderUpdates::ByHand
+   fn core_updates(&self) -> CoreUpdates {
+      CoreUpdates::ByHand
    }
 
-   fn loader_update_hint(&self) -> &'static str {
-      "restart Velacord to update"
+   fn hint_on_core_update(&self) -> &'static str {
+      "start Velacord again to get the update"
    }
 
    fn stream_text(&self, _: u64, _: String) -> Result<(), StreamRefusal> {
@@ -159,47 +158,47 @@ pub trait Platform: Sync {
       fn resend_voice_state() -> bool;
       fn resend_presence() -> bool;
       fn rewritten(original: String, shown: String);
-      fn drawn_message(message: u64) -> Option<Arc<str>>;
+      fn message_on_screen(message: u64) -> Option<Arc<str>>;
       fn here() -> Here;
 
-      fn before_plugins(home: &Path);
-      fn plugins_changed();
+      fn ahead_of_plugins(home: &Path);
+      fn plugin_list_changed();
       fn plugin_stopped(plugin: &str);
-      fn update_loader(slot: Slot, version: &str, update: &Update);
-      fn discord_build() -> Option<String>;
+      fn renew_core(slot: Slot, version: &str, update: &Update);
+      fn build_of_discord() -> Option<String>;
       fn about() -> Vec<(&'static str, String)>;
       fn logged(target: &str);
       fn route(request: &remote::Request) -> Option<remote::Reply>;
       fn routes() -> &'static str;
 
       fn banner(plugin: &str, title: &str, body: Option<&str>, sticky: bool, picture: Option<BannerImage<'_>>);
-      fn update_button(id: u64, button: &ButtonParts);
+      fn refresh_button(id: u64, button: &ButtonParts);
       fn unmount(id: u64);
-      fn remove_shortcut(id: u64);
-      fn show_user_panel(id: u64, panel: Option<&PanelSpec>);
-      fn remove_user_panel(id: u64);
-      fn update_page(id: u64, page: &PageSpec);
-      fn close_page(id: u64);
+      fn free_shortcut(id: u64);
+      fn put_panel_up(id: u64, panel: Option<&PanelPlan>);
+      fn take_panel_down(id: u64);
+      fn refresh_page(id: u64, page: &PagePlan);
+      fn take_page_down(id: u64);
 
-      fn command_removed(id: u64);
+      fn plugin_command_left(id: u64);
       fn hints_removed(id: u64);
       fn pickers(picker: Picker, on: bool);
-      fn action_removed(action: &WasmAction);
+      fn plugin_action_left(action: &PluginAction);
       fn emoji_action_removed(action: &WasmEmojiAction);
       fn gif_row_removed(action: &GifRow);
       fn sticker_action_removed(action: &WasmStickerAction);
-      fn tab_removed(tab: &PluginTab);
+      fn plugin_tab_left(tab: &PluginTab);
       fn mark_added(decorator: &WasmMark);
       fn mark_removed(decorator: &WasmMark);
       fn redecorate(decorator: &WasmMark, only: Option<u64>);
 
       fn list_abilities(list: SideList) -> Abilities;
-      fn list_changed(list: SideList);
+      fn list_is_new(list: SideList);
       fn dm_layouts() -> bool;
       fn watch_dm_menus(on: bool);
       fn dm_menu_channel() -> Option<u64>;
 
-      fn let_go(holding: Holding);
+      fn release_hold(holding: Holding);
       fn look_dropped(id: u64);
       fn set_blurred(message: u64, blurred: bool);
       fn messages_changed();
@@ -215,7 +214,7 @@ pub trait Platform: Sync {
       fn idle_ms() -> Option<u32>;
       fn memory_use() -> Option<MemoryUse>;
       fn running_programs(names: &[String]) -> Vec<String>;
-      fn remove_global_shortcut(id: u64);
+      fn free_global_shortcut(id: u64);
       fn close_cover(id: u64);
       fn set_stream_key(id: u64, key: String);
       fn end_text_stream(id: u64);
@@ -223,7 +222,7 @@ pub trait Platform: Sync {
       fn stop_audio(plugin: &str);
       fn set_volume_boost(factor: f32) -> bool;
       fn record_microphone(plugin: &str, on: bool);
-      fn stop_recording(plugin: &str);
+      fn end_recording(plugin: &str);
       fn recordings_folder() -> String;
       fn screens() -> Vec<(String, String)>;
       fn front_window() -> Option<String>;
@@ -233,56 +232,56 @@ pub trait Platform: Sync {
 
    refused_unless_built! {
       fn put_button(plugin: &str, slot: ButtonSpot, id: u64, button: &ButtonParts) -> Result<(), Denied>;
-      fn set_folder_icon(id: u64, folder: u64, url: &str) -> Result<(), Denied>;
-      fn add_shortcut(id: u64, shortcut: ShortcutSpec) -> Result<(), Denied>;
-      fn user_panels() -> Result<(), Denied>;
-      fn open_page(id: u64, page: &PageSpec) -> Result<(), Denied>;
-      fn page_control(control: PageControl) -> Result<(), Denied>;
-      fn choose(title: Option<&str>, message: Option<&str>, options: &[RowLook]) -> Result<Option<u32>, Denied>;
+      fn dress_folder(id: u64, folder: u64, url: &str) -> Result<(), Denied>;
+      fn claim_shortcut(id: u64, shortcut: ShortcutPlan) -> Result<(), Denied>;
+      fn panels_by_user() -> Result<(), Denied>;
+      fn open_page(id: u64, page: &PagePlan) -> Result<(), Denied>;
+      fn page_command(control: PageCommand) -> Result<(), Denied>;
+      fn choose(title: Option<&str>, message: Option<&str>, options: &[LookOfRow]) -> Result<Option<u32>, Denied>;
       fn profile_cards() -> Result<(), Denied>;
       fn copy(text: &str) -> Result<(), Denied>;
-      fn open_url(url: &str) -> Result<(), Denied>;
+      fn follow_link(url: &str) -> Result<(), Denied>;
 
-      fn insert_composer(text: &str) -> Result<(), Denied>;
+      fn write_in_composer(text: &str) -> Result<(), Denied>;
       fn composer_keys(on: bool) -> Result<(), Denied>;
       fn composer_pastes(on: bool) -> Result<(), Denied>;
-      fn command_added(command: &PluginCommand) -> Result<(), CommandDenied>;
+      fn plugin_command_came(command: &PluginCommand) -> Result<(), CommandDenied>;
       fn hints_added(completions: WasmHints) -> Result<(), Denied>;
-      fn action_added(action: &WasmAction) -> Result<(), Denied>;
+      fn plugin_action_came(action: &PluginAction) -> Result<(), Denied>;
       fn emoji_action_added(action: &WasmEmojiAction) -> Result<(), Denied>;
       fn gif_row_added(action: &GifRow) -> Result<(), Denied>;
       fn sticker_action_added(action: &WasmStickerAction) -> Result<(), Denied>;
-      fn double_taps(on: bool) -> Result<(), Denied>;
-      fn tab_added(tab: &PluginTab) -> Result<(), Denied>;
-      fn fill_tab(tab: &PluginTab, user: u64, id: u64, page: &PageSpec) -> Result<(), Denied>;
+      fn watch_double_taps(on: bool) -> Result<(), Denied>;
+      fn plugin_tab_came(tab: &PluginTab) -> Result<(), Denied>;
+      fn fill_tab(tab: &PluginTab, user: u64, id: u64, page: &PagePlan) -> Result<(), Denied>;
 
       fn take(plugin: &str, tweak: Tweak) -> Result<Holding, Denied>;
       fn hide(plugin: &str, id: &str) -> Result<Holding, Denied>;
       fn hide_from_capture(on: bool) -> Result<(), Denied>;
       fn trim_memory() -> Result<(), Denied>;
       fn restart_in_background() -> Result<(), Denied>;
-      fn add_global_shortcut(id: u64, shortcut: ShortcutSpec) -> Result<(), Denied>;
+      fn claim_global_shortcut(id: u64, shortcut: ShortcutPlan) -> Result<(), Denied>;
       fn show_cover(id: u64, look: CoverLook) -> Result<(), Denied>;
 
-      fn restart() -> Result<(), LookError>;
-      fn set_look(id: u64, look: &Look) -> Result<(), LookError>;
-      fn themes() -> Result<Vec<ThemeInfo>, LookError>;
-      fn open_themes_folder() -> Result<(), LookError>;
-      fn set_face(plugin: &str, face: Face) -> Result<(), LookError>;
-      fn font_families() -> Result<Vec<String>, LookError>;
-      fn add_font(into: &Path, link: &str) -> Result<String, LookError>;
-      fn import_font(plugin: &str) -> Result<bool, LookError>;
-      fn get_emoji_style(into: &Path) -> Result<u32, LookError>;
-      fn pick_picture(into: &Path) -> Result<Option<String>, LookError>;
-      fn edit_layout(pieces: &[ScreenPiece]) -> Result<Option<Vec<ScreenPiece>>, LookError>;
-      fn import_design(into: &Path) -> Result<Option<ImportedDesign>, LookError>;
-      fn export_design(from: &Path, name: &str, design: &str, pictures: &[String]) -> Result<bool, LookError>;
+      fn restart() -> Result<(), LookDenied>;
+      fn wear_look(id: u64, look: &Look) -> Result<(), LookDenied>;
+      fn themes() -> Result<Vec<ThemeFacts>, LookDenied>;
+      fn show_theme_folder() -> Result<(), LookDenied>;
+      fn set_face(plugin: &str, face: Face) -> Result<(), LookDenied>;
+      fn fonts_here() -> Result<Vec<String>, LookDenied>;
+      fn add_font(into: &Path, link: &str) -> Result<String, LookDenied>;
+      fn import_font(plugin: &str) -> Result<bool, LookDenied>;
+      fn get_emoji_style(into: &Path) -> Result<u32, LookDenied>;
+      fn pick_picture(into: &Path) -> Result<Option<String>, LookDenied>;
+      fn edit_layout(pieces: &[ScreenPiece]) -> Result<Option<Vec<ScreenPiece>>, LookDenied>;
+      fn import_design(into: &Path) -> Result<Option<ImportedDesign>, LookDenied>;
+      fn export_design(from: &Path, name: &str, design: &str, pictures: &[String]) -> Result<bool, LookDenied>;
 
-      fn play_sound(plugin: &str, sound: SoundSource, volume: u8) -> Result<(), AudioRefusal>;
+      fn play_sound(plugin: &str, sound: WhereSoundIs, volume: u8) -> Result<(), AudioRefusal>;
       fn speak(plugin: &str, text: &str, volume: u8, rate: i8) -> Result<(), AudioRefusal>;
-      fn voice_joins(on: bool) -> Result<(), Denied>;
-      fn join_voice(channel: u64) -> Result<(), VoiceRefusal>;
-      fn share_screen(source: &str) -> Result<(), ShareRefusal>;
+      fn watch_voice_entry(on: bool) -> Result<(), Denied>;
+      fn enter_voice(channel: u64) -> Result<(), VoiceRefusal>;
+      fn start_sharing(source: &str) -> Result<(), ShareRefusal>;
       fn stop_sharing(key: &str) -> Result<(), ShareRefusal>;
       fn start_recording(plugin: &str, seconds: u32, microphone: bool) -> Result<(), RecordingRefusal>;
       fn save_recording(plugin: &str) -> Result<String, RecordingRefusal>;

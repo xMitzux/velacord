@@ -9,8 +9,8 @@ use velacord_sdk::{
 use crate::{
    Options,
    STATE,
+   entry_left_out,
    events,
-   excluded_entry,
    read_saved,
    save,
 };
@@ -61,7 +61,7 @@ impl Range {
    }
 }
 
-fn deleted_in(channel: u64, range: Range, page: &[u64], options: &Options) -> Vec<(u64, String)> {
+fn gone_from(channel: u64, range: Range, page: &[u64], options: &Options) -> Vec<(u64, String)> {
    STATE.with_borrow(|state| {
       state
          .seen
@@ -71,7 +71,7 @@ fn deleted_in(channel: u64, range: Range, page: &[u64], options: &Options) -> Ve
                && entry.channel == Some(channel)
                && range.holds(**id)
                && !page.contains(id)
-               && !excluded_entry(options, entry, state.account)
+               && !entry_left_out(options, entry, state.account)
          })
          .filter_map(|(id, entry)| Some((*id, entry.message.clone()?)))
          .collect()
@@ -114,7 +114,7 @@ pub fn loaded(request: &Request, status: u16, body: &Tree) -> Option<(u16, Strin
          item.id("id")
       })
       .collect::<Option<Vec<_>>>()?;
-   let deleted = deleted_in(channel, Range::of(&request.query, &ids), &ids, &options);
+   let deleted = gone_from(channel, Range::of(&request.query, &ids), &ids, &options);
    if deleted.is_empty() {
       return None;
    }

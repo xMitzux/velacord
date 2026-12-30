@@ -17,7 +17,7 @@ use phoenix_themes::Color;
 use crate::detour::function_at;
 
 pub type FindColor = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u32;
-type DropFn = unsafe extern "C" fn(*mut u8);
+type DropCall = unsafe extern "C" fn(*mut u8);
 
 const COLOR: usize = size_of::<u32>();
 const LINK: usize = 16;
@@ -222,7 +222,7 @@ impl Places {
    }
 
    pub unsafe fn drop_theme(&self, theme: *mut u8) {
-      unsafe { function_at::<DropFn>(self.found.theme.drop)(theme) }
+      unsafe { function_at::<DropCall>(self.found.theme.drop)(theme) }
    }
 }
 
@@ -361,7 +361,7 @@ pub mod tests {
       ColorTable,
       GradientTag,
       Links,
-      ManaThemeLayout,
+      ManaShape,
       Setters,
       Syncs,
       ThemeValue,
@@ -370,7 +370,7 @@ pub mod tests {
    use super::*;
    use crate::detour::address_of;
 
-   pub const LAYOUT: ManaThemeLayout = ManaThemeLayout {
+   pub const LAYOUT: ManaShape = ManaShape {
       link:       Links {
          base:   0x00,
          colors: 0x10,
@@ -447,7 +447,7 @@ pub mod tests {
          sync:   Syncs { theme: 0, pool: 0 },
          theme:  ThemeValue {
             size: SIZE,
-            drop: address_of::<DropFn>(release),
+            drop: address_of::<DropCall>(release),
          },
          colors: ColorTable {
             get_mut:    address_of::<FindColor>(find),

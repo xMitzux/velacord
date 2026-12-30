@@ -1,20 +1,15 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
    Trouble,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
@@ -27,11 +22,6 @@ use velacord_sdk::{
 enum Hook {
    FirstFromMenu,
    FirstCommand,
-}
-
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
 }
 
 async fn json_of(path: String) -> Option<Tree> {
@@ -49,9 +39,9 @@ async fn json_of(path: String) -> Option<Tree> {
    response.body.tree()
 }
 
-async fn guild_of(channel: u64) -> Result<Option<u64>, ()> {
+async fn server_it_is_on(channel: u64) -> Result<Option<u64>, ()> {
    let found = json_of(format!("/channels/{channel}")).await.ok_or(())?;
-   Ok(found.id("guild_id"))
+   Ok(found.guild())
 }
 
 async fn first_message(channel: u64) -> Option<u64> {
@@ -67,10 +57,10 @@ async fn jump_to_first(channel: u64, guild: Option<Option<u64>>) {
    let guild = match guild {
       Some(guild) => guild,
       None => {
-         if let Ok(guild) = guild_of(channel).await {
+         if let Ok(guild) = server_it_is_on(channel).await {
             guild
          } else {
-            screen::toast("Couldn't open this channel");
+            screen::toast("This channel didn't open");
             return;
          }
       },
@@ -100,31 +90,12 @@ struct JumpTo;
 )]
 impl Plugin for JumpTo {
    async fn start() -> Result<(), String> {
-      let row = Row {
-         face:       Choice {
-            label:  "Jump to first message".to_owned(),
-            icon:   Some(Icon::Named("ArrowLargeUp".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      };
-      match menus::add(Hook::FirstFromMenu, On::Channel, &row) {
-         Ok(action) => ACTION.set(Some(action)),
-         Err(err) => app::note(&format!("jump-to: no channel menu row: {}", err.name())),
-      }
-      match commands::add(
-         Hook::FirstCommand,
-         "first-message",
-         "Jump to the first message of this channel",
-         None,
-         &Form::Words,
-      ) {
-         Ok(command) => COMMAND.set(Some(command)),
-         Err(err) => app::note(&format!("jump-to: no command: {}", err.name())),
-      }
-      if ACTION.with_borrow(Option::is_none) && COMMAND.with_borrow(Option::is_none) {
+      let row = Row::new("Jump to first message", "ArrowLargeUp");
+      let in_menu = menus::add(Hook::FirstFromMenu, On::Channel, &row)
+         .offer("the menu of channels stays without its row");
+      let command = Slash::new("first-message", "Jump to the first message of this channel")
+         .offer(Hook::FirstCommand);
+      if !in_menu && !command {
          return Err("Neither the channel menu nor commands are available here".to_owned());
       }
       Ok(())
@@ -139,7 +110,7 @@ impl Plugin for JumpTo {
          Some(channel) => {
             jump_to_first(channel, place.guild.map(Some)).await;
          },
-         None => screen::toast("Open a channel first"),
+         None => screen::toast("Go to a channel before you do this"),
       }
       commands::Answer::Nothing
    }

@@ -1,32 +1,31 @@
 mod color;
 mod kit;
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use color::Hsl;
 use velacord_sdk::{
+   FromJson,
+   Hold,
    Icon,
    Spot,
-   Tree,
+   ToJson,
    Trouble,
    app,
    build,
+   lists,
    lists::{
-      self,
       ChatList,
       Group,
       GroupWish,
    },
+   menus,
    menus::{
-      self,
       Choice,
       On,
       Row,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -69,14 +68,25 @@ const START_COLOR: u32 = 0x58_65F2;
 const ACCOUNT_RETRY_MS: u32 = 2000;
 const MOST_CATEGORIES: usize = 30;
 const MOST_DMS: usize = 2000;
-const LONGEST_NAME: usize = 40;
+const LETTERS_PER_NAME: usize = 40;
 
-#[derive(Clone)]
+#[derive(Default, FromJson, ToJson)]
+struct Saved {
+   #[json(usual)]
+   next:       u64,
+   #[json(usual)]
+   categories: Vec<Category>,
+}
+
+#[derive(Clone, FromJson, ToJson)]
 struct Category {
    id:        u64,
    name:      String,
+   #[json(usual)]
    color:     Option<u32>,
+   #[json(usual)]
    collapsed: bool,
+   #[json(usual)]
    channels:  Vec<u64>,
 }
 
@@ -130,28 +140,12 @@ struct State {
    next:       u64,
    categories: Vec<Category>,
    list:       Option<ChatList>,
-   menus:      Vec<menus::Entry>,
    offered:    HashMap<(u32, u64), Vec<Option<u64>>>,
    window:     Option<Window>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         _ => " ".to_owned(),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn key(user: u64) -> String {
@@ -163,64 +157,20 @@ fn clean_name(text: &str) -> String {
       .chars()
       .filter(|letter| !letter.is_control())
       .collect::<String>();
-   name.trim().chars().take(LONGEST_NAME).collect()
+   name.trim().chars().take(LETTERS_PER_NAME).collect()
 }
 
 fn load(user: u64) -> (u64, Vec<Category>) {
-   let Some(saved) = store::load::<Tree>(&key(user)) else {
-      return (1, Vec::new());
-   };
-   let categories = saved
-      .list("categories")
-      .into_iter()
-      .filter_map(|item| {
-         Some(Category {
-            id:        item.id("id")?,
-            name:      clean_name(&item.text("name")?),
-            color:     item.id("color").and_then(|color| u32::try_from(color).ok()),
-            collapsed: item.truth("collapsed").unwrap_or(false),
-            channels:  item
-               .list("channels")
-               .into_iter()
-               .filter_map(|channel| channel.as_text()?.parse().ok())
-               .collect(),
-         })
-      })
-      .take(MOST_CATEGORIES)
-      .collect::<Vec<_>>();
-   let highest = categories
-      .iter()
-      .map(|category| category.id)
-      .max()
-      .unwrap_or(0);
-   let next = saved.id("next").unwrap_or(1).max(highest + 1);
-   (next, categories)
-}
-
-fn body(next: u64, categories: &[Category]) -> String {
-   let items = categories
-      .iter()
-      .map(|category| {
-         let channels = category
-            .channels
-            .iter()
-            .map(|channel| format!("\"{channel}\""))
-            .collect::<Vec<_>>()
-            .join(",");
-         let color = category
-            .color
-            .map_or_else(|| "null".to_owned(), |color| color.to_string());
-         format!(
-            "{{\"id\":{},\"name\":{},\"color\":{color},\"collapsed\":{},\"channels\":\
-             [{channels}]}}",
-            category.id,
-            quoted(&category.name),
-            category.collapsed
-         )
-      })
-      .collect::<Vec<_>>()
-      .join(",");
-   format!("{{\"next\":{next},\"categories\":[{items}]}}")
+   let Saved {
+      next,
+      mut categories,
+   } = store::load(&key(user)).unwrap_or_default();
+   categories.truncate(MOST_CATEGORIES);
+   for category in &mut categories {
+      category.name = clean_name(&category.name);
+   }
+   let ids = categories.iter().map(|category| category.id + 1);
+   (ids.fold(next.max(1), u64::max), categories)
 }
 
 fn layout(categories: &[Category]) -> lists::Sorting {
@@ -261,13 +211,10 @@ fn save_and_apply() -> bool {
       let Some(user) = state.user else {
          return false;
       };
-      match store::write(&key(user), &body(state.next, &state.categories)) {
-         Ok(()) => true,
-         Err(err) => {
-            app::warn(&format!("{PLUGIN}: saving: {err:?}"));
-            false
-         },
-      }
+      store::keep(&key(user), &Saved {
+         next:       state.next,
+         categories: state.categories.clone(),
+      })
    });
    apply();
    if !saved {
@@ -276,7 +223,7 @@ fn save_and_apply() -> bool {
    saved
 }
 
-fn switch_account() -> bool {
+fn change_account() -> bool {
    let user = app::me();
    let (next, categories) = user.map_or_else(|| (1, Vec::new()), load);
    STATE.with_borrow_mut(|state| {
@@ -325,15 +272,10 @@ fn row(tag: u32, label: &str, icon: &str) -> Row {
       ADD | MOVE => vec![choice(&format!("{label}\u{2026}"), None)],
       _ => Vec::new(),
    };
-   Row {
-      face: choice(label, Some(icon)),
-      order: 0,
-      asks_first: true,
-      children,
-   }
+   Row::of(choice(label, Some(icon))).asking().with(children)
 }
 
-fn add_menus() -> Vec<menus::Entry> {
+fn add_menus() {
    let rows = [
       (ADD, "Add to category", "FolderPlus"),
       (MOVE, "Move to category", "Folder"),
@@ -341,16 +283,12 @@ fn add_menus() -> Vec<menus::Entry> {
       (UP, "Move up", "ArrowSmallUp"),
       (DOWN, "Move down", "ArrowSmallDown"),
    ];
-   let mut menus = Vec::new();
    for (target, offset) in [(On::Person, 0), (On::Channel, GROUP)] {
       for (tag, label, icon) in rows {
-         match menus::add(tag + offset, target, &row(tag, label, icon)) {
-            Ok(action) => menus.push(action),
-            Err(err) => app::note(&format!("{PLUGIN}: no menu row: {}", err.name())),
-         }
+         menus::add(tag + offset, target, &row(tag, label, icon))
+            .offer("the menu stays without its row");
       }
    }
-   menus
 }
 
 fn fits(target: On, id: u64, channel: u64) -> bool {
@@ -424,7 +362,7 @@ fn pick_row(tag: u32, id: u64, channel: u64, child: Option<u32>) {
          let already = STATE.with_borrow(|state| {
             home(state, channel).is_some_and(|(at, _)| state.categories[at].id == category)
          });
-         match name_of(category) {
+         match its_name(category) {
             Some(name) if already => screen::toast(&format!("Already in {name}")),
             _ => put(channel, category),
          }
@@ -712,7 +650,7 @@ fn shift_category(id: u64, up: bool) {
    }
 }
 
-fn name_of(id: u64) -> Option<String> {
+fn its_name(id: u64) -> Option<String> {
    STATE.with_borrow(|state| {
       state
          .categories
@@ -786,7 +724,7 @@ impl Coloring {
    }
 }
 
-fn pick_color(id: u64) {
+fn choose_color(id: u64) {
    close_window();
    let Some((name, saved)) = STATE.with_borrow(|state| {
       state
@@ -928,7 +866,7 @@ fn coloring_event(tag: u32, event: Touch) {
 }
 
 async fn delete(id: u64) {
-   let Some(name) = name_of(id) else {
+   let Some(name) = its_name(id) else {
       return;
    };
    let rows = screen::risky_or_cancel("Delete category");
@@ -980,7 +918,7 @@ fn ask_name(naming: Naming, current: &str) {
 fn finish_name(naming: Naming, draft: &str) {
    let name = clean_name(draft);
    if name.is_empty() {
-      screen::toast("Type a name first");
+      screen::toast("The name is still empty");
       return;
    }
    close_window();
@@ -1049,12 +987,11 @@ struct DmCategories;
 impl Plugin for DmCategories {
    async fn start() -> Result<(), String> {
       let list = lists::chats().map_err(|err| format!("DM list: {}", err.name()))?;
-      let menus = add_menus();
+      add_menus();
       STATE.with_borrow_mut(|state| {
          state.list = Some(list);
-         state.menus = menus;
       });
-      if !switch_account() {
+      if !change_account() {
          app::later(WAIT_FOR_ACCOUNT, 0);
       }
       Ok(())
@@ -1064,13 +1001,13 @@ impl Plugin for DmCategories {
       if tag != WAIT_FOR_ACCOUNT {
          return;
       }
-      while !switch_account() {
+      while !change_account() {
          app::sleep(ACCOUNT_RETRY_MS).await;
       }
    }
 
    async fn account(_user: u64) {
-      switch_account();
+      change_account();
    }
 
    fn row_fits(tag: u32, target: On, id: u64) -> bool {
@@ -1113,11 +1050,11 @@ impl Plugin for DmCategories {
    async fn wished(id: u64, action: GroupWish) {
       match action {
          GroupWish::Rename => {
-            if let Some(name) = name_of(id) {
+            if let Some(name) = its_name(id) {
                ask_name(Naming::Rename(id), &name);
             }
          },
-         GroupWish::Recolor => pick_color(id),
+         GroupWish::Recolor => choose_color(id),
          GroupWish::Up => shift_category(id, true),
          GroupWish::Down => shift_category(id, false),
          GroupWish::Remove => delete(id).await,

@@ -1,5 +1,3 @@
-use std::cell::Cell;
-
 use velacord_sdk::{
    Tree,
    app,
@@ -13,50 +11,30 @@ use velacord_sdk::{
 const SAVED: &str = "lens";
 const SAVE_MS: u32 = 1_000;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "saveZoomValues",
-      title = "Remember zoom and lens size",
-      about = "Keep the zoom and lens size you scrolled to for the next image",
-      usual = true
-   )]
-   save_zoom_values: bool,
-   #[option(
-      key = "invertScroll",
-      title = "Invert scroll",
-      about = "Scroll up to zoom in and grow the lens",
-      usual = true
-   )]
-   invert_scroll:    bool,
-   #[option(
-      key = "square",
-      title = "Square lens",
-      about = "Use a square lens instead of a round one",
-      usual = false
-   )]
-   square:           bool,
-   #[option(
-      key = "zoom",
-      title = "Zoom",
-      about = "How much the lens magnifies, from 1 to 50",
-      usual = 2.0
-   )]
-   zoom:             f64,
-   #[option(
-      key = "size",
-      title = "Lens size",
-      about = "Size of the lens in pixels, from 50 to 1000",
-      usual = 250.0
-   )]
-   size:             f64,
-   #[option(
-      key = "zoomSpeed",
-      title = "Zoom speed",
-      about = "How fast scrolling changes the zoom and lens size, from 0.1 to 5",
-      usual = 0.5
-   )]
-   zoom_speed:       f64,
+velacord_sdk::options! {
+   save_zoom_values = switch(on),
+      "Remember zoom and lens size",
+      "Keep the zoom and lens size you scrolled to for the next image";
+
+   invert_scroll = switch(on),
+      "Invert scroll",
+      "Scrolling up zooms in and makes the lens bigger";
+
+   square = switch(off),
+      "Square lens",
+      "Use a square lens instead of a round one";
+
+   zoom = number(2.0),
+      "Zoom",
+      "How much the lens magnifies, from 1 to 50";
+
+   size = number(250.0),
+      "Lens size",
+      "Size of the lens in pixels, from 50 to 1000";
+
+   zoom_speed = number(0.5),
+      "Zoom speed",
+      "How fast scrolling changes the zoom and lens size, from 0.1 to 5";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -64,15 +42,12 @@ enum Hook {
    Save,
 }
 
-thread_local! {
-   static SAVING: Cell<bool> = const { Cell::new(false) };
-   static LAST: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+velacord_sdk::memory! {
+   SAVING: Cell<bool>;
+   LAST: Cell<Option<(f32, f32)>>;
 }
 
-#[expect(
-   clippy::cast_possible_truncation,
-   reason = "clamped to small ranges first"
-)]
+#[expect(clippy::cast_possible_truncation, reason = "it stays in a small range")]
 fn narrow(value: f64, low: f64, high: f64) -> f32 {
    value.clamp(low, high) as f32
 }

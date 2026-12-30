@@ -1,14 +1,8 @@
-use std::cell::RefCell;
-
-use velacord_sdk::tweaks::{
-   self,
-   Kept,
-   Tweak,
+use velacord_sdk::{
+   Hold,
+   tweaks,
+   tweaks::Tweak,
 };
-
-thread_local! {
-   static PICTURE_STAR: RefCell<Option<Kept>> = const { RefCell::new(None) };
-}
 
 struct FavoriteAnything;
 
@@ -20,13 +14,8 @@ struct FavoriteAnything;
 )]
 impl Plugin for FavoriteAnything {
    async fn start() -> Result<(), String> {
-      let picture_star = tweaks::take(Tweak::FavoriteMedia).map_err(|err| {
-         format!(
-            "The favorite star can't be added to pictures in this Discord version: {}",
-            err.name()
-         )
-      })?;
-      PICTURE_STAR.set(Some(picture_star));
+      tweaks::take(Tweak::FavoriteMedia)
+         .needed("The favorite star can't be added to pictures in this Discord version")?;
       Ok(())
    }
 }

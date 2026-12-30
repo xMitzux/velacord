@@ -1,31 +1,24 @@
 mod words;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    app,
+   chance::Dice,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Takes,
+      Slash,
    },
    screen,
-   typing::{
-      self,
-      Moment,
-   },
+   typing,
+   typing::Moment,
 };
 
-use crate::words::{
-   Dice,
-   map_words,
-};
+use crate::words::map_words;
 
 const LONGEST_INPUT: usize = 1500;
 const LONGEST_MESSAGE: usize = 2000;
@@ -44,35 +37,22 @@ const FACES: [&str; 12] = [
    "ʕ•ᴥ•ʔ",
 ];
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "everything",
-      title = "Uwuify everything you send",
-      about = "Rewrites every message you send. Links, mentions, emojis and code stay as they are",
-      usual = false
-   )]
-   everything: bool,
-   #[option(
-      key = "faces",
-      title = "Add cute faces",
-      about = "Puts a face like owo or :3 at the end",
-      usual = true
-   )]
-   faces:      bool,
-   #[option(
-      key = "stutter",
-      title = "Stutter now and then",
-      about = "Turns some words into h-hello",
-      usual = true
-   )]
-   stutter:    bool,
+velacord_sdk::options! {
+   everything = switch(off),
+      "Uwuify everything you send",
+      "Rewrites every message you send. Links, mentions, emojis and code stay as they are";
+
+   faces = switch(on),
+      "Add cute faces",
+      "Puts a face like owo or :3 at the end";
+
+   stutter = switch(on),
+      "Stutter now and then",
+      "Turns some words into h-hello";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
 }
 
 fn options() -> Options {
@@ -113,7 +93,7 @@ fn uwuify(text: &str, options: &Options, dice: &mut Dice) -> String {
       if options.stutter
          && first.is_some_and(char::is_alphabetic)
          && soft.chars().count() > 2
-         && dice.chance(7)
+         && dice.one_in(7)
       {
          let first = first.unwrap_or('a');
          format!("{first}-{soft}")
@@ -122,13 +102,13 @@ fn uwuify(text: &str, options: &Options, dice: &mut Dice) -> String {
       }
    });
    if options.faces && !body.trim().is_empty() && !body.trim_end().ends_with("```") {
-      let face = FACES[usize::try_from(dice.below(FACES.len() as u64)).unwrap_or(0)];
+      let face = FACES[dice.place_in(&FACES)];
       body = format!("{} {face}", body.trim_end());
    }
    body
 }
 
-fn text_of(invocation: &Call) -> Option<String> {
+fn its_text(invocation: &Call) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
          Given::Text(text) if argument.0 == "text" => Some(text.clone()),
@@ -147,27 +127,21 @@ struct Uwuify;
 )]
 impl Plugin for Uwuify {
    async fn start() -> Result<(), String> {
-      let shape = Form::Fields(vec![Field {
-         name: "text".to_owned(),
-         about: "The text to uwuify".to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         longest: Some(LONGEST_INPUT as u32),
-         ..Default::default()
-      }]);
-      let command = commands::add(0u32, "uwu", "Turn text into uwu speak", None, &shape)
-         .map_err(|err| format!("no /uwu: {err:?}"))?;
-      COMMAND.set(Some(command));
-      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
+      Slash::new("uwu", "Turn text into uwu speak")
+         .asks([Field::text("text", "The text to uwuify")
+            .needed()
+            .up_to(LONGEST_INPUT as u32)])
+         .needed(0u32)?;
+      typing::follow(0u32, Moment::Send).hold()?;
       Ok(())
    }
 
    async fn run(_tag: u32, invocation: Call) -> commands::Answer {
-      let Some(text) = text_of(&invocation).filter(|text| !text.trim().is_empty()) else {
+      let Some(text) = its_text(&invocation).filter(|text| !text.trim().is_empty()) else {
          screen::toast("Type the text you want to uwuify");
          return commands::Answer::Nothing;
       };
-      let mut dice = Dice::new(app::clock());
+      let mut dice = Dice::default();
       let result = uwuify(&text, &options(), &mut dice);
       if result.chars().count() > LONGEST_MESSAGE {
          screen::toast("That text gets too long for one message");
@@ -189,7 +163,7 @@ impl Plugin for Uwuify {
       if !options.everything || text.trim().is_empty() || text.starts_with('/') {
          return Verdict::Keep;
       }
-      let result = uwuify(&text, &options, &mut Dice::new(app::clock()));
+      let result = uwuify(&text, &options, &mut Dice::default());
       if result == text || result.chars().count() > LONGEST_MESSAGE {
          Verdict::Keep
       } else {

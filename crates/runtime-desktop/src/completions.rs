@@ -1,10 +1,6 @@
 use std::{
    mem::MaybeUninit,
-   sync::{
-      OnceLock,
-      PoisonError,
-      RwLock,
-   },
+   sync::OnceLock,
 };
 
 use phoenix_hook::image::Image;
@@ -20,23 +16,27 @@ use phoenix_sigs::locate::autocomplete::{
 use crate::{
    detour::{
       Original,
-      X86_CODE,
+      X86_STUB,
       guarded,
    },
    host::{
       Heap,
       Parts,
-      text_at,
+      words_at,
    },
    located::{
       AUTOCOMPLETE,
       LazyMap,
+      OrWarn as _,
    },
-   switches::Flag,
+   switches::{
+      Added,
+      Owned,
+   },
 };
 
 type Word = MaybeUninit<usize>;
-type BuildMenuFn = unsafe extern "C" fn(
+type BuildMenuCall = unsafe extern "C" fn(
    *mut u8,
    Word,
    Word,
@@ -99,22 +99,24 @@ impl Offer {
 }
 
 static LAYOUT: OnceLock<Autocomplete> = OnceLock::new();
-static BUILD: Original<BuildMenuFn> = Original::new();
-static OFFERS: RwLock<Vec<Offer>> = RwLock::new(Vec::new());
-static OFFERED: Flag = Flag::off();
+static BUILD: Original<BuildMenuCall> = Original::new();
+static OFFERS: Added<Offer> = Added::none();
+
+impl Owned for Offer {
+   fn id(&self) -> u64 {
+      self.id
+   }
+}
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   if !X86_CODE {
+   if !X86_STUB {
       return;
    }
-   let layout = match AUTOCOMPLETE.get(ix) {
-      Ok(layout) => layout,
-      Err(err) => return log::warn!("autocomplete: {err}"),
-   };
-   let list = layout.build;
-   LAYOUT.get_or_init(|| layout);
-   if unsafe { BUILD.at_entry(image, list, build, "autocomplete: hook failed") } {
-      log::info!("autocomplete: hooked {list:#x}");
+   if let Some(layout) = AUTOCOMPLETE.get(ix).or_warn("autocomplete", "") {
+      let list = LAYOUT.get_or_init(|| layout).build;
+      if unsafe { BUILD.at_entry(image, list, build, "suggestions: can't follow them") } {
+         log::info!("autocomplete: following the list at {list:#x}");
+      }
    }
 }
 
@@ -122,21 +124,12 @@ pub fn added(completions: WasmHints) -> Result<(), Denied> {
    if !BUILD.is_hooked() || Heap::discord().is_none() {
       return Err(Denied::NotFoundInThisBuild);
    }
-   let mut offers = OFFERS.write().unwrap_or_else(PoisonError::into_inner);
-   offers.push(Offer::new(completions));
-   if !within_limits(&offers) {
-      offers.pop();
-      return Err(Denied::Failed);
-   }
-   OFFERED.turn(true);
-   drop(offers);
-   Ok(())
+   let is_added = OFFERS.put(Offer::new(completions), within_limits);
+   is_added.then_some(()).ok_or(Denied::Failed)
 }
 
 pub fn removed(id: u64) {
-   let mut offers = OFFERS.write().unwrap_or_else(PoisonError::into_inner);
-   offers.retain(|offer| offer.id != id);
-   OFFERED.turn(!offers.is_empty());
+   OFFERS.remove(id);
 }
 
 fn within_limits(offers: &[Offer]) -> bool {
@@ -178,7 +171,7 @@ unsafe extern "C" fn build(
    m: Word,
 ) -> *mut u8 {
    let built = unsafe { (BUILD.function())(out, a, b, c, d, e, f, g, h, i, j, k, l, m) };
-   if OFFERED.is_on()
+   if !OFFERS.is_empty()
       && !out.is_null()
       && let (Some(layout), Some(heap)) = (LAYOUT.get(), Heap::discord())
       && guarded(|| unsafe { extend(layout, heap, out) }).is_none()
@@ -192,10 +185,7 @@ unsafe fn extend(layout: &Autocomplete, heap: Heap, state: *mut u8) {
    let Some(query) = (unsafe { emoji_query(layout, state) }) else {
       return;
    };
-   let rows = matching(
-      &OFFERS.read().unwrap_or_else(PoisonError::into_inner),
-      &query,
-   );
+   let rows = matching(&OFFERS.items(), &query);
    if !rows.is_empty() {
       unsafe { list(layout, heap, state.add(layout.state.items), &rows) };
    }
@@ -210,7 +200,7 @@ unsafe fn emoji_query(layout: &Autocomplete, state: *const u8) -> Option<String>
    if held.len > held.cap || held.len > LONGEST_QUERY {
       return None;
    }
-   let typed = unsafe { text_at(held.start(), held.len) }?;
+   let typed = unsafe { words_at(held.start(), held.len) }?;
    let query = typed.strip_prefix(':').unwrap_or(typed);
    (!query.is_empty()).then(|| query.to_lowercase())
 }
@@ -252,7 +242,7 @@ unsafe fn list(layout: &Autocomplete, heap: Heap, items: *mut u8, rows: &[Row]) 
 mod tests {
    use phoenix_sigs::locate::autocomplete::{
       ItemLayout,
-      StateLayout,
+      ShapeOfState,
    };
 
    use super::*;
@@ -312,7 +302,7 @@ mod tests {
    fn rows_join_the_list_whole_or_not_at_all() {
       let layout = Autocomplete {
          build: 0,
-         state: StateLayout {
+         state: ShapeOfState {
             none:      9,
             opened_by: 0,
             query:     0,
@@ -339,9 +329,9 @@ mod tests {
             assert_eq!(item.cast::<u64>().read(), u64::MAX);
             assert_eq!(item.add(8).cast::<u64>().read(), 0);
             let (name, insert) = (Parts::at(item.add(0x10)), Parts::at(item.add(0x28)));
-            assert_eq!(text_at(name.start(), name.len), Some(row.name.as_str()));
+            assert_eq!(words_at(name.start(), name.len), Some(row.name.as_str()));
             assert_eq!(
-               text_at(insert.start(), insert.len),
+               words_at(insert.start(), insert.len),
                Some(row.insert.as_str())
             );
             heap().free_text(name);

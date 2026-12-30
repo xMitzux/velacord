@@ -59,7 +59,7 @@ fn announces_a_quest_once_it_is_ready_to_claim() {
       for _ in 0..2 {
          load(app, &[chess(json!({ "completed_at": DONE }))]);
          assert_eq!(announced(app), [
-            "Quest ready to claim: Play Chess: Chess Decoration"
+            "A quest is ready for you: Play Chess: Chess Decoration"
          ]);
       }
    });

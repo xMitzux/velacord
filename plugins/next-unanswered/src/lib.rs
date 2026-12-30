@@ -1,39 +1,30 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Spot,
    Trouble,
    app,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   past::{
-      self,
-      Cell,
-   },
-   screen::{
-      self,
-      Keys,
-      Shown,
-   },
+   names,
+   past,
+   screen,
+   screen::Shown,
    travel,
    view,
 };
 
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const DM_KEYS: &str = "00000000000000000000:%";
-const MINUTE_MS: u64 = 60_000;
+const ONE_MINUTE: u64 = 60_000;
 const HOUR_MS: u64 = 3_600_000;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const CYCLE_FORGET_MS: u64 = 120_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -42,26 +33,16 @@ enum Hook {
    Shortcut,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Order {
-   #[default]
-   #[offer(value = "oldest", label = "Longest waiting first")]
-   Oldest,
-   #[offer(value = "newest", label = "Newest first")]
-   Newest,
-}
+velacord_sdk::options! {
+   order = one_of Order {
+      *Oldest "Longest waiting first",
+      Newest "Newest first",
+   },
+      "Which chat comes first";
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(key = "order", title = "Which chat comes first", usual = Order::Oldest)]
-   order:    Order,
-   #[option(
-      key = "shortcut",
-      title = "Open with Ctrl+Alt+U",
-      about = "Press it again to go to the next person who is waiting",
-      usual = true
-   )]
-   shortcut: bool,
+   shortcut = switch(on),
+      "Open with Ctrl+Alt+U",
+      "Press it again to go to the next person who is waiting";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,99 +57,42 @@ struct State {
    order:      Order,
    visited:    HashSet<u64>,
    last_press: u64,
-   command:    Option<Command>,
-   shortcut:   Option<Shown>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.trim().is_empty())
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   match cell? {
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      other => cell_text(Some(other))?.trim().parse().ok(),
-   }
-}
-
-async fn rows(query: &str, args: Vec<String>, what: &str) -> Vec<Vec<Cell>> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(found) => found.rows,
-      Err(err) => {
-         app::warn(&format!("next-unanswered: reading {what}: {err}"));
-         Vec::new()
-      },
-   }
+velacord_sdk::memory! {
+   KEYS: Option<Shown>;
+   STATE: State;
 }
 
 async fn direct_messages() -> HashMap<u64, u64> {
-   rows(
+   past::rows(
       "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') FROM channels \
        WHERE k LIKE ? AND json_extract(CAST(v AS TEXT), '$.type') = 1",
       vec![DM_KEYS.to_owned()],
-      "direct messages",
    )
    .await
    .iter()
-   .filter_map(|row| Some((cell_id(row.first())?, cell_id(row.get(1))?)))
+   .filter_map(|row| Some((row.id(0)?, row.id(1)?)))
    .collect()
 }
 
 async fn last_messages() -> Vec<(u64, u64, Option<u64>)> {
-   rows(
+   past::rows(
       "SELECT substr(m.k, 1, 20), substr(m.k, 22), json_extract(CAST(m.v AS TEXT), '$.author.id') \
        FROM messages m JOIN (SELECT MAX(k) AS newest FROM messages WHERE substr(k, 1, 20) IN \
        (SELECT substr(k, 22) FROM channels WHERE k LIKE ? AND json_extract(CAST(v AS TEXT), \
        '$.type') = 1) GROUP BY substr(k, 1, 20)) last ON m.k = last.newest",
       vec![DM_KEYS.to_owned()],
-      "last messages",
    )
    .await
    .iter()
-   .filter_map(|row| {
-      Some((
-         cell_id(row.first())?,
-         cell_id(row.get(1))?,
-         cell_id(row.get(2)),
-      ))
-   })
+   .filter_map(|row| Some((row.id(0)?, row.id(1)?, row.id(2))))
    .collect()
 }
 
-async fn blocked() -> HashSet<u64> {
-   rows(
-      "SELECT coalesce(json_extract(CAST(v AS TEXT), '$.user_id'), json_extract(CAST(v AS TEXT), \
-       '$.id')) FROM relationships WHERE json_extract(CAST(v AS TEXT), '$.type') = 2",
-      Vec::new(),
-      "blocked users",
-   )
-   .await
-   .iter()
-   .filter_map(|row| cell_id(row.first()))
-   .collect()
-}
-
-async fn user_name(user: u64) -> String {
-   rows(
-      "SELECT coalesce(json_extract(CAST(v AS TEXT), '$.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.username')) FROM users WHERE k = ? LIMIT 1",
-      vec![format!("{user:020}")],
-      "a name",
-   )
-   .await
-   .first()
-   .and_then(|row| cell_text(row.first()))
-   .unwrap_or_else(|| "someone".to_owned())
+async fn name_of_user(user: u64) -> String {
+   let name = names::find_person(user).await;
+   name.unwrap_or_else(|| "someone".to_owned())
 }
 
 fn waiting_list(
@@ -217,11 +141,11 @@ fn choose(waiting: &[Waiting], open: Option<u64>, visited: &mut HashSet<u64>) ->
 
 fn waited(ms: u64) -> String {
    if ms < HOUR_MS {
-      format!("{} min", (ms / MINUTE_MS).max(1))
-   } else if ms < 2 * DAY_MS {
+      format!("{} min", (ms / ONE_MINUTE).max(1))
+   } else if ms < 2 * ONE_DAY {
       format!("{} h", ms / HOUR_MS)
    } else {
-      format!("{} days", ms / DAY_MS)
+      format!("{} days", ms / ONE_DAY)
    }
 }
 
@@ -232,7 +156,7 @@ async fn open_next() {
    };
    let people = direct_messages().await;
    let last = last_messages().await;
-   let blocked = blocked().await;
+   let blocked = names::tied(&[names::BLOCKED]).await.unwrap_or_default();
    let at = app::clock();
    let open = screen::here().channel;
    let pick = STATE.with_borrow_mut(|state| {
@@ -253,8 +177,8 @@ async fn open_next() {
       });
       return;
    };
-   let name = user_name(waiting.user).await;
-   let sent = (waiting.message >> 22) + DISCORD_EPOCH_MS;
+   let name = name_of_user(waiting.user).await;
+   let sent = clock::made(waiting.message);
    match travel::to_channel(None, waiting.channel) {
       Ok(()) => {
          screen::toast(&format!(
@@ -267,26 +191,6 @@ async fn open_next() {
          app::warn(&format!("next-unanswered: open: {}", err.name()));
          screen::toast("Couldn't open that chat");
       },
-   }
-}
-
-fn sync_shortcut(on: bool) {
-   if !on {
-      STATE.with_borrow_mut(|state| state.shortcut = None);
-      return;
-   }
-   if STATE.with_borrow(|state| state.shortcut.is_some()) {
-      return;
-   }
-   let shortcut = Keys {
-      key:   "u".to_owned(),
-      ctrl:  true,
-      shift: false,
-      alt:   true,
-   };
-   match screen::shortcut(Hook::Shortcut, &shortcut) {
-      Ok(held) => STATE.with_borrow_mut(|state| state.shortcut = Some(held)),
-      Err(err) => app::note(&format!("next-unanswered: no shortcut: {}", err.name())),
    }
 }
 
@@ -304,20 +208,15 @@ struct NextUnanswered;
 impl Plugin for NextUnanswered {
    async fn start() -> Result<(), String> {
       let options = Options::load();
-      let command = commands::add(
-         Hook::Command,
+      Slash::new(
          "nextdm",
          "Open the next DM where someone is waiting for your answer",
-         None,
-         &Form::Words,
       )
-      .inspect_err(|err| app::note(&format!("next-unanswered: no command: {}", err.name())))
-      .ok();
+      .offer(Hook::Command);
       STATE.with_borrow_mut(|state| {
          state.order = options.order;
-         state.command = command;
       });
-      sync_shortcut(options.shortcut);
+      screen::hold_shortcut(&KEYS, options.shortcut, Hook::Shortcut, "Ctrl+Alt+U");
       Ok(())
    }
 
@@ -334,7 +233,9 @@ impl Plugin for NextUnanswered {
 
    async fn changed(key: OptionsKey, options: Options) {
       match key {
-         OptionsKey::Shortcut => sync_shortcut(options.shortcut),
+         OptionsKey::Shortcut => {
+            screen::hold_shortcut(&KEYS, options.shortcut, Hook::Shortcut, "Ctrl+Alt+U")
+         },
          OptionsKey::Order => {
             STATE.with_borrow_mut(|state| {
                state.order = options.order;
@@ -386,6 +287,6 @@ mod tests {
    fn wait_times_read_naturally() {
       assert_eq!(waited(30_000), "1 min");
       assert_eq!(waited(3 * HOUR_MS + 5), "3 h");
-      assert_eq!(waited(3 * DAY_MS), "3 days");
+      assert_eq!(waited(3 * ONE_DAY), "3 days");
    }
 }

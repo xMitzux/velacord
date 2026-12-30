@@ -13,7 +13,7 @@ use super::{
    },
 };
 
-const SHOWN_ROLES: usize = 3;
+const ROLES_ON_SHOW: usize = 3;
 const STILL_ALLOWED: [u32; 2] = [VIEW_CHANNELS, READ_HISTORY];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -106,7 +106,7 @@ impl Permissions {
       };
 
       if let Some(everyone) = find(Target::Role, asked.server) {
-         self.step_one(everyone, &format!("overwrite for {EVERYONE}"));
+         self.step_one(everyone, &format!("overwrite of {EVERYONE}"));
       }
 
       let of_roles = own_roles
@@ -114,7 +114,7 @@ impl Permissions {
          .filter_map(|role| {
             Some((
                find(Target::Role, role.id)?,
-               format!("overwrite for {}", role.name),
+               format!("overwrite of {}", role.name),
             ))
          })
          .collect::<Vec<_>>();
@@ -135,7 +135,7 @@ impl Permissions {
       );
 
       if let Some(own) = find(Target::Member, asked.user) {
-         self.step_one(own, "overwrite for this member");
+         self.step_one(own, "overwrite of this person");
       }
 
       if !self.channel.contains_key(&VIEW_CHANNELS) {
@@ -165,13 +165,13 @@ impl Permissions {
       let mut roles = self
          .roles
          .iter()
-         .take(SHOWN_ROLES)
+         .take(ROLES_ON_SHOW)
          .map(String::as_str)
          .collect::<Vec<_>>();
       if roles.is_empty() {
          roles.push(EVERYONE);
       }
-      let more = self.roles.len().saturating_sub(SHOWN_ROLES);
+      let more = self.roles.len().saturating_sub(ROLES_ON_SHOW);
       let rest = if more > 0 {
          format!(" · +{more}")
       } else {
@@ -231,7 +231,7 @@ pub fn work_out(asked: &Asked<'_>) -> Permissions {
       permissions
          .server
          .get(&ADMINISTRATOR)
-         .map(|role| format!("Administrator (via {role})"))
+         .map(|role| format!("Administrator, from {role}"))
    };
    if permissions.all.is_some() {
       return permissions;
@@ -334,7 +334,7 @@ pub mod tests {
          ..asked(&roles, &closed)
       };
       let admin = work_out(&muted);
-      assert_eq!(admin.all.as_deref(), Some("Administrator (via Boss)"));
+      assert_eq!(admin.all.as_deref(), Some("Administrator, from Boss"));
       assert!(admin.denied.is_empty() && !admin.timed_out);
       let owner = work_out(&Asked {
          owner: Some(ME),
@@ -352,8 +352,8 @@ pub mod tests {
          overwrite(Target::Role, 4, 0, HISTORY),
       ];
       let found = work_out(&asked(&roles, &overwrites));
-      assert_eq!(found.channel[&11], "overwrite for Helper");
-      assert_eq!(list(&found.denied), [(1, "overwrite for Mod")]);
+      assert_eq!(found.channel[&11], "overwrite of Helper");
+      assert_eq!(list(&found.denied), [(1, "overwrite of Mod")]);
       assert_eq!(found.channel[&16], "@everyone");
    }
 
@@ -366,9 +366,9 @@ pub mod tests {
          overwrite(Target::Role, 2, 1 << 6, 0),
       ];
       let found = work_out(&asked(&roles, &overwrites));
-      assert_eq!(found.channel[&11], "overwrite for this member");
-      assert_eq!(found.channel[&6], "overwrite for Helper");
-      assert_eq!(list(&found.denied), [(16, "overwrite for this member")]);
+      assert_eq!(found.channel[&11], "overwrite of this person");
+      assert_eq!(found.channel[&6], "overwrite of Helper");
+      assert_eq!(list(&found.denied), [(16, "overwrite of this person")]);
    }
 
    #[test]
@@ -389,7 +389,7 @@ pub mod tests {
       let hidden = [overwrite(Target::Role, SERVER, 0, VIEW | SEND)];
       let found = work_out(&asked(&roles, &hidden));
       assert!(found.channel.is_empty() && !found.server.is_empty());
-      assert_eq!(list(&found.denied), [(10, "overwrite for @everyone")]);
+      assert_eq!(list(&found.denied), [(10, "overwrite of @everyone")]);
       roles[1].permissions = SEND;
       let found = work_out(&asked(&roles, &[]));
       assert_eq!(list(&found.denied), [(10, "not granted")]);
@@ -405,7 +405,7 @@ pub mod tests {
       assert!(found.timed_out);
       assert_eq!(found.server.keys().copied().collect::<Vec<_>>(), [10, 16]);
       assert_eq!(found.channel.len(), 2);
-      assert_eq!(list(&found.denied), [(11, "overwrite for this member")]);
+      assert_eq!(list(&found.denied), [(11, "overwrite of this person")]);
       muted.timeout = Some(1000);
       assert!(!work_out(&muted).timed_out);
    }

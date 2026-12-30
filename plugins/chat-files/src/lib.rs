@@ -1,8 +1,4 @@
-mod clock;
-mod history;
 mod media;
-mod names;
-use std::cell::RefCell;
 
 use media::{
    Item,
@@ -12,12 +8,14 @@ use velacord_sdk::{
    Spot,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   history,
+   names,
    screen,
    travel,
    view::{
@@ -40,22 +38,14 @@ const COPY_BASE: u32 = 30_000;
 const SCANNED: usize = 1000;
 const MOST_ROWS: usize = 200;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "videos",
-      title = "List videos too",
-      about = "Show uploaded videos next to documents, archives and other files",
-      usual = true
-   )]
-   videos: bool,
-   #[option(
-      key = "voice",
-      title = "List voice messages too",
-      about = "Show voice messages in the list",
-      usual = false
-   )]
-   voice:  bool,
+velacord_sdk::options! {
+   videos = switch(on),
+      "List videos too",
+      "Show uploaded videos next to documents, archives and other files";
+
+   voice = switch(off),
+      "List voice messages too",
+      "List voice messages too";
 }
 
 struct Shown {
@@ -66,10 +56,9 @@ struct Shown {
    guild:    Option<u64>,
 }
 
-thread_local! {
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   BUSY: bool;
 }
 
 fn wanted(item: &Item, options: &Options) -> bool {
@@ -103,7 +92,7 @@ fn row(index: usize, item: &Item) -> Option<Node> {
             "{} · {size} · {} · {}",
             item.sort.label(),
             item.author,
-            clock::short(item.at)
+            clock::long_recent(item.at)
          ),
          Lettering::Quiet,
       ),
@@ -176,7 +165,7 @@ fn build(
 
 async fn show(place: Spot) {
    let Some(channel) = place.channel else {
-      screen::toast("Open a channel or chat first");
+      screen::toast("Go to a channel or chat before you do this");
       return;
    };
    if BUSY.replace(true) {
@@ -184,7 +173,7 @@ async fn show(place: Spot) {
       return;
    }
    screen::toast("Collecting files…");
-   let result = history::recent(PLUGIN, channel, SCANNED).await;
+   let result = history::recent(channel, SCANNED).await;
    BUSY.set(false);
    let messages = match result {
       Ok(messages) => messages,
@@ -205,7 +194,7 @@ async fn show(place: Spot) {
    }
    let total = all.len();
    let items = all.into_iter().take(MOST_ROWS).collect::<Vec<_>>();
-   let title = names::place_title(PLUGIN, channel, "Files").await;
+   let title = names::titled(channel, "Files").await;
    SHOWN.set(None);
    match build(&title, &items, total, messages.len()) {
       Some((root, mounted)) => {
@@ -218,7 +207,7 @@ async fn show(place: Spot) {
             guild: place.guild,
          }));
       },
-      None => screen::toast("The file list could not be opened"),
+      None => screen::toast("The list of files didn't open"),
    }
 }
 
@@ -240,15 +229,7 @@ struct ChatFiles;
 )]
 impl Plugin for ChatFiles {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
-         "files",
-         "List the files shared in this chat",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /files command: {}", err.name()))?;
-      SLASH.set(Some(command));
+      Slash::new("files", "List the files shared in this chat").needed(COMMAND)?;
       Ok(())
    }
 

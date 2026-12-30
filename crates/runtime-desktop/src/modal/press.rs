@@ -12,23 +12,23 @@ use std::{
 
 #[cfg(arm64_desktop)] use phoenix_sigs::locate::modal;
 use phoenix_sigs::locate::{
-   modal::{
-      CloseWay,
-      HitboxBehavior,
+   modal::CloseWay,
+   scroll::{
+      Listeners,
+      PushToVec,
    },
-   scroll::VecPush,
 };
 
 use crate::{
+   border_scroll::hitbox_bounds,
    detour::{
       function_at,
       guarded,
    },
-   edge_scroll::hitbox_bounds,
    gpui::{
       self,
+      BareBox,
       ClosureTable,
-      RawDiv,
    },
    host::Parts,
 };
@@ -37,8 +37,8 @@ type IsHovered = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 type Grow = unsafe extern "C" fn(*mut c_void);
 type AddListener = unsafe extern "C" fn(*mut c_void, *mut u8, *const ClosureTable);
 
-pub const PHASE_BUBBLE: u8 = 0;
-pub const PHASE_CAPTURE: u8 = 1;
+pub const BUBBLING: u8 = 0;
+pub const CAPTURING: u8 = 1;
 
 static MOUSE: OnceLock<CloseWay> = OnceLock::new();
 static BLOCKING: AtomicUsize = AtomicUsize::new(0);
@@ -54,21 +54,20 @@ pub(super) fn find_mouse_alone(ix: &crate::located::LazyMap<'_>) {
    };
    match crate::located::get("modal::dismiss", || modal::dismiss(ix, &layout.div)) {
       Ok(found) => {
-         log::info!("desktop mouse_down: resolved {found:x?}");
+         log::info!("mouse clicks: found {found:x?}");
          found_mouse(found);
       },
-      Err(err) => log::warn!("desktop mouse_down: {err}, rowDoubleTap disabled"),
+      Err(err) => log::warn!("mouse presses: {err}, double taps on rows don't work"),
    }
 }
 
-pub(super) fn found_blocking(found: &HitboxBehavior, room: usize) {
-   let HitboxBehavior { disp: offset, .. } = *found;
+pub(super) fn found_blocking(offset: usize, room: usize) {
    if (1..room).contains(&offset) {
       BLOCKING.store(offset, Ordering::Release);
       log::info!("desktop modal: dialogs block the mouse (+{offset:#x})");
    } else {
       log::warn!(
-         "desktop modal: hitbox behavior +{offset:#x} lies outside Interactivity, dialogs let the \
+         "desktop modal: mouse blocking +{offset:#x} lies outside Interactivity, dialogs let the \
           mouse through"
       );
    }
@@ -84,7 +83,7 @@ pub fn hovered(hit_area: *const c_void, window: *const c_void) -> bool {
 pub unsafe fn stop_propagation(app: *mut u8) -> bool {
    let mouse = MOUSE.get().filter(|_| !app.is_null());
    if let Some(mouse) = mouse {
-      unsafe { app.add(mouse.passes_on).write(0) };
+      unsafe { app.add(mouse.lets_through).write(0) };
    }
    mouse.is_some()
 }
@@ -114,7 +113,7 @@ pub unsafe fn mouse_button(event: *const c_void) -> Option<MouseButton> {
    clippy::needless_pass_by_ref_mut,
    reason = "callers write through the pointer"
 )]
-pub fn interactivity(div: &mut RawDiv) -> Option<*mut u8> {
+pub fn interactivity(div: &mut BareBox) -> Option<*mut u8> {
    let layout = MOUSE.get().and_then(|_| gpui::layout())?;
    let held = div.pointer(layout.div.interactivity.at);
    (!held.is_null()).then_some(held)
@@ -137,37 +136,42 @@ pub(super) unsafe fn push_growing<T>(list: *mut c_void, grow: usize, value: T) {
    }
 }
 
-pub unsafe fn push_listener(
-   push: VecPush,
-   listeners: *mut c_void,
+pub unsafe fn append_listener(
+   heard: &Listeners,
+   interactivity: *mut u8,
    data: *mut u8,
    table: &'static ClosureTable,
 ) {
    let table = ptr::from_ref(table);
    unsafe {
-      match push {
-         VecPush::Call(push) => function_at::<AddListener>(push)(listeners, data, table),
-         VecPush::Grow(grow) => push_growing(listeners, grow, (data, table)),
+      let held = interactivity.byte_add(heard.at).cast();
+      match heard.push {
+         PushToVec::Call(push) => function_at::<AddListener>(push)(held, data, table),
+         PushToVec::Grow(grow) => push_growing(held, grow, (data, table)),
       }
    }
 }
 
-pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, table: &'static ClosureTable) -> bool {
-   let Some((mouse, held)) = MOUSE.get().zip(interactivity(div)) else {
-      return false;
-   };
-   unsafe {
-      let listeners = held.add(mouse.listeners.at).cast();
-      push_listener(mouse.listeners.push, listeners, data, table);
+pub unsafe fn is_left(event: *const u8) -> bool {
+   const BUTTON: usize = 0x10;
+   const LEFT: u8 = 2;
+
+   unsafe { event.add(BUTTON).read() == LEFT }
+}
+
+pub fn on_mouse_press(div: &mut BareBox, data: *mut u8, table: &'static ClosureTable) -> bool {
+   let place = MOUSE.get().zip(interactivity(div));
+   if let Some((mouse, held)) = place {
+      unsafe { append_listener(&mouse.listeners, held, data, table) };
    }
-   true
+   place.is_some()
 }
 
-pub(super) fn listen(div: &mut RawDiv, table: &'static ClosureTable) -> bool {
-   listen_mouse_down(div, ptr::dangling_mut(), table)
+pub(super) fn listen(div: &mut BareBox, table: &'static ClosureTable) -> bool {
+   on_mouse_press(div, ptr::dangling_mut(), table)
 }
 
-pub fn block_mouse(div: &mut RawDiv) -> bool {
+pub fn block_mouse(div: &mut BareBox) -> bool {
    const BLOCK: u8 = 1;
    let offset = BLOCKING.load(Ordering::Acquire);
    let held = interactivity(div).filter(|_| offset > 0);
@@ -192,7 +196,7 @@ pub(super) struct Press {
 
 impl Press {
    pub(super) fn is_hit(&self) -> bool {
-      self.phase == PHASE_BUBBLE && hovered(self.hit_area, self.window)
+      self.phase == BUBBLING && hovered(self.hit_area, self.window)
    }
 
    pub(super) fn bounds(&self) -> Option<[f32; 4]> {
@@ -283,7 +287,7 @@ impl Hears for Swallow {
    }
 }
 
-pub fn swallow_presses(div: &mut RawDiv) -> bool {
+pub fn eat_presses(div: &mut BareBox) -> bool {
    static SWALLOW: ClosureTable = listener::<Swallow>();
    listen(div, &SWALLOW)
 }
@@ -323,8 +327,8 @@ mod tests {
 
    #[test]
    fn without_the_mouse_nothing_is_heard() {
-      let mut div = RawDiv::zeroed();
-      assert!(!swallow_presses(&mut div) && !block_mouse(&mut div));
+      let mut div = BareBox::zeroed();
+      assert!(!eat_presses(&mut div) && !block_mouse(&mut div));
       assert!(!hovered(ptr::null(), ptr::null()));
       assert!(!unsafe { stop_propagation(ptr::null_mut()) });
    }

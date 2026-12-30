@@ -17,7 +17,7 @@ use crate::redraw::{
 use crate::{
    accessories::{
       self,
-      RenderedAccessory,
+      DrawnExtra,
    },
    detour::guarded,
    gpui,
@@ -48,20 +48,20 @@ pub use self::{
    },
 };
 
-pub const MIN_SNOWFLAKE: u64 = 1 << 40;
+pub const OLDEST_ID: u64 = 1 << 40;
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    #[cfg(x86_desktop)]
    rows_cache::install(image, ix);
-   let member = located::get("rows::member_row", || rows::member_row(ix));
+   let member = located::get("rows::row_of_member", || rows::row_of_member(ix));
    if let Ok(row) = &member {
-      names::install_builder(image, row);
+      names::hook_builder(image, row);
    }
-   if !gpui::supports_accessories() {
-      log::warn!("desktop members: GPUI text/push primitives unavailable, skipping");
+   if !gpui::can_take_extras() {
+      log::warn!("member list: text and children can't be added here, names stay plain");
       return;
    }
-   gpui::locate_svg(ix);
+   gpui::find_svg_parts(ix);
    let dm = located::DM_ROW.get(ix);
    match member {
       Ok(row) => {
@@ -69,36 +69,36 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
          view::install(image, &row.views);
          #[cfg(x86_desktop)]
          names::install_plain_rows(image, ix, &row);
-         names::install_member(image, &row);
+         names::hook_member(image, &row);
       },
-      Err(err) => log::warn!("desktop members: {err}, skipping"),
+      Err(err) => log::warn!("member list: {err}, names stay plain"),
    }
    match dm {
-      Ok(row) => names::install_dm(image, &row),
-      Err(err) => log::warn!("desktop members: {err}, skipping the DM list"),
+      Ok(row) => names::hook_direct(image, &row),
+      Err(err) => log::warn!("member list: {err}, the DM list stays plain"),
    }
 }
 
 fn redraw() {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    if view::is_watched() {
-      redraw::invalidate_or_fallback(&[Target::Members, Target::Dms]);
+      redraw::redraw_somehow(&[Target::Members, Target::Dms]);
    } else {
       redraw::invalidate(&[Target::Dms]);
-      accessories::invalidate_discord_windows();
+      accessories::redraw_all_windows();
    }
    #[cfg(x86_desktop)]
    redraw::kick();
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   accessories::invalidate_discord_windows();
+   accessories::redraw_all_windows();
 }
 
 fn is_drawn_on(list: SideList) -> bool {
    MEMBERS.active() || lists::marking(list)
 }
 
-fn items_of(user: u64, list: SideList) -> Vec<RenderedAccessory> {
-   if user < MIN_SNOWFLAKE || !is_drawn_on(list) {
+fn items_of(user: u64, list: SideList) -> Vec<DrawnExtra> {
+   if user < OLDEST_ID || !is_drawn_on(list) {
       return Vec::new();
    }
    let decorated = MEMBERS.active().then(|| MEMBERS.lookup(user));
@@ -110,18 +110,18 @@ fn items_of(user: u64, list: SideList) -> Vec<RenderedAccessory> {
    items
 }
 
-fn append_to_node(row: *mut c_void, user: u64) -> *mut c_void {
-   const ICON_SIZE: f32 = gpui::icon_px(gpui::NAME_PIECE_PX);
+fn attach_to_node(row: *mut c_void, user: u64) -> *mut c_void {
+   const ICON_SIZE: f32 = gpui::icon_px(gpui::PIECE_HEIGHT);
 
    if row.is_null() {
       return row;
    }
    let items = guarded(|| items_of(user, SideList::Members)).unwrap_or_default();
-   headers::append_to_node(row, &items, ICON_SIZE, user)
+   headers::attach_to_node(row, &items, ICON_SIZE, user)
 }
 
 fn append_to_row(row: *mut c_void, user: u64, list: SideList) {
-   const DM_LEAD: f32 = 4.0;
+   const DM_START: f32 = 4.0;
 
    if row.is_null() {
       return;
@@ -131,10 +131,10 @@ fn append_to_row(row: *mut c_void, user: u64, list: SideList) {
       let shown = items
          .iter()
          .filter(|item| !item.text.is_empty() || !item.icons.is_empty());
-      let pieces = shown.map(RenderedAccessory::piece).collect::<Vec<_>>();
+      let pieces = shown.map(DrawnExtra::piece).collect::<Vec<_>>();
       let is_dm = list == SideList::DirectMessages;
       if !pieces.is_empty() {
-         gpui::append_pieces(row, &pieces, if is_dm { DM_LEAD } else { 0.0 });
+         gpui::attach_parts(row, &pieces, if is_dm { DM_START } else { 0.0 });
       }
    });
 }

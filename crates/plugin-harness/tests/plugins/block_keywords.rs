@@ -5,7 +5,7 @@ use plugin_harness::{
 };
 
 fn gets_through(app: &App, text: &str) -> bool {
-   app.passes_on(&Message::new(900).text(text)).is_some()
+   app.send_in(&Message::new(900).text(text)).is_some()
 }
 
 #[test]

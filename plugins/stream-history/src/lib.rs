@@ -1,39 +1,27 @@
 use velacord_sdk::{
    ToJson as _,
    build,
+   clock,
+   commands::Slash,
+   names,
+   options::OptionRow,
+   page,
+   voice,
 };
-mod cache;
-mod clock;
 mod opts;
-mod page;
-mod voice;
 
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Spot,
    app,
-   commands::{
-      self,
-      Call,
-      Command,
-      Form,
-   },
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   commands,
+   commands::Call,
+   events,
+   events::Heard,
    options,
    screen,
    store,
@@ -78,8 +66,6 @@ struct Stream {
 
 #[derive(Default)]
 struct State {
-   hooks:    Vec<Listener>,
-   command:  Option<Command>,
    friends:  HashSet<u64>,
    everyone: bool,
    mine:     bool,
@@ -87,10 +73,10 @@ struct State {
    shown:    Vec<(u64, Option<u64>)>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static STREAMS: RefCell<Option<Vec<Stream>>> = const { RefCell::new(None) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   STREAMS: Option<Vec<Stream>>;
+   SAVING: Cell<bool>;
 }
 
 fn with_streams<R>(work: impl FnOnce(&mut Vec<Stream>) -> R) -> R {
@@ -108,7 +94,7 @@ fn with_streams<R>(work: impl FnOnce(&mut Vec<Stream>) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -152,12 +138,12 @@ fn close(user: u64, at: u64) {
          stream.end = at;
       }
    });
-   save_soon();
+   write_shortly();
 }
 
 async fn begin(user: u64, voice: voice::Voice, late: bool) {
-   let name = cache::user_name(user).await;
-   let place = cache::place_label(voice.channel, voice.guild).await;
+   let name = names::person(user).await;
+   let place = names::place(voice.channel, voice.guild).await;
    let at = app::clock();
    let index = with_streams(|streams| {
       streams.push(Stream {
@@ -173,10 +159,10 @@ async fn begin(user: u64, voice: voice::Voice, late: bool) {
       streams.len() - 1
    });
    STATE.with_borrow_mut(|state| state.open.insert(user, index));
-   save_soon();
+   write_shortly();
 }
 
-async fn on_change(change: voice::Change) {
+async fn once_changed(change: voice::Change) {
    if change.stopped_stream() {
       close(change.user, app::clock());
    }
@@ -220,7 +206,7 @@ fn build() -> Option<Node> {
    build::add(
       &tiles,
       build::stat(
-         "Streams in 7 days",
+         "Streams of 7 days",
          &week.len().to_string(),
          None,
          Some(VIOLET),
@@ -268,15 +254,15 @@ fn build() -> Option<Node> {
       } else if clock::day(stream.start) == clock::day(stream.end) {
          format!(
             "{}\u{2013}{} \u{b7} {}",
-            clock::stamp(stream.start),
+            clock::short_recent(stream.start),
             clock::time(stream.end),
             length(stream)
          )
       } else {
          format!(
             "{} until {} \u{b7} {}",
-            clock::stamp(stream.start),
-            clock::stamp(stream.end),
+            clock::short_recent(stream.start),
+            clock::short_recent(stream.end),
             length(stream)
          )
       };
@@ -336,7 +322,7 @@ async fn wipe() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    with_streams(Vec::clear);
@@ -365,59 +351,40 @@ struct StreamHistory;
 impl Plugin for StreamHistory {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::switch(
-            "everyone",
-            "Everyone, not only friends",
-            "Also save streams by people in your servers who are not your friends",
+         OptionRow::switch(
+            [
+               "everyone",
+               "Everyone, not only friends",
+               "Also save streams by people in your servers who are not your friends",
+            ],
             false,
          ),
-         opts::switch(
-            "mine",
-            "My own streams",
-            "Also save the streams you start",
+         OptionRow::switch(
+            ["mine", "My own streams", "Also save the streams you start"],
             false,
          ),
-         opts::button(
+         OptionRow::button([
             "open",
             "Open the stream history",
             "Shows who went live and for how long",
-         ),
-         opts::button(
+         ]),
+         OptionRow::button([
             "wipe",
             "Delete the stream history",
             "Deletes every stream saved so far",
-         ),
+         ]),
       ]);
       load_options();
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in voice::EVENTS {
-         match events::listen(HOOK_VOICE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(voice::EVENTS.map(|event| (HOOK_VOICE, event))) {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
-      for event in ["RELATIONSHIP_ADD", "RELATIONSHIP_REMOVE"] {
-         if let Ok(hook) = events::listen(HOOK_FRIENDS, event, all) {
-            hooks.push(hook);
-         }
-      }
-      let command = commands::add(
-         COMMAND,
-         "streams",
-         "See who went live and for how long",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /streams: {err:?}")))
-      .ok();
-      let friends = cache::friends().await.unwrap_or_default();
+      events::watch([
+         (HOOK_FRIENDS, "RELATIONSHIP_ADD"),
+         (HOOK_FRIENDS, "RELATIONSHIP_REMOVE"),
+      ]);
+      Slash::new("streams", "See who went live and for how long").offer(COMMAND);
+      let friends = names::friends().await.unwrap_or_default();
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
          state.friends = friends;
       });
       Ok(())
@@ -425,13 +392,13 @@ impl Plugin for StreamHistory {
 
    async fn heard(tag: u32, payload: &Heard) {
       if tag == HOOK_FRIENDS {
-         if let Some(friends) = cache::friends().await {
+         if let Some(friends) = names::friends().await {
             STATE.with_borrow_mut(|state| state.friends = friends);
          }
          return;
       }
-      for change in voice::net(voice::handle(&payload.name.clone(), payload)) {
-         on_change(change).await;
+      for change in voice::net(voice::handle(&payload.name, payload)) {
+         once_changed(change).await;
       }
       if page::is_open() {
          page::fill(build());
@@ -456,10 +423,10 @@ impl Plugin for StreamHistory {
    }
 
    async fn pressed(key: String) {
-      match key.as_str() {
-         "open" => open(),
-         "wipe" => wipe().await,
-         _ => {},
+      if key == "wipe" {
+         wipe().await;
+      } else {
+         open();
       }
    }
 

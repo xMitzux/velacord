@@ -152,8 +152,7 @@ impl HostChatList for Guest {
    }
 
    fn drop(&mut self, list: Resource<ChatList>) -> wasmtime::Result<()> {
-      self.table.delete(list)?;
-      Ok(())
+      self.release(list)
    }
 }
 
@@ -216,7 +215,6 @@ impl HostRuleSet for Guest {
    }
 
    fn drop(&mut self, rules: Resource<Rules>) -> wasmtime::Result<()> {
-      self.table.delete(rules)?;
-      Ok(())
+      self.release(rules)
    }
 }

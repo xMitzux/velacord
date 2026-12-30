@@ -9,10 +9,8 @@ use velacord_sdk::{
    data::Kind,
    desktop,
    events,
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
 };
 
 use crate::STATE;
@@ -21,53 +19,20 @@ pub const FRIEND: u64 = 1;
 const DM_KEYS: &str = "00000000000000000000:%";
 const DELETE_CHUNK: usize = 100;
 
-pub fn id_of(value: &Tree) -> Option<u64> {
-   value
-      .as_id()
-      .or_else(|| value.as_text().and_then(|text| text.trim().parse().ok()))
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   cell_text(cell)?.trim().parse().ok()
-}
-
-async fn rows(query: &str, args: Vec<String>) -> Vec<Vec<Cell>> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(found) => found.rows,
-      Err(err) => {
-         app::warn(&format!("reading Discord's cache: {err}"));
-         Vec::new()
-      },
-   }
-}
-
 pub async fn private_channels() -> (BTreeMap<u64, Vec<u64>>, BTreeSet<u64>) {
    let mut private = BTreeMap::new();
    let mut groups = BTreeSet::new();
-   for row in rows(
-      "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.type'), json_extract(CAST(v AS TEXT), '$.recipient_ids') \
-       FROM channels WHERE k LIKE ?",
-      vec![DM_KEYS.to_owned()],
-   )
+   for row in past::rows("SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.type'), json_extract(CAST(v AS TEXT), '$.recipient_ids') \
+       FROM channels WHERE k LIKE ?", vec![DM_KEYS.to_owned()])
    .await
    {
-      let Some(id) = cell_id(row.first()) else {
+      let Some(id) = row.id(0) else {
          continue;
       };
-      let people = cell_text(row.get(2))
-         .and_then(|list| Tree::parse(&list))
-         .map(|list| list.items().iter().filter_map(id_of).collect())
+      let people = row.tree(2)
+         .map(|list| list.items().iter().filter_map(Tree::as_id).collect())
          .unwrap_or_default();
-      if cell_id(row.get(1)) == Some(3) {
+      if row.id(1) == Some(3) {
          groups.insert(id);
       }
       private.insert(id, people);
@@ -76,34 +41,27 @@ pub async fn private_channels() -> (BTreeMap<u64, Vec<u64>>, BTreeSet<u64>) {
 }
 
 pub async fn guild_ids() -> Vec<u64> {
-   rows("SELECT k FROM guilds", Vec::new())
+   past::rows("SELECT k FROM guilds", Vec::new())
       .await
       .iter()
-      .filter_map(|row| cell_id(row.first()))
+      .filter_map(|row| row.id(0))
       .collect()
 }
 
 pub async fn friend_ids() -> BTreeSet<u64> {
-   rows(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships",
-      Vec::new(),
-   )
-   .await
-   .iter()
-   .filter(|row| cell_id(row.get(1)) == Some(FRIEND))
-   .filter_map(|row| cell_id(row.first()))
-   .collect()
+   let friends = names::friends().await;
+   friends.unwrap_or_default().into_iter().collect()
 }
 
 pub async fn server_channels(guilds: &[u64]) -> BTreeMap<u64, u64> {
    let mut channels = BTreeMap::new();
    for guild in guilds {
-      for row in rows("SELECT substr(k, 22) FROM channels WHERE k LIKE ?", vec![
+      for row in past::rows("SELECT substr(k, 22) FROM channels WHERE k LIKE ?", vec![
          format!("{guild:020}:%"),
       ])
       .await
       {
-         if let Some(id) = cell_id(row.first()) {
+         if let Some(id) = row.id(0) {
             channels.insert(id, *guild);
          }
       }
@@ -112,8 +70,8 @@ pub async fn server_channels(guilds: &[u64]) -> BTreeMap<u64, u64> {
 }
 
 async fn stored_json(query: &str, key: String) -> Option<Tree> {
-   let found = rows(query, vec![key]).await;
-   Tree::parse(&cell_text(found.first()?.first())?)
+   let found = past::rows(query, vec![key]).await;
+   found.first()?.tree(0)
 }
 
 async fn user_json(user: u64) -> Option<String> {
@@ -137,7 +95,12 @@ async fn channel_json(channel: u64) -> Option<String> {
    if !has_users {
       let people = json
          .at("recipient_ids")
-         .map(|ids| ids.items().iter().filter_map(id_of).collect::<Vec<_>>())
+         .map(|ids| {
+            ids.items()
+               .iter()
+               .filter_map(Tree::as_id)
+               .collect::<Vec<_>>()
+         })
          .unwrap_or_default();
       let mut users = Vec::new();
       for person in people {
@@ -245,14 +208,14 @@ fn protected_channels() -> Vec<(u64, Option<u64>)> {
 pub async fn forget_messages() -> usize {
    let mut dropped = 0;
    for (channel, guild) in protected_channels() {
-      let found = rows(
+      let found = past::rows(
          "SELECT substr(k, 22) FROM messages WHERE k > ? AND k < ?",
          vec![format!("{channel:020}:"), format!("{channel:020};")],
       )
       .await;
       let ids = found
          .iter()
-         .filter_map(|row| cell_id(row.first()))
+         .filter_map(|row| row.id(0))
          .map(|id| format!("\"{id}\""))
          .collect::<Vec<_>>();
       if ids.is_empty() {

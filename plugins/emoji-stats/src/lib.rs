@@ -1,39 +1,27 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
+   Hold,
    Spot,
+   ToJson as _,
    Tree,
    app,
+   build,
+   clock,
+   emoji,
+   emoji::Custom,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-      Switch,
-   },
-   screen::{
-      self,
-      Shown,
-   },
+   options,
+   options::OptionRow,
+   screen,
+   screen::Shown,
    store,
    view::{
       ButtonLook,
@@ -53,7 +41,7 @@ const SHOWN: usize = 15;
 const MONTH_DAYS: i64 = 30;
 const SEEN_LIMIT: usize = 500;
 const SAVE_DELAY_MS: u32 = 15_000;
-const EMOJI_SIZE: u32 = 24;
+const EMOJI_EDGE: u32 = 24;
 
 const HOOK_MESSAGE: u32 = 1;
 const HOOK_REACTION: u32 = 2;
@@ -107,48 +95,52 @@ struct Emoji {
    animated: bool,
 }
 
+impl From<Custom> for Emoji {
+   fn from(custom: Custom) -> Self {
+      Self {
+         key:      format!("c:{}", custom.id),
+         animated: custom.moves,
+         id:       custom.id,
+         name:     custom.name,
+      }
+   }
+}
+
 struct Page {
    _mounted: Shown,
    body:     Node,
    content:  Option<Node>,
 }
 
-thread_local! {
-   static STATS: RefCell<Option<Stats>> = const { RefCell::new(None) };
-   static OTHERS: Flag<bool> = const { Flag::new(false) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static SEEN: RefCell<VecDeque<String>> = RefCell::default();
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = RefCell::default();
+velacord_sdk::memory! {
+   STATS: Option<Stats>;
+   OTHERS: Cell<bool>;
+   SAVING: Cell<bool>;
+   SEEN: VecDeque<String>;
+   PAGE: Option<Page>;
 }
 
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:         COUNT_OTHERS.to_owned(),
-         title:       "Also count emojis others use".to_owned(),
-         about: Some(
+      OptionRow::switch(
+         [
+            COUNT_OTHERS,
+            "Also count emojis others use",
             "Count emojis in messages and reactions from other people in your servers and DMs too. \
-             They show up under Popular around you"
-               .to_owned(),
-         ),
-         control:        Control::Switch(Switch {
-            on: false,
-            holds:   None,
-         }),
-      },
-      OptionRow {
-         key:         "open".to_owned(),
-         title:       "Open emoji stats".to_owned(),
-         about: Some("See your favorite emojis and reactions.".to_owned()),
-         control:        Control::Button(None),
-      },
-      OptionRow {
-         key:         "wipe".to_owned(),
-         title:       "Delete all emoji stats".to_owned(),
-         about: Some("Start counting from zero. You are asked first.".to_owned()),
-         control:        Control::Button(None),
-      },
+             They show up under Popular around you",
+         ],
+         false,
+      ),
+      OptionRow::button([
+         "open",
+         "Open emoji stats",
+         "See your favorite emojis and reactions.",
+      ]),
+      OptionRow::button([
+         "wipe",
+         "Delete all emoji stats",
+         "Start counting from zero. You are asked first.",
+      ]),
    ]);
 }
 
@@ -169,7 +161,7 @@ fn with_stats<R>(work: impl FnOnce(&mut Stats) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -337,7 +329,7 @@ fn normalized(sequence: &[char]) -> String {
    }
 }
 
-fn unicode_emojis(text: &str) -> Vec<String> {
+fn built_in_emojis(text: &str) -> Vec<String> {
    let letters = text.chars().collect::<Vec<_>>();
    let mut found = Vec::new();
    let mut at = 0;
@@ -407,48 +399,12 @@ fn unicode_emojis(text: &str) -> Vec<String> {
    found
 }
 
-fn custom_emojis(text: &str) -> Vec<Emoji> {
-   let mut found = Vec::new();
-   let mut rest = text;
-   while let Some(start) = rest.find('<') {
-      rest = &rest[start + 1..];
-      let (animated, body) = match rest.strip_prefix("a:") {
-         Some(body) => (true, body),
-         None => {
-            match rest.strip_prefix(':') {
-               Some(body) => (false, body),
-               None => continue,
-            }
-         },
-      };
-      let Some(end) = body.find('>') else {
-         break;
-      };
-      let inside = &body[..end];
-      let Some((name, id)) = inside.split_once(':') else {
-         continue;
-      };
-      let name_ok = (2..=32).contains(&name.len())
-         && name
-            .chars()
-            .all(|letter| letter.is_ascii_alphanumeric() || letter == '_');
-      let Some(id) = id.parse::<u64>().ok().filter(|_| name_ok) else {
-         continue;
-      };
-      found.push(Emoji {
-         key: format!("c:{id}"),
-         name: name.to_owned(),
-         id,
-         animated,
-      });
-      rest = &body[end + 1..];
-   }
-   found
-}
-
 fn emojis_in(text: &str) -> Vec<Emoji> {
-   let mut all = custom_emojis(text);
-   all.extend(unicode_emojis(text).into_iter().map(|glyph| {
+   let mut all = emoji::find(text)
+      .into_iter()
+      .map(Emoji::from)
+      .collect::<Vec<_>>();
+   all.extend(built_in_emojis(text).into_iter().map(|glyph| {
       Emoji {
          key:      glyph.clone(),
          name:     glyph,
@@ -551,7 +507,7 @@ fn record(board: Board, emojis: &[Emoji]) {
          }
       }
    });
-   save_soon();
+   write_shortly();
 }
 
 fn on_message(json: &Tree) {
@@ -561,10 +517,10 @@ fn on_message(json: &Tree) {
    let Some(author) = json.at("author") else {
       return;
    };
-   let Some(author_id) = author.id("id") else {
+   let Some(id_of_author) = author.id("id") else {
       return;
    };
-   let mine = author_id == me;
+   let mine = id_of_author == me;
    if !mine && (!OTHERS.get() || author.truth("bot") == Some(true)) {
       return;
    }
@@ -630,8 +586,8 @@ fn glyph_node(tally: &Tally) -> Option<Node> {
                "https://cdn.discordapp.com/emojis/{}.{ending}?size=48",
                tally.id
             ),
-            width:  EMOJI_SIZE,
-            height: EMOJI_SIZE,
+            width:  EMOJI_EDGE,
+            height: EMOJI_EDGE,
          }),
       )
       .ok();
@@ -759,7 +715,7 @@ fn content_node() -> Option<Node> {
       build::text(
          &format!(
             "Counting since {}. Only counts while Discord is open, and only what this device sees.",
-            clock::date(stats.since)
+            clock::short_date(stats.since)
          ),
          Lettering::Quiet,
       ),
@@ -845,7 +801,7 @@ async fn wipe_all() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    STATS.set(Some(Stats {
@@ -867,19 +823,11 @@ struct EmojiStats;
 )]
 impl Plugin for EmojiStats {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       OTHERS.set(load_others());
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(
-         HOOK_MESSAGE,
-         events::Event::MessageCreate,
-         all,
-      )?];
-      match events::listen(HOOK_REACTION, "MESSAGE_REACTION_ADD", all) {
-         Ok(subscription) => hooks.push(subscription),
-         Err(err) => app::note(&format!("reactions are not counted: {err:?}")),
-      }
-      HOOKS.set(hooks);
+      events::listen(HOOK_MESSAGE, events::Event::MessageCreate, all).hold()?;
+      events::listen(HOOK_REACTION, "MESSAGE_REACTION_ADD", all).offer("reactions are not counted");
       Ok(())
    }
 
@@ -912,10 +860,10 @@ impl Plugin for EmojiStats {
    }
 
    async fn pressed(key: String) {
-      match key.as_str() {
-         "open" => open_stats(),
-         "wipe" => wipe_all().await,
-         _ => {},
+      if key == "wipe" {
+         wipe_all().await;
+      } else {
+         open_stats();
       }
    }
 

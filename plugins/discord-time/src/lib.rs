@@ -1,26 +1,18 @@
 use velacord_sdk::{
    ToJson as _,
-   build,
-};
-mod clock;
-mod names;
-mod page;
-
-use std::cell::RefCell;
-
-use velacord_sdk::{
    app,
+   build,
+   clock,
+   clock::Date,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   names,
+   options,
+   options::OptionRow,
+   page,
    screen,
    store,
    view::{
@@ -31,8 +23,6 @@ use velacord_sdk::{
       Touch,
    },
 };
-
-use crate::page::Page;
 
 const DATA_KEY: &str = "time";
 const DAY_LIMIT: i64 = 120;
@@ -87,10 +77,8 @@ struct Times {
    today_at: Vec<Spot>,
 }
 
-thread_local! {
-   static DATA: RefCell<Option<Times>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<Command>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   DATA: Option<Times>;
 }
 
 fn with_times<R>(work: impl FnOnce(&mut Times) -> R) -> R {
@@ -126,16 +114,12 @@ fn save_now() {
    }
 }
 
-fn define_settings() {
-   options::show(&[OptionRow {
-      key:         "open".to_owned(),
-      title:       "Open Discord time".to_owned(),
-      about: Some(
-         "See how long Discord was open each day and which servers and DMs were on screen. You can also type /discordtime"
-            .to_owned(),
-      ),
-      control:        Control::Button(None),
-   }]);
+fn set_up_settings() {
+   options::show(&[OptionRow::button([
+      "open",
+      "Open Discord time",
+      "See how long Discord was open each day and which servers and DMs were on screen. You can also type /discordtime",
+   ])]);
 }
 
 fn where_now() -> (u8, u64) {
@@ -147,14 +131,14 @@ fn where_now() -> (u8, u64) {
    }
 }
 
-async fn name_of(kind: u8, id: u64) -> String {
+async fn its_name(kind: u8, id: u64) -> String {
    match kind {
       SERVER => {
-         names::server_name(id)
+         names::server(id)
             .await
             .unwrap_or_else(|| "Unknown server".to_owned())
       },
-      PRIVATE => names::chat_label(id, app::me()).await.1,
+      PRIVATE => names::chat(id, app::me()).await.1,
       _ => "Friends list and other screens".to_owned(),
    }
 }
@@ -196,7 +180,7 @@ async fn tick(counted: u64) {
    let name = if known {
       None
    } else {
-      Some(name_of(kind, id).await)
+      Some(its_name(kind, id).await)
    };
    let today = clock::day(app::clock());
    with_times(|times| {
@@ -260,15 +244,7 @@ fn day_label(day: i64, back: i64) -> String {
    match back {
       0 => "Today".to_owned(),
       1 => "Yesterday".to_owned(),
-      _ => {
-         let (year, month, day_of_month) = clock::civil(day);
-         format!(
-            "{day_of_month} {} {year}",
-            [
-               "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
-            ][month]
-         )
-      },
+      _ => Date::of(day).short(),
    }
 }
 
@@ -369,7 +345,7 @@ fn content_node(times: &Times) -> Option<Node> {
       build::text(
          &format!(
             "Counting since {}. This counts the time Discord is open and which place is on screen, even when the window is in the background, not whether you are looking at it.",
-            clock::date(times.since)
+            clock::short_date(times.since)
          ),
          Lettering::Quiet,
       ),
@@ -406,13 +382,13 @@ fn content_node(times: &Times) -> Option<Node> {
          "Where you spend the most time",
          GOLD,
          top(&times.places),
-         "Nothing counted yet.",
+         "There's nothing to count so far.",
       ),
    );
    let footer = build::row(0, Gap::Small)?;
    build::add(
       &footer,
-      build::button(COPY_TEXT, "Copy as text", ButtonLook::Second),
+      build::button(COPY_TEXT, "Copy it as text", ButtonLook::Second),
    );
    build::add(
       &footer,
@@ -423,34 +399,21 @@ fn content_node(times: &Times) -> Option<Node> {
 }
 
 fn refresh_page() {
-   if PAGE.with_borrow(Option::is_none) {
-      return;
-   }
-   let times = with_times(|times| times.clone());
-   let Some(fresh) = content_node(&times) else {
-      return;
-   };
-   PAGE.with_borrow_mut(|page| {
-      if let Some(page) = page.as_mut() {
-         page.fill(fresh);
-      }
-   });
+   page::refresh(|| content_node(&with_times(|times| times.clone())));
 }
 
 fn open_stats() {
-   PAGE.set(None);
-   match Page::open("Discord time", PAGE_ROOT) {
-      Some(page) => {
-         PAGE.set(Some(page));
-         refresh_page();
-      },
-      None => screen::toast("Couldn't open Discord time"),
+   if page::open("Discord time", PAGE_ROOT) {
+      refresh_page();
    }
 }
 
 fn as_text(times: &Times) -> String {
    let mut lines = vec![
-      format!("Discord time, counting since {}", clock::date(times.since)),
+      format!(
+         "Discord time, counting since {}",
+         clock::short_date(times.since)
+      ),
       summary(times),
       String::new(),
    ];
@@ -472,7 +435,7 @@ async fn reset() {
    )
    .await
    {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    with_times(|times| {
@@ -496,17 +459,12 @@ struct DiscordTime;
 )]
 impl Plugin for DiscordTime {
    async fn start() -> Result<(), String> {
-      define_settings();
-      let command = commands::add(
-         COMMAND,
+      set_up_settings();
+      Slash::new(
          "discordtime",
          "Shows how long Discord was open today and where",
-         None,
-         &Form::Words,
       )
-      .inspect_err(|err| app::note(&format!("discord-time: no /discordtime: {err:?}")))
-      .ok();
-      HELD.set(command);
+      .offer(COMMAND);
       with_times(|_| ());
       app::later(HOOK_LOOP, 0);
       Ok(())
@@ -548,7 +506,7 @@ impl Plugin for DiscordTime {
 
    async fn touched(tag: u32, event: Touch, _place: velacord_sdk::Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (PAGE_ROOT, Touch::Closed) => page::close(),
          (COPY_TEXT, Touch::Pressed) => {
             screen::copy(&as_text(&with_times(|times| times.clone())));
             screen::toast("Copied Discord time");

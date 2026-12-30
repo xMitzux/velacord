@@ -10,7 +10,7 @@ const SENT: u64 = 100_000_000_000 << 22;
 fn beside_the_name(app: &App, took_ms: u64) -> Vec<String> {
    let id = SENT + (took_ms << 22);
    app.happens(&Message::new(id).nonce(SENT));
-   app.drawn(Decoration::MessageHeader, id)
+   app.drawn(Decoration::HeaderOfMessage, id)
 }
 
 #[test]

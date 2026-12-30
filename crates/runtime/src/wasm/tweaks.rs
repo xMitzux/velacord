@@ -7,6 +7,8 @@ use super::{
    bindings::velacord::api::{
       options::{
          Control as Wish,
+         OptionRow,
+         Switch,
          WhileOn,
       },
       tweaks::{
@@ -15,7 +17,7 @@ use super::{
       },
    },
    lock,
-   options::setting_of,
+   options::control,
    trouble::{
       Trouble,
       platform,
@@ -32,7 +34,7 @@ pub struct Kept(Holding);
 impl Drop for Kept {
    fn drop(&mut self) {
       if let Some(platform) = crate::platform() {
-         platform.let_go(self.0);
+         platform.release_hold(self.0);
       }
    }
 }
@@ -54,31 +56,34 @@ impl Guest {
    fn switched_holds(&self) -> BTreeMap<String, WhileOn> {
       let specs = lock(&self.plugin.specs);
       let chosen = lock(&self.plugin.chosen);
-      let switches = specs.iter().filter_map(|spec| {
-         let Wish::Switch(switch) = &spec.control else {
-            return None;
-         };
-         let hold = switch.holds.as_ref()?;
-         let on = matches!(
-            setting_of(spec, chosen.get(&spec.key)).control,
-            Control::Switch(true)
-         );
-         on.then(|| (spec.key.clone(), hold.clone()))
-      });
-      switches.collect()
+      let mut wanted = BTreeMap::new();
+      for OptionRow {
+         key, control: wish, ..
+      } in specs.iter()
+      {
+         if let Wish::Switch(Switch {
+            holds: Some(what), ..
+         }) = wish
+            && matches!(control(wish, chosen.get(key)), Control::Switch(true))
+         {
+            wanted.insert(key.clone(), what.clone());
+         }
+      }
+      wanted
    }
 
-   pub(crate) fn sync_holds(&mut self) {
+   pub(crate) fn match_holds(&mut self) {
       let wanted = self.switched_holds();
       self.holds.retain(|key, _| wanted.contains_key(key));
       for (key, what) in wanted {
-         if self.holds.contains_key(&key) {
-            continue;
-         }
-         match self.hold(&what) {
-            Ok(held) => drop(self.holds.insert(key, held)),
-            Err(Trouble::OtherSystem) => {},
-            Err(err) => log::warn!("[{}] {key} holds nothing: {err:?}", self.plugin.name),
+         if !self.holds.contains_key(&key) {
+            let held = self.hold(&what);
+            if let Err(err) = &held
+               && !matches!(err, Trouble::OtherSystem)
+            {
+               log::warn!("[{}] no tweak in {key}: {err:?}", self.plugin.name);
+            }
+            self.holds.extend(held.ok().map(|held| (key, held)));
          }
       }
    }
@@ -98,7 +103,6 @@ impl Host for Guest {
 
 impl HostKept for Guest {
    fn drop(&mut self, kept: Resource<Kept>) -> wasmtime::Result<()> {
-      self.table.delete(kept)?;
-      Ok(())
+      self.release(kept)
    }
 }

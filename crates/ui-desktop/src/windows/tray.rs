@@ -47,6 +47,7 @@ use windows_sys::Win32::{
          GetCursorPos,
          GetMessageW,
          HICON,
+         HMENU,
          IDI_APPLICATION,
          KillTimer,
          LoadIconW,
@@ -79,12 +80,12 @@ use windows_sys::Win32::{
 
 use super::{
    keys,
-   last_error,
    wide,
+   windows_error,
 };
 use crate::{
-   DEVTOOLS_SHORTCUT,
    Error,
+   SHORTCUT_FOR_DEVTOOLS,
    logo,
    tray::{
       self,
@@ -94,10 +95,10 @@ use crate::{
 };
 
 const CLASS: &str = "VelacordTrayWindow";
-const TIP: &str = "Velacord: click to open DevTools";
+const TIP: &str = "Velacord, a click opens the DevTools";
 const ICON_SIDE: u32 = 32;
 const ICON_NUMBER: u32 = u32::from_be_bytes(*b"VELA");
-const ON_ICON: u32 = WM_APP;
+const OVER_ICON: u32 = WM_APP;
 const LOOK_FOR_DISCORD: usize = 1;
 const LOOK_EVERY_MS: u32 = 250;
 const LOOK_AT_MOST: u32 = 240;
@@ -126,7 +127,7 @@ fn tray() -> MutexGuard<'static, Tray> {
 }
 
 pub fn start() {
-   crate::in_background("velacord-tray", || {
+   crate::run_beside("velacord-tray", || {
       if let Err(err) = run() {
          log::warn!("tray: {err}");
          *tray() = Tray::Gone;
@@ -163,7 +164,7 @@ impl Icon {
    fn show(self) {
       let shown = self.tell(NIM_ADD, |data| {
          data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-         data.uCallbackMessage = ON_ICON;
+         data.uCallbackMessage = OVER_ICON;
          data.hIcon = self.image;
          fit(&mut data.szTip, TIP);
       });
@@ -239,11 +240,11 @@ fn run() -> Result<(), Error> {
 
    let window = open_window()?;
    if unsafe { SetTimer(window, LOOK_FOR_DISCORD, LOOK_EVERY_MS, None) } == 0 {
-      log::warn!("devtools: {}", last_error("SetTimer"));
+      log::warn!("devtools: {}", windows_error("SetTimer"));
    }
    let image = draw();
    if image.is_null() {
-      log::warn!("tray: {}", last_error("CreateIcon"));
+      log::warn!("tray: {}", windows_error("CreateIcon"));
    }
    IMAGE.set(image);
    Icon { window, image }.show();
@@ -274,7 +275,7 @@ fn open_window() -> Result<HWND, Error> {
          ..WNDCLASSEXW::default()
       };
       if RegisterClassExW(&raw const class) == 0 {
-         log::info!("tray: {}", last_error("RegisterClassExW"));
+         log::info!("tray: {}", windows_error("RegisterClassExW"));
       }
       let (no_parent, no_menu) = (ptr::null_mut(), ptr::null_mut());
       let window = CreateWindowExW(
@@ -292,7 +293,7 @@ fn open_window() -> Result<HWND, Error> {
          ptr::null(),
       );
       if window.is_null() {
-         Err(last_error("CreateWindowExW"))
+         Err(windows_error("CreateWindowExW"))
       } else {
          Ok(window)
       }
@@ -306,11 +307,11 @@ unsafe extern "system" fn on_message(
    second: LPARAM,
 ) -> LRESULT {
    match message {
-      ON_ICON => {
+      OVER_ICON => {
          match second as u32 & 0xFFFF {
-            WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => tray::open_devtools(),
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => tray::bring_up_devtools(),
             WM_RBUTTONUP => {
-               if let Some(at) = ask_menu(window) {
+               if let Some(at) = Menu::filled().and_then(|menu| menu.ask(window)) {
                   tray::choose(at);
                }
             },
@@ -336,48 +337,53 @@ unsafe extern "system" fn on_message(
 fn look_for_discord(window: HWND) {
    let looks = LOOKS.fetch_add(1, Relaxed) + 1;
    if keys::listen(window) {
-      log::info!("devtools: Ctrl+Shift+X and plugin shortcuts hooked on Discord's window thread");
+      log::info!("keys: Ctrl+Shift+X and the shortcuts of plugins work in Discord's window now");
    } else if looks == LOOK_AT_MOST {
-      log::warn!("devtools: Discord's window never appeared, Ctrl+Shift+X stays off");
+      log::warn!("keys: Discord never showed a window, so Ctrl+Shift+X doesn't work");
    } else {
       return;
    }
    unsafe { KillTimer(window, LOOK_FOR_DISCORD) };
 }
 
-fn ask_menu(window: HWND) -> Option<usize> {
-   unsafe {
-      let menu = CreatePopupMenu();
+struct Menu(HMENU);
+
+impl Menu {
+   fn filled() -> Option<Self> {
+      let menu = unsafe { CreatePopupMenu() };
       if menu.is_null() {
          return None;
       }
       for (at, entry) in MENU.iter().enumerate() {
-         match entry {
-            None => AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()),
+         let (kind, label) = match entry {
+            None => (MF_SEPARATOR, String::new()),
             Some((Entry::DevTools, label)) => {
-               let label = wide(format!("{label}\t{DEVTOOLS_SHORTCUT}"));
-               AppendMenuW(menu, MF_STRING, at + 1, label.as_ptr())
+               (MF_STRING, format!("{label}\t{SHORTCUT_FOR_DEVTOOLS}"))
             },
-            Some((_, label)) => AppendMenuW(menu, MF_STRING, at + 1, wide(label).as_ptr()),
+            Some((_, label)) => (MF_STRING, (*label).to_owned()),
          };
+         unsafe { AppendMenuW(menu, kind, at + 1, wide(label).as_ptr()) };
       }
-      SetMenuDefaultItem(menu, 0, 1);
+      unsafe { SetMenuDefaultItem(menu, 0, 1) };
+      Some(Self(menu))
+   }
 
+   fn ask(&self, window: HWND) -> Option<usize> {
+      let how = TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD;
       let mut mouse = POINT::default();
-      GetCursorPos(&raw mut mouse);
-      SetForegroundWindow(window);
-      let chosen = TrackPopupMenu(
-         menu,
-         TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
-         mouse.x,
-         mouse.y,
-         0,
-         window,
-         ptr::null(),
-      );
-      PostMessageW(window, WM_NULL, 0, 0);
-      DestroyMenu(menu);
+      let chosen = unsafe {
+         GetCursorPos(&raw mut mouse);
+         SetForegroundWindow(window);
+         TrackPopupMenu(self.0, how, mouse.x, mouse.y, 0, window, ptr::null())
+      };
+      unsafe { PostMessageW(window, WM_NULL, 0, 0) };
       usize::try_from(chosen).ok()?.checked_sub(1)
+   }
+}
+
+impl Drop for Menu {
+   fn drop(&mut self) {
+      unsafe { DestroyMenu(self.0) };
    }
 }
 

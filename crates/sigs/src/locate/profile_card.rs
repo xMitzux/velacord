@@ -3,6 +3,7 @@ use crate::{
    index::{
       CodeMap,
       Func,
+      FuncList,
       Isa,
       Op,
       flow,
@@ -70,7 +71,7 @@ fn records(ix: &CodeMap<'_>) -> Vec<usize> {
    let mut sites = Vec::new();
    for name in ix.text(ACTION) {
       sites.extend(
-         ix.loads_of(name..name + 1)
+         ix.reads_of(name..name + 1)
             .into_iter()
             .map(|(site, _)| site),
       );
@@ -127,7 +128,7 @@ fn type_ids_between(ix: &CodeMap<'_>, start: usize, end: usize) -> Vec<TypeId> {
             }
          },
          Op::Addr { target, .. } | Op::Global { target, .. } | Op::VecGlobal { target, .. }
-            if !ix.image.is_code(target) =>
+            if !ix.image.is_made_of_code(target) =>
          {
             if let Some((&[first, second], [])) = ix
                .image
@@ -145,28 +146,15 @@ fn type_ids_between(ix: &CodeMap<'_>, start: usize, end: usize) -> Vec<TypeId> {
    ids
 }
 
-fn listeners<'ix>(ix: &'ix CodeMap<'ix>, id: &TypeId) -> Vec<Func<'ix>> {
-   let mut users = ix
-      .text(id.as_flattened())
-      .into_iter()
-      .flat_map(|copy| {
-         ix.loaders(copy..copy + 1)
-            .iter()
-            .copied()
-            .collect::<Vec<_>>()
-      })
-      .chain(ix.holding(id).iter().copied())
-      .collect::<Vec<_>>();
-   users.sort_unstable_by_key(|user| user.start);
-   users.dedup_by_key(|user| user.start);
-   if users.len() > MOST_USERS {
-      users.clear();
-   }
-   users
+fn listeners<'ix>(ix: &'ix CodeMap<'ix>, id: &TypeId) -> FuncList<'ix> {
+   let named = ix.text_uses(id.as_flattened());
+   let users = ix.funcs(named.chain(ix.holding(id).starts()));
+   let few = users.len() <= MOST_USERS;
+   users.filter(|_| few)
 }
 
 fn ways_to(ix: &CodeMap<'_>, code: usize) -> Vec<usize> {
-   let mut ways = ix.image.pointers_to(code);
+   let mut ways = ix.image.words_leading_to(code);
    ways.push(code);
    ways
 }
@@ -176,14 +164,14 @@ fn handed_over(ix: &CodeMap<'_>, listener: &Func<'_>) -> Vec<usize> {
    let registrars = ix.funcs(
       ways_to(ix, listener.start)
          .into_iter()
-         .flat_map(|way| ix.loads_of(way..way + 1))
+         .flat_map(|way| ix.reads_of(way..way + 1))
          .map(|(site, _)| site),
    );
    for registrar in registrars.iter() {
       let ways = ways_to(ix, registrar.start);
       let sites = ways
          .iter()
-         .flat_map(|&way| ix.loads_of(way..way + 1))
+         .flat_map(|&way| ix.reads_of(way..way + 1))
          .map(|(site, _)| site)
          .chain(ix.call_sites(registrar.start));
       for site in sites.collect::<Vec<_>>() {
@@ -215,10 +203,10 @@ fn second_argument(ix: &CodeMap<'_>, caller: &Func<'_>, site: usize) -> Option<u
       Op::Global {
          target,
          store: false,
-      } => ix.image.read_usize(target)?,
+      } => ix.image.one_word_from(target)?,
       _ => return None,
    };
-   ix.image.is_code(code).then_some(code)
+   ix.image.is_made_of_code(code).then_some(code)
 }
 
 fn takes_the_action(ix: &CodeMap<'_>, open: &Func<'_>) -> bool {
@@ -226,7 +214,7 @@ fn takes_the_action(ix: &CodeMap<'_>, open: &Func<'_>) -> bool {
       return false;
    };
    let mut read = Vec::new();
-   flow::follow(ix.isa, &open.flat_steps(), action, |step, is_action| {
+   flow::follow(ix.isa, &open.plain_steps(), action, |step, is_action| {
       let (base, disp, size, count) = match step.op {
          Op::Load {
             base, disp, size, ..

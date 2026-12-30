@@ -26,15 +26,15 @@ use crate::{
 #[derive(
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
-pub struct MemberGroup {
+pub struct GroupOfMember {
    pub header: usize,
    pub theme:  usize,
    pub slot:   isize,
 }
 
-pub fn member_group(ix: &CodeMap<'_>, colors: usize) -> Found<MemberGroup> {
+pub fn group_of_member(ix: &CodeMap<'_>, colors: usize) -> Found<GroupOfMember> {
    if ix.isa == Isa::Aarch64 {
-      return Err("arm64 not supported yet".to_owned());
+      return Err("this isn't looked up on arm64 so far".to_owned());
    }
    let label = ix.literal(b"CHANNEL_MEMBERS_A11Y_LABEL");
    let plural = ix.literal(b"{title}, {count, plural");
@@ -72,7 +72,7 @@ pub fn member_group(ix: &CodeMap<'_>, colors: usize) -> Found<MemberGroup> {
          }
       });
       if let Some(slot) = slot {
-         found.push(MemberGroup {
+         found.push(GroupOfMember {
             header: func.start,
             theme,
             slot,
@@ -81,7 +81,7 @@ pub fn member_group(ix: &CodeMap<'_>, colors: usize) -> Found<MemberGroup> {
    }
    found.sort();
    found.dedup();
-   only(found, "member list group header")
+   only(found, "header of a group in the member list")
 }
 
 #[derive(
@@ -126,7 +126,7 @@ const TAIL_TAG: u64 = 0x18;
 
 pub fn mention_avatar(ix: &CodeMap<'_>) -> Found<Vec<MentionAvatar>> {
    if ix.isa == Isa::Aarch64 {
-      return Err("arm64 not supported yet".to_owned());
+      return Err("this isn't looked up on arm64 so far".to_owned());
    }
    let mut found = Vec::new();
    let icons = ix.text(b"mention-guild-icon");
@@ -184,7 +184,7 @@ pub fn mention_avatar(ix: &CodeMap<'_>) -> Found<Vec<MentionAvatar>> {
    found.sort();
    found.dedup();
    if found.is_empty() || found.len() > MOST_AVATAR_COPIES {
-      return Err(format!("mention extras matched {} times", found.len()));
+      return Err(format!("mention extras fit {} times", found.len()));
    }
    Ok(found)
 }
@@ -250,25 +250,17 @@ fn picture_scale(steps: &[Step], calls: &[(usize, usize)]) -> Option<PictureScal
 }
 
 fn text_copy(func: &Func<'_>) -> Option<TextCopy> {
-   let steps = func.steps();
-   let (at, target) = steps.iter().enumerate().find_map(|(at, step)| {
-      match step.op {
-         Op::Call(target) => Some((at, target)),
-         _ => None,
+   const LENGTH: (isize, u8) = (0x10, 8);
+   let mut takes_length = false;
+   for Step { op, .. } in func.steps() {
+      match op {
+         Op::Call(target) if takes_length => return Some(TextCopy::Borrowed(target)),
+         Op::Call(target) => return Some(TextCopy::Owned(target)),
+         Op::Load { disp, size, .. } => takes_length |= (disp, size) == LENGTH,
+         _ => {},
       }
-   })?;
-   let takes_length = steps[..at].iter().any(|step| {
-      matches!(step.op, Op::Load {
-         disp: 0x10,
-         size: 8,
-         ..
-      })
-   });
-   Some(if takes_length {
-      TextCopy::Borrowed(target)
-   } else {
-      TextCopy::Owned(target)
-   })
+   }
+   None
 }
 
 const COPIES_ITEM: usize = 3;
@@ -317,14 +309,14 @@ fn is_inline(func: &Func<'_>, item: usize) -> bool {
 #[derive(
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
-pub struct ComposerMention {
+pub struct MentionInComposer {
    pub user:   Option<usize>,
    pub colors: usize,
 }
 
-pub fn composer_mention(ix: &CodeMap<'_>) -> Found<ComposerMention> {
+pub fn mention_in_composer(ix: &CodeMap<'_>) -> Found<MentionInComposer> {
    if ix.isa == Isa::Aarch64 {
-      return Err("arm64 not supported yet".to_owned());
+      return Err("this isn't looked up on arm64 so far".to_owned());
    }
    let user = ix.literal(b"text-area-user-mention");
    let role = ix.literal(b"text-area-role-mention");
@@ -343,7 +335,7 @@ pub fn composer_mention(ix: &CodeMap<'_>) -> Found<ComposerMention> {
          })
          .collect::<Vec<_>>();
       if let [colors] = shared[..] {
-         found.push(ComposerMention {
+         found.push(MentionInComposer {
             user: Some(func.start),
             colors,
          });
@@ -352,10 +344,10 @@ pub fn composer_mention(ix: &CodeMap<'_>) -> Found<ComposerMention> {
    if found.is_empty() {
       found = shared_colors(ix, &user, &role)
          .into_iter()
-         .map(|colors| ComposerMention { user: None, colors })
+         .map(|colors| MentionInComposer { user: None, colors })
          .collect();
    }
-   only(found, "composer user mention")
+   only(found, "mentioning a user in the message box")
 }
 
 fn shared_colors(ix: &CodeMap<'_>, user: &FuncList<'_>, role: &FuncList<'_>) -> Vec<usize> {
@@ -418,7 +410,7 @@ pub struct TextRun {
 
 pub fn mention_color(ix: &CodeMap<'_>) -> Found<MentionColor> {
    if ix.isa == Isa::Aarch64 {
-      return Err("arm64 not supported yet".to_owned());
+      return Err("this isn't looked up on arm64 so far".to_owned());
    }
    let trees = ix.literal(b"mention-pill");
    let mut span_at = Vec::new();
@@ -434,7 +426,7 @@ pub fn mention_color(ix: &CodeMap<'_>) -> Found<MentionColor> {
    let span_at = match span_at[..] {
       [] => None,
       [span_at] => Some(span_at),
-      _ => return Err(format!("span style lookup matched {} times", span_at.len())),
+      _ => return Err(format!("span style lookup fits {} times", span_at.len())),
    };
    let mut found = Vec::new();
    for style in trees.iter().flat_map(Func::calls) {
@@ -450,7 +442,7 @@ pub fn mention_color(ix: &CodeMap<'_>) -> Found<MentionColor> {
          }
       }
    }
-   let mut found = only(found, "mention text color")?;
+   let mut found = only(found, "color of the text in a mention")?;
    if found.span_at.is_none() {
       found.run = text_run(ix, &trees, found.func).ok();
    }
@@ -468,7 +460,10 @@ fn role_gradient(
    kind: isize,
    style: usize,
 ) -> Found<RoleGradient> {
-   let span = ix.isa.arg(2).ok_or("no third argument on this platform")?;
+   let span = ix
+      .isa
+      .arg(2)
+      .ok_or("the third argument is out of reach here")?;
    let mut found = Vec::new();
    for tree in trees.iter() {
       let steps = tree.steps();
@@ -491,7 +486,7 @@ fn role_gradient(
          let Some((role, colors)) = ix
             .function(target)
             .filter(|func| func.start == target)
-            .and_then(|func| role_colors(ix, &func, span, kind))
+            .and_then(|func| colors_of_roles(ix, &func, span, kind))
          else {
             continue;
          };
@@ -503,7 +498,7 @@ fn role_gradient(
          if let [call] = calls[..]
             && arg_slot(ix, &insns, call, 2) == Some(held)
          {
-            crate::locate::entry_hookable(ix, target)?;
+            crate::locate::check_entry_for_hook(ix, target)?;
             found.push(RoleGradient {
                func: target,
                role,
@@ -516,7 +511,12 @@ fn role_gradient(
    only(found, "role mention gradient")
 }
 
-fn role_colors(ix: &CodeMap<'_>, func: &Func<'_>, span: u8, kind: isize) -> Option<(u32, isize)> {
+fn colors_of_roles(
+   ix: &CodeMap<'_>,
+   func: &Func<'_>,
+   span: u8,
+   kind: isize,
+) -> Option<(u32, isize)> {
    let steps = func.steps();
    if steps.len() > GRADIENT_STEPS {
       return None;
@@ -607,7 +607,7 @@ fn text_run(ix: &CodeMap<'_>, trees: &FuncList<'_>, color: usize) -> Found<TextR
          if let [call] = calls[..]
             && let Some((model, start)) = run_slots(ix, tree.start, tree.end, call)
          {
-            crate::locate::entry_hookable(ix, style)?;
+            crate::locate::check_entry_for_hook(ix, style)?;
             let fill = ix.function(style).and_then(|func| run_fill(ix, &func));
             found.push(TextRun {
                style,
@@ -884,4 +884,4 @@ pub const LINKS_LEN: usize = 0x40;
 pub const LINK_BYTES: usize = 80;
 pub const LINK_TAG: usize = 16;
 pub const LINK_ID: usize = 24;
-pub const USER_LINK: u32 = 6;
+pub const LINK_TO_PERSON: u32 = 6;

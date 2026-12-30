@@ -16,10 +16,10 @@ use phoenix_sigs::{
    Found,
    layout,
    locate::fields::{
+      ArgumentForValue,
       Field,
+      FieldsWithText,
       Hint,
-      TextFields,
-      ValueArg,
    },
 };
 
@@ -36,7 +36,7 @@ use crate::{
       Scratch,
       TextRef,
       callable,
-      shared_str,
+      shared_words,
    },
    host::Parts,
    located::{
@@ -61,7 +61,7 @@ type SetTextAlone = unsafe extern "C" fn(*mut c_void, *const Parts, *mut Context
 type SetTextInParts =
    unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut c_void, *mut Context);
 
-static FIELDS: OnceLock<TextFields> = OnceLock::new();
+static FIELDS: OnceLock<FieldsWithText> = OnceLock::new();
 
 pub static SEARCH: OwnField = OwnField(Mutex::new(None));
 pub static FORM: OwnField = OwnField(Mutex::new(None));
@@ -102,7 +102,7 @@ impl Shape {
       }
    }
 
-   const fn field(self, found: &TextFields) -> &Field {
+   const fn field(self, found: &FieldsWithText) -> &Field {
       if self.multiline {
          &found.area
       } else {
@@ -111,13 +111,13 @@ impl Shape {
    }
 }
 
-pub fn has_entities() -> bool {
+pub fn has_fields() -> bool {
    FIELDS.get().is_some()
 }
 
 pub fn find(ix: &LazyMap<'_>) {
-   let wrapped = |mut found: TextFields| -> Found<TextFields> {
-      let TextFields {
+   let wrapped = |mut found: FieldsWithText| -> Found<FieldsWithText> {
+      let FieldsWithText {
          line,
          area,
          state,
@@ -138,10 +138,10 @@ pub fn find(ix: &LazyMap<'_>) {
    };
    match TEXT_FIELDS.get(ix).and_then(wrapped) {
       Ok(found) => {
-         log::info!("desktop modal: resolved native TextInput/TextArea {found:x?}");
+         log::info!("windows: Discord's TextInput and TextArea at {found:x?}");
          FIELDS.get_or_init(|| found);
       },
-      Err(err) => log::warn!("desktop modal: native TextInput/TextArea unavailable: {err}"),
+      Err(err) => log::warn!("windows: Discord's TextInput and TextArea are missing: {err}"),
    }
 }
 
@@ -200,19 +200,15 @@ impl Entity {
       let mut text = TextRef::from_static("");
       unsafe {
          read(&raw mut text, state, app);
-         let copy = shared_str(&raw const text);
-         give_back(found, &text);
+         let copy = shared_words(&raw const text);
+         return_it(found, &text);
          copy
       }
    }
 
    pub unsafe fn write(&self, app: *mut c_void, window: *mut c_void, text: &str) {
       const STATE: &str = "FieldState";
-      static WRITE: ClosureTable = ClosureTable::sized(
-         written as *const c_void,
-         size_of::<Write>(),
-         align_of::<Write>(),
-      );
+      static WRITE: ClosureTable = ClosureTable::holding::<Write>(written as *const c_void);
       let Some(found) = FIELDS.get() else {
          return;
       };
@@ -268,7 +264,7 @@ unsafe extern "C" fn written(
          return;
       }
       let weaken: Make1<Entity, *const Entity> = function_at(found.weak.make);
-      let forget: unsafe extern "C" fn(*mut u8) = function_at(found.weak.let_go);
+      let forget: unsafe extern "C" fn(*mut u8) = function_at(found.weak.release_hold);
       let (text, set) = (&raw const write.text, found.write.set);
       let mut context = Context {
          app,
@@ -278,9 +274,11 @@ unsafe extern "C" fn written(
       unsafe {
          weaken(&raw mut (*own).weak, write.entity);
          match found.write.takes {
-            ValueArg::Borrowed => function_at::<SetText>(set)(state, text, write.window, own),
-            ValueArg::Windowless => function_at::<SetTextAlone>(set)(state, text, own),
-            ValueArg::Promoted => {
+            ArgumentForValue::Borrowed => {
+               function_at::<SetText>(set)(state, text, write.window, own)
+            },
+            ArgumentForValue::Windowless => function_at::<SetTextAlone>(set)(state, text, own),
+            ArgumentForValue::Promoted => {
                let Parts { len, .. } = write.text;
                let start = write.text.start();
                function_at::<SetTextInParts>(set)(state, start, len, write.window, own);
@@ -292,13 +290,13 @@ unsafe extern "C" fn written(
    });
 }
 
-unsafe fn give_back(found: &TextFields, text: &TextRef) {
+unsafe fn return_it(found: &FieldsWithText, text: &TextRef) {
    if text.tag != TextRef::ARC || text.ptr.is_null() {
       return;
    }
    let count = text.ptr.cast::<c_void>().cast::<AtomicUsize>();
    if !count.is_aligned() {
-      log::warn!("desktop modal: misaligned Arc header, skipping release");
+      log::warn!("windows: an Arc starts at an odd address, it isn't released");
       return;
    }
    if unsafe { &*count }.fetch_sub(1, Ordering::Release) == 1 {
@@ -331,15 +329,15 @@ impl OwnField {
    }
 }
 
-pub struct PageField {
+pub struct FieldOnPage {
    pub text:    String,
    pub element: RawElement,
 }
 
-pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> {
-   const HINT: &str = "Search for a plugin...";
+pub fn field_to_search(app: *mut c_void, window: *mut c_void) -> Option<FieldOnPage> {
+   const HINT: &str = "Find a plugin...";
    let entity = unsafe { SEARCH.entity(app, window, HINT) }?;
-   Some(PageField {
+   Some(FieldOnPage {
       text:    unsafe { entity.text(app) }.unwrap_or_default(),
       element: entity.element(Shape::line(HINT))?,
    })

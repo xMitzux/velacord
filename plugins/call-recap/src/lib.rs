@@ -1,37 +1,27 @@
-mod cache;
-mod clock;
 mod opts;
-mod page;
-mod voice;
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Spot,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   names,
    options,
-   screen::{
-      self,
-      Note,
-   },
+   options::OptionRow,
+   page,
+   screen,
+   screen::Note,
    store,
    view::{
       ButtonLook,
@@ -40,6 +30,8 @@ use velacord_sdk::{
       Node,
       Touch,
    },
+   voice,
+   wording,
 };
 
 const HOOK_VOICE: u32 = 1;
@@ -78,14 +70,12 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
    session: Option<Session>,
    options: Option<Options>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_options() -> Options {
@@ -145,7 +135,7 @@ async fn finish(mut session: Session) {
    if length < options.minimum_ms {
       return;
    }
-   let place = cache::place_label(session.channel, session.guild).await;
+   let place = names::place(session.channel, session.guild).await;
    let mut ranked = session
       .together
       .into_iter()
@@ -156,7 +146,7 @@ async fn finish(mut session: Session) {
    for (user, ms) in ranked.iter().take(3) {
       with.push(format!(
          "{} ({})",
-         cache::user_name(*user).await,
+         names::person(*user).await,
          clock::span(*ms)
       ));
    }
@@ -169,7 +159,7 @@ async fn finish(mut session: Session) {
       if others > 0 {
          line.push_str(&format!(
             " and {}",
-            cache::plural(others as u64, "other", "others")
+            wording::count(others as u64, "other", "others")
          ));
       }
       line.push('.');
@@ -185,7 +175,7 @@ async fn finish(mut session: Session) {
    if !session.streamers.is_empty() {
       lines.push(format!(
          "{} went live.",
-         cache::plural(session.streamers.len() as u64, "person", "people")
+         wording::count(session.streamers.len() as u64, "person", "people")
       ));
    }
    let recap = Recap {
@@ -216,7 +206,7 @@ fn load_recaps() -> Vec<Recap> {
    store::load::<Vec<Recap>>(KEY).unwrap_or_default()
 }
 
-async fn on_change(change: voice::Change, me: u64) {
+async fn once_changed(change: voice::Change, me: u64) {
    let at = app::clock();
    if change.user == me {
       let ended = STATE.with_borrow_mut(|state| {
@@ -292,7 +282,7 @@ fn build() -> Option<Node> {
       build::add(&card, build::text(&recap.body, Lettering::Normal));
       build::add(
          &card,
-         build::text(&clock::stamp(recap.at), Lettering::Quiet),
+         build::text(&clock::short_recent(recap.at), Lettering::Quiet),
       );
       column.put(&card, None);
    }
@@ -321,49 +311,35 @@ struct CallRecap;
 impl Plugin for CallRecap {
    async fn start() -> Result<(), String> {
       options::show(&[
-         opts::picker(
-            "minimum",
-            "Only for calls longer than",
-            "Short visits don't get a recap",
-            &[
-               ("1", "1 minute"),
-               ("5", "5 minutes"),
-               ("15", "15 minutes"),
-               ("30", "30 minutes"),
+         OptionRow::one_of(
+            [
+               "minimum",
+               "Only for calls longer than",
+               "Short visits don't get a recap",
             ],
             "5",
+            &[
+               ["1", "1 minute"],
+               ["5", "5 minutes"],
+               ["15", "15 minutes"],
+               ["30", "30 minutes"],
+            ],
          ),
-         opts::switch(
-            "system",
-            "System notification",
-            "Show the recap as a system notification. When off, it shows as a short message inside Discord",
+         OptionRow::switch(
+            [
+               "system",
+               "System notification",
+               "Show the recap as a system notification. When off, it shows as a short message inside Discord",
+            ],
             true,
          ),
-         opts::button("open", "Show past recaps", "Lists your last 30 call recaps"),
+         OptionRow::button(["open", "Show past recaps", "Lists your last 30 call recaps"]),
       ]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in voice::EVENTS {
-         match events::listen(HOOK_VOICE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(voice::EVENTS.map(|event| (HOOK_VOICE, event))) {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
-      let command = commands::add(
-         COMMAND,
-         "callrecaps",
-         "See recaps of your last calls",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /callrecaps: {err:?}")))
-      .ok();
+      Slash::new("callrecaps", "See recaps of your last calls").offer(COMMAND);
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
          state.options = Some(load_options());
       });
       Ok(())
@@ -373,8 +349,8 @@ impl Plugin for CallRecap {
       let Some(me) = app::me() else {
          return;
       };
-      for change in voice::handle(&payload.name.clone(), payload) {
-         on_change(change, me).await;
+      for change in voice::handle(&payload.name, payload) {
+         once_changed(change, me).await;
       }
    }
 

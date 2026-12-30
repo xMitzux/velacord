@@ -7,6 +7,7 @@ pub use crate::raw::velacord::api::events::{
    Only,
 };
 use crate::{
+   Hold,
    Id,
    Trouble,
    data::{
@@ -103,8 +104,27 @@ pub fn listen_first(
    events_edit::listen_first(tag.into(), event.as_ref(), only)
 }
 
+pub fn watch<T: Into<u32>, E: AsRef<str>>(events: impl IntoIterator<Item = (T, E)>) -> bool {
+   events
+      .into_iter()
+      .map(|(tag, event)| {
+         let name = event.as_ref();
+         listen(tag, name, Only::ALL).offer(&format!("{name} is not followed"))
+      })
+      .fold(false, |any, one| any | one)
+}
+
 pub fn feed(event: impl AsRef<str>, json: &str) -> Result<(), Trouble> {
    events_edit::feed(event.as_ref(), json)
+}
+
+pub fn remove_message(channel: Id, message: Id, guild: Option<Id>) -> Result<(), Trouble> {
+   feed(Event::MessageDelete, &removal(channel, message, guild))
+}
+
+fn removal(channel: Id, message: Id, guild: Option<Id>) -> String {
+   let server = guild.map_or_else(String::new, |guild| format!(r#","guild_id":"{guild}""#));
+   format!(r#"{{"id":"{message}","channel_id":"{channel}"{server}}}"#)
 }
 
 impl Heard {
@@ -146,5 +166,19 @@ impl Deref for Heard {
 
    fn deref(&self) -> &Tree {
       &self.data
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::removal;
+
+   #[test]
+   fn a_removed_message_names_its_server_when_there_is_one() {
+      assert_eq!(removal(2, 1, None), r#"{"id":"1","channel_id":"2"}"#);
+      assert_eq!(
+         removal(2, 1, Some(3)),
+         r#"{"id":"1","channel_id":"2","guild_id":"3"}"#
+      );
    }
 }

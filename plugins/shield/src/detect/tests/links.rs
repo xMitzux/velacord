@@ -147,26 +147,22 @@ fn grabber_entries_without_a_dot_match_whole_domain_parts_only() {
 
 #[test]
 fn grabber_entries_with_a_dot_match_the_domain_and_its_subdomains() {
-   assert!(matches_token("2no.co", "2no.co"));
-   assert!(matches_token("x.2no.co", "2no.co"));
-   assert!(!matches_token("evil2no.co", "2no.co"));
+   let hosts = ["2no.co", "x.2no.co", "evil2no.co", "2no.co.evil.org"];
+   let matched = hosts.map(|host| matches_token(host, "2no.co"));
+   assert_eq!(matched, [true, true, false, false]);
 }
 
 #[test]
 fn ports_and_www_do_not_hide_the_host() {
-   assert_eq!(
-      hostname_of("https://2no.co:8443/abc").as_deref(),
-      Some("2no.co")
-   );
-   assert_eq!(
-      hostname_of("https://www.grabify.link/x").as_deref(),
-      Some("grabify.link")
-   );
-   assert_eq!(hostname_of("javascript:alert(1)"), None);
-   assert_eq!(
-      check("https://2no.co:8443/abc").map(|v| v.kind),
-      Some(LinkKind::Grabber)
-   );
+   for (link, host) in [
+      ("https://2no.co:8443/abc", Some("2no.co")),
+      ("https://www.grabify.link/x", Some("grabify.link")),
+      ("javascript:alert(1)", None),
+   ] {
+      assert_eq!(hostname_of(link).as_deref(), host, "{link}");
+   }
+   let verdict = check("https://2no.co:8443/abc");
+   assert!(verdict.is_some_and(|verdict| verdict.kind == LinkKind::Grabber));
 }
 
 #[test]
@@ -232,39 +228,17 @@ fn lookalikes_of_discord_steam_epic_and_roblox_are_flagged() {
 
 #[test]
 fn official_and_ordinary_sites_are_not_flagged() {
-   for path in [
-      "discord.com/channels/1/2",
-      "discord.gg/abc",
-      "discord.gift/abc",
-      "cdn.discordapp.com/a.png",
-      "media.discordapp.net/x",
-      "support.discord.com",
-      "steamcommunity.com/tradeoffer/new",
-      "store.steampowered.com/app/1",
-      "store.epicgames.com",
-      "www.roblox.com/games/1",
-      "github.com/x/y",
-      "youtube.com/watch?v=1",
-      "discogs.com",
-      "disboard.org",
-      "discords.com",
-      "discordbotlist.com",
-      "steamdb.info",
-      "steamgifts.com",
-      "top.gg",
-      "nitrotype.com",
-      "dropbox.com",
-      "freecodecamp.org",
-      "reddit.com",
-      "google.com",
-      "wikipedia.org",
-      "spotify.com",
-   ] {
-      assert!(
-         check(&format!("https://{path}")).is_none(),
-         "{path} should not be flagged"
-      );
-   }
+   let sites = "discord.com/channels/1/2 discord.gg/abc discord.gift/abc cdn.discordapp.com/a.png \
+                media.discordapp.net/x support.discord.com steamcommunity.com/tradeoffer/new \
+                store.steampowered.com/app/1 store.epicgames.com www.roblox.com/games/1 \
+                github.com/x/y youtube.com/watch?v=1 discogs.com disboard.org discords.com \
+                discordbotlist.com steamdb.info steamgifts.com top.gg nitrotype.com dropbox.com \
+                freecodecamp.org reddit.com google.com wikipedia.org spotify.com";
+   let flagged = sites
+      .split(' ')
+      .filter(|site| check(&format!("https://{site}")).is_some())
+      .collect::<Vec<_>>();
+   assert!(flagged.is_empty(), "{flagged:?} should not be flagged");
 }
 
 #[test]

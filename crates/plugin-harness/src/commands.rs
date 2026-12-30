@@ -73,7 +73,8 @@ fn online(friend: u64) -> Value {
 
 pub fn check(command: &str, reply: &str) -> Result<BTreeSet<String>, String> {
    let shape = shape::of(command).ok_or_else(|| format!("{command} has no known shape"))?;
-   let reply = serde_json::from_str::<Value>(reply).map_err(|_| "it is not JSON".to_owned())?;
+   let reply =
+      serde_json::from_str::<Value>(reply).map_err(|_| "this can't be read as JSON".to_owned())?;
    let fit = Fit::of(&json!({ "ok": shape }), &reply);
    if fit.wrong.is_empty() {
       Ok(fit.unknown)
@@ -99,7 +100,7 @@ mod tests {
    #[test]
    fn every_own_answer_has_the_shape_asked_of_the_real_client() {
       let mut world = World::default();
-      let server = world.add_server();
+      let server = world.with_new_server();
       let friend = world.add_person();
       world.person(friend).bond = Some(Bond::Friend);
       for command in CHECKED {

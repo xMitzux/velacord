@@ -12,7 +12,7 @@ fn uwuifies_what_you_send_once_switched_on() {
 
       let sent = app
          .send("hello really lovely friend")
-         .expect("the message is sent");
+         .expect("the message goes out");
       assert!(sent.contains("hewwo"), "{sent}");
       assert!(sent.contains("wuvwy"), "{sent}");
       assert_eq!(app.send("/shrug").as_deref(), Some("/shrug"));

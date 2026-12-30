@@ -1,14 +1,8 @@
-use std::cell::RefCell;
-
-use velacord_sdk::tweaks::{
-   self,
-   Kept,
-   Tweak,
+use velacord_sdk::{
+   Hold,
+   tweaks,
+   tweaks::Tweak,
 };
-
-thread_local! {
-   static ENTER_KEY: RefCell<Option<Kept>> = const { RefCell::new(None) };
-}
 
 struct CtrlEnterSend;
 
@@ -21,13 +15,8 @@ struct CtrlEnterSend;
 )]
 impl Plugin for CtrlEnterSend {
    async fn start() -> Result<(), String> {
-      let held = tweaks::take(Tweak::CtrlEnterSend).map_err(|err| {
-         format!(
-            "The Enter key can't be changed in this Discord: {}",
-            err.name()
-         )
-      })?;
-      ENTER_KEY.set(Some(held));
+      tweaks::take(Tweak::CtrlEnterSend)
+         .needed("The Enter key can't be changed in this Discord")?;
       Ok(())
    }
 }

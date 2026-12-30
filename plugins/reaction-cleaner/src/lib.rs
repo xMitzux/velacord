@@ -1,30 +1,20 @@
-mod cache;
-
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
    Tree,
    app,
+   coding,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
+      Slash,
       Takes,
    },
-   rest::{
-      self,
-      Method,
-   },
-   screen::{
-      self,
-      Note,
-   },
+   names,
+   rest,
+   rest::Method,
+   screen,
+   screen::Note,
 };
 
 const DEFAULT_MESSAGES: i64 = 200;
@@ -40,23 +30,10 @@ enum Hook {
    Run,
 }
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static BUSY: Cell<bool> = const { Cell::new(false) };
-   static STOPPING: Cell<bool> = const { Cell::new(false) };
-   static WANTED: Cell<i64> = const { Cell::new(DEFAULT_MESSAGES) };
-}
-
-fn encode(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() * 3);
-   for byte in text.bytes() {
-      if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-         out.push(char::from(byte));
-      } else {
-         out.push_str(&format!("%{byte:02X}"));
-      }
-   }
-   out
+velacord_sdk::memory! {
+   BUSY: Cell<bool>;
+   STOPPING: Cell<bool>;
+   WANTED: Cell<i64> = DEFAULT_MESSAGES;
 }
 
 fn emoji_key(emoji: &Tree) -> Option<String> {
@@ -65,10 +42,10 @@ fn emoji_key(emoji: &Tree) -> Option<String> {
       Some(id) => {
          Some(format!(
             "{}:{id}",
-            encode(if name.is_empty() { "_" } else { &name })
+            coding::percent(if name.is_empty() { "_" } else { &name })
          ))
       },
-      None if !name.is_empty() => Some(encode(&name)),
+      None if !name.is_empty() => Some(coding::percent(&name)),
       None => None,
    }
 }
@@ -203,21 +180,16 @@ struct ReactionCleaner;
 )]
 impl Plugin for ReactionCleaner {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         Hook::Clean,
+      Slash::new(
          "reactioncleanup",
          "Remove your reactions from recent messages in this chat",
-         None,
-         &Form::Fields(vec![Field {
-            name: "messages".to_owned(),
-            about: "How many of the newest messages to look through, 200 if empty".to_owned(),
-            takes: Takes::Whole,
-            needed: false,
-            ..Field::default()
-         }]),
       )
-      .map_err(|err| format!("{err:?}"))?;
-      COMMAND.set(Some(command));
+      .asks([Field::new(
+         Takes::Whole,
+         "messages",
+         "How many of the newest messages to look through, 200 if empty",
+      )])
+      .needed(Hook::Clean)?;
       Ok(())
    }
 
@@ -251,9 +223,9 @@ impl Plugin for ReactionCleaner {
       let (removed, failed, unreadable) = clean(channel, WANTED.get()).await;
       BUSY.set(false);
       let stopped = STOPPING.replace(false);
-      let info = cache::channel_info(channel).await;
+      let info = names::channel(channel).await;
       let place = if info.guild.is_some() {
-         cache::place_label(channel, None).await
+         names::place(channel, None).await
       } else {
          "this chat".to_owned()
       };

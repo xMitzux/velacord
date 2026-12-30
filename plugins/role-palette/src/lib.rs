@@ -1,33 +1,24 @@
 mod access;
-mod rest;
 mod shared;
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Tree,
-   Trouble,
    build,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   past,
+   rest,
+   screen,
+   screen::Shown,
    view::{
       ButtonLook,
       Gap,
@@ -38,23 +29,17 @@ use velacord_sdk::{
 };
 
 use crate::{
-   access::role_color,
-   rest::fetch,
+   access::color_of_role,
    shared::{
       BLUE,
       GREY,
       LIST_CAP,
       VIOLET,
       YELLOW,
-      cell_text,
       created_on,
-      flag,
       id_list,
       more_line,
       plural,
-      rows,
-      snowflake,
-      word,
    },
 };
 
@@ -77,9 +62,8 @@ struct Page {
    colors:   Vec<String>,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 fn hex(color: u32) -> String {
@@ -88,10 +72,10 @@ fn hex(color: u32) -> String {
 
 fn flags_of(role: &Tree) -> Vec<&'static str> {
    let mut flags = Vec::new();
-   if flag(role, "hoist") {
+   if role.yes("hoist") {
       flags.push("Shown separately");
    }
-   if flag(role, "mentionable") {
+   if role.yes("mentionable") {
       flags.push("Mentionable");
    }
    let tags = role.at("tags");
@@ -100,21 +84,21 @@ fn flags_of(role: &Tree) -> Vec<&'static str> {
       flags.push("Managed by a bot");
    } else if has_tag("premium_subscriber") {
       flags.push("Given to boosters");
-   } else if has_tag("integration_id") || flag(role, "managed") {
+   } else if has_tag("integration_id") || role.yes("managed") {
       flags.push("Managed by an integration");
    }
    flags
 }
 
 async fn member_counts(guild: u64) -> (usize, HashMap<u64, usize>) {
-   let found = rows(
+   let found = past::rows(
       "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k LIKE ?",
       vec![format!("{guild:020}:%")],
    )
    .await;
    let mut counts = HashMap::new();
    for row in &found {
-      let Some(list) = cell_text(row.first()) else {
+      let Some(list) = row.text(0) else {
          continue;
       };
       for role in id_list(&list) {
@@ -179,24 +163,28 @@ fn role_node(role: &Role, everyone: bool, index: Option<u32>) -> Option<Node> {
 
 async fn open_palette(guild: u64) {
    screen::toast("Loading roles");
-   let info = match fetch(&format!("/guilds/{guild}"), "this server's roles").await {
+   let info = match rest::load(format!("/guilds/{guild}"), "this server's roles").await {
       Ok(info) => info,
       Err(reason) => {
          screen::toast(&reason);
          return;
       },
    };
-   let server = word(&info, "name").unwrap_or_else(|| "this server".to_owned());
+   let server = info
+      .word("name")
+      .unwrap_or_else(|| "this server".to_owned());
    let (loaded, counts) = member_counts(guild).await;
    let mut roles = info
       .list("roles")
       .iter()
       .filter_map(|role| {
-         let id = snowflake(role.at("id"))?;
+         let id = role.id("id")?;
          Some(Role {
             id,
-            name: word(role, "name").unwrap_or_else(|| "Unnamed role".to_owned()),
-            color: role_color(role),
+            name: role
+               .word("name")
+               .unwrap_or_else(|| "Unnamed role".to_owned()),
+            color: color_of_role(role),
             position: role.whole("position").unwrap_or(0),
             flags: flags_of(role),
             members: if id == guild {
@@ -262,7 +250,7 @@ async fn open_palette(guild: u64) {
       }
       holder.put(&list, None);
       root.put(&holder, None);
-      let mounted = screen::open_page(&format!("Role colors in {server}"), &root).ok()?;
+      let mounted = screen::open_page(&format!("All role colors of {server}"), &root).ok()?;
       Some(Page {
          _mounted: mounted,
          _root: root,
@@ -275,17 +263,8 @@ async fn open_palette(guild: u64) {
    }
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Role colors".to_owned(),
-         icon:   Some(Icon::Named("PaintPalette".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: false,
-      children:   Vec::new(),
-   }
+fn row_for_menu() -> Row {
+   Row::new("Role colors", "PaintPalette")
 }
 
 struct RolePalette;
@@ -298,18 +277,8 @@ struct RolePalette;
 )]
 impl Plugin for RolePalette {
    async fn start() -> Result<(), String> {
-      let entry = menu_row();
-      let action = match menus::add(MENU, On::Guild, &entry) {
-         Err(Trouble::OtherSystem) => {
-            menus::add(MENU, Menu::Message, &Row {
-               asks_first: true,
-               ..entry
-            })
-         },
-         placed => placed,
-      }
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      let entry = row_for_menu();
+      menus::keep(MENU, On::Guild, entry)?;
       Ok(())
    }
 

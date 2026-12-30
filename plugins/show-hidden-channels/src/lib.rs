@@ -1,67 +1,62 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
+   ToJson,
    Tree,
    Verdict,
    app,
    chat,
+   clock,
+   clock::Moment,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   lists,
    lists::{
-      self,
       RuleSet,
       Which,
    },
+   marks,
    marks::{
-      self,
-      Art,
       Drawing,
       Marker,
       Piece,
       Place,
       Symbol,
    },
+   menus,
    menus::{
-      self,
       Choice,
       Entry,
       On,
       Row,
    },
    options,
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   past::Cell,
+   rest,
    rest::{
-      self,
       Method,
       Request,
       Route,
       Target,
    },
-   screen::{
-      self,
-   },
+   screen,
+   stay,
    store,
    travel,
 };
 
 const RELOAD_PAUSE_MS: u32 = 1_500;
-const VIEW_CHANNEL: u64 = 1 << 10;
+const SEES_CHANNEL: u64 = 1 << 10;
 const ADMINISTRATOR: u64 = 1 << 3;
 const CONNECT: u64 = 1 << 20;
 const MEMBER_OVERWRITE: u64 = 1;
@@ -98,43 +93,26 @@ const SWITCHES: [(&str, &str, fn(&Options) -> bool); 4] = [
    }),
 ];
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "showHidden",
-      title = "Show hidden channels",
-      about = "Turn this off to hide them again without turning the plugin off",
-      usual = true
-   )]
-   show_hidden: bool,
-   #[option(
-      key = "markLocked",
-      title = "Mark hidden channels with a lock",
-      about = "Puts a lock in front of the names of channels you can't open",
-      usual = true
-   )]
-   mark_locked: bool,
-   #[option(
-      key = "grayOut",
-      title = "Show hidden channels in gray",
-      about = "Fades them, like channels you muted",
-      usual = false
-   )]
-   gray_out:    bool,
-   #[option(
-      key = "crossedEye",
-      title = "Mark hidden channels with a crossed-out eye",
-      about = "Puts the eye at the right end of the row, in place of the invite button",
-      usual = false
-   )]
-   crossed_eye: bool,
-   #[option(
-      key = "showAgain",
-      title = "Show the channels you hid",
-      about = "Right-click a hidden channel and click \"Hide this channel\" to hide only that one. This button brings them all back"
-   )]
-   #[expect(dead_code, reason = "a button holds no value")]
-   show_again:  (),
+velacord_sdk::options! {
+   show_hidden = switch(on),
+      "Show hidden channels",
+      "Turn this off to hide them again without turning the plugin off";
+
+   mark_locked = switch(on),
+      "Mark hidden channels with a lock",
+      "Puts a lock in front of the names of channels you can't open";
+
+   gray_out = switch(off),
+      "Show hidden channels in gray",
+      "Fades them, like channels you muted";
+
+   crossed_eye = switch(off),
+      "Mark hidden channels with a crossed-out eye",
+      "Puts the eye at the right end of the row, in place of the invite button";
+
+   show_again = button,
+      "Show the channels you hid",
+      "Right-click a hidden channel and click \"Hide this channel\" to hide only that one. This button brings them all back";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -172,8 +150,6 @@ struct GuildInfo {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   guards:  Vec<rest::Watch>,
    guilds:  HashMap<u64, GuildInfo>,
    lost:    HashMap<u64, Vec<u64>>,
    leaving: bool,
@@ -183,12 +159,11 @@ struct State {
    eye:     Option<Marker>,
    closed:  BTreeSet<u64>,
    menus:   Vec<Entry>,
-   joins:   Option<chat::Watch>,
    page:    Option<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn note_shown(channel: u64, guild: u64, shown: bool) {
@@ -241,11 +216,7 @@ fn kind_of(channel: &Tree) -> u64 {
 }
 
 fn choice(label: String, icon: &str) -> Choice {
-   Choice {
-      label,
-      icon: Some(Icon::Named(icon.to_owned())),
-      danger: false,
-   }
+   Choice::new(label).icon(icon)
 }
 
 fn add_menus() {
@@ -260,7 +231,7 @@ fn add_menus() {
          Hook::Menu,
          On::Channel,
          choice("Hidden channels".to_owned(), "Eye"),
-         menu_rows(None),
+         rows_for_menu(None),
       ),
       (
          Hook::TurnOn,
@@ -284,26 +255,14 @@ fn add_menus() {
    let menus = rows
       .into_iter()
       .filter_map(|(hook, target, row, children)| {
-         let action = Row {
-            face: row,
-            order: 0,
-            asks_first: true,
-            children,
-         };
-         menus::add(hook, target, &action)
-            .inspect_err(|err| {
-               app::note(&format!(
-                  "show-hidden-channels: no menu row: {}",
-                  err.name()
-               ))
-            })
-            .ok()
+         let action = Row::of(row).asking().with(children);
+         menus::add(hook, target, &action).noted("the menu stays without its row")
       })
       .collect();
    STATE.with_borrow_mut(|state| state.menus = menus);
 }
 
-fn menu_rows(guild: Option<u64>) -> Vec<Choice> {
+fn rows_for_menu(guild: Option<u64>) -> Vec<Choice> {
    let options = Options::load();
    let mut rows = SWITCHES
       .iter()
@@ -331,13 +290,11 @@ fn closed_in(guild: u64) -> Vec<u64> {
    let closed = STATE.with_borrow(|state| state.closed.clone());
    closed
       .into_iter()
-      .filter(|&id| {
-         original_of(me, id).and_then(|original| id_of(original.at("guild_id"))) == Some(guild)
-      })
+      .filter(|&id| original_of(me, id).and_then(|original| original.guild()) == Some(guild))
       .collect()
 }
 
-fn guild_of(target: On, id: u64) -> Option<u64> {
+fn server_it_is_on(target: On, id: u64) -> Option<u64> {
    match target {
       On::Guild => Some(id),
       On::Channel => STATE.with_borrow(|state| state.shown.get(&id).copied()),
@@ -355,7 +312,7 @@ async fn hide_one(me: u64, id: u64) {
    let mut closed = STATE.with_borrow(|state| state.closed.clone());
    closed.insert(id);
    if save_closed(me, closed) {
-      open_cached(&Options::load(), guild_of(On::Channel, id)).await;
+      open_cached(&Options::load(), server_it_is_on(On::Channel, id)).await;
       screen::toast("Channel hidden. Right-click the server to bring it back");
    }
 }
@@ -440,10 +397,6 @@ fn refresh_look(options: &Options) {
    });
 }
 
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   value.and_then(|value| value.as_id())
-}
-
 fn items_of(value: &Tree) -> Vec<Tree> {
    match value.sort() {
       data::Kind::List => value.items(),
@@ -464,7 +417,7 @@ fn list(value: Option<Tree>) -> Vec<Tree> {
 
 fn absorb_roles(info: &mut GuildInfo, roles: Vec<Tree>) {
    for role in roles {
-      if let (Some(id), Some(permissions)) = (id_of(role.at("id")), id_of(role.at("permissions"))) {
+      if let (Some(id), Some(permissions)) = (role.id("id"), role.id("permissions")) {
          info.roles.insert(id, permissions);
          let position = role.id("position").unwrap_or(0);
          info.positions.insert(id, position);
@@ -480,23 +433,26 @@ fn member_roles(member: &Tree) -> Vec<u64> {
 }
 
 fn member_user(member: &Tree) -> Option<u64> {
-   id_of(member.at("user_id")).or_else(|| id_of(member.at("user").and_then(|user| user.at("id"))))
+   member.id("user_id").or_else(|| {
+      member
+         .at("user")
+         .and_then(|user| user.at("id"))
+         .and_then(|value| value.id(""))
+   })
 }
 
 fn absorb_guild(guild: &Tree, me: Option<u64>, extra_members: Vec<Tree>) -> Option<u64> {
-   let id = id_of(guild.at("id")).or_else(|| {
-      id_of(
-         guild
-            .at("properties")
-            .and_then(|properties| properties.at("id")),
-      )
-   })?;
-   let owner = id_of(
+   let id = guild.id("id").or_else(|| {
       guild
          .at("properties")
-         .and_then(|properties| properties.at("owner_id")),
-   )
-   .or_else(|| id_of(guild.at("owner_id")));
+         .and_then(|properties| properties.at("id"))
+         .and_then(|value| value.id(""))
+   })?;
+   let owner = guild
+      .at("properties")
+      .and_then(|properties| properties.at("owner_id"))
+      .and_then(|value| value.id(""))
+      .or_else(|| guild.id("owner_id"));
    let mut roles = list(guild.at("roles"));
    if let Some(partial) = guild.at("partial_updates") {
       roles.extend(list(partial.at("roles")));
@@ -534,7 +490,7 @@ fn can_view(guild: u64, me: u64, overwrites: &[Tree]) -> Option<bool> {
          me,
          info.mine.get(&me)?,
          overwrites,
-         VIEW_CHANNEL,
+         SEES_CHANNEL,
       )
    })
 }
@@ -557,10 +513,10 @@ fn may(
    }
    let read = |overwrite: &Tree| {
       (
-         id_of(overwrite.at("id")).unwrap_or(0),
+         overwrite.id("id").unwrap_or(0),
          overwrite.id("type").unwrap_or(0),
-         id_of(overwrite.at("allow")).unwrap_or(0),
-         id_of(overwrite.at("deny")).unwrap_or(0),
+         overwrite.id("allow").unwrap_or(0),
+         overwrite.id("deny").unwrap_or(0),
       )
    };
    let parsed = overwrites.iter().map(read).collect::<Vec<_>>();
@@ -596,52 +552,35 @@ fn opened_overwrites(overwrites: &[Tree], me: u64, kind: u64) -> String {
    let mut parts = Vec::with_capacity(overwrites.len() + 1);
    let mut found = false;
    for overwrite in overwrites {
-      let is_me =
-         id_of(overwrite.at("id")) == Some(me) && overwrite.id("type") == Some(MEMBER_OVERWRITE);
+      let is_me = overwrite.id("id") == Some(me) && overwrite.id("type") == Some(MEMBER_OVERWRITE);
       if !is_me {
          parts.push(overwrite.json(false));
          continue;
       }
       found = true;
-      let allow = (id_of(overwrite.at("allow")).unwrap_or(0) & !refused) | VIEW_CHANNEL;
-      let deny = (id_of(overwrite.at("deny")).unwrap_or(0) & !VIEW_CHANNEL) | refused;
+      let allow = (overwrite.id("allow").unwrap_or(0) & !refused) | SEES_CHANNEL;
+      let deny = (overwrite.id("deny").unwrap_or(0) & !SEES_CHANNEL) | refused;
       parts.push(format!(
          "{{\"id\":\"{me}\",\"type\":1,\"allow\":\"{allow}\",\"deny\":\"{deny}\"}}"
       ));
    }
    if !found {
       parts.push(format!(
-         "{{\"id\":\"{me}\",\"type\":1,\"allow\":\"{VIEW_CHANNEL}\",\"deny\":\"{refused}\"}}"
+         "{{\"id\":\"{me}\",\"type\":1,\"allow\":\"{SEES_CHANNEL}\",\"deny\":\"{refused}\"}}"
       ));
    }
    format!("[{}]", parts.join(","))
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
 }
 
 fn original_key(me: u64, channel: u64) -> String {
    format!("{ORIGINAL_PREFIX}{me}:{channel}")
 }
 
-fn remember_original(me: u64, channel: u64, guild: u64, original: &str) {
+fn keep_original(me: u64, channel: u64, guild: u64, original: &str) {
    let Some(saved) = Tree::parse(original) else {
       return;
    };
-   saved.change("guild_id", &quoted(&guild.to_string()));
+   saved.change("guild_id", &guild.to_string().to_json());
    if original_of(me, channel).is_some_and(|known| same_but_newer(&known, &saved)) {
       return;
    }
@@ -681,7 +620,7 @@ fn drop_shared_originals() {
    }
 }
 
-fn name_of(channel: &Tree) -> String {
+fn its_name(channel: &Tree) -> String {
    channel.text("name").unwrap_or_default()
 }
 
@@ -689,7 +628,7 @@ fn is_veiled(channel: &Tree) -> bool {
    channel.text("topic").as_deref() == Some(LOCKED_TOPIC)
 }
 
-fn give_back(channel: &Tree, original: &Tree) {
+fn put_it_back(channel: &Tree, original: &Tree) {
    for (field, empty) in [
       ("name", "\"\""),
       ("permission_overwrites", "[]"),
@@ -705,17 +644,17 @@ fn give_back(channel: &Tree, original: &Tree) {
 }
 
 fn is_touched(channel: &Tree, me: u64) -> bool {
-   is_veiled(channel) || name_of(channel).starts_with(LOCK) || opened_for(channel, me)
+   is_veiled(channel) || its_name(channel).starts_with(LOCK) || opened_for(channel, me)
 }
 
 fn without_opening(overwrites: Vec<Tree>, me: u64) -> Vec<Tree> {
    overwrites
       .into_iter()
       .filter(|overwrite| {
-         id_of(overwrite.at("id")) != Some(me)
+         overwrite.id("id") != Some(me)
             || overwrite.id("type") != Some(MEMBER_OVERWRITE)
-            || id_of(overwrite.at("allow")) != Some(VIEW_CHANNEL)
-            || id_of(overwrite.at("deny")).unwrap_or(0) & !CONNECT != 0
+            || overwrite.id("allow") != Some(SEES_CHANNEL)
+            || overwrite.id("deny").unwrap_or(0) & !CONNECT != 0
       })
       .collect()
 }
@@ -726,7 +665,7 @@ fn joined(values: &[Tree]) -> String {
 }
 
 fn rebuild_original(channel: &Tree, guild: u64, me: u64) -> bool {
-   let name = name_of(channel);
+   let name = its_name(channel);
    if name.strip_prefix(LOCK).unwrap_or(&name) != NO_ACCESS {
       return false;
    }
@@ -734,16 +673,15 @@ fn rebuild_original(channel: &Tree, guild: u64, me: u64) -> bool {
    if can_view(guild, me, &before) != Some(false) {
       return false;
    }
-   let (Some(id), Some(original)) = (id_of(channel.at("id")), Tree::parse(&channel.json(false)))
-   else {
+   let (Some(id), Some(original)) = (channel.id("id"), Tree::parse(&channel.json(false))) else {
       return false;
    };
    let flags = channel.id("flags").unwrap_or(0);
-   original.change("name", &quoted(HIDDEN_NAME));
+   original.change("name", &HIDDEN_NAME.to_json());
    original.change("flags", &(flags | OBFUSCATED).to_string());
    original.change("topic", "null");
    original.change("permission_overwrites", &joined(&before));
-   remember_original(me, id, guild, &original.json(false));
+   keep_original(me, id, guild, &original.json(false));
    true
 }
 
@@ -751,17 +689,17 @@ fn opened_for(channel: &Tree, me: u64) -> bool {
    list(channel.at("permission_overwrites"))
       .iter()
       .any(|overwrite| {
-         id_of(overwrite.at("id")) == Some(me)
+         overwrite.id("id") == Some(me)
             && overwrite.id("type") == Some(MEMBER_OVERWRITE)
-            && id_of(overwrite.at("allow")).unwrap_or(0) & VIEW_CHANNEL != 0
+            && overwrite.id("allow").unwrap_or(0) & SEES_CHANNEL != 0
       })
 }
 
 fn needed_for(kind: u64) -> u64 {
    if VOICE_TYPES.contains(&kind) {
-      VIEW_CHANNEL | CONNECT
+      SEES_CHANNEL | CONNECT
    } else {
-      VIEW_CHANNEL
+      SEES_CHANNEL
    }
 }
 
@@ -770,9 +708,9 @@ fn may_connect(channel: &Tree, me: u64) -> bool {
       && !list(channel.at("permission_overwrites"))
          .iter()
          .any(|overwrite| {
-            id_of(overwrite.at("id")) == Some(me)
+            overwrite.id("id") == Some(me)
                && overwrite.id("type") == Some(MEMBER_OVERWRITE)
-               && id_of(overwrite.at("deny")).unwrap_or(0) & CONNECT != 0
+               && overwrite.id("deny").unwrap_or(0) & CONNECT != 0
          })
 }
 
@@ -796,7 +734,7 @@ fn rename(channel: &Tree, original: &str, options: &Options) -> bool {
    if current == wanted {
       return false;
    }
-   channel.change("name", &quoted(&wanted));
+   channel.change("name", &wanted.to_json());
    true
 }
 
@@ -808,7 +746,7 @@ fn unveil(channel: &Tree) -> bool {
       changed = true;
    }
    if !is_veiled(channel) {
-      channel.change("topic", &quoted(LOCKED_TOPIC));
+      channel.change("topic", &LOCKED_TOPIC.to_json());
       changed = true;
    }
    if channel
@@ -826,13 +764,13 @@ fn open_channel(channel: &Tree, guild: u64, me: u64, options: &Options) -> bool 
    if !SHOWN_TYPES.contains(&kind) {
       return false;
    }
-   let Some(id) = id_of(channel.at("id")) else {
+   let Some(id) = channel.id("id") else {
       return false;
    };
    if STATE.with_borrow(|state| state.closed.contains(&id)) {
       let original = original_of(me, id).filter(|_| is_touched(channel, me));
       if let Some(original) = &original {
-         give_back(channel, original);
+         put_it_back(channel, original);
       }
       return original.is_some();
    }
@@ -841,7 +779,7 @@ fn open_channel(channel: &Tree, guild: u64, me: u64, options: &Options) -> bool 
    {
       let before = list(original.at("permission_overwrites"));
       if can_view(guild, me, &before) == Some(true) {
-         give_back(channel, &original);
+         put_it_back(channel, &original);
          store::forget(&original_key(me, id));
          note_shown(id, guild, false);
          return true;
@@ -871,7 +809,7 @@ fn open_channel(channel: &Tree, guild: u64, me: u64, options: &Options) -> bool 
       },
       None => return false,
    }
-   remember_original(me, id, guild, &channel.json(false));
+   keep_original(me, id, guild, &channel.json(false));
    note_shown(id, guild, true);
    channel.change(
       "permission_overwrites",
@@ -914,10 +852,10 @@ async fn open_cached(options: &Options, only: Option<u64>) -> usize {
       let Some(channel) = Tree::parse(json) else {
          continue;
       };
-      let Some(guild) = id_of(channel.at("guild_id")) else {
+      let Some(guild) = channel.guild() else {
          continue;
       };
-      if let Some(id) = id_of(channel.at("id"))
+      if let Some(id) = channel.id("id")
          && is_touched(&channel, me)
          && original_of(me, id).is_none()
          && !rebuild_original(&channel, guild, me)
@@ -930,7 +868,7 @@ async fn open_cached(options: &Options, only: Option<u64>) -> usize {
          continue;
       }
       if is_touched(&channel, me) {
-         channel.change("topic", &quoted(LOCKED_TOPIC));
+         channel.change("topic", &LOCKED_TOPIC.to_json());
       }
       if open_channel(&channel, guild, me, options)
          && events::feed(Event::ChannelUpdate, &channel.json(false)).is_ok()
@@ -965,14 +903,14 @@ async fn reload(guild: u64, me: u64, wanted: &[u64]) {
    };
    let mut fixed = 0;
    for channel in list(found) {
-      let Some(id) = id_of(channel.at("id")).filter(|id| wanted.contains(id)) else {
+      let Some(id) = channel.id("id").filter(|id| wanted.contains(id)) else {
          continue;
       };
       if is_touched(&channel, me) && store::write(&format!("{FINE_PREFIX}{me}:{id}"), "1").is_err()
       {
          app::warn("show-hidden-channels: could not note a checked channel");
       }
-      channel.change("guild_id", &quoted(&guild.to_string()));
+      channel.change("guild_id", &guild.to_string().to_json());
       if events::feed(Event::ChannelUpdate, &channel.json(false)).is_ok() {
          fixed += 1;
       }
@@ -984,7 +922,11 @@ async fn reload(guild: u64, me: u64, wanted: &[u64]) {
 }
 
 fn on_ready(ready: &Tree) -> bool {
-   let Some(account) = id_of(ready.at("user").and_then(|user| user.at("id"))) else {
+   let Some(account) = ready
+      .at("user")
+      .and_then(|user| user.at("id"))
+      .and_then(|value| value.id(""))
+   else {
       return false;
    };
    let merged = list(ready.at("merged_members"));
@@ -1049,7 +991,7 @@ async fn seed_from_cache() {
 }
 
 fn may_open(original: &Tree) -> bool {
-   let (Some(guild), Some(me)) = (id_of(original.at("guild_id")), app::me()) else {
+   let (Some(guild), Some(me)) = (original.guild(), app::me()) else {
       return false;
    };
    can_view(guild, me, &list(original.at("permission_overwrites"))) == Some(true)
@@ -1064,42 +1006,13 @@ fn hidden_target(path: &str) -> Option<(u64, String)> {
    Some((channel, tail.trim_end_matches('/').to_owned()))
 }
 
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn civil_from_days(days: i64) -> (i64, usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
-}
-
-fn iso_time(millis: u64) -> String {
-   let secs = millis / 1000;
-   let day_secs = secs % 86_400;
-   let (year, month, day) = civil_from_days(i64::try_from(secs / 86_400).unwrap_or(0));
+fn iso_time(at: u64) -> String {
+   let moment = Moment::utc(at);
    format!(
-      "{year:04}-{:02}-{day:02}T{:02}:{:02}:{:02}.{:03}000+00:00",
-      month + 1,
-      day_secs / 3_600,
-      day_secs / 60 % 60,
-      day_secs % 60,
-      millis % 1000
+      "{}T{}.{:03}000+00:00",
+      moment.date().iso(),
+      moment.seconds(),
+      at % clock::SECOND
    )
 }
 
@@ -1185,8 +1098,8 @@ async fn members_with_access(
 fn field(name: &str, value: &str) -> String {
    format!(
       "{{\"name\":{},\"value\":{},\"inline\":true}}",
-      quoted(name),
-      quoted(value)
+      name.to_json(),
+      value.to_json()
    )
 }
 
@@ -1194,7 +1107,7 @@ fn lock_embed(original: &Tree, info: &GuildInfo, guild: u64, members: &[String])
    let kind = kind_of(original);
    let (title, description) = if VOICE_TYPES.contains(&kind) {
       (
-         "🔒 Locked voice channel",
+         "🔒 A voice channel you can't join",
          "You can't join this voice channel or read its chat. Velacord sent nothing to Discord.",
       )
    } else {
@@ -1229,7 +1142,7 @@ fn lock_embed(original: &Tree, info: &GuildInfo, guild: u64, members: &[String])
          &listed(&people),
       ));
    }
-   let note = if name_of(original) == HIDDEN_NAME {
+   let note = if its_name(original) == HIDDEN_NAME {
       "The owner and everyone with Administrator can open every channel. Discord doesn't say who else can, for example who opened a ticket. \
        You only see members your Discord has loaded."
    } else {
@@ -1237,15 +1150,15 @@ fn lock_embed(original: &Tree, info: &GuildInfo, guild: u64, members: &[String])
    };
    format!(
       "{{\"type\":\"rich\",\"title\":{},\"description\":{},\"color\":9133302,\"fields\":[{}],\"footer\":{{\"text\":{}}}}}",
-      quoted(title),
-      quoted(description),
+      title.to_json(),
+      description.to_json(),
       fields.join(","),
-      quoted(note),
+      note.to_json(),
    )
 }
 
 fn lock_message(channel: u64, guild: u64, embed: &str) -> String {
-   let created = (channel >> 22) + 1_420_070_400_000;
+   let created = clock::made(channel);
    format!(
       concat!(
          "{{\"id\":\"{c}\",\"channel_id\":\"{c}\",\"guild_id\":\"{g}\",\"type\":0,\"content\":\"\",",
@@ -1266,7 +1179,7 @@ fn lock_message(channel: u64, guild: u64, embed: &str) -> String {
 
 fn lock_parts(channel: u64) -> Option<(Tree, GuildInfo, u64)> {
    let original = original_of(app::me()?, channel)?;
-   let guild = id_of(original.at("guild_id"))?;
+   let guild = original.guild()?;
    let info = STATE.with_borrow(|state| state.guilds.get(&guild).cloned())?;
    Some((original, info, guild))
 }
@@ -1281,7 +1194,7 @@ fn lock_page(channel: u64) -> String {
    )
 }
 
-async fn add_members(channel: u64) {
+async fn put_members_in(channel: u64) {
    let Some((original, info, guild)) = lock_parts(channel) else {
       return;
    };
@@ -1305,9 +1218,9 @@ async fn add_members(channel: u64) {
    }
 }
 
-fn show_page(channel: u64) -> bool {
+fn bring_page(channel: u64) -> bool {
    STATE.with_borrow_mut(|state| state.page = Some(channel));
-   travel::to_message(guild_of(On::Channel, channel), channel, channel)
+   travel::to_message(server_it_is_on(On::Channel, channel), channel, channel)
       .inspect_err(|err| {
          app::note(&format!(
             "show-hidden-channels: page of a locked voice channel not opened: {}",
@@ -1330,7 +1243,7 @@ async fn watch_place() {
       if STATE.with_borrow(|state| state.page) != here {
          match here.filter(|&channel| is_locked_voice(channel)) {
             Some(channel) => {
-               show_page(channel);
+               bring_page(channel);
             },
             None => STATE.with_borrow_mut(|state| state.page = None),
          }
@@ -1360,7 +1273,7 @@ async fn restore_all(forget: bool) -> usize {
       let Some(channel) = Tree::parse(json).filter(|channel| is_touched(channel, me)) else {
          continue;
       };
-      let Some(id) = id_of(channel.at("id")) else {
+      let Some(id) = channel.id("id") else {
          continue;
       };
       let key = original_key(me, id);
@@ -1391,43 +1304,23 @@ struct ShowHiddenChannels;
 )]
 impl Plugin for ShowHiddenChannels {
    async fn start() -> Result<(), String> {
-      let all = || Only::ALL;
-      let mut hooks = vec![
-         events::listen(Hook::Ready, Event::Ready, all()).map_err(|err| err.name().to_owned())?,
-         events::listen(Hook::Guild, Event::GuildCreate, all())
-            .map_err(|err| err.name().to_owned())?,
-         events::listen_first(Hook::Channel, Event::ChannelCreate, all())
-            .map_err(|err| err.name().to_owned())?,
-         events::listen_first(Hook::Channel, Event::ChannelUpdate, all())
-            .map_err(|err| err.name().to_owned())?,
-      ];
-      hooks.extend(
-         [
-            (Hook::Role, "GUILD_ROLE_CREATE"),
-            (Hook::Role, "GUILD_ROLE_UPDATE"),
-            (Hook::RoleDelete, "GUILD_ROLE_DELETE"),
-            (Hook::Member, Event::GuildMemberUpdate.name()),
-         ]
-         .into_iter()
-         .filter_map(|(tag, event)| events::listen(tag, event, all()).ok()),
-      );
-      let guards = vec![rest::hold_requests(
+      let all = Only::ALL;
+      events::listen(Hook::Ready, Event::Ready, all).hold()?;
+      events::listen(Hook::Guild, Event::GuildCreate, all).hold()?;
+      for event in [Event::ChannelCreate, Event::ChannelUpdate] {
+         events::listen_first(Hook::Channel, event, all).hold()?;
+      }
+      events::watch([
+         (Hook::Role, "GUILD_ROLE_CREATE"),
+         (Hook::Role, "GUILD_ROLE_UPDATE"),
+         (Hook::RoleDelete, "GUILD_ROLE_DELETE"),
+         (Hook::Member, Event::GuildMemberUpdate.name()),
+      ]);
+      stay(rest::hold_requests(
          Hook::Messages,
          &Route::to(Target::Path("/channels/".to_owned())),
-      )];
-      let joins = chat::watch_joins(Hook::Join)
-         .inspect_err(|err| {
-            app::note(&format!(
-               "show-hidden-channels: only Discord refuses locked voice channels here: {}",
-               err.name()
-            ));
-         })
-         .ok();
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.guards = guards;
-         state.joins = joins;
-      });
+      ));
+      chat::watch_joins(Hook::Join).offer("only Discord refuses locked voice channels here");
       drop_shared_originals();
       load_closed();
       add_menus();
@@ -1449,11 +1342,11 @@ impl Plugin for ShowHiddenChannels {
 
    async fn later(tag: Hook, id: u64) {
       if tag == Hook::Access {
-         add_members(id).await;
+         put_members_in(id).await;
          return;
       }
       if tag == Hook::Page {
-         if !show_page(id) {
+         if !bring_page(id) {
             screen::toast(CANT_JOIN);
          }
          return;
@@ -1532,20 +1425,8 @@ impl Plugin for ShowHiddenChannels {
    }
 
    fn draw(tag: Hook, id: u64) -> Option<Drawing> {
-      (tag == Hook::Eye && STATE.with_borrow(|state| state.shown.contains_key(&id))).then(|| {
-         Drawing {
-            pieces: vec![Piece {
-               text:    String::new(),
-               color:   None,
-               symbols: vec![Symbol {
-                  art:   Art::Still(EYE.to_owned()),
-                  color: None,
-                  link:  None,
-               }],
-            }],
-            wash:   None,
-         }
-      })
+      (tag == Hook::Eye && STATE.with_borrow(|state| state.shown.contains_key(&id)))
+         .then(|| Drawing::row([Piece::icons([Symbol::svg(EYE, None)])]))
    }
 
    fn passes(tag: Hook, payload: &Heard) -> bool {
@@ -1554,9 +1435,7 @@ impl Plugin for ShowHiddenChannels {
       }
       let options = Options::load();
       let json = payload;
-      if let (true, Some(guild), Some(me)) =
-         (options.show_hidden, id_of(json.at("guild_id")), app::me())
-      {
+      if let (true, Some(guild), Some(me)) = (options.show_hidden, json.guild(), app::me()) {
          open_channel(&json, guild, me, &options);
       }
       true
@@ -1582,16 +1461,14 @@ impl Plugin for ShowHiddenChannels {
             }
          },
          Hook::Role => {
-            if let (Some(guild), Some(role)) = (id_of(json.at("guild_id")), json.at("role")) {
+            if let (Some(guild), Some(role)) = (json.guild(), json.at("role")) {
                STATE.with_borrow_mut(|state| {
                   absorb_roles(state.guilds.entry(guild).or_default(), vec![role]);
                });
             }
          },
          Hook::RoleDelete => {
-            if let (Some(guild), Some(role)) =
-               (id_of(json.at("guild_id")), id_of(json.at("role_id")))
-            {
+            if let (Some(guild), Some(role)) = (json.guild(), json.id("role_id")) {
                STATE.with_borrow_mut(|state| {
                   if let Some(info) = state.guilds.get_mut(&guild) {
                      info.roles.remove(&role);
@@ -1600,7 +1477,7 @@ impl Plugin for ShowHiddenChannels {
             }
          },
          Hook::Member => {
-            let guild = id_of(json.at("guild_id"));
+            let guild = json.guild();
             if let (Some(guild), Some(me)) = (guild, app::me())
                && member_user(&json) == Some(me)
             {
@@ -1647,7 +1524,7 @@ impl Plugin for ShowHiddenChannels {
    }
 
    fn row_fits(tag: Hook, target: On, id: u64) -> bool {
-      let Some(guild) = guild_of(target, id) else {
+      let Some(guild) = server_it_is_on(target, id) else {
          return false;
       };
       match tag {
@@ -1668,7 +1545,7 @@ impl Plugin for ShowHiddenChannels {
 
    fn row_children(tag: Hook, target: On, id: u64) -> Vec<Choice> {
       if tag == Hook::Menu {
-         menu_rows(guild_of(target, id))
+         rows_for_menu(server_it_is_on(target, id))
       } else {
          Vec::new()
       }
@@ -1689,7 +1566,7 @@ impl Plugin for ShowHiddenChannels {
                .map(|at| SWITCHES.get(at))
             {
                Some(Some((key, _, on))) => turn(key, !on(&Options::load())),
-               Some(None) => bring_back(me, guild_of(target, id)).await,
+               Some(None) => bring_back(me, server_it_is_on(target, id)).await,
                None => {},
             }
          },
@@ -1741,7 +1618,6 @@ impl Plugin for ShowHiddenChannels {
          },
          OptionsKey::MarkLocked => {},
          OptionsKey::GrayOut | OptionsKey::CrossedEye => refresh_look(&options),
-         OptionsKey::ShowAgain => {},
       }
    }
 }

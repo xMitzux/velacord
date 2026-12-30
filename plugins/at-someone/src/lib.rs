@@ -1,15 +1,7 @@
-mod words;
-
-use std::{
-   cell::{
-      Cell as Counter,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
@@ -20,6 +12,7 @@ use velacord_sdk::{
       self,
       Level,
    },
+   chance::Dice,
    events::{
       self,
       Event,
@@ -39,19 +32,16 @@ use velacord_sdk::{
    },
 };
 
-use crate::words::Dice;
-
 const LOAD: u32 = 1;
 const RESTORE: u32 = 2;
-const RESTORE_DELAY_MS: u32 = 300;
+const WAIT_BEFORE_RESTORE: u32 = 300;
 const PER_CHANNEL: usize = 60;
 const MOST_CHANNELS: usize = 300;
 const TRIGGER: &str = "@someone";
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(key = "bots", title = "Bots can be picked too", usual = false)]
-   bots: bool,
+velacord_sdk::options! {
+   bots = switch(off),
+      "Bots can be picked too";
 }
 
 #[derive(Default)]
@@ -68,12 +58,11 @@ struct Hooks {
    _created: Option<Listener>,
 }
 
-thread_local! {
-   static SEEN: RefCell<Seen> = RefCell::default();
-   static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) };
-   static BOTS: Counter<bool> = const { Counter::new(false) };
-   static STIR: Counter<u64> = const { Counter::new(0) };
-   static RESTORING: RefCell<Option<String>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SEEN: Seen;
+   HOOKS: Option<Hooks>;
+   BOTS: Cell<bool>;
+   RESTORING: Option<String>;
 }
 
 fn learn(channel: u64, person: u64, bot: bool) {
@@ -92,15 +81,6 @@ fn learn(channel: u64, person: u64, bot: bool) {
    });
 }
 
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   match cell? {
-      Cell::Text(text) => text.trim().parse().ok(),
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
-      _ => None,
-   }
-}
-
 fn truthy(cell: Option<&Cell>) -> bool {
    matches!(cell, Some(Cell::Whole(1)))
       || matches!(cell, Some(Cell::Text(text)) if text == "true" || text == "1")
@@ -112,7 +92,7 @@ async fn load(channel: u64) {
    match past::ask(query.to_owned(), vec![format!("{channel:020}:%")]).await {
       Ok(found) => {
          for row in &found.rows {
-            if let Some(person) = cell_id(row.first()) {
+            if let Some(person) = row.id(0) {
                learn(channel, person, truthy(row.get(1)));
             }
          }
@@ -181,9 +161,7 @@ fn candidates(channel: u64) -> Vec<u64> {
 }
 
 fn replaced(text: &str, mut pool: Vec<u64>) -> String {
-   let stir = STIR.get().wrapping_add(0x2545_F491_4F6C_DD1D);
-   STIR.set(stir);
-   let mut dice = Dice::new(app::clock() ^ stir);
+   let mut dice = Dice::default();
    let lower = text.to_lowercase();
    let mut out = String::with_capacity(text.len() + 16);
    let mut last = 0;
@@ -196,9 +174,9 @@ fn replaced(text: &str, mut pool: Vec<u64>) -> String {
       let alone = before.is_none_or(|letter| !letter.is_alphanumeric())
          && after.is_none_or(|letter| !letter.is_alphanumeric() && letter != '_');
       if alone && !pool.is_empty() {
-         let index = usize::try_from(dice.below(pool.len() as u64)).unwrap_or(0);
+         let drawn = dice.place_in(&pool);
          let person = if pool.len() > 1 {
-            pool.swap_remove(index)
+            pool.swap_remove(drawn)
          } else {
             pool[0]
          };
@@ -249,7 +227,7 @@ impl Plugin for AtSomeone {
       match tag {
          LOAD => load(channel).await,
          RESTORE => {
-            app::sleep(RESTORE_DELAY_MS).await;
+            app::sleep(WAIT_BEFORE_RESTORE).await;
             if let Some(text) = RESTORING.take()
                && screen::write(&text).is_err()
             {

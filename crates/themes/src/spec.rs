@@ -20,17 +20,17 @@ use crate::{
    },
 };
 
-pub const LOWEST_BACKGROUND: &str = "background-base-lowest";
+pub const DARKEST_GROUND: &str = "background-base-lowest";
 pub const RADIUS_SCALE: &str = "--radius-scale";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ThemeMode {
+pub enum LightOrDark {
    Dark,
    Light,
 }
 
-impl ThemeMode {
+impl LightOrDark {
    pub(crate) fn named(name: &str) -> Option<Self> {
       [("dark", Self::Dark), ("light", Self::Light)]
          .into_iter()
@@ -41,7 +41,7 @@ impl ThemeMode {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThemeAbout {
    pub name:        String,
-   pub mode:        Option<ThemeMode>,
+   pub mode:        Option<LightOrDark>,
    pub version:     Option<String>,
    pub author:      Option<String>,
    pub description: Option<String>,
@@ -50,7 +50,7 @@ pub struct ThemeAbout {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct ThemeSpec {
+pub struct ThemePlan {
    pub meta:         ThemeAbout,
    pub root:         Values,
    pub dark:         Values,
@@ -62,7 +62,7 @@ pub struct ThemeSpec {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FinalPalette {
-   pub mode:         ThemeMode,
+   pub mode:         LightOrDark,
    pub tokens:       BTreeMap<String, Color>,
    pub radius_scale: Option<f32>,
 }
@@ -75,7 +75,7 @@ struct Manifest {
    author:       Option<String>,
    version:      Option<String>,
    source:       Option<String>,
-   mode:         Option<ThemeMode>,
+   mode:         Option<LightOrDark>,
    tokens:       Values,
    dark_tokens:  Values,
    light_tokens: Values,
@@ -112,7 +112,7 @@ fn as_variables(tokens: Values) -> Values {
       .collect()
 }
 
-impl From<Manifest> for ThemeSpec {
+impl From<Manifest> for ThemePlan {
    fn from(manifest: Manifest) -> Self {
       let mut params = Vec::new();
       params::add(&mut params, manifest.params);
@@ -137,9 +137,9 @@ impl From<Manifest> for ThemeSpec {
    }
 }
 
-impl ThemeSpec {
+impl ThemePlan {
    #[must_use]
-   pub fn parse_css(css: &str) -> Self {
+   pub fn read_css(css: &str) -> Self {
       let mut theme = css::read(css);
       theme.radius_scale = radius_scale(&theme.root);
       theme
@@ -147,21 +147,21 @@ impl ThemeSpec {
 
    pub fn parse_file(name: &str, text: &str) -> Result<Self, String> {
       if !name.to_ascii_lowercase().ends_with(".json") {
-         return Ok(Self::parse_css(text));
+         return Ok(Self::read_css(text));
       }
       let manifest = serde_json::from_str::<Manifest>(text);
       manifest
          .map(Self::from)
-         .map_err(|err| format!("invalid theme json: {err}"))
+         .map_err(|err| format!("this theme isn't JSON: {err}"))
    }
 
    #[must_use]
-   pub fn with_picked(self, picked: Picked) -> Self {
+   pub fn using_picked(self, picked: Picked) -> Self {
       Self { picked, ..self }
    }
 
    #[must_use]
-   pub fn reads_params(&self) -> bool {
+   pub fn understands_params(&self) -> bool {
       let mut values = [&self.root, &self.dark, &self.light]
          .into_iter()
          .flat_map(Values::values);
@@ -188,12 +188,12 @@ impl ThemeSpec {
    }
 
    #[must_use]
-   pub fn resolve(&self, seen: ThemeMode) -> FinalPalette {
+   pub fn resolve(&self, seen: LightOrDark) -> FinalPalette {
       let mode = self.meta.mode.unwrap_or(seen);
       let mut written = self.root.clone();
       written.extend(match mode {
-         ThemeMode::Dark => self.dark.clone(),
-         ThemeMode::Light => self.light.clone(),
+         LightOrDark::Dark => self.dark.clone(),
+         LightOrDark::Light => self.light.clone(),
       });
       written.extend(
          self
@@ -212,7 +212,7 @@ impl ThemeSpec {
 
    #[must_use]
    pub fn is_active(&self) -> bool {
-      [ThemeMode::Dark, ThemeMode::Light]
+      [LightOrDark::Dark, LightOrDark::Light]
          .into_iter()
          .any(|mode| self.resolve(mode).is_active())
    }
@@ -228,7 +228,7 @@ impl FinalPalette {
    pub fn opaque(&self, behind: Color) -> Self {
       let ground = self
          .tokens
-         .get(LOWEST_BACKGROUND)
+         .get(DARKEST_GROUND)
          .copied()
          .unwrap_or(behind)
          .with_alpha(u8::MAX);
@@ -246,20 +246,20 @@ mod tests {
 
    use super::*;
 
-   fn token(theme: &ThemeSpec, mode: ThemeMode, name: &str) -> Color {
+   fn token(theme: &ThemePlan, mode: LightOrDark, name: &str) -> Color {
       theme.resolve(mode).tokens[name]
    }
 
    #[test]
    fn dark_and_light_change_the_same_variables() {
-      let theme = ThemeSpec::parse_css(
+      let theme = ThemePlan::read_css(
          ":root { --base: #cba6f7; --accent: var(--base); --radius-scale: 125%; }
           .theme-dark { --background-base-low: #191928 !important; }
           .theme-light { --accent: var(--missing, #8839ef); --radius-scale: 9; }",
       );
       let (dark, light) = (
-         theme.resolve(ThemeMode::Dark),
-         theme.resolve(ThemeMode::Light),
+         theme.resolve(LightOrDark::Dark),
+         theme.resolve(LightOrDark::Light),
       );
       assert_eq!(
          dark.tokens["background-brand"],
@@ -282,59 +282,56 @@ mod tests {
 
    #[test]
    fn a_manifest_reads_like_css() {
-      let theme = ThemeSpec::parse_file(
-         "Midnight.THEME.JSON",
-         r##"{ "name": "Midnight", "mode": "light", "radius_scale": 3, "tokens": { " BG-Primary ": "#141825" },
-              "dark_tokens": { "--accent": "red" }, "light_tokens": { "accent": "var(--param-ink)" },
-              "shaders": { "background": "" }, "params": [
-                 { "name": "ink", "kind": "color", "default": "#00f" },
-                 { "name": "bad name", "kind": "switch", "default": true }
-              ] }"##,
-      )
-      .unwrap();
-      assert_eq!(
-         (
-            theme.meta.name.as_str(),
-            theme.radius_scale,
-            theme.has_shader
-         ),
-         ("Midnight", None, true)
-      );
-      assert_eq!((theme.meta.params.len(), theme.reads_params()), (1, true));
-      assert_eq!(
-         token(&theme, ThemeMode::Dark, "background-brand"),
-         Color::rgb(0, 0, 255)
-      );
-      assert_eq!(
-         token(&theme, ThemeMode::Dark, "background-base-low"),
-         Color::rgb(0x14, 0x18, 0x25)
-      );
-      let picked = theme.with_picked(Picked::from([("ink".to_owned(), json!("#0f0"))]));
-      assert_eq!(
-         token(&picked, ThemeMode::Dark, "background-brand"),
-         Color::rgb(0, 255, 0)
-      );
-      let broken = ThemeSpec::parse_file("a.theme.json", "{").unwrap_err();
-      assert!(broken.starts_with("invalid theme json: EOF"), "{broken}");
+      let text = json!({
+         "name": "Harbour",
+         "mode": "light",
+         "radius_scale": 7,
+         "shaders": { "background": "" },
+         "params": [
+            { "name": "sail", "kind": "color", "default": "#e0b050" },
+            { "name": "two words", "kind": "switch", "default": false },
+         ],
+         "tokens": { "--accent": "teal", " BG-Primary ": "#0b1f2a" },
+         "light_tokens": { "accent": "var(--param-sail)" },
+         "dark_tokens": { "accent": "maroon" },
+      });
+      let theme = ThemePlan::parse_file("HARBOUR.Theme.Json", &text.to_string()).unwrap();
+      assert_eq!(theme.meta.name, "Harbour");
+      assert_eq!(theme.meta.params.len(), 1, "a name has no spaces");
+      assert_eq!(theme.radius_scale, None, "7 is too round");
+      assert!(theme.has_shader && theme.understands_params());
+
+      let picked = theme
+         .clone()
+         .using_picked(Picked::from([("sail".to_owned(), json!("#fff"))]));
+      for (theme, name, expected) in [
+         (&theme, "background-base-low", 0x0B1F_2AFF),
+         (&theme, "background-brand", 0xE0B0_50FF),
+         (&picked, "background-brand", 0xFFFF_FFFF),
+      ] {
+         let color = token(theme, LightOrDark::Dark, name).to_rgba_u32();
+         assert_eq!(color, expected, "{name}: {color:#010x}");
+      }
+      let broken = ThemePlan::parse_file("a.theme.json", "nothing").unwrap_err();
+      assert!(broken.starts_with("this theme isn't JSON: "), "{broken}");
    }
 
    #[test]
    fn css_on_top_wins_but_keeps_the_name() {
       let under =
-         ThemeSpec::parse_css("/* @name Under */ :root { --a: red; --b: red; --radius-scale: 1 }");
-      let over =
-         ThemeSpec::parse_css("/* @name Over\n@mode light */ --b: blue; --radius-scale: 2;");
+         ThemePlan::read_css("/* @name Under */ :root { --a: red; --b: red; --radius-scale: 1 }");
+      let over = ThemePlan::read_css("/* @name Over\n@mode light */ --b: blue; --radius-scale: 2;");
       let both = under.merge(&over);
       assert_eq!(
          (both.meta.name.as_str(), both.meta.mode, both.radius_scale),
-         ("Under", Some(ThemeMode::Light), Some(2.0))
+         ("Under", Some(LightOrDark::Light), Some(2.0))
       );
       assert_eq!(
          (both.root["--a"].as_str(), both.root["--b"].as_str()),
          ("red", "blue")
       );
-      assert_eq!(over.merge(&under).meta.mode, Some(ThemeMode::Light));
-      assert_eq!(ThemeSpec::default().merge(&under), under);
+      assert_eq!(over.merge(&under).meta.mode, Some(LightOrDark::Light));
+      assert_eq!(ThemePlan::default().merge(&under), under);
    }
 
    #[test]
@@ -346,15 +343,15 @@ mod tests {
          (":root { --radius-scale: 0.5px }", true),
          (".theme-light { --a: red }", true),
       ] {
-         assert_eq!(ThemeSpec::parse_css(css).is_active(), active, "{css}");
+         assert_eq!(ThemePlan::read_css(css).is_active(), active, "{css}");
       }
    }
 
    #[test]
    fn see_through_colors_land_on_the_lowest_background() {
       let solid = |css: &str| {
-         ThemeSpec::parse_css(css)
-            .resolve(ThemeMode::Dark)
+         ThemePlan::read_css(css)
+            .resolve(LightOrDark::Dark)
             .opaque(Color::rgb(0, 0, 0))
             .tokens
       };
@@ -363,7 +360,7 @@ mod tests {
       );
       let ground = Color::rgb(0x20, 0x40, 0x60);
       assert_eq!(
-         (tokens[LOWEST_BACKGROUND], tokens["a"], tokens["b"]),
+         (tokens[DARKEST_GROUND], tokens["a"], tokens["b"]),
          (ground, ground, Color::rgb(255, 0, 0))
       );
       assert_eq!(tokens["c"], Color::rgb(0x90, 0xA0, 0xB0));

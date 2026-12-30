@@ -1,9 +1,9 @@
 use phoenix_sigs::{
-   layout::ANY_ELEMENT,
+   layout::ELEMENT_SPACE,
    locate::favorite_media::FavoriteMedia,
 };
 
-use super::StarFn;
+use super::StarCall;
 use crate::{
    detour::function_at,
    gpui::{
@@ -11,7 +11,7 @@ use crate::{
       RawElement,
       gpui_px,
    },
-   host::word_at,
+   host::nth_word,
    shape::{
       ABSOLUTE,
       styled,
@@ -28,12 +28,12 @@ pub unsafe fn star(
    app: usize,
    found: &FavoriteMedia,
 ) -> Option<RawElement> {
-   if IS_BROKEN.is_on() || !gpui::supports_hover_style() || !gpui::supports_push_any() {
+   if IS_BROKEN.is_on() || !gpui::can_dress_on_hover() || !gpui::can_append_any() {
       return None;
    }
-   let mut star = RawElement([0; ANY_ELEMENT]);
+   let mut star = RawElement([0; ELEMENT_SPACE]);
    let out = (&raw mut star).cast::<u8>();
-   let make = function_at::<StarFn>(found.star.make);
+   let make = function_at::<StarCall>(found.star.make);
    unsafe {
       make(
          out,
@@ -45,22 +45,22 @@ pub unsafe fn star(
          1,
          app,
       );
-      if word_at(out, 0) == 0 {
+      if nth_word(out, 0) == 0 {
          return None;
       }
    }
-   let mut layer = styled(gpui::raw_div()?, |style| {
+   let mut layer = styled(gpui::bare_box()?, |style| {
       style.set(style.at.position, ABSOLUTE);
       style.lengths(&style.at.inset, gpui_px(0.0));
       style.float(style.at.opacity, 0.0);
    });
-   let is_whole = gpui::hover_style(&mut layer, "velacord-video-star", |style| {
+   let is_whole = gpui::dress_hover(&mut layer, "velacord-video-star", |style| {
       style.float(style.at.opacity, 1.0);
-   }) && gpui::push_any(&mut layer, &mut star);
+   }) && gpui::append_any(&mut layer, &mut star);
    if !is_whole {
       IS_BROKEN.turn(true);
-      log::warn!("favorite video: no native hover style");
+      log::warn!("star on videos: no hover look from Discord");
       return None;
    }
-   gpui::div_any(layer)
+   gpui::box_as_any(layer)
 }

@@ -18,8 +18,8 @@ use phoenix_hook::image::{
 };
 
 use super::{
-   Binary,
    Fault,
+   Loaded,
    Machine,
    filled_up,
 };
@@ -28,7 +28,7 @@ pub(super) fn is_pe(data: &[u8]) -> bool {
    data.starts_with(&pe::IMAGE_DOS_SIGNATURE.to_le_bytes())
 }
 
-pub(super) fn read<'a>(path: &str, data: &'a [u8]) -> Result<Binary<'a>, Fault> {
+pub(super) fn read<'a>(path: &str, data: &'a [u8]) -> Loaded<'a> {
    let file = PeFile64::parse(data)?;
    let headers = file.nt_headers();
    let kind = headers.file_header().machine.get(LittleEndian);
@@ -63,5 +63,5 @@ pub(super) fn read<'a>(path: &str, data: &'a [u8]) -> Result<Binary<'a>, Fault> 
          writable:   allows(pe::IMAGE_SCN_MEM_WRITE),
       });
    }
-   Ok(Binary { image, machine })
+   Ok((image, machine))
 }

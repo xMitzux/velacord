@@ -6,12 +6,12 @@ use std::{
    slice,
 };
 
-use phoenix_hook::x86::read_memory;
+use phoenix_hook::x86::copy_from_process;
 
 use crate::host::{
    WORD,
+   nth_word,
    put_word,
-   word_at,
 };
 
 const FREE: u8 = 0x80;
@@ -56,7 +56,7 @@ impl Table {
       let Some(start) = self.tags.checked_sub(size) else {
          return false;
       };
-      let read = |from, len| read_memory(from, len).filter(|bytes| bytes.len() == len);
+      let read = |from, len| copy_from_process(from, len).filter(|bytes| bytes.len() == len);
       let (Some(tags), Some(rows)) = (read(self.tags, self.slots), read(start, size)) else {
          return false;
       };
@@ -93,7 +93,7 @@ impl Row {
    }
 
    pub const fn id(&self) -> u64 {
-      unsafe { word_at(self.0, 0) as u64 }
+      unsafe { nth_word(self.0, 0) as u64 }
    }
 
    pub fn draw_again(&self) -> (u32, u32) {
@@ -109,7 +109,7 @@ impl Row {
 pub fn find(list: List, shown: &HashSet<u64>) -> Option<usize> {
    const SEARCHED: Range<usize> = 0x400..0x900;
 
-   let bytes = read_memory(list.0.checked_add(SEARCHED.start)?, SEARCHED.len())?;
+   let bytes = copy_from_process(list.0.checked_add(SEARCHED.start)?, SEARCHED.len())?;
    let words = bytes.as_chunks::<WORD>().0.iter();
    let words = words
       .map(|&word| usize::from_ne_bytes(word))
@@ -136,21 +136,21 @@ impl List {
 
    unsafe fn table(self, at: usize) -> Option<Table> {
       Table::of(array::from_fn(|word| unsafe {
-         word_at(self.start(), at + word * WORD)
+         nth_word(self.start(), at + word * WORD)
       }))
    }
 
    pub unsafe fn is_alive(self, table: usize) -> bool {
       const OWNERS: Range<usize> = 1..1 << 20;
 
-      let owners = [0, Self::WEAK].map(|count| unsafe { word_at(self.start(), count) });
+      let owners = [0, Self::WEAK].map(|count| unsafe { nth_word(self.start(), count) });
       self.0.is_multiple_of(WORD)
          && owners.iter().all(|count| OWNERS.contains(count))
          && unsafe { self.table(table) }.is_some()
    }
 
    pub const unsafe fn is_borrowed(self) -> bool {
-      unsafe { word_at(self.start(), Self::BORROWS) != 0 }
+      unsafe { nth_word(self.start(), Self::BORROWS) != 0 }
    }
 
    pub unsafe fn rows(self, table: usize) -> impl Iterator<Item = Row> {
@@ -159,14 +159,14 @@ impl List {
    }
 
    const unsafe fn weak(self) -> usize {
-      unsafe { word_at(self.start(), Self::WEAK) }
+      unsafe { nth_word(self.start(), Self::WEAK) }
    }
 
    pub const unsafe fn keep(self) {
       unsafe { put_word(self.start(), Self::WEAK, self.weak() + 1) };
    }
 
-   pub const unsafe fn let_go(self) {
+   pub const unsafe fn release_hold(self) {
       let weak = unsafe { self.weak() };
       if weak > 1 {
          unsafe { put_word(self.start(), Self::WEAK, weak - 1) };
@@ -274,7 +274,7 @@ pub mod tests {
       unsafe { list.keep() };
       assert_eq!(fake.weak(), 2);
       for _ in 0..2 {
-         unsafe { list.let_go() };
+         unsafe { list.release_hold() };
          assert_eq!(fake.weak(), 1);
       }
    }

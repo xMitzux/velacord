@@ -66,7 +66,7 @@ fn widened(step: &Step) -> Result<Vec<u8>, String> {
       (Call, [0xE8, ..]) => Ok(vec![0xE8]),
       (ConditionalBranch, [short @ 0x70..=0x7F, _]) => Ok(vec![0x0F, short + 0x10]),
       (ConditionalBranch, [0x0F, near @ 0x80..=0x8F, ..]) => Ok(vec![0x0F, *near]),
-      _ => Err(format!("{:02x?} cannot be moved", step.bytes)),
+      _ => Err(format!("{:02x?} only works at its old place", step.bytes)),
    }
 }
 
@@ -120,7 +120,7 @@ pub fn rewritten(code: &[u8], target: usize, at: usize) -> Result<Rewritten, Str
 }
 
 pub fn jumps_back(image: &Image<'_>, target: usize) -> Option<usize> {
-   let end = match image.function_bounds(target) {
+   let end = match image.ends_of_function(target) {
       Some((_, end)) => end,
       None => x86::end_of_leaf(image, target)?,
    };
@@ -140,11 +140,11 @@ pub fn takes_hook(image: &Image<'_>, target: usize) -> Result<usize, String> {
    const NEAR: usize = 0x1000_0000;
 
    let refused = |reason: String| format!("{target:#x} takes no hook: {reason}");
-   if let Some((start, _)) = image.function_bounds(target).filter(|(start, _)| *start != target) {
+   if let Some((start, _)) = image.ends_of_function(target).filter(|(start, _)| *start != target) {
       return Err(refused(format!("it belongs to the function at {start:#x}")));
    }
    let code = (JUMP..=JUMP + LONGEST).rev().find_map(|len| image.read(target, len));
-   let code = code.ok_or_else(|| refused("it is not mapped".to_owned()))?;
+   let code = code.ok_or_else(|| refused("nothing is mapped there".to_owned()))?;
    let moved = rewritten(code, target, target.wrapping_add(NEAR)).map_err(refused)?;
    match jumps_back(image, target) {
       Some(from) => Err(refused(format!("{from:#x} jumps back into its first instructions"))),
@@ -217,7 +217,7 @@ mod tests {
    #[test]
    fn what_cannot_move_is_refused() {
       assert_eq!(refusal(&[0xFF, 0xD1, 0x31, 0xC0, 0xC3]), "it calls something right at the start");
-      assert_eq!(refusal(&[0xE3, 0x10, 0x31, 0xC0, 0x90]), "[e3, 10] cannot be moved");
+      assert_eq!(refusal(&[0xE3, 0x10, 0x31, 0xC0, 0x90]), "[e3, 10] only works at its old place");
       assert_eq!(refusal(&[0x90, 0x06, 0x90, 0x90, 0x90]), "byte 1 is not a known instruction");
       assert_eq!(refusal(&[0xEB, 0x01, 0xB8, 1, 0]), "it ends after 2 bytes");
       assert_eq!(refusal(&[0x74, 0x01, 0xB8, 1, 0, 0, 0]), "it jumps into one of its first instructions");
@@ -239,6 +239,6 @@ mod tests {
       code[8] = 0xF9;
       let refused = takes_hook(&image(&code), AT).unwrap_err();
       assert_eq!(refused, "0x140001000 takes no hook: 0x140001007 jumps back into its first instructions");
-      assert!(takes_hook(&image(&code), AT - 1).unwrap_err().ends_with("it is not mapped"));
+      assert!(takes_hook(&image(&code), AT - 1).unwrap_err().ends_with("nothing is mapped there"));
    }
 }

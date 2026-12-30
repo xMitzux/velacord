@@ -11,6 +11,7 @@ use phoenix_sigs::{
 use crate::located::{
    self,
    LazyMap,
+   OrWarn,
 };
 
 pub const MOST: u8 = 20;
@@ -18,13 +19,12 @@ pub const MOST: u8 = 20;
 static SHOWN: OnceLock<usize> = OnceLock::new();
 
 pub fn install(ix: &LazyMap<'_>) {
-   match located::get("reactions::quick_reaction_take", || {
-      reactions::quick_reaction_take(ix)
-   }) {
-      Ok(place) => {
-         SHOWN.get_or_init(|| place);
-      },
-      Err(err) => log::warn!("quick reactions: {err}, there are always {SHIPPED}"),
+   let place = located::get("reactions::takes_quick_reaction", || {
+      reactions::takes_quick_reaction(ix)
+   });
+   let without = format!("there are always {SHIPPED}");
+   if let Some(place) = place.or_warn("quick reactions", &without) {
+      SHOWN.get_or_init(|| place);
    }
 }
 
@@ -33,20 +33,16 @@ pub fn ready() -> bool {
 }
 
 pub fn set(count: Option<u8>) -> bool {
-   let wanted = count.map_or(SHIPPED, |count| count.clamp(1, MOST));
-   match write(wanted) {
-      Ok(()) => true,
-      Err(err) => {
-         log::error!("quick reactions: {err}");
-         false
-      },
-   }
+   let written = write(count.map_or(SHIPPED, |count| count.clamp(1, MOST)));
+   written
+      .inspect_err(|err| log::error!("trouble with quick reactions: {err}"))
+      .is_ok()
 }
 
 fn write(wanted: u8) -> Result<(), String> {
    let place = *SHOWN.get().ok_or("Discord's count was not found")?;
    let image = &phoenix_runtime::state()
-      .ok_or("Velacord has not started yet")?
+      .ok_or("Velacord isn't running yet")?
       .image;
    let code = image
       .read(place, 4)

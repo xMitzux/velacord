@@ -1,9 +1,6 @@
 use std::{
    ffi::c_void,
-   mem::{
-      self,
-      MaybeUninit,
-   },
+   mem::MaybeUninit,
    ptr,
    slice,
    sync::{
@@ -13,14 +10,23 @@ use std::{
    },
 };
 
-use phoenix_hook::x86::read_memory;
+use phoenix_hook::x86::copy_from_process;
 use phoenix_sigs::locate::clipboard::Clipboard;
 
+use crate::{
+   detour::function_at,
+   located::{
+      self,
+      LazyMap,
+      OrWarn as _,
+   },
+};
+
 type Item = [usize; 3];
-type ReadFn = unsafe extern "C" fn(*mut Item, *mut c_void);
-type WriteFn = unsafe extern "C" fn(*mut [usize; 2], *mut c_void, *mut Item);
-type NewStringFn = unsafe extern "C" fn(*mut Item, *mut Item);
-type DropEntriesFn = unsafe extern "C" fn(*mut Item);
+type ReadCall = unsafe extern "C" fn(*mut Item, *mut c_void);
+type WriteCall = unsafe extern "C" fn(*mut [usize; 2], *mut c_void, *mut Item);
+type NewStringCall = unsafe extern "C" fn(*mut Item, *mut Item);
+type DropEntriesCall = unsafe extern "C" fn(*mut Item);
 
 const WORD: usize = size_of::<usize>();
 const NONE: usize = usize::MAX;
@@ -30,10 +36,10 @@ const READY: usize = 1;
 
 struct Calls {
    found:        Clipboard,
-   read:         ReadFn,
-   write:        WriteFn,
-   new_string:   NewStringFn,
-   drop_entries: DropEntriesFn,
+   read:         ReadCall,
+   write:        WriteCall,
+   new_string:   NewStringCall,
+   drop_entries: DropEntriesCall,
 }
 
 static CALLS: OnceLock<Calls> = OnceLock::new();
@@ -45,24 +51,22 @@ pub enum Read {
    Unavailable,
 }
 
-pub fn install(ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::LINUX_CLIPBOARD.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("clipboard: {err}, using the clipboard tools");
-         return;
-      },
-   };
-   let calls = unsafe {
-      Calls {
+impl From<Clipboard> for Calls {
+   fn from(found: Clipboard) -> Self {
+      Self {
+         read: function_at(found.read),
+         write: function_at(found.write),
+         new_string: function_at(found.new_string),
+         drop_entries: function_at(found.drop_entries),
          found,
-         read: mem::transmute::<usize, ReadFn>(found.read),
-         write: mem::transmute::<usize, WriteFn>(found.write),
-         new_string: mem::transmute::<usize, NewStringFn>(found.new_string),
-         drop_entries: mem::transmute::<usize, DropEntriesFn>(found.drop_entries),
       }
-   };
-   if CALLS.set(calls).is_ok() {
+   }
+}
+
+pub fn install(ix: &LazyMap<'_>) {
+   let found = located::LINUX_CLIPBOARD.get(ix);
+   let found = found.or_warn("clipboard", "using the clipboard tools");
+   if found.is_some_and(|found| CALLS.set(found.into()).is_ok()) {
       phoenix_ui_desktop::set_clipboard_writer(write_soon);
    }
 }
@@ -72,7 +76,7 @@ pub fn available() -> bool {
 }
 
 fn words<const N: usize>(at: usize) -> Option<[usize; N]> {
-   let bytes = read_memory(at, N * WORD).filter(|bytes| bytes.len() == N * WORD)?;
+   let bytes = copy_from_process(at, N * WORD).filter(|bytes| bytes.len() == N * WORD)?;
    let (words, _) = bytes.as_chunks::<WORD>();
    let mut out = [0; N];
    for (word, raw) in out.iter_mut().zip(words) {
@@ -99,7 +103,7 @@ fn idle(found: &Clipboard, app: *mut c_void) -> bool {
    !app.is_null() && check().unwrap_or(false)
 }
 
-unsafe fn text_of(item: &Item, stride: usize) -> Option<String> {
+unsafe fn text_behind(item: &Item, stride: usize) -> Option<String> {
    let &[_, entries, len] = item;
    let mut text = String::new();
    for index in 0..len {
@@ -133,11 +137,11 @@ pub unsafe fn read(app: *mut c_void) -> Read {
       return Read::Unavailable;
    }
    let stride = calls.found.entry_stride;
-   let text = unsafe { text_of(&item, stride) };
+   let text = unsafe { text_behind(&item, stride) };
    unsafe {
       (calls.drop_entries)(&raw mut item);
       if room != 0
-         && let (_, Some(dealloc)) = crate::discord::host_allocator()
+         && let (_, Some(dealloc)) = crate::discord::allocator_of_discord()
       {
          dealloc(
             ptr::with_exposed_provenance_mut(entries),
@@ -185,7 +189,7 @@ unsafe fn write(text: &str, app: *mut c_void) -> bool {
    let bytes = if len == 0 {
       ptr::dangling_mut::<u8>()
    } else {
-      let Some(bytes) = crate::gpui::host_alloc(len, 1).filter(|bytes| !bytes.is_null()) else {
+      let Some(bytes) = crate::gpui::discords_alloc(len, 1).filter(|bytes| !bytes.is_null()) else {
          return false;
       };
       unsafe { ptr::copy_nonoverlapping(text.as_ptr(), bytes, len) };
@@ -209,7 +213,7 @@ pub unsafe fn flush(app: *mut c_void) {
    }
 }
 
-pub fn give_up() {
+pub fn stop_trying() {
    if let Some(text) = take() {
       use_tools(text);
    }

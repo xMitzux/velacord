@@ -18,23 +18,28 @@ pub struct FadeTimes {
 
 pub fn fade_times(ix: &CodeMap<'_>) -> Found<FadeTimes> {
    if ix.isa == Isa::Aarch64 {
-      return Err("arm64 not supported yet".to_owned());
+      return Err("this isn't looked up on arm64 so far".to_owned());
    }
-   let arriving = ix
-      .source("features_ui/message_arrival.rs")
-      .one("render of an arriving message")?;
-   let no_motion = arriving
-      .calls()
-      .into_iter()
-      .filter(|&callee| asks_for_a_flag(ix, callee))
-      .agreed("reduced motion check")?;
-   let leaving = ix
-      .source("chat/row_motion.rs")
-      .filter(|func| func.calls().contains(&no_motion))
-      .one("render of a deleted message")?;
+   let render = |source: &str, what: &str, keep: &dyn Fn(&Func<'_>) -> bool| {
+      ix.source(source).filter(keep).one(what)
+   };
+   let arriving = render(
+      "features_ui/message_arrival.rs",
+      "render of an arriving message",
+      &|_| true,
+   )?;
+   let flags = arriving.calls().into_iter();
+   let flags = flags.filter(|&callee| asks_for_a_flag(ix, callee));
+   let no_motion = flags.agreed("reduced motion check")?;
+   let leaving = render(
+      "chat/row_motion.rs",
+      "render of a deleted message",
+      &|func| func.calls().contains(&no_motion),
+   )?;
+   let [arrival, deletion] = [arriving, leaving].map(|render| tested_call(ix, &render, no_motion));
    Ok(FadeTimes {
-      arrival:  tested_call(ix, &arriving, no_motion)?,
-      deletion: tested_call(ix, &leaving, no_motion)?,
+      arrival:  arrival?,
+      deletion: deletion?,
    })
 }
 

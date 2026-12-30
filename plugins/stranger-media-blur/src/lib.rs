@@ -1,36 +1,32 @@
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
+   Hold,
    Message,
    Tree,
    app,
    data::file_mark,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
+   stay,
 };
 
 const FRIEND: u64 = 1;
 const DM: u64 = 1;
-const GROUP_DM: u64 = 3;
+const GROUP_CHAT: u64 = 3;
 const NO_GUILD: &str = "00000000000000000000";
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -42,30 +38,18 @@ enum Hook {
    Loaded,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "groups",
-      title = "Also group chats",
-      about = "Blur pictures and videos from people who aren't your friends in group chats too",
-      usual = true
-   )]
-   groups:  bool,
-   #[option(
-      key = "links",
-      title = "Also linked pictures and videos",
-      about = "Hide previews of picture and video links behind a spoiler too",
-      usual = true
-   )]
-   links:   bool,
-   #[option(
-      key = "trusted",
-      title = "People I trust",
-      about = "People who aren't your friends but whose pictures you want to see right away",
-      usual = "",
-      ids = "people"
-   )]
-   trusted: String,
+velacord_sdk::options! {
+   groups = switch(on),
+      "Also group chats",
+      "Blur pictures and videos from people who aren't your friends in group chats too";
+
+   links = switch(on),
+      "Also linked pictures and videos",
+      "Hide previews of picture and video links behind a spoiler too";
+
+   trusted = people,
+      "People I trust",
+      "People who aren't your friends but whose pictures you want to see right away";
 }
 
 struct Cached {
@@ -90,49 +74,20 @@ impl From<Options> for Cached {
 
 #[derive(Default)]
 struct State {
-   options:   Option<Cached>,
-   friends:   HashSet<u64>,
-   direct:    HashSet<u64>,
-   groups:    HashSet<u64>,
-   loaded:    bool,
-   hooks:     Vec<Listener>,
-   responses: Vec<rest::Watch>,
+   options: Option<Cached>,
+   friends: HashSet<u64>,
+   direct:  HashSet<u64>,
+   groups:  HashSet<u64>,
+   loaded:  bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 async fn load() {
-   let friends = match past::ask(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships".to_owned(),
-      Vec::new(),
-   )
-   .await
-   {
-      Ok(rows) => {
-         rows
-            .rows
-            .iter()
-            .filter(|row| {
-               cell_text(row.get(1)).and_then(|kind| kind.parse::<u64>().ok()) == Some(FRIEND)
-            })
-            .filter_map(|row| cell_text(row.first())?.parse::<u64>().ok())
-            .collect::<HashSet<_>>()
-      },
-      Err(err) => {
-         app::warn(&format!("stranger-media-blur: reading friends: {err}"));
-         return;
-      },
+   let Some(friends) = names::friends().await else {
+      return;
    };
    let channels = past::ask(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM channels WHERE k LIKE ?".to_owned(),
@@ -144,12 +99,8 @@ async fn load() {
          .rows
          .iter()
          .filter_map(|row| {
-            let id = cell_text(row.first())?
-               .split(':')
-               .nth(1)?
-               .parse::<u64>()
-               .ok()?;
-            let kind = cell_text(row.get(1))?.parse::<u64>().ok()?;
+            let id = row.any_text(0)?.split(':').nth(1)?.parse::<u64>().ok()?;
+            let kind = row.number::<u64>(1)?;
             Some((id, kind))
          })
          .collect::<Vec<_>>()
@@ -162,7 +113,7 @@ async fn load() {
             DM => {
                state.direct.insert(id);
             },
-            GROUP_DM => {
+            GROUP_CHAT => {
                state.groups.insert(id);
             },
             _ => {},
@@ -180,25 +131,15 @@ fn is_media(attachment: &Tree) -> bool {
 }
 
 fn wrap_link(message: &Message, url: &str) -> bool {
-   let Some(content) = message.content() else {
-      return false;
-   };
-   if url.is_empty()
-      || !content.contains(url)
-      || content.contains(&format!("||{url}||"))
-      || content.contains(&format!("|| {url} ||"))
-   {
-      return false;
-   }
-   message
-      .put_text(
-         "content",
-         &content
-            .split(url)
-            .collect::<Vec<_>>()
-            .join(&format!("|| {url} ||")),
-      )
-      .is_ok()
+   let covered = format!("|| {url} ||");
+   let done = [&covered, &format!("||{url}||")];
+   let content = message.content().unwrap_or_default();
+   let open = !url.is_empty() && !done.into_iter().any(|done| content.contains(done));
+   open
+      && content.contains(url)
+      && message
+         .put_text("content", &content.replace(url, &covered))
+         .is_ok()
 }
 
 fn hide(message: &Message, links: bool) {
@@ -244,14 +185,14 @@ fn stranger_place(channel: Option<u64>, kind: Option<u64>) -> Option<bool> {
          if state.direct.contains(&channel) {
             Some(DM)
          } else if state.groups.contains(&channel) {
-            Some(GROUP_DM)
+            Some(GROUP_CHAT)
          } else {
             None
          }
       })?;
       match kind {
          DM => Some(options.links),
-         GROUP_DM if options.groups => Some(options.links),
+         GROUP_CHAT if options.groups => Some(options.links),
          _ => None,
       }
    })
@@ -295,7 +236,7 @@ fn remember_channel(json: &Tree) {
          DM => {
             state.direct.insert(id);
          },
-         GROUP_DM => {
+         GROUP_CHAT => {
             state.groups.insert(id);
          },
          _ => {},
@@ -316,27 +257,18 @@ struct StrangerMediaBlur;
 impl Plugin for StrangerMediaBlur {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![
-         events::listen_first(Hook::Created, Event::MessageCreate, all)?,
-         events::listen_first(Hook::Updated, Event::MessageUpdate, all)?,
-      ];
-      for (hook, event) in [
+      events::listen_first(Hook::Created, Event::MessageCreate, all).hold()?;
+      events::listen_first(Hook::Updated, Event::MessageUpdate, all).hold()?;
+      events::watch([
          (Hook::Friends, "RELATIONSHIP_ADD"),
          (Hook::Friends, "RELATIONSHIP_REMOVE"),
          (Hook::Channels, Event::ChannelCreate.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("stranger-media-blur: no {event}: {err:?}")),
-         }
-      }
-      let responses = vec![rest::hold_answers(
+      ]);
+      stay(rest::hold_answers(
          Hook::Loaded,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      )];
+      ));
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.responses = responses;
          state.options = Some(Options::load().into());
       });
       load().await;

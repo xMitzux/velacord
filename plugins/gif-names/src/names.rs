@@ -1,3 +1,5 @@
+use velacord_sdk::emoji::Custom;
+
 use crate::library::Library;
 
 pub const LONGEST: usize = 32;
@@ -14,7 +16,7 @@ fn is_allowed(letter: char) -> bool {
 
 pub fn problem(name: &str, old_name: Option<&str>, library: &Library) -> Option<String> {
    if name.is_empty() {
-      return Some("Type a name for this GIF".to_owned());
+      return Some("What should this GIF be called?".to_owned());
    }
    if name.chars().count() > LONGEST {
       return Some(format!("The name can have at most {LONGEST} characters"));
@@ -23,7 +25,7 @@ pub fn problem(name: &str, old_name: Option<&str>, library: &Library) -> Option<
       return Some("Use only letters from a to z, digits, _ and -".to_owned());
    }
    let is_taken = Some(name) != old_name && library.named(name).is_some();
-   is_taken.then(|| format!(":{name}: is taken"))
+   is_taken.then(|| format!(":{name}: already belongs to another GIF"))
 }
 
 pub fn suggested(link: &str) -> String {
@@ -46,17 +48,6 @@ pub fn suggested(link: &str) -> String {
       .collect()
 }
 
-fn emoji_length(text: &str) -> Option<usize> {
-   let inside = text.strip_prefix('<')?;
-   let end = inside.find('>')?;
-   let body = &inside[..end];
-   let named = body.strip_prefix("a:").or_else(|| body.strip_prefix(':'))?;
-   let (name, id) = named.split_once(':')?;
-   let is_emoji =
-      !name.is_empty() && !id.is_empty() && id.bytes().all(|digit| digit.is_ascii_digit());
-   is_emoji.then_some(end + 2)
-}
-
 fn name_at(text: &str) -> Option<&str> {
    let (name, _) = text.strip_prefix(':')?.split_once(':')?;
    (!name.is_empty() && name.chars().all(is_allowed)).then_some(name)
@@ -69,7 +60,7 @@ pub fn with_links(text: &str, link_of: impl Fn(&str) -> Option<String>) -> Optio
    while let Some(at) = rest.find([':', '<']) {
       out.push_str(&rest[..at]);
       rest = &rest[at..];
-      if let Some(length) = emoji_length(rest) {
+      if let Some((_, length)) = Custom::at_start(rest) {
          out.push_str(&rest[..length]);
          rest = &rest[length..];
          continue;

@@ -56,7 +56,7 @@ impl<T: Send> calls::HostWithStore<T> for HasSelf<Guest> {
       ) {
          return Err(Trouble::TooSoon);
       }
-      let joined = aside(&plugin, move || platform.join_voice(channel)).await;
+      let joined = aside(&plugin, move || platform.enter_voice(channel)).await;
       Ok(joined.ok_or(Trouble::Failed)??)
    }
 }

@@ -1,26 +1,19 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
-   data::{
-      self,
-      mark,
-   },
+   data,
+   data::mark,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -29,22 +22,14 @@ enum Hook {
    Voice,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "servers",
-      title = "Server pings too",
-      about = "Keep mentions and other server notifications quiet as well, not only DMs",
-      usual = true
-   )]
-   servers: bool,
-   #[option(
-      key = "summary",
-      title = "Tell me what I missed",
-      about = "After your stream, send one notification with who wrote to you",
-      usual = true
-   )]
-   summary: bool,
+velacord_sdk::options! {
+   servers = switch(on),
+      "Server pings too",
+      "Keep mentions and other server notifications quiet as well, not only DMs";
+
+   summary = switch(on),
+      "Tell me what I missed",
+      "After your stream, send one notification with who wrote to you";
 }
 
 #[derive(Default)]
@@ -52,11 +37,10 @@ struct State {
    streaming: bool,
    dms:       BTreeMap<String, u64>,
    mentions:  u64,
-   hooks:     Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn mentions_me(json: &Tree, me: u64) -> bool {
@@ -104,7 +88,7 @@ fn voice_changed(json: &Tree) {
    if json.id("user_id") != Some(me) {
       return;
    }
-   let streaming = json.id("channel_id").is_some() && json.truth("self_stream") == Some(true);
+   let streaming = json.channel().is_some() && json.truth("self_stream") == Some(true);
    let changed = STATE.with_borrow_mut(|state| {
       let changed = state.streaming != streaming;
       state.streaming = streaming;
@@ -138,16 +122,8 @@ struct StreamQuiet;
 impl Plugin for StreamQuiet {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![events::listen_first(
-         Hook::Messages,
-         Event::MessageCreate,
-         all,
-      )?];
-      match events::listen(Hook::Voice, Event::VoiceStateUpdate, all) {
-         Ok(held) => hooks.push(held),
-         Err(err) => app::note(&format!("stream-quiet: no voice events: {}", err.name())),
-      }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
+      events::listen_first(Hook::Messages, Event::MessageCreate, all).hold()?;
+      events::listen(Hook::Voice, Event::VoiceStateUpdate, all).offer("no voice events");
       Ok(())
    }
 
@@ -188,7 +164,7 @@ impl Plugin for StreamQuiet {
          .and_then(|author| {
             ["global_name", "username"]
                .into_iter()
-               .find_map(|key| author.field(key)?.as_text())
+               .find_map(|key| author.text(key))
          })
          .unwrap_or_else(|| "someone".to_owned());
       STATE.with_borrow_mut(|state| {

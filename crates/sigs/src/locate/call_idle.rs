@@ -6,7 +6,7 @@ use crate::{
       CodeMap,
       Func,
    },
-   locate::http::vtable_slots,
+   locate::http::slots_in_vtable,
 };
 
 const FUTURE: RangeInclusive<usize> = 1..=0x1_0000;
@@ -17,14 +17,14 @@ pub struct ServerAfk {
    pub leave_check: usize,
 }
 
-pub fn dm_idle(ix: &CodeMap<'_>) -> Found<usize> {
+pub fn direct_call_idle(ix: &CodeMap<'_>) -> Found<usize> {
    let label = "call_idle_disconnect";
    ix.literal(label.as_bytes())
       .one(label)
       .and_then(|func| future_around(ix, func))
 }
 
-pub fn guild_afk(ix: &CodeMap<'_>) -> Found<ServerAfk> {
+pub fn server_call_idle(ix: &CodeMap<'_>) -> Found<ServerAfk> {
    let module = ix.tracing("libdiscord_ops_voice::guild_afk_timeout");
    let logging = |label: &str| {
       let func = ix.literal(label.as_bytes()).and(&module).one(label)?;
@@ -38,7 +38,7 @@ pub fn guild_afk(ix: &CodeMap<'_>) -> Found<ServerAfk> {
 }
 
 fn future_around(ix: &CodeMap<'_>, logs: Func<'_>) -> Found<usize> {
-   let is_poll = |func: &Func<'_>| !vtable_slots(ix, func.start, FUTURE).is_empty();
+   let is_poll = |func: &Func<'_>| !slots_in_vtable(ix, func.start, FUTURE).is_empty();
    if is_poll(&logs) {
       return Ok(logs.start);
    }

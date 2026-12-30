@@ -30,20 +30,26 @@ use crate::{
       self,
       Marks,
    },
+   detour::Original,
    gpui,
    headers,
-   members::MIN_SNOWFLAKE,
+   located::{
+      self,
+      LazyMap,
+      OrWarn as _,
+   },
+   members::OLDEST_ID,
 };
 
-type LineFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize, usize) -> *mut u8;
-type NameFn = unsafe extern "C" fn(u64, *mut c_void, usize, usize, f32, usize) -> *mut u8;
+type LineCall = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize, usize) -> *mut u8;
+type NameEntry = unsafe extern "C" fn(u64, *mut c_void, usize, usize, f32, usize) -> *mut u8;
 
 const DEEPEST: usize = 6;
-const ICON: f32 = gpui::icon_px(gpui::NAME_PIECE_PX);
+const ICON: f32 = gpui::icon_px(gpui::PIECE_HEIGHT);
 
 static FOUND: OnceLock<(ChannelLine, BodyLayout)> = OnceLock::new();
-static LINE: OnceLock<LineFn> = OnceLock::new();
-static NAME: OnceLock<NameFn> = OnceLock::new();
+static LINE: Original<LineCall> = Original::new();
+static NAME: Original<NameEntry> = Original::new();
 
 thread_local! {
    static DRAWING: Cell<u64> = const { Cell::new(0) };
@@ -51,40 +57,31 @@ thread_local! {
 }
 
 pub fn hooked() -> bool {
-   NAME.get().is_some()
+   NAME.is_hooked()
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = crate::located::get("channel_line::channel_line", || {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::get("channel_line::channel_line", || {
       channel_line::channel_line(ix)
    })
-   .and_then(|line| crate::located::BODY_LAYOUT.get(ix).map(|body| (line, body)));
-   let (line, _) = match found {
-      Ok(found) => FOUND.get_or_init(|| found),
-      Err(err) => {
-         log::warn!("desktop channels: {err}, the newer rows stay plain");
-         return;
-      },
+   .and_then(|line| Ok((line, located::BODY_LAYOUT.get(ix)?)))
+   .or_warn("desktop channels", "the newer rows stay plain");
+   let Some((line, _)) = found.map(|found| FOUND.get_or_init(|| found)) else {
+      return;
    };
-   let outer = match unsafe { image.hook_entry(line.func, line_detour as *const () as usize) } {
-      Ok(orig) => orig,
-      Err(err) => {
-         log::warn!("desktop channels: channel line hook failed: {err}");
-         return;
-      },
+   let hooked = unsafe {
+      let what = "channel list: can't follow the line under a channel";
+      let name = "channel list: can't follow the name in that line";
+      LINE.at_entry(image, line.func, line_detour, what)
+         && NAME.at_entry(image, line.name, name_drawn_instead, name)
    };
-   let _ = LINE.set(unsafe { std::mem::transmute::<usize, LineFn>(outer) });
-   match unsafe { image.hook_entry(line.name, name_detour as *const () as usize) } {
-      Ok(orig) => {
-         let _ = NAME.set(unsafe { std::mem::transmute::<usize, NameFn>(orig) });
-         #[cfg(any(x86_desktop, target_os = "macos"))]
-         redraw::watch(Target::Channels);
-         log::info!(
-            "desktop channels: hooked the channel line @ {:#x}",
-            line.func
-         );
-      },
-      Err(err) => log::warn!("desktop channels: channel line name hook failed: {err}"),
+   if hooked {
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      redraw::watch(Target::Channels);
+      log::info!(
+         "channel list: following the line under a channel at {:#x}",
+         line.func
+      );
    }
 }
 
@@ -97,12 +94,12 @@ unsafe extern "C" fn line_detour(
    e: usize,
    f: usize,
 ) -> *mut u8 {
-   let orig = LINE.wait();
+   let orig = LINE.function();
    let Some((line, body)) = FOUND.get().filter(|_| !data.is_null()) else {
       return unsafe { orig(data, a, b, c, d, e, f) };
    };
    let id = unsafe { data.add(line.channel).cast::<u64>().read_unaligned() };
-   if id < MIN_SNOWFLAKE {
+   if id < OLDEST_ID {
       return unsafe { orig(data, a, b, c, d, e, f) };
    }
    channels::note_drawn(id);
@@ -139,7 +136,7 @@ unsafe extern "C" fn line_detour(
    root
 }
 
-unsafe extern "C" fn name_detour(
+unsafe extern "C" fn name_drawn_instead(
    id: u64,
    text: *mut c_void,
    size: usize,
@@ -147,7 +144,7 @@ unsafe extern "C" fn name_detour(
    opacity: f32,
    plain: usize,
 ) -> *mut u8 {
-   let node = unsafe { NAME.wait()(id, text, size, set, opacity, plain) };
+   let node = unsafe { NAME.function()(id, text, size, set, opacity, plain) };
    if node.is_null() || DRAWING.get() != id {
       return node;
    }
@@ -189,14 +186,14 @@ unsafe fn place(holder: *mut *mut u8, at: usize, body: &BodyLayout, marks: &Mark
          let Some((_, before)) = arrange::slots(holder.read(), body) else {
             return;
          };
-         let grown = headers::append_pieces(holder.read().cast(), pieces, ICON, [id, part]);
+         let grown = headers::attach_parts(holder.read().cast(), pieces, ICON, [id, part]);
          holder.write(grown.cast());
          for (_, child) in arrange::child_nodes(holder.read(), body)
             .into_iter()
             .filter(|&(at, _)| at >= before)
          {
             arrange::own_style(child.read(), body, |style| {
-               style.length(style.at.text.size, gpui::zoomed(gpui::NAME_PIECE_PX));
+               style.length(style.at.text.size, gpui::zoomed(gpui::PIECE_HEIGHT));
             });
          }
          if let Some(at) = at {

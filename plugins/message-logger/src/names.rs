@@ -1,10 +1,7 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
@@ -27,7 +24,7 @@ use crate::{
    redraw,
 };
 
-const NAMES_LIMIT: usize = 4096;
+const NAMES_AT_MOST: usize = 4096;
 const MOST_REQUESTS: usize = 3;
 
 type Asked = (Option<u64>, Mention);
@@ -44,7 +41,7 @@ impl Names {
    }
 
    fn ask(&mut self, server: Option<u64>, mentions: Vec<Mention>) -> Vec<Mention> {
-      if self.asked.len().max(self.found.len()) + mentions.len() > NAMES_LIMIT {
+      if self.asked.len().max(self.found.len()) + mentions.len() > NAMES_AT_MOST {
          *self = Self::default();
       }
       mentions
@@ -67,12 +64,12 @@ const fn place(server: Option<u64>, mention: Mention) -> Option<u64> {
    }
 }
 
-pub struct InGuild<'names> {
+pub struct WhileOnServer<'names> {
    pub names: &'names Names,
    pub guild: Option<u64>,
 }
 
-impl Known for InGuild<'_> {
+impl Known for WhileOnServer<'_> {
    fn name(&self, mention: Mention) -> Option<&str> {
       self
          .names
@@ -82,19 +79,12 @@ impl Known for InGuild<'_> {
    }
 }
 
-thread_local! {
-   pub static NAMES: RefCell<Names> = RefCell::default();
+velacord_sdk::memory! {
+   pub NAMES: Names;
 }
 
 fn keep(server: Option<u64>, mention: Mention, name: String) {
    NAMES.with_borrow_mut(|names| names.keep(server, mention, name));
-}
-
-fn text_of(value: &Tree, field: &str) -> Option<String> {
-   value
-      .field(field)?
-      .as_text()
-      .filter(|text| !text.is_empty())
 }
 
 fn people_in(copy: &str) -> Vec<(u64, String)> {
@@ -107,7 +97,9 @@ fn people_in(copy: &str) -> Vec<(u64, String)> {
       .iter()
       .chain(&mentioned)
       .filter_map(|person| {
-         let name = text_of(person, "global_name").or_else(|| text_of(person, "username"))?;
+         let name = person
+            .word("global_name")
+            .or_else(|| person.word("username"))?;
          Some((person.id("id")?, name))
       })
       .collect()
@@ -132,7 +124,7 @@ async fn server_of(id: u64, entry: &Entry) -> Option<u64> {
    server
 }
 
-pub async fn resolve_names(id: u64) {
+pub async fn find_names(id: u64) {
    let Some(entry) = STATE.with_borrow(|state| state.seen.get(&id).cloned()) else {
       return;
    };
@@ -197,11 +189,7 @@ async fn name_channels(channels: &[u64]) {
    for channel in unknown.into_iter().take(MOST_REQUESTS) {
       match rest::get(format!("/channels/{channel}")).await {
          Ok(answer) if answer.status == 200 => {
-            if let Some(name) = answer
-               .body
-               .tree()
-               .and_then(|channel| text_of(&channel, "name"))
-            {
+            if let Some(name) = answer.body.tree().and_then(|channel| channel.word("name")) {
                keep(None, Mention::Channel(channel), name);
             }
          },
@@ -232,7 +220,7 @@ mod tests {
       names.keep(Some(5), Mention::Person(1), "Ada in five".to_owned());
       names.keep(None, Mention::Channel(2), "general".to_owned());
       let there = |guild| {
-         InGuild {
+         WhileOnServer {
             names: &names,
             guild,
          }
@@ -248,7 +236,7 @@ mod tests {
       for id in 0..4096 {
          names.ask(None, vec![Mention::Person(id)]);
       }
-      assert_eq!(names.asked.len(), NAMES_LIMIT);
+      assert_eq!(names.asked.len(), NAMES_AT_MOST);
       assert_eq!(names.ask(None, vec![Mention::Person(9999)]).len(), 1);
       assert_eq!(names.asked.len(), 1);
    }

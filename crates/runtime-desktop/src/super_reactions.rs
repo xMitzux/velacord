@@ -27,9 +27,9 @@ use crate::{
    switches::Flag,
 };
 
-type PollFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void);
-type ClickFn = unsafe extern "C" fn(usize, u64, u64, usize, usize, usize, usize, usize);
-type ReactedFn = unsafe extern "C" fn(*const c_void, *const Asked, usize) -> bool;
+type PollCall = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void);
+type ClickCall = unsafe extern "C" fn(usize, u64, u64, usize, usize, usize, usize, usize);
+type ReactedCall = unsafe extern "C" fn(*const c_void, *const Asked, usize) -> bool;
 
 #[repr(C)]
 struct Asked {
@@ -76,11 +76,11 @@ impl Clicks {
 const MOST: usize = 4;
 const NOT_STARTED: u8 = 0;
 
-const STEPS: [PollFn; MOST] = [step::<0>, step::<1>, step::<2>, step::<3>];
-static POLLS: [Original<PollFn>; MOST] = [const { Original::new() }; MOST];
+const STEPS: [PollCall; MOST] = [step::<0>, step::<1>, step::<2>, step::<3>];
+static POLLS: [Original<PollCall>; MOST] = [const { Original::new() }; MOST];
 static FIELDS: OnceLock<Vec<ReactionCheck>> = OnceLock::new();
-static CLICK: Original<ClickFn> = Original::new();
-static REACTED: Original<ReactedFn> = Original::new();
+static CLICK: Original<ClickCall> = Original::new();
+static REACTED: Original<ReactedCall> = Original::new();
 static ALWAYS_SUPER: Flag = Flag::off();
 static CLICKS: Clicks = Clicks::none();
 
@@ -99,7 +99,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
             polls.len()
          );
       },
-      Err(err) => return log::warn!("super reactions: {err}, reactions keep their kind"),
+      Err(err) => return log::warn!("super reactions: {err}, each reaction stays what it is"),
    };
    match located::get("reactions::burst_entry", || {
       reactions::super_entry(ix, &polls)
@@ -109,19 +109,23 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
             image,
             found.has_reacted,
             reacted,
-            "super reactions, has-reacted check",
-         ) && CLICK.at_entry(image, found.entry, clicked, "super reactions, click")
-         {
-            log::info!("super reactions: hooked the click @ {:#x}", found.entry);
+            "super reactions, check for your own",
+         ) && CLICK.at_entry(
+            image,
+            found.entry,
+            clicked,
+            "super reactions, what a press does",
+         ) {
+            log::info!("super reactions: following presses at {:#x}", found.entry);
          }
       },
-      Err(err) => log::warn!("super reactions: {err}, they draw plain until Discord's echo"),
+      Err(err) => log::warn!("super reactions: {err}, they look plain until Discord answers"),
    }
    let polls = FIELDS.get_or_init(|| polls);
    for ((original, step), poll) in POLLS.iter().zip(STEPS).zip(polls) {
       if unsafe { original.at_builder(image, poll.poll, step, "super reactions") } {
          log::info!(
-            "super reactions: hooked the reaction future @ {:#x}",
+            "super reactions: following what a reaction does at {:#x}",
             poll.poll
          );
       }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-pub const FRESH_MS: u64 = 30 * 1000;
+pub const FRESH_FOR: u64 = 30 * 1000;
 const MOST: usize = 256;
 
 pub type Key = (u64, u64);
@@ -30,7 +30,7 @@ impl Lines {
       let fresh = self
          .known
          .get(&key)
-         .is_some_and(|line| now.saturating_sub(line.at) < FRESH_MS);
+         .is_some_and(|line| now.saturating_sub(line.at) < FRESH_FOR);
       if fresh || self.waiting.contains(&key) || self.loading.contains(&key) {
          return false;
       }
@@ -89,7 +89,7 @@ mod tests {
       assert!(lines.finish(HERE, Some("Mod".to_owned()), 2000));
       assert_eq!(lines.next_channel(50), None);
       assert_eq!(lines.text(HERE).as_deref(), Some("Mod"));
-      assert!(!lines.wants(HERE, 2000 + FRESH_MS - 1) && lines.wants(HERE, 2000 + FRESH_MS));
+      assert!(!lines.wants(HERE, 2000 + FRESH_FOR - 1) && lines.wants(HERE, 2000 + FRESH_FOR));
       assert_eq!(lines.text(HERE).as_deref(), Some("Mod"));
    }
 
@@ -99,11 +99,11 @@ mod tests {
       assert!(lines.wants(HERE, 0) && lines.next_channel(50) == Some(1));
       assert!(!lines.finish(HERE, None, 0));
       assert_eq!(lines.text(HERE), None);
-      assert!(!lines.wants(HERE, FRESH_MS - 1));
-      assert!(lines.finish(HERE, Some("Mod".to_owned()), FRESH_MS));
-      assert!(!lines.finish(HERE, None, 2 * FRESH_MS));
+      assert!(!lines.wants(HERE, FRESH_FOR - 1));
+      assert!(lines.finish(HERE, Some("Mod".to_owned()), FRESH_FOR));
+      assert!(!lines.finish(HERE, None, 2 * FRESH_FOR));
       assert_eq!(lines.text(HERE).as_deref(), Some("Mod"));
-      assert!(!lines.finish(HERE, Some("Mod".to_owned()), 3 * FRESH_MS));
+      assert!(!lines.finish(HERE, Some("Mod".to_owned()), 3 * FRESH_FOR));
    }
 
    #[test]
@@ -116,7 +116,7 @@ mod tests {
       );
       lines.finish((1, 50), None, 0);
       lines.finish((2, 50), None, 0);
-      assert!(lines.wants((1, 50), FRESH_MS) && lines.wants((2, 50), FRESH_MS));
+      assert!(lines.wants((1, 50), FRESH_FOR) && lines.wants((2, 50), FRESH_FOR));
    }
 
    #[test]

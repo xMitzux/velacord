@@ -27,17 +27,17 @@ pub(crate) fn here() -> Spot {
 pub(crate) fn of(channel: Option<u64>) -> Spot {
    Spot {
       channel,
-      guild: channel.and_then(guild_of),
+      guild: channel.and_then(server_behind),
    }
 }
 
-fn guild_of(channel: u64) -> Option<u64> {
+fn server_behind(channel: u64) -> Option<u64> {
    let last = *lock(&LAST);
    match last {
       Some(seen) if seen.channel == channel => Some(seen.guild),
       _ => {
-         let files = crate::state()?.files_dir();
-         let guild = crate::store::channel_guild(&files, channel)?;
+         let files = crate::state()?.folder_for_files();
+         let guild = crate::store::server_of_channel(&files, channel)?;
          *lock(&LAST) = Some(Seen { channel, guild });
          Some(guild)
       },

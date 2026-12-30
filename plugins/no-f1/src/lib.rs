@@ -1,14 +1,8 @@
-use std::cell::RefCell;
-
-use velacord_sdk::tweaks::{
-   self,
-   Kept,
-   Tweak,
+use velacord_sdk::{
+   Hold,
+   tweaks,
+   tweaks::Tweak,
 };
-
-thread_local! {
-   static F1_KEY: RefCell<Option<Kept>> = const { RefCell::new(None) };
-}
 
 struct NoF1;
 
@@ -20,9 +14,7 @@ struct NoF1;
 )]
 impl Plugin for NoF1 {
    async fn start() -> Result<(), String> {
-      let held = tweaks::take(Tweak::NoF1)
-         .map_err(|err| format!("F1 can't be switched off in this Discord: {}", err.name()))?;
-      F1_KEY.set(Some(held));
+      tweaks::take(Tweak::NoF1).needed("F1 can't be switched off in this Discord")?;
       Ok(())
    }
 }

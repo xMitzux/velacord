@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use super::{
-   HttpTransport,
    PIECES_BODY,
    PIECES_HEADERS,
    PIECES_RESULT_SIZE,
    RequestOptions,
-   ResponseLayout,
+   ShapeOfResponse,
+   TransportForHttp,
    allocator::{
       callees,
       small,
@@ -28,61 +28,61 @@ use crate::{
       },
    },
    locate::tokio::{
-      TokioContext,
-      tokio_context,
+      ContextOfTokio,
+      context_of_tokio,
    },
    pick::Pick,
 };
 
-pub const ERROR_AT: usize = 8;
+pub const ERROR_PLACE: usize = 8;
 pub const ERROR_KIND: usize = 24;
 
 const GLUE: usize = 0x100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PluginRequests {
-   pub context:       TokioContext,
+pub struct RequestsByPlugins {
+   pub context:       ContextOfTokio,
    pub extras:        RequestOptions,
    pub drop_response: usize,
    pub transport:     usize,
 }
 
-pub fn plugin_requests(ix: &CodeMap<'_>, http: &HttpTransport) -> Found<PluginRequests> {
-   if http.response.clone()? == ResponseLayout::Buffered {
+pub fn requests_by_plugins(ix: &CodeMap<'_>, http: &TransportForHttp) -> Found<RequestsByPlugins> {
+   if http.response.clone()? == ShapeOfResponse::Buffered {
       return Err("a buffered response has no drop glue to locate".to_owned());
    }
-   let context = tokio_context(ix).or_else(|wrapped| {
+   let context = context_of_tokio(ix).or_else(|wrapped| {
       let inlined = inlined_tokio_context(ix);
       inlined.map_err(|inlined| format!("{wrapped}; {inlined}"))
    })?;
-   let requests = PluginRequests {
+   let requests = RequestsByPlugins {
       context,
       extras: RequestOptions::of(http.request)?,
-      drop_response: response_drop(ix)?,
-      transport: transport_arc(ix, http)?,
+      drop_response: lets_response_go(ix)?,
+      transport: arc_of_transport(ix, http)?,
    };
-   transport_error(ix)?;
+   error_of_transport(ix)?;
    Ok(requests)
 }
 
-fn inlined_tokio_context(ix: &CodeMap<'_>) -> Found<TokioContext> {
-   const NO_RUNTIME: u64 = 2;
+fn inlined_tokio_context(ix: &CodeMap<'_>) -> Found<ContextOfTokio> {
+   const WITHOUT_RUNTIME: u64 = 2;
    let isa = ix.isa;
    let handle = isa.takes_after_slot(0)?;
    let setter = ix
       .literal(b"reached max `enter` depth")
       .one("tokio's set_current")?;
    let hands_on = |func: &Func<'_>| {
-      let body = Body::given(ix, func.flat_steps(), &[(handle, 0)]);
+      let body = Body::given(ix, func.plain_steps(), &[(handle, 0)]);
       let mut calls = body.calls();
       calls.any(|(line, callee)| callee == setter.start && line.after_slot(1).given() == Some(0))
    };
    let enters = setter
-      .flat_callers()
+      .plain_callers()
       .filter(|func| func.size() <= GLUE && hands_on(func))
       .one("try_set_current")?;
    let reads_handle = |func: &Func<'_>| {
-      let body = Body::given(ix, func.flat_steps(), &[(isa.sret(), 0)]);
+      let body = Body::given(ix, func.plain_steps(), &[(isa.sret(), 0)]);
       let stores = |at: isize, size: u8, wanted: u64| {
          body.lines().any(|line| {
             line.op().store().is_some_and(|(value, place)| {
@@ -92,23 +92,23 @@ fn inlined_tokio_context(ix: &CodeMap<'_>) -> Found<TokioContext> {
             })
          })
       };
-      stores(0, 8, NO_RUNTIME) && stores(8, 1, 0) && stores(8, 1, 1)
+      stores(0, 8, WITHOUT_RUNTIME) && stores(8, 1, 0) && stores(8, 1, 1)
    };
-   let destructors = enters.loads().into_iter().filter(|&address| {
-      let behind = ix.image.read_usize(address);
+   let destructors = enters.loads().filter(|&address| {
+      let behind = ix.image.one_word_from(address);
       let is_function = |at: usize| ix.image.is_function(at);
       is_function(address) || behind.is_some_and(is_function)
    });
    let users = ix.funcs(destructors.flat_map(|address| ix.uses(address)));
    let readers =
       users.filter(|func| func.start != enters.start && func.size() <= GLUE && reads_handle(func));
-   Ok(TokioContext {
+   Ok(ContextOfTokio {
       try_current:     readers.one("tokio handle reader")?.start,
       try_set_current: enters.start,
    })
 }
 
-const ERROR: isize = ERROR_AT.cast_signed();
+const ERROR: isize = ERROR_PLACE.cast_signed();
 
 fn marks_kind(line: Line<'_>) -> bool {
    let stored = line.op().store().filter(|(_, place)| place.size == 1);
@@ -117,7 +117,7 @@ fn marks_kind(line: Line<'_>) -> bool {
 }
 
 fn builds_kind(ix: &CodeMap<'_>, builder: &Func<'_>, into: Reg, tails: usize) -> bool {
-   let body = Body::given(ix, builder.flat_steps(), &[(into, ERROR)]);
+   let body = Body::given(ix, builder.plain_steps(), &[(into, ERROR)]);
    let tail = body.lines().find_map(|line| {
       match line.op() {
          Op::Jump(tail) if !builder.holds(tail) && line.reg(into).given() == Some(ERROR) => {
@@ -130,12 +130,12 @@ fn builds_kind(ix: &CodeMap<'_>, builder: &Func<'_>, into: Reg, tails: usize) ->
       || tail.is_some_and(|tail| tails > 0 && builds_kind(ix, &tail, into, tails - 1))
 }
 
-pub fn transport_error(ix: &CodeMap<'_>) -> Found<usize> {
+pub fn error_of_transport(ix: &CodeMap<'_>) -> Found<usize> {
    const STALLED: &[u8] = b"the response stalled past its idle timeout";
    const ARGS: Reg = 16;
    let len = Val::Imm(STALLED.len() as u64);
    let builds_error = |poll_next: &Func<'_>| {
-      let body = Body::given(ix, poll_next.flat_steps(), &[(ix.isa.sret(), 0)]);
+      let body = Body::given(ix, poll_next.plain_steps(), &[(ix.isa.sret(), 0)]);
       let mut calls = body.calls();
       calls.any(|(line, builder)| {
          let has =
@@ -151,11 +151,11 @@ pub fn transport_error(ix: &CodeMap<'_>) -> Found<usize> {
    };
    let polls = ix.literal(STALLED).filter(builds_error);
    Ok(polls
-      .one("body stream building its stall error as known")?
+      .one("a body making the known error when it stalls")?
       .start)
 }
 
-pub fn transport_arc(ix: &CodeMap<'_>, http: &HttpTransport) -> Found<usize> {
+pub fn arc_of_transport(ix: &CodeMap<'_>, http: &TransportForHttp) -> Found<usize> {
    const HELPER: usize = 0x200;
    const SEND: usize = 24;
    let allocates = |func: &Func<'_>, size: Val| {
@@ -176,7 +176,7 @@ pub fn transport_arc(ix: &CodeMap<'_>, http: &HttpTransport) -> Found<usize> {
    let built = http.send.slots.iter().filter_map(|slot| {
       let at = slot - SEND;
       let vtable = ix.vtable(at)?;
-      let inner = arc_inner_size(vtable.size, vtable.align)?;
+      let inner = bytes_in_arc(vtable.size, vtable.align)?;
       in_arc(at, inner).then_some((at, vtable))
    });
    let built = built.collect::<Vec<_>>();
@@ -185,11 +185,11 @@ pub fn transport_arc(ix: &CodeMap<'_>, http: &HttpTransport) -> Found<usize> {
    let vtables = built.into_iter().map(|(at, _)| at);
    vtables
       .min()
-      .ok_or_else(|| "no transport in an Arc".to_owned())
+      .ok_or_else(|| "the transport isn't inside an Arc".to_owned())
 }
 
 #[must_use]
-pub fn arc_inner_size(size: usize, align: usize) -> Option<usize> {
+pub fn bytes_in_arc(size: usize, align: usize) -> Option<usize> {
    const COUNTS: usize = 16;
    const COUNT_ALIGN: usize = 8;
    if !align.is_power_of_two() {
@@ -199,7 +199,7 @@ pub fn arc_inner_size(size: usize, align: usize) -> Option<usize> {
    end.checked_next_multiple_of(align.max(COUNT_ALIGN))
 }
 
-pub fn response_drop(ix: &CodeMap<'_>) -> Found<usize> {
+pub fn lets_response_go(ix: &CodeMap<'_>) -> Found<usize> {
    const SOURCE: &str = "net-seam/src/response.rs";
    let panicking = ix.source(SOURCE);
    let bodies = panicking.iter().flat_map(Func::calls).settled();
@@ -210,7 +210,7 @@ pub fn response_drop(ix: &CodeMap<'_>) -> Found<usize> {
       }
    }
    let first = drops.iter().map(|(start, _)| *start).min();
-   let first = first.ok_or("no function drops a response's headers and body")?;
+   let first = first.ok_or("headers and body of a response are never dropped together")?;
    let fields = drops.into_iter().map(|(_, fields)| fields);
    fields.alike("field list of the response drops")?;
    Ok(first)
@@ -222,7 +222,7 @@ fn dropped_fields(ix: &CodeMap<'_>, glue: &Func<'_>, body: usize) -> Found<Optio
    if glue.size() > GLUE {
       return Ok(None);
    }
-   let response = Followed::new(ix, glue.flat_steps(), this);
+   let response = Followed::new(ix, glue.plain_steps(), this);
    let mut drops = BTreeMap::new();
    for line in response.body.lines() {
       let target = line.op().goes_to().filter(|&target| !glue.holds(target));
@@ -248,7 +248,7 @@ mod tests {
    #[test]
    fn an_arc_keeps_two_counts_in_front_of_its_value() {
       let sizes = [(192, 8), (20, 4), (40, 32), (8, 3)];
-      let inner = sizes.map(|(size, align)| arc_inner_size(size, align));
+      let inner = sizes.map(|(size, align)| bytes_in_arc(size, align));
       assert_eq!(inner, [Some(208), Some(40), Some(96), None]);
    }
 }

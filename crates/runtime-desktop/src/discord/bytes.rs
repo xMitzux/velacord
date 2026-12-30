@@ -129,7 +129,7 @@ const unsafe extern "C" fn is_unique(_: &Owner) -> bool {
 
 unsafe extern "C" fn release(owner: *mut (), _: *const u8, _: usize) {
    if !owner.is_null() {
-      drop(unsafe { Arc::from_raw(owner.cast::<Vec<u8>>()) });
+      unsafe { Arc::decrement_strong_count(owner.cast::<Vec<u8>>()) };
    }
 }
 
@@ -138,25 +138,22 @@ mod tests {
    use super::*;
 
    #[test]
-   fn shared_bytes_outlive_the_first_owner() {
-      let first = Bytes::new(b"hello velacord".to_vec());
+   fn the_last_share_frees_the_content() {
+      let whole = Bytes::new(vec![3, 1, 4]);
+      let owner = whole.owner.load(Ordering::Relaxed).cast::<Vec<u8>>();
       unsafe {
-         let owner = first
-            .owner
-            .load(Ordering::Relaxed)
-            .cast::<Vec<u8>>()
-            .cast_const();
-         let watch = {
-            Arc::increment_strong_count(owner);
-            Arc::from_raw(owner)
-         };
-         let table = &*first.table;
-         let second = (table.share)(&first.owner, first.start, first.len);
+         Arc::increment_strong_count(owner);
+         let watch = Arc::from_raw(owner);
+         let Table {
+            share, is_unique, ..
+         } = &*whole.table;
+         let parts =
+            [(0, 2), (1, 2)].map(|(at, len)| share(&whole.owner, whole.start.add(at), len));
+         assert!(!is_unique(&whole.owner));
+         whole.release();
+         assert_eq!(parts.each_ref().map(|part| part.read()), [[3, 1], [1, 4]]);
          assert_eq!(Arc::strong_count(&watch), 3);
-         first.release();
-         assert_eq!(second.read(), b"hello velacord");
-         assert!(!(table.is_unique)(&second.owner));
-         second.release();
+         parts.iter().for_each(|part| part.release());
          assert_eq!(Arc::strong_count(&watch), 1);
       }
    }

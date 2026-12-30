@@ -1,26 +1,17 @@
-mod page;
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Spot,
    Tree,
    app,
    build,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
-   past::{
-      self,
-      Cell,
-   },
+   options,
+   options::OptionRow,
+   page::Page,
+   past,
    screen,
    view::{
       ButtonLook,
@@ -28,9 +19,8 @@ use velacord_sdk::{
       Lettering,
       Touch,
    },
+   wording,
 };
-
-use crate::page::Page;
 
 const OPEN: &str = "open";
 const COMMAND: u32 = 1;
@@ -71,24 +61,8 @@ impl Power {
    }
 }
 
-thread_local! {
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
-
-fn number(value: &Tree) -> Option<u64> {
-   value
-      .as_id()
-      .or_else(|| value.as_text()?.trim().parse().ok())
-}
-
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 fn detail(guild: &Tree, key: &str) -> Option<Tree> {
@@ -102,20 +76,17 @@ fn power_in(guild_id: u64, guild: &Tree, my_roles: &[u64], me: u64) -> Option<Po
    let server = detail(guild, "name")
       .and_then(|name| name.as_text())
       .unwrap_or_else(|| "Unknown server".to_owned());
-   let owner = detail(guild, "owner_id").and_then(|id| number(&id)) == Some(me);
+   let owner = detail(guild, "owner_id").and_then(|id| id.as_id()) == Some(me);
    let mut perms = 0u64;
    let mut from = Vec::new();
    for role in guild.list("roles") {
-      let Some(id) = role.at("id").and_then(|id| number(&id)) else {
+      let Some(id) = role.id("id") else {
          continue;
       };
       if id != guild_id && !my_roles.contains(&id) {
          continue;
       }
-      let bits = role
-         .at("permissions")
-         .and_then(|bits| number(&bits))
-         .unwrap_or(0);
+      let bits = role.id("permissions").unwrap_or(0);
       perms |= bits;
       let strong = bits & ADMINISTRATOR != 0 || RIGHTS.iter().any(|(bit, _)| bits & bit != 0);
       if strong {
@@ -171,16 +142,18 @@ async fn gather() -> Option<(usize, Vec<Power>)> {
             .rows
             .iter()
             .filter_map(|row| {
-               let guild = text_of(row.first())?
+               let guild = row
+                  .any_text(0)?
                   .split(':')
                   .next()?
                   .trim()
                   .parse::<u64>()
                   .ok()?;
-               let roles = Tree::parse(&text_of(row.get(1))?)?
+               let roles = row
+                  .tree(1)?
                   .items()
                   .iter()
-                  .filter_map(number)
+                  .filter_map(Tree::as_id)
                   .collect::<Vec<_>>();
                Some((guild, roles))
             })
@@ -194,11 +167,10 @@ async fn gather() -> Option<(usize, Vec<Power>)> {
    let total = guilds.len();
    let mut powers = Vec::new();
    for row in &guilds {
-      let Some(guild_id) = text_of(row.first()).and_then(|key| key.trim().parse::<u64>().ok())
-      else {
+      let Some(guild_id) = row.number::<u64>(0) else {
          continue;
       };
-      let Some(guild) = text_of(row.get(1)).and_then(|text| Tree::parse(&text)) else {
+      let Some(guild) = row.tree(1) else {
          continue;
       };
       let roles = memberships
@@ -231,14 +203,14 @@ fn summary(total: usize, powers: &[Power]) -> String {
       .count();
    let mut parts = Vec::new();
    if owned > 0 {
-      parts.push(page::plural(
+      parts.push(wording::count(
          owned as u64,
          "server you own",
          "servers you own",
       ));
    }
    if admin > 0 {
-      parts.push(page::plural(
+      parts.push(wording::count(
          admin as u64,
          "server where you are admin",
          "servers where you are admin",
@@ -246,7 +218,7 @@ fn summary(total: usize, powers: &[Power]) -> String {
    }
    let other = powers.len() - owned - admin;
    if other > 0 {
-      parts.push(page::plural(
+      parts.push(wording::count(
          other as u64,
          "server where you can moderate",
          "servers where you can moderate",
@@ -368,7 +340,7 @@ async fn fill_page() {
    if let Some(actions) = build::row(0, Gap::Small) {
       build::add(
          &actions,
-         build::button(COPY_TEXT, "Copy as text", ButtonLook::Second),
+         build::button(COPY_TEXT, "Copy it as text", ButtonLook::Second),
       );
       build::add(
          &actions,
@@ -385,7 +357,7 @@ async fn fill_page() {
 
 async fn open_audit() {
    PAGE.set(None);
-   match Page::open("Your server rights", PAGE_ROOT) {
+   match Page::open("Your server rights", PAGE_ROOT, None) {
       Some(page) => {
          PAGE.set(Some(page));
          fill_page().await;
@@ -420,25 +392,16 @@ struct PowerAudit;
 )]
 impl Plugin for PowerAudit {
    async fn start() -> Result<(), String> {
-      options::show(&[OptionRow {
-         key:     OPEN.to_owned(),
-         title:   "Open your server rights".to_owned(),
-         about:   Some(
-            "See every server where you own, admin or moderate. You can also type /serverrights"
-               .to_owned(),
-         ),
-         control: Control::Button(None),
-      }]);
-      let command = commands::add(
-         COMMAND,
+      options::show(&[OptionRow::button([
+         OPEN,
+         "Open your server rights",
+         "See every server where you own, admin or moderate. You can also type /serverrights",
+      ])]);
+      Slash::new(
          "serverrights",
          "Lists the servers where your account has strong rights",
-         None,
-         &Form::Words,
       )
-      .inspect_err(|err| app::note(&format!("power-audit: no /serverrights: {err:?}")))
-      .ok();
-      HELD.set(command);
+      .offer(COMMAND);
       Ok(())
    }
 

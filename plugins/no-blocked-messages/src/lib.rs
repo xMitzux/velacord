@@ -1,36 +1,31 @@
 mod history;
 mod people;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeMap,
-      BTreeSet,
-      VecDeque,
-   },
+use std::collections::{
+   BTreeMap,
+   BTreeSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
+   stay,
    store,
 };
 
@@ -39,7 +34,7 @@ use crate::people::People;
 const SAVED: &str = "relationships";
 const LIST: &str = "/users/@me/relationships";
 
-const SETTLE_MS: u32 = 3_000;
+const CALM_DOWN: u32 = 3_000;
 const CLEANING_ROUNDS: u32 = 5;
 const MOST_AT_ONCE: usize = 100;
 const MOST_NOTED: usize = 4_000;
@@ -57,15 +52,10 @@ enum Hook {
    Refresh,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "applyToIgnored",
-      title = "Also hide ignored users",
-      about = "Messages from people you set to Ignore disappear too, just like from people you blocked",
-      usual = true
-   )]
-   apply_to_ignored: bool,
+velacord_sdk::options! {
+   apply_to_ignored = switch(on),
+      "Do the same with people you ignore",
+      "Messages from people you set to Ignore disappear too, just like from people you blocked";
 }
 
 struct Note {
@@ -83,8 +73,6 @@ struct State {
    refreshing:   u64,
    failures:     u32,
    notes:        VecDeque<Note>,
-   hooks:        Vec<Listener>,
-   history:      Option<rest::Watch>,
 }
 
 impl State {
@@ -127,7 +115,7 @@ impl State {
 
    const fn wait(&self) -> u32 {
       if self.failures == 0 {
-         return SETTLE_MS;
+         return CALM_DOWN;
       }
       let tries = if self.failures > 7 { 7 } else { self.failures };
       let wait = FIRST_RETRY_MS * (1 << (tries - 1));
@@ -139,8 +127,8 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn people_are(people: People) {
@@ -194,42 +182,23 @@ async fn refresh() {
    }
 }
 
-fn text_in(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Nothing | Cell::Number(_) => None,
-   }
-}
-
-async fn rows(query: &str, argument: String) -> Vec<Vec<Cell>> {
-   match past::ask(query.to_owned(), vec![argument]).await {
-      Ok(found) => found.rows,
-      Err(err) => {
-         app::warn(&format!("Discord's saved messages can't be read: {err}"));
-         Vec::new()
-      },
-   }
-}
-
 async fn saved_messages(hidden: &BTreeSet<u64>) -> BTreeMap<u64, Vec<u64>> {
    let authors = hidden
       .iter()
       .map(|user| format!("\"{user}\""))
       .collect::<Vec<_>>()
       .join(",");
-   let found = rows(
+   let found = past::rows(
       "SELECT json_extract(CAST(v AS TEXT), '$.channel_id'), \
        json_extract(CAST(v AS TEXT), '$.id') FROM messages \
        WHERE CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) \
        IN (SELECT value FROM json_each(?))",
-      format!("[{authors}]"),
+      vec![format!("[{authors}]")],
    )
    .await;
    let mut channels: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
    for row in found {
-      let id = |index: usize| text_in(row.get(index))?.parse::<u64>().ok();
+      let id = |index: usize| row.number::<u64>(index);
       if let (Some(channel), Some(message)) = (id(0), id(1)) {
          channels.entry(channel).or_default().push(message);
       }
@@ -238,12 +207,11 @@ async fn saved_messages(hidden: &BTreeSet<u64>) -> BTreeMap<u64, Vec<u64>> {
 }
 
 async fn server_of(channel: u64) -> Option<u64> {
-   let found = rows(
-      "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
+   let found = past::rows("SELECT k FROM channels WHERE k LIKE ? LIMIT 1", vec![
       format!("%:{channel:020}"),
-   )
+   ])
    .await;
-   let key = text_in(found.first()?.first())?;
+   let key = found.first()?.any_text(0)?;
    let server = key.split(':').next()?.parse::<u64>().ok()?;
    (server != 0).then_some(server)
 }
@@ -285,11 +253,11 @@ async fn clean(request: u64) {
       for (channel, messages) in channels {
          take_out(channel, &messages).await;
       }
-      app::sleep(SETTLE_MS).await;
+      app::sleep(CALM_DOWN).await;
    }
 }
 
-fn signed_in(ready: &Tree) {
+fn after_sign_in(ready: &Tree) {
    let account = ready.id("user/id");
    let front = app::me();
    if front.is_some() && account != front {
@@ -315,24 +283,20 @@ struct NoBlockedMessages;
 impl Plugin for NoBlockedMessages {
    async fn start() -> Result<(), String> {
       let everywhere = Only::ALL;
-      let hooks = vec![
-         events::listen_first(Hook::Message, Event::MessageCreate, everywhere)?,
-         events::listen_first(Hook::Message, Event::MessageUpdate, everywhere)?,
-         events::listen(Hook::Ready, Event::Ready, everywhere)?,
-         events::listen(Hook::Changed, Event::RelationshipAdd, everywhere)?,
-         events::listen(Hook::Changed, Event::RelationshipUpdate, everywhere)?,
-         events::listen(Hook::Removed, Event::RelationshipRemove, everywhere)?,
-      ];
-      let history = rest::hold_answers(
+      events::listen_first(Hook::Message, Event::MessageCreate, everywhere).hold()?;
+      events::listen_first(Hook::Message, Event::MessageUpdate, everywhere).hold()?;
+      events::listen(Hook::Ready, Event::Ready, everywhere).hold()?;
+      events::listen(Hook::Changed, Event::RelationshipAdd, everywhere).hold()?;
+      events::listen(Hook::Changed, Event::RelationshipUpdate, everywhere).hold()?;
+      events::listen(Hook::Removed, Event::RelationshipRemove, everywhere).hold()?;
+      stay(rest::hold_answers(
          Hook::History,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      );
+      ));
       let saved = store::read(SAVED).and_then(|text| People::from_saved(&text));
       STATE.with_borrow_mut(|state| {
          state.with_ignored = Options::load().apply_to_ignored;
          state.people = saved.unwrap_or_default();
-         state.hooks = hooks;
-         state.history = Some(history);
          state.update();
       });
       refresh().await;
@@ -359,7 +323,7 @@ impl Plugin for NoBlockedMessages {
    async fn heard(tag: Hook, payload: &Heard) {
       let json = payload;
       if tag == Hook::Ready {
-         signed_in(&json);
+         after_sign_in(&json);
          return;
       }
       let mut people = STATE.with_borrow(|state| state.people.clone());

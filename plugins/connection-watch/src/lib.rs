@@ -12,30 +12,22 @@ use velacord_sdk::{
 
 const SEEN: &str = "connections:";
 const FIRST_CHECK_MS: u32 = 50_000;
-const NOT_READY_RETRY_MS: u32 = 15_000;
-const SLEEP_SLICE_MS: u32 = 60_000;
-const MIN_INTERVAL_MIN: f64 = 10.0;
-const MAX_INTERVAL_MIN: f64 = 240.0;
-const DEFAULT_INTERVAL_MIN: f64 = 30.0;
+const UNTIL_ACCOUNT_IS_THERE: u32 = 15_000;
+const ONE_NAP: u32 = 60_000;
+const FEWEST_MINUTES: f64 = 10.0;
+const MINUTES_AT_MOST: f64 = 240.0;
+const USUAL_MINUTES: f64 = 30.0;
 const MAX_COOLDOWN_S: f64 = 6.0 * 3_600.0;
 const MAX_CONNECTIONS: usize = 200;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "interval",
-      title = "Check every (minutes)",
-      about = "How often to look at the accounts linked to your Discord, from 10 to 240",
-      usual = 30.0
-   )]
-   interval: f64,
-   #[option(
-      key = "removed",
-      title = "Removed connections",
-      about = "Also tell you when a linked account disappears",
-      usual = true
-   )]
-   removed:  bool,
+velacord_sdk::options! {
+   interval = number(30.0),
+      "Minutes between two checks",
+      "How often to look at the accounts linked to your Discord, from 10 to 240";
+
+   removed = switch(on),
+      "Removed connections",
+      "Also tell you when a linked account disappears";
 }
 
 #[derive(velacord_sdk::FromJson)]
@@ -47,7 +39,7 @@ struct Connection {
 }
 
 #[derive(velacord_sdk::FromJson)]
-struct RateLimit {
+struct AskedTooOften {
    retry_after: f64,
 }
 
@@ -116,9 +108,9 @@ fn next_check_ms(minutes: f64, retry_after: f64) -> u32 {
    let minutes = if minutes.is_finite() {
       minutes
    } else {
-      DEFAULT_INTERVAL_MIN
+      USUAL_MINUTES
    };
-   let planned = minutes.clamp(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN) * 60.0;
+   let planned = minutes.clamp(FEWEST_MINUTES, MINUTES_AT_MOST) * 60.0;
    let asked = if retry_after.is_finite() {
       retry_after.min(MAX_COOLDOWN_S)
    } else {
@@ -129,7 +121,7 @@ fn next_check_ms(minutes: f64, retry_after: f64) -> u32 {
 
 async fn sleep_for(mut remaining: u32) {
    while remaining > 0 {
-      let step = remaining.min(SLEEP_SLICE_MS);
+      let step = remaining.min(ONE_NAP);
       app::sleep(step).await;
       remaining -= step;
    }
@@ -162,7 +154,7 @@ async fn fetch() -> Result<Vec<Connection>, Missed> {
          Vec::<Connection>::parse(&response.body.text()).ok_or_else(|| failed("unexpected answer"))
       },
       429 => {
-         let limit = response.read::<RateLimit>();
+         let limit = response.read::<AskedTooOften>();
          Err(Missed::RateLimited(
             limit.map_or(0.0, |limit| limit.retry_after),
          ))
@@ -246,7 +238,7 @@ impl Plugin for ConnectionWatch {
       loop {
          let retry_after = match check().await {
             Err(Missed::NotReady) => {
-               app::sleep(NOT_READY_RETRY_MS).await;
+               app::sleep(UNTIL_ACCOUNT_IS_THERE).await;
                continue;
             },
             Err(Missed::RateLimited(seconds)) => seconds,

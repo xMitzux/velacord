@@ -17,8 +17,9 @@ use crate::{
       RegSet,
       Step,
       compared,
+      passes,
    },
-   locate::stack_arity,
+   locate::arguments_on_stack,
    pick::Pick,
 };
 
@@ -46,7 +47,7 @@ pub struct SceneLayers {
    pub size: usize,
 }
 
-pub fn scene_draw(ix: &CodeMap<'_>) -> Found<ScenePaint> {
+pub fn draws_scene(ix: &CodeMap<'_>) -> Found<ScenePaint> {
    match ix.image.format {
       Format::MachO => drawn_by_metal(ix),
       _ => drawn_as_described(ix),
@@ -58,7 +59,8 @@ fn drawn_by_metal(ix: &CodeMap<'_>) -> Found<ScenePaint> {
    let draw = ix
       .text_users(b"draw() called on headless renderer")
       .one("MetalRenderer::draw")?;
-   let drawing = ix.reached(draw.start, usize::MAX, DEPTH);
+   let drawing = ix.reached([draw.start], usize::MAX, DEPTH);
+   let drawing = drawing.collect::<Vec<_>>();
    let quads = drawing.iter().filter_map(|func| quads::offset(ix, func));
    let quads = quads.agreed("Scene::quads offset")?;
    confirm_quads(ix)?;
@@ -137,7 +139,7 @@ impl<'ix> Described<'ix> {
          let holds = |list: &&[u8]| list.windows(name.len()).any(|part| part == name);
          lists.iter().position(holds)
       };
-      let quads_at = place(b"quads").ok_or("the scene template counts no quads")?;
+      let quads_at = place(b"quads").ok_or("quads aren't counted in the scene's template")?;
       let shadows_at = place(b"shadows");
 
       let steps = formatter.steps();
@@ -212,21 +214,17 @@ fn layers_in(code: &[u8], ip: u64) -> Option<SceneLayers> {
 
 fn outermost(ix: &CodeMap<'_>, draw: Func<'_>, scene: Reg) -> usize {
    const CLIMBS: usize = 6;
-   const MOST_ARGS: usize = 4;
-   let hands_on = |caller: &Func<'_>, callee: usize| {
-      let steps = caller.steps();
-      let held = RegSet::along(ix.isa, &steps, scene);
-      let mut steps = steps.iter().zip(held);
-      steps.any(|(step, held)| step.op.callee() == Some(callee) && held.has(scene))
-   };
+   const ARGUMENT_LIMIT: usize = 4;
+   let hands_on =
+      |caller: &Func<'_>, callee: usize| passes(ix.isa, &caller.steps(), scene, callee, scene);
    let mut entry = draw;
    for _ in 0..CLIMBS {
       let callers = entry
          .callers()
          .filter(|caller| caller.start != entry.start && hands_on(caller, entry.start));
       let caller = callers.into_iter().lone();
-      let caller =
-         caller.filter(|caller| stack_arity(ix, caller).is_none_or(|args| args <= MOST_ARGS));
+      let caller = caller
+         .filter(|caller| arguments_on_stack(ix, caller).is_none_or(|args| args <= ARGUMENT_LIMIT));
       let Some(caller) = caller else {
          break;
       };

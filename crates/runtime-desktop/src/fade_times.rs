@@ -6,20 +6,22 @@ use crate::{
    located::{
       self,
       LazyMap,
+      OrWarn as _,
    },
    switches::Flag,
 };
 
-type SkipsMotionFn = unsafe extern "C" fn(*mut u8) -> bool;
+type SkipsMotionCall = unsafe extern "C" fn(*mut u8) -> bool;
 
-static ASKED_BY_NEW: Original<SkipsMotionFn> = Original::new();
-static ASKED_BY_DELETED: Original<SkipsMotionFn> = Original::new();
+static ASKED_BY_NEW: Original<SkipsMotionCall> = Original::new();
+static ASKED_BY_DELETED: Original<SkipsMotionCall> = Original::new();
 static STILL: Flag = Flag::off();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let calls = match located::get("message_fade::message_fade", || fade_times::fade_times(ix)) {
-      Ok(calls) => calls,
-      Err(err) => return log::warn!("message fade: {err}"),
+   let Some(calls) = located::get("message_fade::message_fade", || fade_times::fade_times(ix))
+      .or_warn("message fade", "")
+   else {
+      return;
    };
    let both = unsafe {
       ASKED_BY_NEW.at_call(

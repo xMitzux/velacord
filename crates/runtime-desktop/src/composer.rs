@@ -1,7 +1,4 @@
-use std::sync::atomic::{
-   AtomicU8,
-   Ordering,
-};
+use crate::switches::Chosen;
 
 pub mod buttons;
 pub mod input;
@@ -14,7 +11,7 @@ pub enum Row {
    Quests,
 }
 
-static HIDDEN: AtomicU8 = AtomicU8::new(0);
+static HIDDEN: Chosen = Chosen::none();
 
 impl Row {
    pub fn named(name: &str) -> Option<Self> {
@@ -40,16 +37,14 @@ impl Row {
    }
 }
 
-pub fn hide_rows(rows: impl Iterator<Item = Row>) {
-   let hidden = rows.map(Row::bit).fold(0, |all, bit| all | bit);
-   if HIDDEN.swap(hidden, Ordering::AcqRel) != hidden {
-      crate::accessories::invalidate_discord_windows();
+pub fn drop_rows(rows: impl Iterator<Item = Row>) {
+   if HIDDEN.choose(rows.map(Row::bit)) {
+      crate::accessories::redraw_all_windows();
    }
 }
 
-fn row_hidden(id: &[u8]) -> bool {
-   let hidden = HIDDEN.load(Ordering::Acquire);
-   hidden != 0 && Row::drawn_as(id).is_some_and(|row| hidden & row.bit() != 0)
+fn is_row_gone(id: &[u8]) -> bool {
+   !HIDDEN.is_empty() && Row::drawn_as(id).is_some_and(|row| HIDDEN.has(row.bit()))
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -65,20 +60,20 @@ mod view {
 
    use crate::redraw::{
       self,
-      EntityId,
+      EntityNumber,
       Target,
    };
 
    thread_local! {
-      static ACTIVE: Cell<Option<EntityId>> = const { Cell::new(None) };
+      static ACTIVE: Cell<Option<EntityNumber>> = const { Cell::new(None) };
    }
 
-   pub fn active() -> Option<EntityId> {
+   pub fn active() -> Option<EntityNumber> {
       ACTIVE.get()
    }
 
    pub unsafe fn drawing<T>(args: [usize; 5], draw: impl FnOnce() -> T) -> T {
-      let view = unsafe { drawn_by(args) };
+      let view = unsafe { who_draws(args) };
       let outer = ACTIVE.replace(view);
       if let Some(view) = view {
          let [_, channel, ..] = args;
@@ -93,15 +88,15 @@ mod view {
       drawn
    }
 
-   unsafe fn drawn_by(args: [usize; 5]) -> Option<EntityId> {
-      let at = redraw::composer_window()?;
+   unsafe fn who_draws(args: [usize; 5]) -> Option<EntityNumber> {
+      let at = redraw::window_of_composer()?;
       let &[window, cx] = args.get(at..)?.first_chunk()?;
       if cx == 0 {
          return None;
       }
       unsafe {
-         redraw::observe_app(ptr::with_exposed_provenance::<*mut c_void>(cx).read());
-         redraw::read_current_view(ptr::with_exposed_provenance_mut(window))
+         redraw::watch_app(ptr::with_exposed_provenance::<*mut c_void>(cx).read());
+         redraw::view_on_screen(ptr::with_exposed_provenance_mut(window))
       }
    }
 }

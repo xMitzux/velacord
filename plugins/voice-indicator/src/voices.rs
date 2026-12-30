@@ -26,25 +26,10 @@ pub struct Voices {
    touched: HashSet<u64>,
 }
 
-pub fn number(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
-}
-
-pub fn list(json: &Tree, key: &str) -> Vec<Tree> {
-   json.field(key).map(|list| list.items()).unwrap_or_default()
-}
-
-fn yes(json: &Tree, key: &str) -> bool {
-   json
-      .field(key)
-      .and_then(|value| value.as_truth())
-      .unwrap_or(false)
-}
-
 fn sound_of(voice: &Tree) -> Sound {
-   if yes(voice, "self_deaf") || yes(voice, "deaf") {
+   if voice.yes("self_deaf") || voice.yes("deaf") {
       Sound::Deafened
-   } else if yes(voice, "self_mute") || yes(voice, "mute") {
+   } else if voice.yes("self_mute") || voice.yes("mute") {
       Sound::Muted
    } else {
       Sound::Open
@@ -69,12 +54,12 @@ impl Voices {
    }
 
    pub fn read(&mut self, voice: &Tree, server: Option<u64>) {
-      let Some(user) = number(voice, "user_id") else {
+      let Some(user) = voice.id("user_id") else {
          return;
       };
-      let server = number(voice, "guild_id").or(server);
+      let server = voice.guild().or(server);
       self.stand_up(user, server);
-      if let Some(channel) = number(voice, "channel_id") {
+      if let Some(channel) = voice.channel() {
          self.seats.entry(user).or_default().push(Seat {
             server,
             channel,
@@ -94,12 +79,12 @@ impl Voices {
    }
 
    pub fn read_server(&mut self, guild: &Tree) {
-      let server = number(guild, "id");
+      let server = guild.id("id");
       if server.is_none() || guild.at("voice_states").is_none() {
          return;
       }
       self.leave(|seat| seat.server == server);
-      for voice in list(guild, "voice_states") {
+      for voice in guild.list("voice_states") {
          self.read(&voice, server);
       }
    }

@@ -64,7 +64,7 @@ pub unsafe fn apply(state: *mut c_void) {
    if let Some(field) = located()
       && !state.is_null()
    {
-      let wanted = phoenix_runtime::staff_enabled();
+      let wanted = phoenix_runtime::is_staff_allowed();
       match unsafe { set(state, &field, wanted) } {
          Ok(changed) if changed && wanted && SAID.turn(true) => log::info!("staff: unlocked"),
          Err(tag) if SAID.turn(true) => log::warn!("staff: unexpected value {tag}, left alone"),

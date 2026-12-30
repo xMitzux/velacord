@@ -1,37 +1,32 @@
-mod clock;
-mod names;
-use std::{
-   cell::RefCell,
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
-   Icon,
+   FromJson,
+   Hold,
    Spot,
-   Tree,
+   ToJson,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
+   names,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -60,21 +55,18 @@ const MOST_NOTES: usize = 500;
 const LONGEST_NOTE: usize = 4000;
 const NOTE_MARK_COLOR: u32 = 0xFFF0_B232;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "listMark",
-      title = "Mark channels that have a note",
-      about = "Shows the word note next to those channels in the channel list",
-      usual = true
-   )]
-   list_mark: bool,
+velacord_sdk::options! {
+   list_mark = switch(on),
+      "Mark channels that have a note",
+      "Shows the word note next to those channels in the channel list";
 }
 
-#[derive(Clone)]
+#[derive(Clone, FromJson, ToJson)]
 struct Note {
    text:   String,
+   #[json(usual)]
    at:     u64,
+   #[json(usual)]
    server: bool,
 }
 
@@ -89,71 +81,12 @@ struct Editing {
 #[derive(Default)]
 struct State {
    notes:   BTreeMap<u64, Note>,
-   menus:   Vec<Entry>,
-   command: Option<Command>,
    rules:   Option<RuleSet>,
    editing: Option<Editing>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         b'\t' => "\\t".to_owned(),
-         b'\r' => String::new(),
-         _ => " ".to_owned(),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
-fn load() -> BTreeMap<u64, Note> {
-   let Some(saved) = store::load::<Tree>(KEY) else {
-      return BTreeMap::new();
-   };
-   saved
-      .entries()
-      .into_iter()
-      .filter_map(|(id, note)| {
-         Some((id.parse().ok()?, Note {
-            text:   note.text("text")?,
-            at:     note.id("at").unwrap_or(0),
-            server: note.truth("server").unwrap_or(false),
-         }))
-      })
-      .collect()
-}
-
-fn save(notes: &BTreeMap<u64, Note>) -> bool {
-   let body = notes
-      .iter()
-      .map(|(id, note)| {
-         format!(
-            "\"{id}\":{{\"text\":{},\"at\":{},\"server\":{}}}",
-            quoted(&note.text),
-            note.at,
-            note.server
-         )
-      })
-      .collect::<Vec<_>>()
-      .join(",");
-   match store::write(KEY, &format!("{{{body}}}")) {
-      Ok(()) => true,
-      Err(err) => {
-         app::warn(&format!("{PLUGIN}: saving: {err:?}"));
-         false
-      },
-   }
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn refresh_marks() {
@@ -187,30 +120,21 @@ fn refresh_marks() {
 }
 
 fn menu(label: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named("Pencil".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: false,
-      children:   Vec::new(),
-   }
+   Row::new(label, "Pencil")
 }
 
-async fn open_editor(id: u64, server: bool) {
+async fn show_editor(id: u64, server: bool) {
    let existing = STATE.with_borrow(|state| state.notes.get(&id).cloned());
    let (title, place) = if server {
-      ("Server note", names::guild_name(PLUGIN, id).await)
+      ("Server note", names::server(id).await)
    } else {
-      ("Channel note", names::channel_name(PLUGIN, id).await)
+      ("Channel note", names::hashed(id).await)
    };
    let detail = match &existing {
       Some(note) if note.at > 0 => {
          format!(
             "Only you can see this. Last changed {}",
-            clock::short(note.at)
+            clock::long_recent(note.at)
          )
       },
       _ => "Only you can see this. It stays on this device".to_owned(),
@@ -281,7 +205,7 @@ fn store(id: u64, server: bool, text: &str) {
       if text.is_empty() {
          let had = state.notes.remove(&id).is_some();
          return (
-            save(&state.notes),
+            store::keep(KEY, &state.notes),
             if had {
                "Note deleted"
             } else {
@@ -297,13 +221,13 @@ fn store(id: u64, server: bool, text: &str) {
          at: app::clock(),
          server,
       });
-      (save(&state.notes), "Note saved")
+      (store::keep(KEY, &state.notes), "Note saved")
    });
    STATE.with_borrow_mut(|state| state.editing = None);
    if outcome.0 {
       screen::toast(outcome.1);
    } else {
-      screen::toast("Couldn't save the note");
+      screen::toast("Your note wasn't saved");
    }
    refresh_marks();
 }
@@ -320,33 +244,18 @@ struct ChannelNotes;
 )]
 impl Plugin for ChannelNotes {
    async fn start() -> Result<(), String> {
-      let mut menus = Vec::new();
-      match menus::add(CHANNEL_MENU, On::Channel, &menu("Channel note")) {
-         Ok(action) => menus.push(action),
-         Err(err) => app::note(&format!("{PLUGIN}: no channel menu: {}", err.name())),
-      }
-      match menus::add(SERVER_MENU, On::Guild, &menu("Server note")) {
-         Ok(action) => menus.push(action),
-         Err(err) => app::note(&format!("{PLUGIN}: no server menu: {}", err.name())),
-      }
-      let command = commands::add(
-         COMMAND,
-         "channelnote",
-         "Open your private note for this channel",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("{PLUGIN}: no command: {}", err.name())))
-      .ok();
+      menus::add(CHANNEL_MENU, On::Channel, &menu("Channel note"))
+         .offer("the menu of channels is missing");
+      menus::add(SERVER_MENU, On::Guild, &menu("Server note"))
+         .offer("the menu of servers is missing");
+      Slash::new("channelnote", "Open your private note for this channel").offer(COMMAND);
       let rules = if lists::powers(Which::Channels).mark {
          lists::rules(Which::Channels).ok()
       } else {
          None
       };
-      let notes = load();
+      let notes = store::load(KEY).unwrap_or_default();
       STATE.with_borrow_mut(|state| {
-         state.menus = menus;
-         state.command = command;
          state.rules = rules;
          state.notes = notes;
       });
@@ -355,13 +264,13 @@ impl Plugin for ChannelNotes {
    }
 
    async fn row_chosen(tag: u32, _child: Option<u32>, _target: On, id: u64) {
-      open_editor(id, tag == SERVER_MENU).await;
+      show_editor(id, tag == SERVER_MENU).await;
    }
 
    async fn run(_tag: u32, Call { spot: place, .. }: Call) -> commands::Answer {
       match place.channel {
-         Some(channel) => open_editor(channel, false).await,
-         None => screen::toast("Open a channel first"),
+         Some(channel) => show_editor(channel, false).await,
+         None => screen::toast("Go to a channel before you do this"),
       }
       commands::Answer::Nothing
    }

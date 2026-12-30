@@ -191,7 +191,7 @@ fn rebuild(list: SideList) {
       .write()
       .unwrap_or_else(PoisonError::into_inner) = view;
    if let Some(platform) = crate::platform() {
-      platform.list_changed(list);
+      platform.list_is_new(list);
    }
 }
 

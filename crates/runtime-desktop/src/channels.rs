@@ -43,14 +43,14 @@ use crate::{
       Piece,
       RawElement,
    },
-   host::word_at,
+   host::nth_word,
    located::{
       self,
       LazyMap,
    },
    members::{
       CHANNELS,
-      MIN_SNOWFLAKE,
+      OLDEST_ID,
    },
    modal,
    place,
@@ -72,7 +72,7 @@ pub fn hooked() -> bool {
    channel_line::hooked() || SET_LABEL.is_hooked()
 }
 
-pub fn redraw_soon() {
+pub fn plan_redraw() {
    static LATER: Soon = Soon::new("velacord-channel-redraw", redraw_when_still);
 
    #[cfg(x86_desktop)]
@@ -82,7 +82,7 @@ pub fn redraw_soon() {
       return;
    }
    if !LATER.ask() {
-      accessories::invalidate_discord_windows();
+      accessories::redraw_all_windows();
    }
 }
 
@@ -95,26 +95,26 @@ fn redraw_when_still() {
       DRAWN.load(Ordering::Relaxed) == before
    };
    if [(), ()].map(is_still).contains(&true) {
-      accessories::invalidate_discord_windows();
+      accessories::redraw_all_windows();
    }
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   if !gpui::supports_accessories() {
-      log::warn!("desktop channels: GPUI text/push primitives unavailable, skipping");
+   if !gpui::can_take_extras() {
+      log::warn!("channel list: text and children can't be added here, names stay plain");
       return;
    }
-   gpui::locate_svg(ix);
+   gpui::find_svg_parts(ix);
    channel_line::install(image, ix);
    let row = match located::get("channel::channel_row", || channel::channel_row(ix)) {
       Ok(row) => ROW.get_or_init(|| row),
       Err(err) => {
-         log::warn!("desktop channels: {err}, skipping");
+         log::warn!("channel list: {err}, names stay plain");
          return;
       },
    };
    if row.state.args.is_none() {
-      log::warn!("desktop channels: no window in the row, animated icons stay still");
+      log::warn!("channel list: rows come without a window, so animated icons don't move");
    }
    hook_label(image, row);
    #[cfg(x86_desktop)]
@@ -128,7 +128,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
 fn hook_label(image: &Image<'static>, row: &ChannelRow) {
    use phoenix_hook::x86::Abi;
 
-   const WHAT: &str = "desktop channels: channel name hook failed";
+   const WHAT: &str = "channel list: can't follow the names";
 
    let frame = row.state.frame.island(Abi::of(image).arg(3));
    if unsafe {
@@ -142,7 +142,7 @@ fn hook_label(image: &Image<'static>, row: &ChannelRow) {
    } {
       redraw::watch(Target::Channels);
       log::info!(
-         "desktop channels: hooked the channel name @ {:#x}",
+         "channel list: following the names at {:#x}",
          row.naming.call
       );
    }
@@ -163,12 +163,12 @@ unsafe extern "C" fn set_label(
 #[cfg(arm64_desktop)]
 fn hook_label(image: &Image<'static>, row: &ChannelRow) {
    const RETURN: u32 = 3;
-   const WHAT: &str = "desktop channels: label setter hook failed";
+   const WHAT: &str = "channel list: can't follow how a name is set";
 
    let detour = set_label as SetPartSeeing;
    if unsafe { SET_LABEL.at_builder_in(image, row.naming.func, RETURN, detour, WHAT) } {
       log::info!(
-         "desktop channels: hooked the label setter {:#x} for the call @ {:#x}",
+         "channel list: following how a name is set ({:#x}) for the call at {:#x}",
          row.naming.func,
          row.naming.call
       );
@@ -201,7 +201,7 @@ struct View {
 impl View {
    unsafe fn of(row: &ChannelRow, frame: *const u8) -> Self {
       let slots = row.state.args.filter(|_| !frame.is_null());
-      let read = |slot| ptr::with_exposed_provenance_mut(unsafe { word_at(frame, slot) });
+      let read = |slot| ptr::with_exposed_provenance_mut(unsafe { nth_word(frame, slot) });
       slots.map_or(
          Self {
             window: ptr::null_mut(),
@@ -217,8 +217,8 @@ impl View {
    }
 
    fn draw(self, draw: impl FnOnce()) {
-      guarded(|| gpui::with_app(self.app, draw));
-      if gpui::take_animation_drawn() {
+      guarded(|| gpui::inside_app(self.app, draw));
+      if gpui::claim_moving() {
          unsafe { modal::request_animation_frame(self.window, self.app) };
       }
    }
@@ -232,7 +232,7 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    let view = unsafe { View::of(row, frame) };
    #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe {
-      redraw::observe_app(view.app);
+      redraw::watch_app(view.app);
       redraw::capture(Target::Channels, view.window);
       redraw::remember_list_window(view.window);
    }
@@ -244,8 +244,8 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    if frame.is_null() {
       return;
    }
-   let id = unsafe { word_at(frame, row.state.channel) } as u64;
-   if id < MIN_SNOWFLAKE {
+   let id = unsafe { nth_word(frame, row.state.channel) } as u64;
+   if id < OLDEST_ID {
       return;
    }
    place::list_channel(id);
@@ -269,7 +269,7 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    view.draw(|| {
       const GAP: f32 = 4.0;
 
-      gpui::decorate_label(label, &marks.start, &marks.end, GAP);
+      gpui::dress_label(label, &marks.start, &marks.end, GAP);
    });
 }
 

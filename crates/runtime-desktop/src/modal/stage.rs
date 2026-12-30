@@ -22,10 +22,10 @@ use super::{
       Motion,
       Place,
    },
-   redraw::refresh_overlays,
+   redraw::redraw_overlays,
    spec::{
-      OnPress,
       PageDialogSpec,
+      WhenPressed,
    },
 };
 use crate::switches::{
@@ -35,9 +35,9 @@ use crate::switches::{
 
 #[derive(Clone)]
 pub struct Page {
-   id:       u64,
-   pub spec: PageDialogSpec,
-   on_close: Option<OnPress>,
+   id:            u64,
+   pub spec:      PageDialogSpec,
+   runs_on_close: Option<WhenPressed>,
 }
 
 #[derive(Clone)]
@@ -201,7 +201,7 @@ fn change<T>(change: impl FnOnce(&mut Stage) -> T) -> T {
 fn change_shown(change_it: impl FnOnce(&mut Stage) -> bool) -> bool {
    let is_changed = change(change_it);
    if is_changed {
-      refresh_overlays();
+      redraw_overlays();
    }
    is_changed
 }
@@ -258,15 +258,15 @@ pub fn close_if(is_meant: impl FnOnce(&Content) -> bool) -> bool {
 }
 
 pub fn close_open() {
-   let on_close = {
+   let runs_on_close = {
       let mut stage = locked(&STAGE);
       match stage.open.as_mut().map(|open| &mut open.content) {
-         Some(Content::Page(page)) => page.on_close.take(),
+         Some(Content::Page(page)) => page.runs_on_close.take(),
          _ => None,
       }
    };
-   if let Some(on_close) = on_close {
-      thread::spawn(move || on_close());
+   if let Some(runs_on_close) = runs_on_close {
+      thread::spawn(move || runs_on_close());
    }
    close_if(|_| true);
 }
@@ -282,17 +282,21 @@ pub fn show_status(status: Status) {
 }
 
 pub fn open_page(spec: PageDialogSpec) -> u64 {
-   open_page_closing(spec, None)
+   open_page_instead_of(spec, None)
 }
 
-pub fn open_page_closing(spec: PageDialogSpec, on_close: Option<OnPress>) -> u64 {
+pub fn open_page_instead_of(spec: PageDialogSpec, runs_on_close: Option<WhenPressed>) -> u64 {
    static NEXT: AtomicU64 = AtomicU64::new(1);
    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-   show_alone(Content::Page(Page { id, spec, on_close }));
+   show_alone(Content::Page(Page {
+      id,
+      spec,
+      runs_on_close,
+   }));
    id
 }
 
-pub fn replace_page(id: u64, spec: PageDialogSpec) -> bool {
+pub fn swap_page(id: u64, spec: PageDialogSpec) -> bool {
    change_shown(|stage| {
       let Some(page) = stage.page(id) else {
          return false;
@@ -302,7 +306,7 @@ pub fn replace_page(id: u64, spec: PageDialogSpec) -> bool {
    })
 }
 
-pub fn close_page(id: u64) {
+pub fn take_page_down(id: u64) {
    close_if(|content| matches!(content, Content::Page(page) if page.id == id));
 }
 
@@ -321,9 +325,9 @@ mod tests {
 
    fn page(title: &str) -> Page {
       Page {
-         id:       1,
-         spec:     spec(title),
-         on_close: None,
+         id:            1,
+         spec:          spec(title),
+         runs_on_close: None,
       }
    }
 

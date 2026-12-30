@@ -65,16 +65,19 @@ pub fn hold_for(tweak: Tweak) -> Result<Hold, Denied> {
    Ok(hold)
 }
 
+const HIDDEN: [(&str, Hold); 5] = [
+   ("avatars", Hold::CoveredAvatars),
+   ("composer.gift", Hold::HiddenGift),
+   ("dm.call", Hold::HiddenCalls),
+   ("image-metadata", Hold::StrippedImageMetadata),
+   ("image-metadata.toasts", Hold::AnnouncedImageMetadata),
+];
+
 pub fn hidden(id: &str) -> Result<Hold, Denied> {
-   let hold = match id {
-      "avatars" => Hold::CoveredAvatars,
-      "composer.gift" => Hold::HiddenGift,
-      "dm.call" => Hold::HiddenCalls,
-      "image-metadata" => Hold::StrippedImageMetadata,
-      "image-metadata.toasts" => Hold::AnnouncedImageMetadata,
-      row => Hold::HiddenRow(Row::named(row).ok_or(Denied::NotOnThisPlatform)?),
-   };
-   Ok(hold)
+   let row = || Row::named(id).map(Hold::HiddenRow);
+   let known = HIDDEN.iter().find(|(name, _)| *name == id);
+   let hold = known.map(|(_, hold)| *hold).or_else(row);
+   hold.ok_or(Denied::NotOnThisPlatform)
 }
 
 fn only_on(built_for: bool, hold: Hold) -> Result<Hold, Denied> {

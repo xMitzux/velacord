@@ -1,14 +1,10 @@
 mod catch_up;
-mod clock;
 mod history;
 mod keywords;
 mod page;
 mod places;
 
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use history::{
    History,
@@ -16,20 +12,19 @@ use history::{
 };
 use page::Choices;
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   clock,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    options,
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
 };
 
 const LONGEST_SNIPPET: usize = 140;
@@ -43,15 +38,14 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   servers:       HashMap<u64, String>,
-   choices:       Option<Choices>,
-   history:       History,
-   run:           u64,
-   subscriptions: Vec<Listener>,
+   servers: HashMap<u64, String>,
+   choices: Option<Choices>,
+   history: History,
+   run:     u64,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 struct Found {
@@ -62,21 +56,6 @@ struct Found {
    message: u64,
    author:  String,
    snippet: String,
-}
-
-fn id_in(value: &Tree, key: &str) -> Option<u64> {
-   value.field(key)?.as_id()
-}
-
-fn text_in(value: &Tree, key: &str) -> Option<String> {
-   value
-      .field(key)?
-      .as_text()
-      .filter(|text| !text.trim().is_empty())
-}
-
-fn is_true(value: &Tree, key: &str) -> bool {
-   value.field(key).and_then(|flag| flag.as_truth()) == Some(true)
 }
 
 fn snippet_of(content: &str) -> String {
@@ -94,7 +73,7 @@ fn unnamed(guild: u64) -> String {
 }
 
 impl State {
-   fn show_settings(&mut self) {
+   fn bring_settings(&mut self) {
       page::show(&self.servers, self.history.matches());
       self.choices = Some(Choices::read(&self.servers));
    }
@@ -120,11 +99,11 @@ impl State {
       if choices.keywords.list.is_empty() || !choices.watches(guild) {
          return None;
       }
-      let content = text_in(message, "content")?;
+      let content = message.word("content")?;
       let author = message.at("author")?;
-      let is_mine = id_in(&author, "id") == app::me();
-      let is_automatic = is_true(&author, "bot") || id_in(message, "webhook_id").is_some();
-      let id = id_in(message, "id")?;
+      let is_mine = author.id("id") == app::me();
+      let is_automatic = author.yes("bot") || message.id("webhook_id").is_some();
+      let id = message.id("id")?;
       if is_mine || is_automatic || self.history.has_seen(id) {
          return None;
       }
@@ -132,7 +111,7 @@ impl State {
          let text = keyword.find(&content, choices.whole_words)?;
          Some((keyword.line.clone(), text))
       })?;
-      let channel = id_in(message, "channel_id")?;
+      let channel = message.channel()?;
       self.history.mark_seen(id);
       Some(Found {
          keyword,
@@ -140,8 +119,9 @@ impl State {
          guild,
          channel,
          message: id,
-         author: text_in(&author, "global_name")
-            .or_else(|| text_in(&author, "username"))
+         author: author
+            .word("global_name")
+            .or_else(|| author.word("username"))
             .unwrap_or_else(|| "Somebody".to_owned()),
          snippet: snippet_of(&content),
       })
@@ -173,15 +153,15 @@ async fn place_of(guild: u64, channel: u64) -> String {
          name.unwrap_or_else(|| unnamed(guild))
       },
    };
-   places::channel_name(channel).await.map_or_else(
-      || format!("{server} \u{b7} unknown channel"),
+   places::name_of_channel(channel).await.map_or_else(
+      || format!("{server} \u{b7} a channel whose name is missing"),
       |channel| format!("{server} \u{b7} #{channel}"),
    )
 }
 
 async fn record(found: Found) -> Match {
    let entry = Match {
-      at:      clock::time_of(found.message),
+      at:      clock::made(found.message),
       keyword: found.keyword,
       text:    found.text,
       guild:   found.guild.to_string(),
@@ -193,7 +173,7 @@ async fn record(found: Found) -> Match {
    };
    STATE.with_borrow_mut(|state| {
       state.history.add(entry.clone());
-      state.show_settings();
+      state.bring_settings();
    });
    entry
 }
@@ -220,7 +200,7 @@ fn open(entry: &Match) {
    }
 }
 
-fn add_server(guild: u64, name: Option<String>) {
+fn note_server(guild: u64, name: Option<String>) {
    STATE.with_borrow_mut(|state| {
       let known = state.servers.get(&guild);
       if known.is_some() && (name.is_none() || known == name.as_ref()) {
@@ -229,7 +209,7 @@ fn add_server(guild: u64, name: Option<String>) {
       state
          .servers
          .insert(guild, name.unwrap_or_else(|| unnamed(guild)));
-      state.show_settings();
+      state.bring_settings();
    });
 }
 
@@ -255,7 +235,7 @@ async fn replace_servers(ids: Vec<u64>) {
          .collect::<HashMap<_, _>>();
       if servers != state.servers {
          state.servers = servers;
-         state.show_settings();
+         state.bring_settings();
       }
    });
 }
@@ -265,24 +245,18 @@ async fn update_servers(payload: &Heard) {
    let event = payload.name.clone();
    if event == Event::ReadySupplemental.name() {
       let guilds = json.list("guilds");
-      replace_servers(
-         guilds
-            .iter()
-            .filter_map(|guild| id_in(guild, "id"))
-            .collect(),
-      )
-      .await;
+      replace_servers(guilds.iter().filter_map(|guild| guild.id("id")).collect()).await;
       return;
    }
-   let Some(guild) = id_in(&json, "id") else {
+   let Some(guild) = json.id("id") else {
       return;
    };
    if event == Event::GuildCreate.name() {
-      add_server(guild, places::name_of_server(&json));
-   } else if !is_true(&json, "unavailable") {
+      note_server(guild, places::name_of_server(&json));
+   } else if !json.yes("unavailable") {
       STATE.with_borrow_mut(|state| {
          if state.servers.remove(&guild).is_some() {
-            state.show_settings();
+            state.bring_settings();
          }
       });
    }
@@ -304,32 +278,16 @@ impl Plugin for KeywordNotify {
       STATE.with_borrow_mut(|state| {
          state.servers = servers;
          state.history = History::load();
-         state.show_settings();
+         state.bring_settings();
       });
       let everywhere = Only::ALL;
-      let mut subscriptions = vec![events::listen(
-         Hook::Message,
-         Event::MessageCreate,
-         everywhere,
-      )?];
-      for event in [
-         Event::ReadySupplemental,
-         Event::GuildCreate,
-         Event::GuildDelete,
-      ] {
-         match events::listen(Hook::Servers, event, everywhere) {
-            Ok(subscription) => subscriptions.push(subscription),
-            Err(err) => {
-               app::warn(&format!(
-                  "keyword-notify: the list of servers may be old, no {}: {}",
-                  event.name(),
-                  err.name()
-               ));
-            },
-         }
-      }
+      events::listen(Hook::Message, Event::MessageCreate, everywhere).hold()?;
+      events::watch([
+         (Hook::Servers, Event::ReadySupplemental),
+         (Hook::Servers, Event::GuildCreate),
+         (Hook::Servers, Event::GuildDelete),
+      ]);
       STATE.with_borrow_mut(|state| {
-         state.subscriptions = subscriptions;
          state.restart_catch_up();
       });
       Ok(())
@@ -343,7 +301,7 @@ impl Plugin for KeywordNotify {
       let Some(guild) = payload.guild() else {
          return;
       };
-      add_server(guild, None);
+      note_server(guild, None);
       let found = STATE.with_borrow_mut(|state| state.check(payload, guild));
       if let Some(found) = found {
          announce(&record(found).await);
@@ -358,7 +316,7 @@ impl Plugin for KeywordNotify {
 
    async fn changed(key: String, _value: options::Value) {
       STATE.with_borrow_mut(|state| {
-         state.show_settings();
+         state.bring_settings();
          if key == page::CATCH_UP {
             state.restart_catch_up();
          }
@@ -369,7 +327,7 @@ impl Plugin for KeywordNotify {
       if key == page::HISTORY {
          STATE.with_borrow_mut(|state| {
             state.history.clear();
-            state.show_settings();
+            state.bring_settings();
          });
          return;
       }

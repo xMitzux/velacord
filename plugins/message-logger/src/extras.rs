@@ -1,28 +1,23 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-      VecDeque,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
+   VecDeque,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
    app,
-   commands::{
-      self,
-      Command,
-      Form,
-   },
+   commands::Slash,
+   menus,
    menus::{
-      self,
       Choice,
       On,
    },
+   names,
+   past,
+   screen,
    screen::{
-      self,
       Note,
       Shown,
    },
@@ -53,18 +48,14 @@ use super::{
    Hook,
    Options,
    STATE,
-   cache::{
-      cell_text,
-      rows,
-   },
+   account_from,
    clear_channel_logs,
    confirm,
    confirm_clear,
    events::fill,
    logged_channel_ids,
    markup::Clock,
-   memory::last_at,
-   read_account,
+   memory::when_last,
    read_saved,
    redraw_all,
 };
@@ -137,13 +128,11 @@ struct Extras {
    ghosts:  VecDeque<Ghost>,
    ignored: Ignored,
    dms:     HashMap<u64, u64>,
-   menus:   Vec<menus::Entry>,
-   command: Option<Command>,
    page:    Option<LogsPage>,
 }
 
-thread_local! {
-   static EXTRAS: RefCell<Extras> = RefCell::default();
+velacord_sdk::memory! {
+   EXTRAS: Extras;
 }
 
 const fn target_name(target: On) -> &'static str {
@@ -213,48 +202,26 @@ const fn child_label(target: On, ignored: bool) -> &'static str {
 }
 
 pub fn start() {
-   let mut menus = Vec::new();
    for (hook, target) in [
       (Hook::UserMenu, On::Person),
       (Hook::ChannelMenu, On::Channel),
       (Hook::GuildMenu, On::Guild),
    ] {
-      let row = menus::Row {
-         face:       Choice {
-            label:  "Message logger".to_owned(),
-            icon:   Some(Icon::Named("Transcript".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   vec![Choice {
-            label:  child_label(target, false).to_owned(),
-            icon:   None,
-            danger: false,
-         }],
-      };
-      match menus::add(hook, target, &row) {
-         Ok(action) => menus.push(action),
-         Err(err) => app::note(&format!("no message logger menu row: {}", err.name())),
-      }
+      let row = menus::Row::new("Message Logger", "Transcript")
+         .with(vec![Choice::new(child_label(target, false).to_owned())]);
+      menus::add(hook, target, &row).offer("the menu stays without the row of Message Logger");
    }
-   let command = commands::add(
-      Hook::LogsCommand,
+   Slash::new(
       "messagelogs",
       "Opens the deleted and edited messages Message Logger kept",
-      None,
-      &Form::Words,
    )
-   .inspect_err(|err| app::note(&format!("no /messagelogs: {err:?}")))
-   .ok();
+   .offer(Hook::LogsCommand);
    let ignored = Ignored {
       users:    load_ignored(On::Person),
       channels: load_ignored(On::Channel),
       guilds:   load_ignored(On::Guild),
    };
    EXTRAS.with_borrow_mut(|extras| {
-      extras.menus = menus;
-      extras.command = command;
       extras.ignored = ignored;
    });
 }
@@ -262,12 +229,12 @@ pub fn start() {
 pub async fn load_dms(wait: u64) {
    app::sleep(u32::try_from(wait).unwrap_or(0)).await;
    let query = "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') FROM channels WHERE k LIKE ? AND json_extract(CAST(v AS TEXT), '$.type') = 1";
-   let found = rows(query.to_owned(), vec![DM_KEYS.to_owned()]).await;
+   let found = past::rows(&query.to_owned(), vec![DM_KEYS.to_owned()]).await;
    let dms = found
       .iter()
       .filter_map(|row| {
-         let channel = cell_text(row.first())?.parse().ok()?;
-         let user = cell_text(row.get(1))?.parse().ok()?;
+         let channel = row.number(0)?;
+         let user = row.number(1)?;
          Some((channel, user))
       })
       .collect::<Vec<(u64, u64)>>();
@@ -275,7 +242,7 @@ pub async fn load_dms(wait: u64) {
 }
 
 fn logged_channels(target: On, id: u64) -> BTreeSet<u64> {
-   read_account();
+   account_from();
    let account = STATE.with_borrow(|state| state.account);
    let mut channels = logged_channel_ids();
    EXTRAS.with_borrow(|extras| {
@@ -302,23 +269,17 @@ const fn place_name(target: On) -> &'static str {
    }
 }
 
-pub fn menu_children(target: On, id: u64) -> Vec<Choice> {
-   let mut children = vec![Choice {
-      label:  child_label(target, is_ignored(target, id)).to_owned(),
-      icon:   None,
-      danger: false,
-   }];
+pub fn rows_inside_menu(target: On, id: u64) -> Vec<Choice> {
+   let mut children = vec![Choice::new(
+      child_label(target, is_ignored(target, id)).to_owned(),
+   )];
    if !logged_channels(target, id).is_empty() {
-      children.push(Choice {
-         label:  format!("Clear logs {}", place_name(target)),
-         icon:   None,
-         danger: true,
-      });
+      children.push(Choice::new(format!("Clear logs {}", place_name(target))).risky());
    }
    children
 }
 
-pub async fn menu_action(child: Option<u32>, target: On, id: u64) {
+pub async fn action_in_menu(child: Option<u32>, target: On, id: u64) {
    if child == Some(CLEAR_CHILD) {
       clear_place(target, id).await;
    } else {
@@ -418,40 +379,20 @@ fn snippet(text: &str) -> String {
 }
 
 pub async fn user_names(ids: &[u64]) -> HashMap<u64, String> {
-   if ids.is_empty() {
-      return HashMap::new();
-   }
-   let marks = vec!["?"; ids.len()].join(",");
-   let query = format!(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k IN ({marks})"
-   );
-   rows(query, ids.iter().map(|id| format!("{id:020}")).collect())
-      .await
-      .into_iter()
-      .filter_map(|row| {
-         let id = cell_text(row.first())?.parse::<u64>().ok()?;
-         Some((id, cell_text(row.get(1)).or_else(|| cell_text(row.get(2)))?))
-      })
-      .collect()
+   let people = names::people(ids).await;
+   let named = people.iter().map(|person| person.id.zip(person.name()));
+   named.flatten().collect()
 }
 
 pub async fn channel_names(ids: &[u64]) -> HashMap<u64, String> {
    let mut found = HashMap::new();
-   for id in ids {
-      let query =
-         "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
-      if let Some(name) = rows(query.to_owned(), vec![format!("%:{id:020}")])
-         .await
-         .first()
-         .and_then(|row| cell_text(row.first()))
-      {
-         found.insert(*id, name);
-      }
+   for &id in ids {
+      found.extend(names::channel(id).await.name.map(|name| (id, name)));
    }
    found
 }
 
-fn author_name(entry: &Entry) -> Option<String> {
+fn name_of_author(entry: &Entry) -> Option<String> {
    let snapshot = Tree::parse(entry.message.as_deref()?)?;
    let author = snapshot.at("author")?;
    ["global_name", "username"].into_iter().find_map(|key| {
@@ -505,7 +446,7 @@ pub async fn ghost_ping(id: u64) {
       }
       extras.ghosts.push_back(ghost);
    });
-   let name = match author_name(&entry) {
+   let name = match name_of_author(&entry) {
       Some(name) => name,
       None => {
          let ids = entry.author.into_iter().collect::<Vec<_>>();
@@ -610,7 +551,7 @@ async fn collect(filter: Filter, search: &str) -> Vec<Row> {
                      Filter::Deleted => entry.deleted_at.is_some(),
                      _ => !entry.changes.is_empty(),
                   };
-                  wanted && !super::excluded_entry(&options, entry, state.account)
+                  wanted && !super::entry_left_out(&options, entry, state.account)
                })
                .map(|entry| {
                   let earlier = (!entry.changes.is_empty()).then(|| {
@@ -628,7 +569,7 @@ async fn collect(filter: Filter, search: &str) -> Vec<Row> {
                         .join("\n")
                   });
                   (
-                     last_at(entry),
+                     when_last(entry),
                      entry.author,
                      entry.channel,
                      entry.guild.is_some(),
@@ -706,35 +647,15 @@ pub fn node(tag: u32, component: &Part) -> Option<Node> {
 }
 
 pub fn stack(gap: Gap, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wraps: false,
-   }
+   Stack::new(gap, align)
 }
 
 pub fn text(value: &str, style: Lettering) -> Option<Node> {
-   node(
-      0,
-      &Part::Words(Words {
-         text:      value.to_owned(),
-         lettering: style,
-         color:     None,
-      }),
-   )
+   node(0, &Part::from(Words::new(value, style)))
 }
 
 pub fn button(hook: Hook, label: &str, style: ButtonLook) -> Option<Node> {
-   node(
-      hook.into(),
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(hook.into(), &Part::from(Button::new(label, style)))
 }
 
 pub fn card(title: Option<&str>, accent: Option<u32>) -> Option<Node> {
@@ -767,11 +688,7 @@ fn badge(value: &str, color: u32) -> Option<Node> {
    .or_else(|| {
       node(
          0,
-         &Part::Words(Words {
-            text:      value.to_owned(),
-            lettering: Lettering::Label,
-            color:     Some(color),
-         }),
+         &Part::from(Words::new(value, Lettering::Label).tinted(color)),
       )
    })
 }
@@ -817,11 +734,7 @@ fn list_node(rows: &[Row], filter: Filter) -> Option<(Node, String)> {
       let item = card(None, Some(color))?;
       let head = node(
          0,
-         &Part::Row(Stack {
-            gap:   Gap::Small,
-            align: Align::Middle,
-            wraps: true,
-         }),
+         &Part::Row(Stack::new(Gap::Small, Align::Middle).wrapping()),
       )?;
       head.put(&text(&row.name, Lettering::Label)?, None);
       if let Some(tag) = badge(word, color) {
@@ -941,7 +854,7 @@ async fn refresh_page() {
    });
 }
 
-pub async fn ui_event(tag: Hook, event: Touch) {
+pub async fn when_clicked_on(tag: Hook, event: Touch) {
    match (tag, event) {
       (Hook::LogsRoot, Touch::Closed) => EXTRAS.with_borrow_mut(|extras| extras.page = None),
       (Hook::LogsFilter, Touch::Typed(value)) => {

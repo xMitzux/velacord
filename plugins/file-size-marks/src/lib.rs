@@ -1,48 +1,29 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
-};
-
 use velacord_sdk::{
+   Hold,
    Tree,
-   app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    marks::{
-      self,
       Drawing,
-      Marker,
-      Piece,
+      Notes,
       Place,
    },
    past,
 };
 
-const PLUGIN: &str = "file-size-marks";
 const HEADER: u32 = 1;
 const CREATED: u32 = 2;
-const KEPT: usize = 8192;
 const MUTED: u32 = 0xFF94_9BA4;
 const MB: f64 = 1_048_576.0;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "minimum",
-      title = "Mark uploads bigger than",
-      about = "In MB, counting all files of a message together. 0 marks every upload",
-      usual = 10.0
-   )]
-   minimum: f64,
+velacord_sdk::options! {
+   minimum = number(10.0),
+      "Mark uploads bigger than",
+      "In MB, counting all files of a message together. 0 marks every upload";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,29 +34,18 @@ struct Upload {
 
 #[derive(Default)]
 struct State {
-   uploads:   HashMap<u64, Option<Upload>>,
-   order:     VecDeque<u64>,
-   pending:   HashSet<u64>,
-   least:     u64,
-   decorator: Option<Marker>,
-   hooks:     Vec<Listener>,
+   uploads: Notes<Upload>,
+   least:   u64,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn apply(options: &Options) {
    STATE.with_borrow_mut(|state| {
       state.least = (options.minimum.clamp(0.0, 100_000.0) * MB) as u64;
-      if let Some(decorator) = &state.decorator {
-         decorator.refresh(None);
-      }
+      state.uploads.redraw(None);
    });
 }
 
@@ -107,24 +77,8 @@ fn size(bytes: u64) -> String {
    }
 }
 
-fn remember(id: u64, upload: Option<Upload>) {
-   STATE.with_borrow_mut(|state| {
-      state.pending.remove(&id);
-      let before = state.uploads.insert(id, upload);
-      if before.is_none() {
-         state.order.push_back(id);
-      }
-      while state.order.len() > KEPT {
-         if let Some(old) = state.order.pop_front() {
-            state.uploads.remove(&old);
-         }
-      }
-      if before != Some(upload)
-         && let Some(decorator) = &state.decorator
-      {
-         decorator.refresh(Some(id));
-      }
-   });
+fn note(id: u64, upload: Option<Upload>) {
+   STATE.with_borrow_mut(|state| state.uploads.set(id, upload));
 }
 
 struct FileSizeMarks;
@@ -138,64 +92,37 @@ struct FileSizeMarks;
 )]
 impl Plugin for FileSizeMarks {
    async fn start() -> Result<(), String> {
-      let decorator =
-         marks::add(HEADER, Place::MessageHeader, 1).map_err(|err| err.name().to_owned())?;
+      STATE.with_borrow_mut(|state| state.uploads.draws_at(HEADER, Place::MessageHeader, 1))?;
       let all = Only::ALL;
-      let hooks = match events::listen(CREATED, Event::MessageCreate, all) {
-         Ok(hook) => vec![hook],
-         Err(err) => {
-            app::note(&format!("{PLUGIN}: no new messages: {err:?}"));
-            Vec::new()
-         },
-      };
-      STATE.with_borrow_mut(|state| {
-         state.decorator = Some(decorator);
-         state.hooks = hooks;
-      });
+      events::listen(CREATED, Event::MessageCreate, all).offer("no new messages");
       apply(&Options::load());
       Ok(())
    }
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
-      STATE.with_borrow_mut(|state| {
-         match state.uploads.get(&id) {
-            Some(Some(upload)) if upload.bytes > 0 && upload.bytes >= state.least => {
-               let text = if upload.files == 1 {
-                  size(upload.bytes)
-               } else {
-                  format!("{} files · {}", upload.files, size(upload.bytes))
-               };
-               Some(Drawing {
-                  pieces: vec![Piece {
-                     text,
-                     color: Some(MUTED),
-                     symbols: Vec::new(),
-                  }],
-                  wash:   None,
-               })
-            },
-            Some(_) => None,
-            None => {
-               if state.pending.insert(id) {
-                  app::later(HEADER, id);
-               }
-               None
-            },
-         }
-      })
+      let upload = STATE.with_borrow_mut(|state| {
+         let least = state.least.max(1);
+         state
+            .uploads
+            .of(id, HEADER)
+            .copied()
+            .filter(|upload| upload.bytes >= least)
+      })?;
+      let mut text = size(upload.bytes);
+      if upload.files > 1 {
+         text = format!("{} files · {text}", upload.files);
+      }
+      Some(Drawing::words(text, MUTED))
    }
 
    async fn later(_tag: u32, id: u64) {
-      let upload = past::message(id)
-         .await
-         .and_then(|message| upload_of(&message));
-      remember(id, upload);
+      let message = past::message(id).await;
+      note(id, message.as_ref().and_then(upload_of));
    }
 
-   async fn heard(_tag: u32, payload: &Heard) {
-      let json = payload;
-      if let Some(id) = id_of(json.at("id")) {
-         remember(id, upload_of(&json));
+   async fn heard(_tag: u32, message: &Heard) {
+      if let Some(id) = message.id("id") {
+         note(id, upload_of(message));
       }
    }
 

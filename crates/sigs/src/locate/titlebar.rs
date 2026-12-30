@@ -1,11 +1,10 @@
 use phoenix_hook::image::Format;
 
+use super::wheel::ONLY_LINUX;
 use crate::{
    Found,
    index::CodeMap,
 };
-
-pub const ONLY_LINUX: &str = "Linux only";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Decorations {

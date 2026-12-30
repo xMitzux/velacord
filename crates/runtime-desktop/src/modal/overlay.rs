@@ -21,7 +21,7 @@ use phoenix_sigs::{
          Modal,
          Scope,
       },
-      scroll::VecPush,
+      scroll::PushToVec,
       settings,
    },
 };
@@ -30,7 +30,7 @@ use super::{
    escape::register_escape,
    parts::covering,
    press::push_growing,
-   redraw::refresh_overlays,
+   redraw::redraw_overlays,
    stage,
    window,
    windows::WINDOWS,
@@ -38,15 +38,15 @@ use super::{
 use crate::{
    detour::{
       Original,
-      X86_CODE,
+      X86_STUB,
       function_at,
       guarded,
-      sret_wrap,
+      with_result_place,
    },
    gpui::{
       self,
+      BareBox,
       Make2,
-      RawDiv,
       RawElement,
       Scratch,
    },
@@ -77,9 +77,9 @@ type DrawOverlays = unsafe extern "C" fn(
 type DrawSettings =
    unsafe extern "C" fn(*mut RawElement, *mut c_void, *mut c_void, *mut c_void) -> *mut RawElement;
 type AddLayer = unsafe extern "C" fn(*mut Parts, *mut RawElement);
-type Layer = fn(*mut c_void, *mut c_void) -> Option<RawDiv>;
+type Layer = fn(*mut c_void, *mut c_void) -> Option<BareBox>;
 
-const MOST_ARGS: usize = 12;
+const ARGUMENT_LIMIT: usize = 12;
 
 struct Args {
    count: usize,
@@ -90,18 +90,18 @@ static ARGS: OnceLock<Args> = OnceLock::new();
 static OVERLAYS: Original<DrawOverlays> = Original::new();
 static SETTINGS: Original<DrawSettings> = Original::new();
 static DEFERRED: OnceLock<Deferred> = OnceLock::new();
-static WINDOW_SEEN: Flag = Flag::off();
+static SAW_WINDOW: Flag = Flag::off();
 static WAS_DRAWN: Flag = Flag::off();
-static IN_SETTINGS: Flag = Flag::off();
+static OVER_SETTINGS: Flag = Flag::off();
 static FRAMES: AtomicU64 = AtomicU64::new(0);
-static SETTINGS_AT: AtomicU64 = AtomicU64::new(0);
+static SETTINGS_SPOT: AtomicU64 = AtomicU64::new(0);
 
 pub fn hooked() -> bool {
    OVERLAYS.is_hooked()
 }
 
-pub fn window_seen() -> bool {
-   WINDOW_SEEN.is_on()
+pub fn saw_window() -> bool {
+   SAW_WINDOW.is_on()
 }
 
 pub fn rendered() -> bool {
@@ -114,17 +114,15 @@ pub fn frames() -> u64 {
 
 impl Args {
    fn new(count: usize, scope: Option<Scope>) -> Result<Self, String> {
-      let most = if X86_CODE { MOST_ARGS } else { 8 };
+      let most = if X86_STUB { ARGUMENT_LIMIT } else { 8 };
       if (2..=most).contains(&count) {
          Ok(Self { count, scope })
       } else {
-         Err(format!(
-            "Workspace::render_overlays takes {count} arguments"
-         ))
+         Err(format!("{count} arguments for Workspace::render_overlays"))
       }
    }
 
-   fn is_ours(&self, args: &[usize; MOST_ARGS]) -> bool {
+   fn is_ours(&self, args: &[usize; ARGUMENT_LIMIT]) -> bool {
       self.scope.is_none_or(|Scope { arg, value }| {
          args
             .get(arg)
@@ -132,7 +130,7 @@ impl Args {
       })
    }
 
-   fn window_and_context(&self, args: &[usize; MOST_ARGS]) -> [*mut c_void; 2] {
+   fn window_and_context(&self, args: &[usize; ARGUMENT_LIMIT]) -> [*mut c_void; 2] {
       [2, 1].map(|back| ptr::with_exposed_provenance_mut(args[self.count - back]))
    }
 }
@@ -149,10 +147,10 @@ fn seen(window: *mut c_void, app: *mut c_void) {
    use crate::redraw::{
       Target,
       capture,
-      observe_app,
+      watch_app,
    };
    unsafe {
-      observe_app(app);
+      watch_app(app);
       capture(Target::Overlays, window);
    }
 }
@@ -205,14 +203,14 @@ unsafe extern "C" fn draw_overlays(
    }
    seen(window, app);
    let drawn = theirs();
-   WINDOW_SEEN.turn(true);
+   SAW_WINDOW.turn(true);
    FRAMES.fetch_add(1, Ordering::AcqRel);
    if unsafe { holds_list(out) } {
-      gpui::with_app(app, || draw_ours(out, window, app));
+      gpui::inside_app(app, || draw_ours(out, window, app));
    } else if IS_STRANGE.turn(true) {
       log::warn!(
-         "desktop modal: render_overlays returned no Vec<AnyElement>, skipping modals and banners \
-          on such frames"
+         "windows: no Vec<AnyElement> came from render_overlays, so this frame has no dialogs or \
+          banners"
       );
    }
    drawn
@@ -248,10 +246,10 @@ fn draw_ours(list: *mut Parts, window: *mut c_void, app: *mut c_void) {
 
 fn draw_window(list: *mut Parts, window: *mut c_void, app: *mut c_void) {
    if !stage::is_visible() {
-      IN_SETTINGS.turn(false);
+      OVER_SETTINGS.turn(false);
       return;
    }
-   if IN_SETTINGS.is_on() || app.is_null() || are_settings_open() {
+   if OVER_SETTINGS.is_on() || app.is_null() || are_settings_open() {
       return;
    }
    if let Some(layer) = window::draw(window, app) {
@@ -261,14 +259,14 @@ fn draw_window(list: *mut Parts, window: *mut c_void, app: *mut c_void) {
    }
 }
 
-unsafe fn add(list: *mut Parts, layer: RawDiv) {
+unsafe fn add(list: *mut Parts, layer: BareBox) {
    let Some((windows, layer)) = WINDOWS.get().zip(layer.into_element()) else {
       return;
    };
    let mut layer = raised(layer);
    match windows.found().push {
-      VecPush::Call(push) => unsafe { function_at::<AddLayer>(push)(list, &raw mut layer) },
-      VecPush::Grow(grow) => unsafe { push_growing(list.cast(), grow, layer) },
+      PushToVec::Call(push) => unsafe { function_at::<AddLayer>(push)(list, &raw mut layer) },
+      PushToVec::Grow(grow) => unsafe { push_growing(list.cast(), grow, layer) },
    }
 }
 
@@ -285,20 +283,20 @@ fn raised(layer: RawElement) -> RawElement {
 }
 
 pub fn settings_drawn_after(ms: u64) -> bool {
-   SETTINGS_AT.load(Ordering::Acquire) > ms
+   SETTINGS_SPOT.load(Ordering::Acquire) > ms
 }
 
 fn are_settings_open() -> bool {
    const RECENT_MS: u64 = 500;
    const LATER: Duration = Duration::from_millis(RECENT_MS + 100);
    static LOOKS_AGAIN: Flag = Flag::off();
-   let at = SETTINGS_AT.load(Ordering::Acquire);
-   let is_recent = at > 0 && gpui::now_ms().saturating_sub(at) < RECENT_MS;
+   let at = SETTINGS_SPOT.load(Ordering::Acquire);
+   let is_recent = at > 0 && gpui::millis_now().saturating_sub(at) < RECENT_MS;
    if is_recent && LOOKS_AGAIN.turn(true) {
       thread::spawn(|| {
          thread::sleep(LATER);
          LOOKS_AGAIN.turn(false);
-         refresh_overlays();
+         redraw_overlays();
       });
    }
    is_recent
@@ -314,14 +312,14 @@ unsafe extern "C" fn draw_settings(
    seen(window, app);
    let theirs = SETTINGS.function();
    let drawn = unsafe { theirs(out, layer, window, context) };
-   SETTINGS_AT.store(gpui::now_ms().max(1), Ordering::Release);
+   SETTINGS_SPOT.store(gpui::millis_now().max(1), Ordering::Release);
    let is_open = stage::is_visible();
    let can_draw = !out.is_null() && !context.is_null();
    if can_draw || !is_open {
-      IN_SETTINGS.turn(is_open);
+      OVER_SETTINGS.turn(is_open);
    }
    if can_draw {
-      guarded(|| gpui::with_app(app, || unsafe { draw_above(out, window, app, is_open) }));
+      guarded(|| gpui::inside_app(app, || unsafe { draw_above(out, window, app, is_open) }));
    }
    drawn
 }
@@ -341,17 +339,17 @@ unsafe fn draw_above(
    if modal.is_none() && banners.is_none() {
       return;
    }
-   let whole = gpui::raw_div().map(|div| div.styled(covering));
+   let whole = gpui::bare_box().map(|div| div.styled(covering));
    let whole = whole.and_then(|whole| whole.holding(unsafe { settings.read() }));
    if let Some(whole) = whole {
-      gpui::write_any(whole.with_all(modal).with_all(banners), settings);
+      gpui::store_any(whole.with_all(modal).with_all(banners), settings);
    }
 }
 
 fn find_deferred(ix: &LazyMap<'_>) {
    let wrapped = |found: Deferred| -> Found<Deferred> {
       Ok(Deferred {
-         into_any: sret_wrap(found.into_any)?,
+         into_any: with_result_place(found.into_any)?,
          ..found
       })
    };
@@ -375,38 +373,40 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>, found: &Modal) -> bool 
    ARGS.get_or_init(|| args);
    let (target, what) = (
       found.overlay.draw,
-      "desktop modal: overlay render hook failed",
+      "windows: can't follow what is drawn on top",
    );
    if !unsafe { OVERLAYS.at_builder(image, target, draw_overlays, what) } {
       return false;
    }
-   log::info!("desktop modal: hooked Workspace::render_overlays @ {target:#x}");
+   log::info!("windows: following Workspace::render_overlays at {target:#x}");
    install_settings(image, ix);
    true
 }
 
 fn install_settings(image: &Image<'static>, ix: &LazyMap<'_>) {
-   match located::get("settings::settings_layer", || settings::settings_layer(ix)) {
+   match located::get("settings::layer_of_settings", || {
+      settings::layer_of_settings(ix)
+   }) {
       Ok(target) => {
-         let what = "desktop modal: Settings layer hook failed";
+         let what = "windows: can't follow the layer of Settings";
          if unsafe { SETTINGS.at_builder(image, target, draw_settings, what) } {
-            log::info!("desktop modal: hooked Settings layer @ {target:#x}");
+            log::info!("windows: following the layer of Settings at {target:#x}");
          }
       },
-      Err(err) => log::warn!("desktop modal: {err}, modals stay under Settings"),
+      Err(err) => log::warn!("windows: {err}, dialogs end up below Settings"),
    }
 }
 
 #[cfg(test)]
 mod tests {
-   use phoenix_sigs::layout::ANY_ELEMENT;
+   use phoenix_sigs::layout::ELEMENT_SPACE;
 
    use super::*;
 
    #[test]
    fn a_window_stays_as_it_is_without_the_deferred_element() {
-      let layer = RawElement([7; ANY_ELEMENT]);
-      assert_eq!(raised(layer).0, [7; ANY_ELEMENT]);
+      let layer = RawElement([7; ELEMENT_SPACE]);
+      assert_eq!(raised(layer).0, [7; ELEMENT_SPACE]);
    }
 
    #[test]
@@ -415,14 +415,14 @@ mod tests {
       let args = Args::new(5, None).expect("five arguments");
       let last = args.window_and_context(&all).map(|place| place.addr());
       assert_eq!(last, [0x103, 0x104]);
-      for count in [0, 1, MOST_ARGS + 1] {
+      for count in [0, 1, ARGUMENT_LIMIT + 1] {
          assert!(Args::new(count, None).is_err(), "{count}");
       }
    }
 
    #[test]
    fn only_the_wanted_scope_is_ours() {
-      let mut all = [0; MOST_ARGS];
+      let mut all = [0; ARGUMENT_LIMIT];
       all[3] = 0xAB02;
       let ours = |arg, value| {
          let args = Args::new(5, Some(Scope { arg, value }));

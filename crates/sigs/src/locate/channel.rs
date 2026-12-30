@@ -6,7 +6,6 @@ use crate::{
       Body,
       CodeMap,
       Func,
-      FuncList,
       Isa,
       Native,
       Op,
@@ -19,7 +18,7 @@ use crate::{
          Val,
       },
    },
-   locate::CodePatch,
+   locate::PatchOfCode,
    pick::Pick,
 };
 
@@ -31,18 +30,18 @@ pub use row::{
    Naming,
    PaintArgs,
    RowState,
-   StartSlot,
+   SlotAtStart,
    channel_row,
-   channel_row_start,
+   start_of_channel_row,
 };
 pub(crate) use toolbar::inline_move;
 pub use toolbar::{
-   ChannelToolbar,
-   channel_toolbar,
+   ToolbarOfChannel,
+   toolbar_of_channel,
 };
 
-const SIDEBAR_RESIZE: &[u8] = b"sidebar_resize::SidebarResize";
-const SIDEBAR_HANDLE_ID: &[u8] = b"channel-sidebar-resize";
+const RESIZE_SIDEBAR: &[u8] = b"sidebar_resize::SidebarResize";
+const SIDEBAR_GRIP: &[u8] = b"channel-sidebar-resize";
 const SMALL: usize = 0x60;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -59,18 +58,18 @@ pub struct ChannelColumn {
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ResizeGate {
    Call { covered: usize, site: usize },
-   Field(CodePatch),
+   Field(PatchOfCode),
 }
 
 pub fn channel_column(ix: &CodeMap<'_>) -> Found<ChannelColumn> {
    let width = width_getter(ix)?;
    let (publishes, columns) = width_callers(ix, &width);
    let publish = publishes.into_iter().single("sidebar width publish")?;
-   let column = columns.into_iter().single("sidebar column width")?;
+   let column = columns.into_iter().single("width of the sidebar")?;
    let steps = column.steps();
    let reads_width = |step: &&Step| {
       let callee = step.op.callee();
-      callee.and_then(|callee| column.through_outlined(callee)) == Some(width.start)
+      callee.and_then(|callee| column.past_split_parts(callee)) == Some(width.start)
    };
    let column_at = steps.iter().find(reads_width);
    let column_at = column_at.ok_or_else(|| format!("{column:?} never calls the sidebar width"))?;
@@ -81,7 +80,7 @@ pub fn channel_column(ix: &CodeMap<'_>) -> Found<ChannelColumn> {
    let rail = rail.ok_or_else(|| format!("{column:?} calls nothing after the sidebar width"))?;
    if ix.func(rail)?.size() > SMALL {
       return Err(format!(
-         "the sidebar rail width {rail:#x} is no small function"
+         "the width of the sidebar rail comes from {rail:#x}, which is too big"
       ));
    }
    let (workspace_site, gate) = match inlined_publish(ix, publish.start, width.start)? {
@@ -100,7 +99,7 @@ pub fn channel_column(ix: &CodeMap<'_>) -> Found<ChannelColumn> {
 }
 
 fn width_getter<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
-   let named = ix.literal(SIDEBAR_RESIZE);
+   let named = ix.literal(RESIZE_SIDEBAR);
    let thin = named.iter().filter(|func| func.size() <= SMALL / 4);
    let through = thin.flat_map(|func| func.callers().starts());
    let reads = ix.funcs(through.chain(named.starts()));
@@ -121,23 +120,23 @@ fn width_getter<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    } else {
       named.filter(is_shared)
    };
-   widths.one("sidebar width getter")
+   widths.one("reading the width of the sidebar")
 }
 
 fn callees(func: &Func<'_>) -> Vec<usize> {
-   let steps = func.flat_steps().into_iter();
+   let steps = func.plain_steps().into_iter();
    steps.filter_map(|step| step.op.callee()).collect()
 }
 
 fn straight(func: &Func<'_>) -> bool {
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    let turns = |step: &Step| matches!(step.op, Op::Fork(_) | Op::Jump(_));
    steps.last().is_some_and(|step| step.op == Op::Ret) && !steps.iter().any(turns)
 }
 
 fn width_callers<'ix>(ix: &CodeMap<'_>, width: &Func<'ix>) -> (Vec<Func<'ix>>, Vec<Func<'ix>>) {
    let callers = width.callers().filter(|func| func.size() <= SMALL);
-   let publishes = |func: &Func<'_>| publishes_width(ix, func.flat_steps(), width.start).is_some();
+   let publishes = |func: &Func<'_>| publishes_width(ix, func.plain_steps(), width.start).is_some();
    callers.into_iter().partition(publishes)
 }
 
@@ -160,7 +159,7 @@ fn publishes_width(ix: &CodeMap<'_>, steps: Vec<Step>, width: usize) -> Option<u
 }
 
 fn handle_id_load(ix: &CodeMap<'_>) -> Found<usize> {
-   ix.text_uses(SIDEBAR_HANDLE_ID)
+   ix.text_uses(SIDEBAR_GRIP)
       .single("load of the sidebar handle id")
 }
 
@@ -183,7 +182,7 @@ fn inlined_publish(
       .single("sidebar width call in the workspace")?;
    let published = publishes_width(ix, steps.clone(), width)
       .ok_or_else(|| format!("{render:?} reads the width at {site:#x} but never publishes it"))?;
-   let gate = field_gate(ix, &steps, published)
+   let gate = gate_by_field(ix, &steps, published)
       .ok_or_else(|| format!("no sidebar handle flag is tested after {published:#x}"))??;
    Ok(Some((site, ResizeGate::Field(gate))))
 }
@@ -192,7 +191,7 @@ fn covered(ix: &CodeMap<'_>, publish: usize) -> Found<ResizeGate> {
    const REACH: usize = 0x400;
    let around = |site: usize| {
       ix.function(site)
-         .ok_or_else(|| format!("{site:#x} for the sidebar handle is in no function"))
+         .ok_or_else(|| format!("the sidebar handle at {site:#x} belongs to no function"))
    };
    let mut load = handle_id_load(ix)?;
    let mut render = around(load)?;
@@ -203,63 +202,65 @@ fn covered(ix: &CodeMap<'_>, publish: usize) -> Found<ResizeGate> {
    }
    let steps = render.steps();
    let calls = steps.iter().filter_map(|step| {
-      let callee = render.through_outlined(step.op.callee()?)?;
+      let callee = render.past_split_parts(step.op.callee()?)?;
       Some((step.at, callee))
    });
    let mut calls = calls.skip_while(|&(_, callee)| callee != publish);
    let (published, _) = calls
       .next()
-      .ok_or_else(|| format!("{render:?} loads the sidebar handle id but never publishes"))?;
-   if let Some(patch) = field_gate(ix, &steps, published) {
+      .ok_or_else(|| format!("{render:?} knows the sidebar handle, but tells nobody"))?;
+   if let Some(patch) = gate_by_field(ix, &steps, published) {
       return patch.map(ResizeGate::Field);
    }
-   let (site, covered) = calls
-      .next()
-      .ok_or("nothing is called after the sidebar width publish")?;
+   let next = calls.next();
+   let (site, covered) = next.ok_or("after the sidebar's width is told, nothing else runs")?;
    if !(site..site + REACH).contains(&load) {
       return Err(format!(
-         "the sidebar handle id loads at {load:#x}, not just past {site:#x}"
+         "{load:#x} reads the id of the sidebar handle, too far from {site:#x}"
       ));
    }
-   let callers = ix.func(covered)?.callers();
-   let in_render = |caller: &Func<'_>| {
-      let outer = caller.callers().starts();
-      caller.start == render.start || outer == [render.start]
-   };
-   let is_shared = |callers: &FuncList<'_>| !callers.iter().all(in_render);
-   if !matches!(ix.isa, Isa::X86_64 { .. }) && is_shared(&callers) {
-      return Err(format!(
-         "{} functions ask the sidebar handle gate {covered:#x}",
-         callers.len()
-      ));
+   let gate = ix.func(covered)?;
+   if ix.isa == Isa::Aarch64 {
+      let askers = gate.callers();
+      let in_render =
+         |func: &Func<'_>| func.start == render.start || func.callers().starts() == [render.start];
+      if !askers.iter().all(in_render) {
+         return Err(format!(
+            "{} functions ask the sidebar handle gate {covered:#x}",
+            askers.len()
+         ));
+      }
    }
    Ok(ResizeGate::Call { covered, site })
 }
 
 fn kept_frame(isa: Isa, steps: &[Step]) -> Reg {
    let sp = isa.sp();
-   let points_down = matches!(isa, Isa::X86_64 { .. });
-   let frame = steps.iter().find_map(|step| {
+   let mut frames = steps.iter().filter_map(|step| {
       match step.op {
          Op::Move { dst, src } if src == sp => Some(dst),
-         Op::Offset { reg, base, .. } if points_down && base == sp => Some(reg),
+         Op::Offset { reg, base, .. } if base == sp && isa != Isa::Aarch64 => Some(reg),
          _ => None,
       }
    });
+   let Some(frame) = frames.next() else {
+      return sp;
+   };
    let restores = |step: &Step| {
-      let mut loads = step.op.loads();
-      loads.any(|(_, from)| from.base == sp) || matches!(step.native, Native::X86(Mnemonic::Pop))
+      let popped = matches!(step.native, Native::X86(Mnemonic::Pop));
+      popped || step.op.loads().any(|(_, from)| from.base == sp)
    };
-   let is_kept = |&reg: &Reg| {
-      let writes = steps
-         .iter()
-         .filter(|step| step.sets(reg) && !restores(step));
-      writes.count() == 1
-   };
-   frame.filter(is_kept).unwrap_or(sp)
+   let mut writes = steps
+      .iter()
+      .filter(|step| step.sets(frame) && !restores(step));
+   if writes.by_ref().take(2).count() == 1 {
+      frame
+   } else {
+      sp
+   }
 }
 
-fn field_gate(ix: &CodeMap<'_>, steps: &[Step], published: usize) -> Option<Found<CodePatch>> {
+fn gate_by_field(ix: &CodeMap<'_>, steps: &[Step], published: usize) -> Option<Found<PatchOfCode>> {
    const REACH: usize = 6;
    let frame = [ix.isa.sp(), kept_frame(ix.isa, steps)];
    let compares = matches!(ix.isa, Isa::X86_64 { .. });
@@ -284,7 +285,7 @@ fn field_gate(ix: &CodeMap<'_>, steps: &[Step], published: usize) -> Option<Foun
             return never_equal(ix, &next[at], branch);
          }
          let set = 0x5280_0020 | u32::from(held);
-         CodePatch::at(ix, load, &set.to_le_bytes())
+         PatchOfCode::at(ix, load, &set.to_le_bytes())
       }),
    )
 }
@@ -306,18 +307,18 @@ fn loaded_flag(steps: &[Step], frame: [Reg; 2], flag: isize) -> Found<(Reg, usiz
    };
    let mut before = steps[at.saturating_sub(REACH)..at].iter().rev();
    let load = before.find(reads_flag);
-   let load = load.ok_or("the sidebar handle flag is no byte the render loaded")?;
+   let load = load.ok_or("the render reads no byte that says whether the sidebar handle shows")?;
    Ok((held, load.at))
 }
 
-fn never_equal(ix: &CodeMap<'_>, compare: &Step, branch: &Step) -> Found<CodePatch> {
+fn never_equal(ix: &CodeMap<'_>, compare: &Step, branch: &Step) -> Found<PatchOfCode> {
    const CMP_BYTE: u8 = 0x80;
    const NO_FLAG: u8 = 2;
    if !matches!(branch.native, Native::X86(Mnemonic::Je | Mnemonic::Jne)) {
-      return Err(format!("the branch {:#x} is no je or jne", branch.at));
+      return Err(format!("{:#x} should be a je or jne", branch.at));
    }
    let code = ix.image.read(compare.at, usize::from(compare.len));
-   let code = code.ok_or_else(|| format!("{:#x} is unmapped", compare.at))?;
+   let code = code.ok_or_else(|| format!("there's no code at {:#x}", compare.at))?;
    let is_prefix = |byte: &&u8| **byte & 0xF0 == 0x40;
    let opcode = code.iter().find(|byte| !is_prefix(byte));
    if opcode != Some(&CMP_BYTE) || code.last() != Some(&0) {
@@ -326,5 +327,5 @@ fn never_equal(ix: &CodeMap<'_>, compare: &Step, branch: &Step) -> Found<CodePat
          compare.at
       ));
    }
-   CodePatch::at(ix, compare.end() - 1, &[NO_FLAG])
+   PatchOfCode::at(ix, compare.end() - 1, &[NO_FLAG])
 }

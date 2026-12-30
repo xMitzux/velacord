@@ -1,4 +1,4 @@
-use phoenix_runtime::MenuTarget;
+use phoenix_runtime::WhereInMenu;
 use plugin_harness::{
    App,
    Message,
@@ -17,7 +17,7 @@ fn without_embed() -> Message {
 
 fn press(app: &App, message: &Message, status: u16, flags_sent: u64) -> Vec<String> {
    app.returns("PATCH /channels/500/messages/900", status);
-   app.row(MenuTarget::Message).press(message);
+   app.row(WhereInMenu::Message).press(message);
    let request = format!("PATCH /channels/500/messages/900 {{\"flags\":{flags_sent}}}");
    assert_eq!(app.requests(), [request]);
    app.toasts()
@@ -26,7 +26,7 @@ fn press(app: &App, message: &Message, status: u16, flags_sent: u64) -> Vec<Stri
 #[test]
 fn shows_only_where_embeds_can_change() {
    with_plugin(|app| {
-      let row = app.row(MenuTarget::Message);
+      let row = app.row(WhereInMenu::Message);
       assert!(row.shows_on(&with_embed()) && row.shows_on(&without_embed()));
       assert!(!row.shows_on(&Message::new(902)));
    });
@@ -53,6 +53,8 @@ fn shows_suppressed_embeds_again() {
 fn says_when_permission_is_missing() {
    with_plugin(|app| {
       let toasts = press(app, &with_embed(), 403, SUPPRESSED);
-      assert_eq!(toasts, ["Could not update embeds (missing permission)"]);
+      assert_eq!(toasts, [
+         "The embeds stayed as they were (missing permission)"
+      ]);
    });
 }

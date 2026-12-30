@@ -40,7 +40,7 @@ pub struct Line {
 }
 
 #[must_use]
-pub fn url_encoded(text: &str) -> String {
+pub fn as_url_part(text: &str) -> String {
    let mut encoded = String::with_capacity(text.len());
    for byte in text.bytes() {
       match byte {
@@ -57,7 +57,7 @@ pub fn url_encoded(text: &str) -> String {
 pub fn redact(secrets: impl IntoIterator<Item = String>) {
    let secrets = secrets.into_iter().filter(|secret| !secret.is_empty());
    let mut hidden = secrets
-      .flat_map(|secret| [url_encoded(&secret), secret])
+      .flat_map(|secret| [as_url_part(&secret), secret])
       .collect::<Vec<_>>();
    hidden.dedup();
    *held(&SECRETS) = hidden;
@@ -182,6 +182,6 @@ mod tests {
          log(Level::Info, &at.to_string());
       }
       assert_eq!(lines().len(), KEPT);
-      assert_eq!(url_encoded("a/ö (1)~"), "a%2F%C3%B6%20(1)~");
+      assert_eq!(as_url_part("a/ö (1)~"), "a%2F%C3%B6%20(1)~");
    }
 }

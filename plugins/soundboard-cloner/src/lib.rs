@@ -1,27 +1,20 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
+   ToJson,
    Tree,
    app,
+   coding,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
-   rest::{
-      self,
-      Method,
-   },
+   past,
+   rest,
+   rest::Method,
    screen,
    web,
 };
@@ -31,11 +24,8 @@ const MANAGE_EXPRESSIONS: u64 = 1 << 30;
 const CREATE_EXPRESSIONS: u64 = 1 << 43;
 const MOST_SOUND_BYTES: usize = 512 * 1024;
 const PAUSE_MS: u32 = 1200;
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
+velacord_sdk::memory! {
+   BUSY: bool;
 }
 
 #[derive(Clone)]
@@ -74,63 +64,12 @@ impl Failure {
    }
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let joined = chunk.iter().enumerate().fold(0u32, |acc, (at, byte)| {
-         acc | (u32::from(*byte) << (16 - 8 * at))
-      });
-      for at in 0..4 {
-         if at <= chunk.len() {
-            out.push(char::from(
-               BASE64[((joined >> (18 - 6 * at)) & 0x3F) as usize],
-            ));
-         } else {
-            out.push('=');
-         }
-      }
-   }
-   out
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
-fn number(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value
-      .as_id()
-      .or_else(|| value.as_text().and_then(|text| text.parse().ok()))
-}
-
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
 async fn sounds_of(guild: u64) -> Result<Vec<Sound>, &'static str> {
    let response = rest::get(format!("/guilds/{guild}/soundboard-sounds"))
       .await
       .map_err(|_| "Couldn't reach Discord to load the sounds")?;
    if !(200..300).contains(&response.status) {
-      return Err("Couldn't load this server's sounds");
+      return Err("The sounds of this server didn't load");
    }
    let body = response
       .body
@@ -142,10 +81,10 @@ async fn sounds_of(guild: u64) -> Result<Vec<Sound>, &'static str> {
       .into_iter()
       .filter_map(|item| {
          Some(Sound {
-            id:         number(item.at("sound_id"))?,
+            id:         item.id("sound_id")?,
             name:       item.text("name")?,
             volume:     item.number("volume").unwrap_or(1.0),
-            emoji_id:   number(item.at("emoji_id")),
+            emoji_id:   item.id("emoji_id"),
             emoji_name: item.text("emoji_name").filter(|name| !name.is_empty()),
          })
       })
@@ -155,11 +94,11 @@ async fn sounds_of(guild: u64) -> Result<Vec<Sound>, &'static str> {
 fn permissions(roles: &Tree, member_roles: &[u64], guild: u64) -> u64 {
    let mut perms = 0;
    for role in roles.items() {
-      let Some(id) = number(role.at("id")) else {
+      let Some(id) = role.id("id") else {
          continue;
       };
       if id == guild || member_roles.contains(&id) {
-         perms |= number(role.at("permissions")).unwrap_or(0);
+         perms |= role.id("permissions").unwrap_or(0);
       }
    }
    perms
@@ -178,15 +117,15 @@ async fn my_roles(me: u64) -> HashMap<u64, Vec<u64>> {
       .rows
       .iter()
       .filter_map(|row| {
-         let key = text_of(row.first())?;
+         let key = row.any_text(0)?;
          let guild = key
             .split(':')
             .next()?
             .trim_start_matches('0')
             .parse()
             .ok()?;
-         let roles = text_of(row.get(1))
-            .and_then(|text| Tree::parse(&text))
+         let roles = row
+            .tree(1)
             .map(|list| {
                list
                   .items()
@@ -222,18 +161,20 @@ async fn target_servers(source: u64) -> Vec<Server> {
       .rows
       .iter()
       .filter_map(|row| {
-         let id: u64 = text_of(row.first())?.trim_start_matches('0').parse().ok()?;
+         let id: u64 = row.any_text(0)?.trim_start_matches('0').parse().ok()?;
          if id == source {
             return None;
          }
-         let name = text_of(row.get(1))
-            .or_else(|| text_of(row.get(2)))
+         let name = row
+            .any_text(1)
+            .or_else(|| row.any_text(2))
             .filter(|name| !name.is_empty())?;
-         let owner = text_of(row.get(3))
-            .or_else(|| text_of(row.get(4)))
+         let owner = row
+            .any_text(3)
+            .or_else(|| row.any_text(4))
             .and_then(|owner| owner.parse::<u64>().ok());
          let allowed = owner == Some(me) || {
-            let roles = text_of(row.get(5)).and_then(|text| Tree::parse(&text));
+            let roles = row.tree(5);
             match roles {
                Some(roles) if !roles.items().is_empty() => {
                   let mine = roles_by_guild.get(&id).cloned().unwrap_or_default();
@@ -292,14 +233,14 @@ async fn upload(target: u64, sound: &Sound) -> Result<(), Failure> {
    let (bytes, kind) = download(sound.id).await?;
    let mut body = format!(
       "{{\"name\":{},\"sound\":\"data:{kind};base64,{}\",\"volume\":{}",
-      quoted(&sound.name),
-      encode_base64(&bytes),
+      sound.name.to_json(),
+      coding::base64(&bytes),
       sound.volume.clamp(0.0, 1.0)
    );
    if let Some(emoji) = sound.emoji_id {
       body.push_str(&format!(",\"emoji_id\":\"{emoji}\""));
    } else if let Some(name) = sound.emoji_name.as_deref() {
-      body.push_str(&format!(",\"emoji_name\":{}", quoted(name)));
+      body.push_str(&format!(",\"emoji_name\":{}", name.to_json()));
    }
    body.push('}');
    for _ in 0..2 {
@@ -342,11 +283,7 @@ async fn upload(target: u64, sound: &Sound) -> Result<(), Failure> {
 }
 
 fn row(label: impl Into<String>) -> Choice {
-   Choice {
-      label:  label.into(),
-      icon:   None,
-      danger: false,
-   }
+   Choice::new(label.into())
 }
 
 fn plural(count: usize) -> String {
@@ -456,18 +393,8 @@ struct SoundboardCloner;
 )]
 impl Plugin for SoundboardCloner {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, On::Guild, &Row {
-         face:       Choice {
-            label:  "Copy soundboard sounds".to_owned(),
-            icon:   Some(Icon::Named("Copy".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      })
-      .map_err(|_| "Couldn't add the Copy soundboard sounds row")?;
-      ACTION.set(Some(action));
+      menus::add(0u32, On::Guild, &Row::new("Copy soundboard sounds", "Copy"))
+         .needed("Couldn't add the Copy soundboard sounds row")?;
       Ok(())
    }
 

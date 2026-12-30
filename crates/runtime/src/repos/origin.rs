@@ -34,7 +34,7 @@ impl Origins {
          None => self.sources.remove(name),
       };
       if let Err(error) = disk::write(&self.file, &self.sources) {
-         log::error!("recording where {name} came from: {error}");
+         log::error!("noting where {name} is from failed: {error}");
       }
    }
 }

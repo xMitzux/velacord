@@ -134,6 +134,6 @@ pub(super) fn factor(ix: &CodeMap<'_>, step: &Step) -> Option<u64> {
 }
 
 pub(super) fn factors(ix: &CodeMap<'_>, func: &Func<'_>) -> HashSet<u64> {
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    steps.iter().filter_map(|step| factor(ix, step)).collect()
 }

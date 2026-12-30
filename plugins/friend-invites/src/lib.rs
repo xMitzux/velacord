@@ -1,43 +1,24 @@
-mod clock;
-
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    app,
+   clock,
+   commands,
    commands::{
-      self,
       Branch,
       Call,
-      Command,
-      Form,
-      Step,
+      Slash,
+      step,
    },
    menus::Choice,
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
    screen,
-};
-
-use crate::clock::{
-   full,
-   iso_ms,
 };
 
 const PATH: &str = "/users/@me/invites";
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
-
 fn leaf(name: &str, description: &str) -> Branch {
-   Branch::Step(Step {
-      name:   name.to_owned(),
-      about:  description.to_owned(),
-      fields: Vec::new(),
-   })
+   step(name, description, Vec::new())
 }
 
 fn link(code: &str) -> String {
@@ -54,10 +35,10 @@ fn describe(invite: &Tree) -> Option<String> {
    };
    let ends = invite
       .text("expires_at")
-      .and_then(|at| iso_ms(&at))
+      .and_then(|at| clock::read(&at))
       .map_or_else(
          || "never expires".to_owned(),
-         |at| format!("expires {}", full(at)),
+         |at| format!("expires {}", clock::long_stamp(at)),
       );
    Some(format!("<{}> · {used} · {ends}", link(&code)))
 }
@@ -143,18 +124,7 @@ async fn revoke() -> commands::Answer {
          "Links you shared will stop working. People who already added you stay your friends."
             .to_owned(),
       ),
-      vec![
-         Choice {
-            label:  "Delete them".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Keep them".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      vec![Choice::new("Delete them").risky(), Choice::new("Keep them")],
    )
    .await;
    if picked != Some(0) {
@@ -190,23 +160,16 @@ struct FriendInvites;
 )]
 impl Plugin for FriendInvites {
    async fn start() -> Result<(), String> {
-      let shape = Form::Branches(vec![
-         leaf(
-            "create",
-            "Make a link people can use to add you as a friend",
-         ),
-         leaf("list", "Show your friend invite links"),
-         leaf("revoke", "Delete all your friend invite links"),
-      ]);
-      let command = commands::add(
-         0u32,
-         "friendinvite",
-         "Make, list or delete friend invite links",
-         None,
-         &shape,
-      )
-      .map_err(|err| format!("no /friendinvite: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("friendinvite", "Make, list or delete friend invite links")
+         .splits([
+            leaf(
+               "create",
+               "Make a link people can use to add you as a friend",
+            ),
+            leaf("list", "Show your friend invite links"),
+            leaf("revoke", "Delete all your friend invite links"),
+         ])
+         .needed(0u32)?;
       Ok(())
    }
 

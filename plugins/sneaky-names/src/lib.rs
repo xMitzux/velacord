@@ -1,24 +1,19 @@
-mod cache;
 mod fold;
 mod marks;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
    lists::Which,
    marks::{
       Drawing,
       Place,
    },
+   past,
 };
 
 const AMBER: u32 = 0xFFF0_A020;
@@ -31,33 +26,18 @@ enum Hook {
    Members,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "hidden",
-      title = "Hidden and reversed characters",
-      about = "Mark names with invisible characters or characters that flip the text direction",
-      usual = true
-   )]
-   hidden: bool,
-   #[option(
-      key = "mixed",
-      title = "Mixed alphabets",
-      about = "Mark names that slip Cyrillic or Greek letters into a Latin word, like a Cyrillic a in Pаypal",
-      usual = true
-   )]
-   mixed:  bool,
-   #[option(
-      key = "lists",
-      title = "Also in member and DM lists",
-      about = "Show the mark in the member list and your DM list, not only in chat",
-      usual = true
-   )]
-   lists:  bool,
-}
+velacord_sdk::options! {
+   hidden = switch(on),
+      "Hidden and reversed characters",
+      "Mark names with invisible characters or characters that flip the text direction";
 
-thread_local! {
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   mixed = switch(on),
+      "Mixed alphabets",
+      "Mark names that slip Cyrillic or Greek letters into a Latin word, like a Cyrillic a in Pаypal";
+
+   lists = switch(on),
+      "Also in member and DM lists",
+      "Show the mark in the member list and your DM list, not only in chat";
 }
 
 fn verdict(name: &str, options: &Options) -> Option<(&'static str, u32)> {
@@ -84,36 +64,25 @@ fn judge(user: u64, names: &[Option<String>], options: &Options) -> Option<(u64,
       .map(|(text, color)| (user, text.to_owned(), color))
 }
 
-fn raw(json: &Tree, key: &str) -> Option<String> {
-   json.field(key)?.as_text().filter(|text| !text.is_empty())
-}
-
 async fn scan_cache(options: &Options) {
-   let users = cache::rows(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM users",
-      Vec::new(),
-   )
+   let users = past::rows("SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM users", Vec::new())
    .await;
    let mut found = users
       .iter()
       .filter_map(|row| {
-         let user = cache::cell_text(row.first())?.parse::<u64>().ok()?;
-         judge(
-            user,
-            &[cache::cell_text(row.get(1)), cache::cell_text(row.get(2))],
-            options,
-         )
+         let user = row.number::<u64>(0)?;
+         judge(user, &[row.text(1), row.text(2)], options)
       })
       .collect::<Vec<_>>();
-   let nicks = cache::rows(
+   let nicks = past::rows(
       "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.nick') FROM members \
        WHERE json_extract(CAST(v AS TEXT), '$.nick') IS NOT NULL",
       Vec::new(),
    )
    .await;
    found.extend(nicks.iter().filter_map(|row| {
-      let user = cache::cell_text(row.first())?.parse::<u64>().ok()?;
-      judge(user, &[cache::cell_text(row.get(1))], options)
+      let user = row.number::<u64>(0)?;
+      judge(user, &[row.text(1)], options)
    }));
    marks::set_many(found);
 }
@@ -144,19 +113,11 @@ impl Plugin for SneakyNames {
          Some(Place::AuthorName.name()),
          &lists(options.lists),
       );
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Messages, Event::MessageCreate.name()),
          (Hook::Members, "GUILD_MEMBER_ADD"),
          (Hook::Members, Event::GuildMemberUpdate.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => app::note(&format!("sneaky-names: no {event} events: {}", err.name())),
-         }
-      }
-      HOOKS.set(hooks);
+      ]);
       scan_cache(&options).await;
       Ok(())
    }
@@ -168,13 +129,8 @@ impl Plugin for SneakyNames {
    async fn heard(tag: Hook, payload: &Heard) {
       let json = payload;
       let (user, nick) = match tag {
-         Hook::Messages => {
-            (
-               json.at("author"),
-               json.at("member").and_then(|member| raw(&member, "nick")),
-            )
-         },
-         _ => (json.at("user"), raw(&json, "nick")),
+         Hook::Messages => (json.at("author"), json.word("member/nick")),
+         _ => (json.at("user"), json.word("nick")),
       };
       let Some(user) = user else {
          return;
@@ -188,7 +144,7 @@ impl Plugin for SneakyNames {
       let options = Options::load();
       if let Some((user, text, color)) = judge(
          id,
-         &[raw(&user, "global_name"), raw(&user, "username"), nick],
+         &[user.word("global_name"), user.word("username"), nick],
          &options,
       ) {
          marks::set(user, &text, color);

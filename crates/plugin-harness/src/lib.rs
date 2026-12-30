@@ -45,8 +45,8 @@ pub use message::{
 };
 pub use page::Page;
 pub use server::{
+   log_on,
    serve,
-   sign_in,
 };
 pub use session::{
    Session,

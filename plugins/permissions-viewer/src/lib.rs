@@ -1,25 +1,22 @@
 mod cache;
-mod clock;
 mod lines;
 mod names;
 mod rights;
 mod sections;
 mod server;
 
-use std::cell::RefCell;
-
 use cache::{
    Author,
    Rules,
-   author_of,
    big,
    load,
    pad,
    roles_of,
-   row_value,
    rules,
    unpad,
    username,
+   value_of_row,
+   who_wrote,
 };
 use lines::Lines;
 use names::{
@@ -36,29 +33,25 @@ use sections::{
    build_sections,
 };
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Trouble,
    app,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
+   menus,
    menus::{
-      self,
       Choice,
       Entry,
       Menu,
       On,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   screen,
+   screen::Shown,
    view::{
       Align,
       Badge,
@@ -97,28 +90,19 @@ struct Page {
    text:     String,
 }
 
-thread_local! {
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static MENU: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-   static SECTION: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static LINES: RefCell<Lines> = RefCell::new(Lines::default());
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
+   MENU: Vec<Entry>;
+   SECTION: Option<Marker>;
+   LINES: Lines;
 }
 
 const fn stack(gap: Gap, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wraps: false,
-   }
+   Stack::new(gap, align)
 }
 
 fn row(label: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   Some(Icon::Named("PaperLock".to_owned())),
-      danger: false,
-   }
+   Choice::new(label).icon("PaperLock")
 }
 
 fn is_for_people(reason: &str) -> bool {
@@ -132,11 +116,7 @@ fn node(component: &Part) -> Result<Node, String> {
 fn colored(value: &str, style: Lettering, color: Option<u32>) -> Result<Node, String> {
    Node::new(
       u32::from(Hook::Section),
-      &Part::Words(Words {
-         text: value.to_owned(),
-         lettering: style,
-         color,
-      }),
+      &Part::from(Words::new(value, style).tinted(color)),
    )
    .map_err(|err| err.name().to_owned())
 }
@@ -185,11 +165,7 @@ fn section_card(section: &Section) -> Result<Node, String> {
       Ok::<Node, String>(fallback)
    })?;
    if !section.chips.is_empty() {
-      let chips = node(&Part::Row(Stack {
-         gap:   Gap::Tiny,
-         align: Align::Middle,
-         wraps: true,
-      }))?;
+      let chips = node(&Part::Row(Stack::new(Gap::Tiny, Align::Middle).wrapping()))?;
       for role in &section.chips {
          let chip = Node::new(
             u32::from(Hook::Section),
@@ -230,13 +206,7 @@ fn open(title: &str, sections: &[Section]) -> Result<(), String> {
    let actions = node(&Part::Row(stack(Gap::Small, Align::Middle)))?;
    let button = Node::new(
       u32::from(Hook::Copy),
-      &Part::Button(Button {
-         label:    "Copy".to_owned(),
-         icon:     None,
-         look:     ButtonLook::Second,
-         active:   false,
-         disabled: false,
-      }),
+      &Part::from(Button::new("Copy", ButtonLook::Second)),
    )
    .map_err(failed)?;
    actions.put(&button, None);
@@ -357,7 +327,7 @@ async fn show_channel(channel_id: u64) {
          let mut sections = overwrite_sections(&rules).await;
          if sections.is_empty() {
             sections.push(Section {
-               text: "No permissions to display".to_owned(),
+               text: "There's nothing to show here".to_owned(),
                accent: Some(BLUE),
                ..Default::default()
             });
@@ -398,7 +368,7 @@ async fn author(message: &Message) -> Option<Author> {
    if shown.is_some() {
       return shown;
    }
-   author_of(message.id("id")?)
+   who_wrote(message.id("id")?)
       .await
       .inspect_err(|err| app::warn(&format!("permissions-viewer: author of a message: {err}")))
       .ok()?
@@ -414,27 +384,16 @@ struct PermissionsViewer;
 )]
 impl Plugin for PermissionsViewer {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       row("View Permissions"),
-         order:      0,
-         asks_first: false,
-         children:   vec![],
-      })?;
-      ACTION.set(Some(action));
+      menus::keep(0u32, Menu::Message, Row::of(row("View Permissions")))?;
       for (hook, target, place) in [
          (Hook::Channel, On::Channel, "channel"),
          (Hook::Server, On::Guild, "server"),
       ] {
-         match menus::add(u32::from(hook), target, &Row {
-            face:       row("View Permissions"),
-            order:      0,
-            asks_first: false,
-            children:   vec![],
-         }) {
+         match menus::add(u32::from(hook), target, &Row::of(row("View Permissions"))) {
             Ok(menu) => MENU.with_borrow_mut(|menus| menus.push(menu)),
             Err(err) => {
                app::note(&format!(
-                  "permissions-viewer: no {place} menu row: {}",
+                  "permissions-viewer: the menu of {place} stays without its row: {}",
                   err.name()
                ));
             },
@@ -496,14 +455,7 @@ impl Plugin for PermissionsViewer {
       if load {
          app::later(u32::from(Hook::Section), user);
       }
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    text?,
-            color:   None,
-            symbols: vec![],
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(text?, None))
    }
 
    async fn later(_tag: u32, user: u64) {

@@ -11,9 +11,9 @@ use phoenix_runtime::arguments::{
 };
 use phoenix_sigs::locate::commands::{
    Bound,
-   CHOICE_INTEGER,
    CommandChoices,
-   OptionLayout,
+   OptionShape,
+   WHOLE_CHOICE,
 };
 
 use super::suggestions;
@@ -22,8 +22,8 @@ use crate::{
       Heap,
       Parts,
       WORD,
+      glance_at_text,
       peek,
-      peek_text,
       put_word,
    },
    os,
@@ -77,26 +77,28 @@ impl Trust {
 }
 
 pub fn newest(choices: &CommandChoices, list: usize) -> Option<usize> {
+   let word = |at: usize| peek(at).map(|[word]| word);
    let list = if choices.list.indirect {
-      let [behind] = peek(list)?;
-      behind
+      word(list)?
    } else {
       list
    };
-   let [first] = peek(list.checked_add(choices.list.first_at)?)?;
-   let [count] = peek(list.checked_add(choices.list.len_at)?)?;
-   if first == 0 || !first.is_multiple_of(WORD) || !(1..=MOST).contains(&count) {
-      return None;
-   }
-   let newest = first.checked_add((count - 1).checked_mul(choices.option.size)?)?;
-   os::read_memory(newest, choices.option.size).map(|_| newest)
+   let first = word(list.checked_add(choices.list.first_at)?)?;
+   let count = word(list.checked_add(choices.list.len_at)?)?;
+   let is_sound = first != 0 && first.is_multiple_of(WORD) && (1..=MOST).contains(&count);
+   let before = count.checked_sub(1).filter(|_| is_sound)?;
+   let size = choices.option.size;
+   let newest = first.checked_add(before.checked_mul(size)?)?;
+   os::copy_from_process(newest, size)
+      .is_some()
+      .then_some(newest)
 }
 
-pub fn has_choices(choices: &CommandChoices, option: usize) -> bool {
+pub fn offers_choices(choices: &CommandChoices, option: usize) -> bool {
    let Some([_, first, count]) = peek(option + choices.option.choices_at) else {
       return false;
    };
-   let is_integer = |[tag]: [usize; 1]| tag as u64 == CHOICE_INTEGER;
+   let is_integer = |[tag]: [usize; 1]| tag as u64 == WHOLE_CHOICE;
    first != 0
       && (1..=suggestions::MOST).contains(&count)
       && peek(first + choices.choice.value_at).is_some_and(is_integer)
@@ -106,7 +108,7 @@ pub fn has_no_choices(choices: &CommandChoices, option: usize) -> bool {
    peek(option + choices.option.choices_at) == Some([0, WORD, 0])
 }
 
-pub unsafe fn limit(heap: Heap, layout: &OptionLayout, option: *mut u8, parameter: &ArgumentRule) {
+pub unsafe fn limit(heap: Heap, layout: &OptionShape, option: *mut u8, parameter: &ArgumentRule) {
    let number = |limit: Option<f64>| limit.map(|limit| limit.to_ne_bytes().to_vec());
    let length = |limit: Option<u32>| limit.map(|limit| limit.to_ne_bytes().to_vec());
    for (bound, value) in [
@@ -150,17 +152,18 @@ pub fn offered(command: &str, parameter: &ArgumentRule) -> Vec<Choice> {
    if !parameter.suggested {
       return parameter.choices.clone();
    }
-   let suggestions = suggestions::list(command, &parameter.name).into_iter();
-   let choices = suggestions.map(|suggestion| {
-      Choice {
-         name:  suggestion.label,
-         value: Value::Text(suggestion.value),
-      }
-   });
-   choices.collect()
+   let mut offered = Vec::new();
+   for suggestion in suggestions::list(command, &parameter.name) {
+      let value = Value::Text(suggestion.value);
+      offered.push(Choice {
+         name: suggestion.label,
+         value,
+      });
+   }
+   offered
 }
 
-fn value(heap: Heap, layout: Option<&OptionLayout>, value: &Value) -> Option<Parts> {
+fn value(heap: Heap, layout: Option<&OptionShape>, value: &Value) -> Option<Parts> {
    let tagged = |tag: u64, bits: u64| {
       Some(Parts {
          cap: usize::try_from(tag).ok()?,
@@ -170,7 +173,7 @@ fn value(heap: Heap, layout: Option<&OptionLayout>, value: &Value) -> Option<Par
    };
    match value {
       Value::Text(text) => heap.text(text),
-      Value::Integer(number) => tagged(CHOICE_INTEGER, number.cast_unsigned()),
+      Value::Integer(number) => tagged(WHOLE_CHOICE, number.cast_unsigned()),
       Value::Number(number) => tagged(layout?.number_tag, number.to_bits()),
       _ => None,
    }
@@ -179,7 +182,7 @@ fn value(heap: Heap, layout: Option<&OptionLayout>, value: &Value) -> Option<Par
 pub unsafe fn list(
    heap: Heap,
    choices: &CommandChoices,
-   layout: Option<&OptionLayout>,
+   layout: Option<&OptionShape>,
    option: *mut u8,
    offered: &[Choice],
 ) {
@@ -225,7 +228,7 @@ mod parsed {
 
    pub const SIZE: usize = 6 * WORD;
    pub const VALUE: usize = 3 * WORD;
-   pub const LONGEST_NAME: usize = 32;
+   pub const LETTERS_PER_NAME: usize = 32;
    pub const LONGEST_TEXT: usize = 4000;
 
    pub const INTEGER: usize = 1 << 63;
@@ -251,12 +254,12 @@ pub fn given(options: usize) -> Vec<Argument> {
 }
 
 fn argument(record: usize) -> Option<Argument> {
-   let name = peek_text(record, parsed::LONGEST_NAME)?;
+   let name = glance_at_text(record, parsed::LETTERS_PER_NAME)?;
    let place = record + parsed::VALUE;
    let [tag, held] = peek(place)?;
    let held = held as u64;
    let value = match tag {
-      ..parsed::INTEGER => Value::Text(peek_text(place, parsed::LONGEST_TEXT)?),
+      ..parsed::INTEGER => Value::Text(glance_at_text(place, parsed::LONGEST_TEXT)?),
       parsed::INTEGER => Value::Integer(held.cast_signed()),
       parsed::NUMBER => Value::Number(f64::from_bits(held)),
       parsed::BOOLEAN => Value::Boolean(held & 0xFF != 0),
@@ -270,7 +273,7 @@ fn argument(record: usize) -> Option<Argument> {
 
 #[cfg(test)]
 mod tests {
-   use phoenix_runtime::arguments::ParameterKind;
+   use phoenix_runtime::arguments::KindOfValue;
    use phoenix_sigs::locate::commands::ListLayout;
 
    use super::{
@@ -284,11 +287,11 @@ mod tests {
       *,
    };
    use crate::host::{
+      nth_word,
       tests::{
          heap,
          open_bytes,
       },
-      word_at,
    };
 
    const OPTION: usize = 0x128;
@@ -342,14 +345,14 @@ mod tests {
       let at = choices.option.choices_at / WORD;
       option[at + 1] = WORD;
       assert!(has_no_choices(&choices, address(&option)));
-      assert!(!has_choices(&choices, address(&option)));
+      assert!(!offers_choices(&choices, address(&option)));
       let mut choice = vec![0_usize; choices.choice.size / WORD];
       choice[choices.choice.value_at / WORD] = 1 << 63;
       option[at..at + 3].copy_from_slice(&[1, address(&choice), 1]);
-      assert!(has_choices(&choices, address(&option)));
+      assert!(offers_choices(&choices, address(&option)));
       assert!(!has_no_choices(&choices, address(&option)));
       choice[choices.choice.value_at / WORD] = 3;
-      assert!(!has_choices(&choices, address(&option)));
+      assert!(!offers_choices(&choices, address(&option)));
    }
 
    #[test]
@@ -377,16 +380,16 @@ mod tests {
          assert_eq!((written.cap, written.len), (5, 3));
          let record = |at: usize| written.start().add(at * choices.choice.size);
          let value = |at: usize| Parts::at(record(at).add(choices.choice.value_at));
-         let named = |at: usize| peek_text(record(at).expose_provenance(), 32);
+         let named = |at: usize| glance_at_text(record(at).expose_provenance(), 32);
          assert_eq!(named(0).as_deref(), Some("one"));
          let text = record(0).add(choices.choice.value_at).expose_provenance();
-         assert_eq!(peek_text(text, 32).as_deref(), Some("first"));
-         assert_eq!(value(1).cap as u64, CHOICE_INTEGER);
+         assert_eq!(glance_at_text(text, 32).as_deref(), Some("first"));
+         assert_eq!(value(1).cap as u64, WHOLE_CHOICE);
          assert_eq!((value(1).ptr as u64).cast_signed(), -2);
          assert_eq!(value(2).cap as u64, bounds().number_tag);
          assert_eq!(value(2).ptr as u64, 0.5_f64.to_bits());
-         assert_eq!(word_at(record(1), 3 * WORD), NOTHING);
-         assert_eq!(word_at(record(1), 6 * WORD), NOTHING);
+         assert_eq!(nth_word(record(1), 3 * WORD), NOTHING);
+         assert_eq!(nth_word(record(1), 6 * WORD), NOTHING);
          list(heap(), &choices, None, place, &offered);
          assert_eq!(Parts::at(place.add(choices.option.choices_at)), written);
          heap().free_text(value(0));
@@ -400,7 +403,7 @@ mod tests {
 
    #[test]
    fn limits_only_fill_empty_places() {
-      let layout = OptionLayout {
+      let layout = OptionShape {
          types_at: 0x40,
          ..bounds()
       };
@@ -408,7 +411,7 @@ mod tests {
       option[9] = align_of::<u16>();
       option[2] = 1;
       option[3] = 77;
-      let mut size = parameter("size", ParameterKind::Number);
+      let mut size = parameter("size", KindOfValue::Number);
       size.floor_value = Some(1.5);
       size.ceiling_value = Some(9.0);
       size.max_chars = Some(12);

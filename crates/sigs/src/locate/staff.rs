@@ -1,8 +1,5 @@
 use std::{
-   collections::{
-      BTreeMap,
-      HashMap,
-   },
+   collections::HashMap,
    fmt,
 };
 
@@ -14,7 +11,6 @@ use crate::{
    index::{
       Body,
       CodeMap,
-      Func,
       Isa,
       Line,
       Native,
@@ -35,29 +31,22 @@ pub struct Staff {
 impl fmt::Display for Staff {
    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
       let StaffSpot { tag, value } = self.field;
-      write!(out, "tag {tag:#x}, value {value:#x}")
+      write!(out, "tag is {tag:#x} and value is {value:#x}")
    }
 }
 
 pub fn staff(ix: &CodeMap<'_>) -> Found<Staff> {
    let mut headers = HashMap::new();
-   let mut readers = BTreeMap::<isize, Vec<Func<'_>>>::new();
-   for func in ix.module("ops/experiments.rs") {
-      for tag in guarded_pairs(ix, &func.body(), &mut headers) {
-         readers.entry(tag).or_default().push(func);
-      }
-   }
-   let most = readers.values().map(Vec::len).max().unwrap_or_default();
-   let (tag, _) = readers
-      .into_iter()
-      .filter(|(_, funcs)| funcs.len() == most)
-      .single("field pair that experiments.rs reads through a guard")?;
-   let tag = usize::try_from(tag).map_err(|_| format!("the staff pair lies at {tag}"))?;
+   let readers = ix.module("ops/experiments.rs").into_iter();
+   let tags = readers.flat_map(|func| guarded_pairs(ix, &func.body(), &mut headers));
+   let tag = tags.modes().into_iter();
+   let tag = tag.single("field pair that experiments.rs reads through a guard")?;
+   let Ok(tag) = usize::try_from(tag) else {
+      return Err(format!("the staff pair lies at {tag}"));
+   };
+   let value = tag + 8;
    Ok(Staff {
-      field: StaffSpot {
-         tag,
-         value: tag + 8,
-      },
+      field: StaffSpot { tag, value },
    })
 }
 

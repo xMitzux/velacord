@@ -18,7 +18,10 @@ use super::{
       SlowMoment,
       SlowPart,
    },
-   session::exec,
+   session::{
+      Call,
+      exec,
+   },
    ui::wait,
 };
 use crate::delays::{
@@ -36,7 +39,7 @@ const SYSTEM: Os = if cfg!(target_os = "macos") {
 
 impl Host for Guest {
    fn me(&mut self) -> Option<u64> {
-      crate::account::current_user()
+      crate::account::person_signed_in()
    }
 
    fn clock(&mut self) -> u64 {
@@ -62,9 +65,7 @@ impl Host for Guest {
 
    fn later(&mut self, tag: u32, about: u64) {
       if let Some(session) = self.session.upgrade() {
-         session.run(Box::new(move |accessor, exports| {
-            Box::pin(async move { exports.plugin.call_later(accessor, tag, about).await })
-         }));
+         session.run(Call::Later { tag, about });
       }
    }
 

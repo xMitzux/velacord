@@ -6,40 +6,40 @@ use base64::{
 };
 
 use super::ApiFault;
-use crate::shared::held;
+use crate::{
+   fetch::Headers,
+   shared::{
+      held,
+      until,
+   },
+};
 
 const MOST: usize = 16;
-const ONLY_THIS_REQUEST: [&str; 8] = [
-   "host",
-   "connection",
-   "accept-encoding",
-   "transfer-encoding",
-   "content-length",
-   "content-type",
-   "x-audit-log-reason",
-   "x-context-properties",
-];
 
-type Headers = Vec<(String, String)>;
+fn belongs_to_one_request(header: &str) -> bool {
+   const TRANSPORT: [&str; 4] = ["host", "connection", "accept-encoding", "transfer-encoding"];
+   const ACTION: [&str; 2] = ["x-context-properties", "x-audit-log-reason"];
+
+   let header = header.to_ascii_lowercase();
+   let known = TRANSPORT.iter().chain(&ACTION);
+   header.starts_with("content-") || known.into_iter().any(|&name| name == header)
+}
 
 #[derive(Clone)]
 struct Session {
-   base:       String,
+   address:    String,
    credential: String,
    headers:    Headers,
 }
 
 impl Session {
    fn from(url: &str, headers: &[(String, String)]) -> Option<Self> {
-      let (base, _) = super::api(url)?;
+      let (address, _) = super::api(url)?;
       let named = |(name, _): &&(String, String)| name.eq_ignore_ascii_case("authorization");
       let (_, credential) = headers.iter().find(named)?;
-      let lasts = |(name, _): &&(String, String)| {
-         let mut others = ONLY_THIS_REQUEST.iter();
-         !others.any(|other| other.eq_ignore_ascii_case(name))
-      };
+      let lasts = |(name, _): &&(String, String)| !belongs_to_one_request(name);
       Some(Self {
-         base:       base.to_owned(),
+         address:    address.to_owned(),
          credential: credential.clone(),
          headers:    headers.iter().filter(lasts).cloned().collect(),
       })
@@ -89,24 +89,23 @@ pub(super) fn remember(url: &str, headers: &[(String, String)]) {
    };
    let mut sessions = held(&SESSIONS);
    if sessions.oldest_first.is_empty() {
-      log::info!("discord: API session found at {}", session.base);
+      log::info!("requests: Discord's session is at {}", session.address);
    }
    sessions.keep(session);
 }
 
 #[must_use]
-pub fn signed_in() -> bool {
+pub fn has_login() -> bool {
    !held(&SESSIONS).oldest_first.is_empty()
 }
 
 #[must_use]
 pub fn token_of(credential: &str, user: u64) -> bool {
    let token = credential.strip_prefix("Bot ").unwrap_or(credential);
-   let owner = token.split('.').next().unwrap_or(token);
-   owner.trim_end_matches('=') == STANDARD_NO_PAD.encode(user.to_string())
+   until(token, &['.']).trim_end_matches('=') == STANDARD_NO_PAD.encode(user.to_string())
 }
 
-pub fn session_request(
+pub fn request_in_session(
    account: Account<'_>,
    path: &str,
    headers: Headers,
@@ -125,7 +124,7 @@ pub fn session_request(
    let mut merged = session.headers;
    merged.retain(|(name, _)| !replaced(name));
    merged.extend(headers);
-   Ok((session.base + path, merged))
+   Ok((session.address + path, merged))
 }
 
 #[cfg(test)]
@@ -217,7 +216,7 @@ mod tests {
          ("x-locale", "de"),
       ]);
       let session = Session::from(URL, &sent).unwrap();
-      assert_eq!(session.base, "https://discord.com/api/v9");
+      assert_eq!(session.address, "https://discord.com/api/v9");
       assert_eq!(
          session.headers,
          headers(&[("AUTHORIZATION", "a"), ("x-locale", "de")])

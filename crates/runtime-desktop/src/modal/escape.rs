@@ -14,7 +14,7 @@ use crate::{
    detour::{
       function_at,
       guarded,
-      sret_wrap,
+      with_result_place,
    },
    gpui::{
       ClosureTable,
@@ -23,7 +23,7 @@ use crate::{
    },
    host::{
       WORD,
-      word_at,
+      nth_word,
    },
    located::{
       self,
@@ -50,12 +50,12 @@ unsafe fn escaped(_data: *const u8, _window: *mut c_void, _app: *mut c_void) {
 }
 
 fn close_something_above() -> bool {
-   list::close_menu() || crate::layout_edit::escape() || close_dm_menu()
+   list::shut_menu() || crate::layout_edit::escape() || close_dm_menu()
 }
 
 #[cfg(x86_desktop)]
 fn close_dm_menu() -> bool {
-   !stage::is_visible() && crate::dm_list::close_menu()
+   !stage::is_visible() && crate::dm_list::shut_menu()
 }
 
 #[cfg(not(x86_desktop))]
@@ -89,9 +89,9 @@ pub fn register_escape(name: &'static str, window: *mut c_void, app: *mut c_void
 }
 
 fn stack(mut found: DismissOrder) -> Result<Stack, &'static str> {
-   found.build = sret_wrap(found.build)?;
+   found.build = with_result_place(found.build)?;
    let theirs = ptr::with_exposed_provenance(found.on_dismiss);
-   let [size, align] = [1, 2].map(|word| unsafe { word_at(theirs, word * WORD) });
+   let [size, align] = [1, 2].map(|word| unsafe { nth_word(theirs, word * WORD) });
    let ours = ClosureTable {
       drop_in_place: keep_data as *const c_void,
       ..ClosureTable::sized(escaped as *const c_void, size, align)
@@ -99,16 +99,16 @@ fn stack(mut found: DismissOrder) -> Result<Stack, &'static str> {
    Ok(Stack { found, ours })
 }
 
-pub fn install_dismiss(ix: &LazyMap<'_>) {
+pub fn hook_dismiss(ix: &LazyMap<'_>) {
    let found = located::DISMISS_STACK.get(ix);
    match found.and_then(|found| Ok(stack(found)?)) {
       Ok(stack) => {
          let kind = stack.found.kind;
          STACK.get_or_init(|| stack);
-         log::info!("desktop modal: modals join mana's dismiss stack (kind {kind:#x})");
+         log::info!("windows: dialogs are in mana's dismiss stack (kind {kind:#x})");
       },
       Err(err) => {
-         log::warn!("desktop modal: {err}, Escape closes what modals are drawn over");
+         log::warn!("windows: {err}, Escape closes what is below a dialog");
       },
    }
 }

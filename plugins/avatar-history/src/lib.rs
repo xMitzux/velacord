@@ -1,48 +1,31 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-mod names;
-
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      BTreeMap,
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   BTreeMap,
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
+   ToJson as _,
    Tree,
    app,
+   build,
+   clock,
    data,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   names,
+   options,
+   options::OptionRow,
+   past,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -92,14 +75,12 @@ struct State {
    current: HashMap<u64, String>,
    past:    HashMap<u64, Vec<Past>>,
    having:  HashSet<u64>,
-   _hooks:  Vec<Listener>,
-   _menu:   Option<Entry>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static DIALOG: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: State;
+   SAVING: Cell<bool>;
+   DIALOG: Option<Shown>;
 }
 
 fn past_key(user: u64) -> String {
@@ -130,7 +111,7 @@ fn past_of(user: u64) -> Vec<Past> {
    list
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -150,13 +131,12 @@ fn save_current() {
    }
 }
 
-fn define_settings() {
-   options::show(&[OptionRow {
-      key:     "forget".to_owned(),
-      title:   "Forget all past avatars".to_owned(),
-      about:   Some("Deletes every avatar saved on this device".to_owned()),
-      control: Control::Button(None),
-   }]);
+fn set_up_settings() {
+   options::show(&[OptionRow::button([
+      "forget",
+      "Forget all past avatars",
+      "Deletes every avatar saved on this device",
+   ])]);
 }
 
 fn note(user: u64, hash: String) {
@@ -182,7 +162,7 @@ fn note(user: u64, hash: String) {
             state.having.insert(user);
             state.current.insert(user, hash);
          });
-         save_soon();
+         write_shortly();
       },
       None => {
          let added = STATE.with_borrow_mut(|state| {
@@ -193,7 +173,7 @@ fn note(user: u64, hash: String) {
             true
          });
          if added {
-            save_soon();
+            write_shortly();
          }
       },
    }
@@ -244,7 +224,7 @@ async fn seed_from_cache() {
    if STATE.with_borrow(|state| !state.current.is_empty()) {
       return;
    }
-   let rows = names::rows(
+   let rows = past::rows(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.avatar') FROM users LIMIT 20000",
       Vec::new(),
    )
@@ -253,14 +233,13 @@ async fn seed_from_cache() {
    let added = STATE.with_borrow_mut(|state| {
       let mut added = 0usize;
       for row in rows {
-         let Some(id) = names::cell_text(row.first()).and_then(|key| key.parse::<u64>().ok())
-         else {
+         let Some(id) = row.number::<u64>(0) else {
             continue;
          };
          if Some(id) == me || state.current.len() >= PEOPLE_LIMIT {
             continue;
          }
-         let hash = names::cell_text(row.get(1)).unwrap_or_default();
+         let hash = row.text(1).unwrap_or_default();
          state.current.entry(id).or_insert_with(|| {
             added += 1;
             hash
@@ -273,7 +252,7 @@ async fn seed_from_cache() {
    }
 }
 
-fn picture_url(user: u64, hash: &str) -> String {
+fn link_of_picture(user: u64, hash: &str) -> String {
    if hash.is_empty() {
       return format!(
          "https://cdn.discordapp.com/embed/avatars/{}.png",
@@ -315,10 +294,10 @@ async fn show_past(user: u64) {
       screen::toast("No past avatars saved for this person yet");
       return;
    }
-   let name = names::user_name(user).await;
+   let name = names::find_person(user).await;
    let links = list
       .iter()
-      .map(|past| picture_url(user, &past.hash))
+      .map(|past| link_of_picture(user, &past.hash))
       .collect::<Vec<_>>();
    let opened = (|| {
       let root = build::column(DIALOG_ROOT, Gap::Medium)?;
@@ -345,7 +324,7 @@ async fn show_past(user: u64) {
          build::add(&cell, build::text("Used until", Lettering::Quiet));
          build::add(
             &cell,
-            build::text(&clock::stamp(past.until), Lettering::Label),
+            build::text(&clock::short_recent(past.until), Lettering::Label),
          );
          build::add(
             &cell,
@@ -384,7 +363,7 @@ async fn forget_all() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    for key in store::keys() {
@@ -398,17 +377,8 @@ async fn forget_all() {
    screen::toast("All past avatars deleted");
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Past avatars".to_owned(),
-         icon:   Some(Icon::Named("Images".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+fn row_for_menu() -> Row {
+   Row::new("Past avatars", "Images").asking()
 }
 
 struct AvatarHistory;
@@ -421,34 +391,26 @@ struct AvatarHistory;
 )]
 impl Plugin for AvatarHistory {
    async fn start() -> Result<(), String> {
-      define_settings();
-      let all = Only::ALL;
-      let hooks = [
-         events::Event::MessageCreate.name(),
-         events::Event::GuildMemberUpdate.name(),
-         events::Event::RelationshipAdd.name(),
-         events::Event::RelationshipUpdate.name(),
-         "PRESENCE_UPDATE",
-      ]
-      .into_iter()
-      .filter_map(|event| {
-         events::listen(HOOK_USERS, event, all)
-            .inspect_err(|err| app::note(&format!("avatar-history: no {event}: {err:?}")))
-            .ok()
-      })
-      .collect::<Vec<_>>();
-      if hooks.is_empty() {
+      set_up_settings();
+      if !events::watch(
+         [
+            events::Event::MessageCreate.name(),
+            events::Event::GuildMemberUpdate.name(),
+            events::Event::RelationshipAdd.name(),
+            events::Event::RelationshipUpdate.name(),
+            "PRESENCE_UPDATE",
+         ]
+         .map(|event| (HOOK_USERS, event)),
+      ) {
          return Err("no events to learn avatars from".to_owned());
       }
-      let menu = menus::add(MENU, On::Person, &menu_row())
-         .map_err(|err| format!("no user menu row: {}", err.name()))?;
+      menus::add(MENU, On::Person, &row_for_menu())
+         .needed("the menu of people stays without its row")?;
       let current = load_current();
       let having = having_past();
       STATE.with_borrow_mut(|state| {
          state.current = current;
          state.having = having;
-         state._hooks = hooks;
-         state._menu = Some(menu);
       });
       app::later(HOOK_SEED, 0);
       Ok(())
@@ -479,10 +441,8 @@ impl Plugin for AvatarHistory {
       }
    }
 
-   async fn changed(_key: String, _value: options::Value) {}
-
-   fn row_fits(_tag: u32, target: On, id: u64) -> bool {
-      target == On::Person && STATE.with_borrow(|state| state.having.contains(&id))
+   fn row_fits(_tag: u32, _target: On, id: u64) -> bool {
+      STATE.with_borrow(|state| state.having.contains(&id))
    }
 
    async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {

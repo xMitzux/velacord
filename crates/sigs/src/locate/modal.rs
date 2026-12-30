@@ -1,4 +1,5 @@
 use std::collections::{
+   BTreeMap,
    BTreeSet,
    HashSet,
 };
@@ -23,28 +24,28 @@ use crate::{
       Step,
       Value,
       flow::Val,
-      last_write,
+      newest_write,
    },
    layout,
    locate::{
-      entry_hookable,
+      arguments_on_stack,
+      check_entry_for_hook,
       fields,
-      gpui_layout::DivLayout,
-      hosted_type,
+      gpui_layout::ShapeOfDiv,
       scroll::{
          Listeners,
-         VecPush,
+         PushToVec,
          grows_elements,
          pair_push,
       },
-      stack_arity,
       terms::gpr,
+      type_of_control,
    },
    pick::Pick,
 };
 
-const BUTTON_TYPE: &[u8] = b"mana_gpui::components::button::Button";
-const MOST_SETTER: usize = 0x180;
+const TYPE_OF_BUTTON: &[u8] = b"mana_gpui::components::button::Button";
+const SETTER_LIMIT: usize = 0x180;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct WindowCalls {
@@ -57,15 +58,15 @@ pub struct WindowCalls {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Modal {
    pub overlay:  Overlay,
-   pub push:     VecPush,
+   pub push:     PushToVec,
    pub window:   WindowCalls,
    pub name_div: usize,
    pub dismiss:  CloseWay,
-   pub places:   ModalLayout,
+   pub places:   ModalShape,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct ModalLayout {
+pub struct ModalShape {
    pub scale:    usize,
    pub closed:   usize,
    pub subtitle: usize,
@@ -79,10 +80,10 @@ pub struct Scope {
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct CloseWay {
-   pub listeners: Listeners,
-   pub hovered:   usize,
-   pub passes_on: usize,
-   pub button:    usize,
+   pub listeners:    Listeners,
+   pub hovered:      usize,
+   pub lets_through: usize,
+   pub button:       usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -92,9 +93,53 @@ pub struct HitboxBehavior {
    pub insert_hitbox: usize,
 }
 
+pub fn mouse_blocking(ix: &CodeMap<'_>, div: &ShapeOfDiv) -> Found<usize> {
+   const HEAD: usize = 16;
+   const BEHIND_CALL: usize = 3;
+   const SMALL_FIELDS: usize = 0x10;
+   const RESULT: Reg = 0;
+   const EVERYTHING: u64 = 1;
+   const ALL_BUT_SCROLLING: u64 = 2;
+
+   let end = div.interactivity.bytes;
+   let room = end.saturating_sub(SMALL_FIELDS)..end;
+   let set_behind_call = |head: &[Step]| {
+      let calls = head.iter().position(|step| step.op.callee().is_some())?;
+      let behind = &head[calls + 1..];
+      let behind = &behind[..behind.len().min(BEHIND_CALL)];
+      behind.iter().enumerate().find_map(|(at, step)| {
+         let (value, into) = step.op.store()?;
+         let blocks = match value {
+            Value::Imm(blocks) => blocks,
+            Value::Reg(reg) => {
+               let mut before = behind[..at].iter().rev();
+               let set = before.find_map(|step| step.op.constant().filter(|set| set.0 == reg));
+               set?.1
+            },
+         };
+         let field = into.field().filter(|field| room.contains(field))?;
+         (into.base == RESULT && into.size == 1).then_some((field, blocks))
+      })
+   };
+   let setters = ix.heads(HEAD, |head| set_behind_call(head).is_some());
+   let mut fields: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
+   for (field, blocks) in setters
+      .iter()
+      .filter_map(|setter| set_behind_call(&setter.head(HEAD)))
+   {
+      fields.entry(field).or_default().insert(blocks);
+   }
+   let both = fields
+      .into_iter()
+      .filter(|(_, blocks)| blocks.iter().eq(&[EVERYTHING, ALL_BUT_SCROLLING]));
+   both
+      .map(|(field, _)| field)
+      .single("the field for what blocks the mouse")
+}
+
 pub fn hitbox_behavior(
    ix: &CodeMap<'_>,
-   div: &DivLayout,
+   div: &ShapeOfDiv,
    mouse_down_listeners: usize,
 ) -> Found<HitboxBehavior> {
    const HEAD: usize = 3;
@@ -102,119 +147,73 @@ pub fn hitbox_behavior(
    const MIN_CHECKS: usize = 8;
    const AFTER_CHECK: usize = 16;
    const BEFORE_INSERT: usize = 6;
-   let first = ix.isa.arg(0).ok_or("no argument registers")?;
-   let behavior_check = |step: &Step| -> Option<usize> {
-      let disp = match step.op {
-         Op::CmpMem {
-            base,
-            disp,
-            size: 1,
-            value: 0,
-         }
-         | Op::Load {
-            base,
-            disp,
-            size: 1,
-            ..
-         } if base == first => disp,
-         _ => return None,
-      };
-      usize::try_from(disp)
-         .ok()
-         .filter(|&disp| disp > mouse_down_listeners && disp < div.interactivity.bytes)
+   let this = ix.isa.takes(0)?;
+   let bytes = div.interactivity.bytes;
+   let tested = |step: &Step| {
+      let zero = step.op.compares().filter(|&(_, value)| value == 0);
+      let read = zero.map(|(place, _)| place);
+      let read = read.or_else(|| step.op.load().map(|(_, place)| place));
+      let place = read.filter(|place| place.base == this)?;
+      let at = place.field().filter(|&at| at < bytes)?;
+      Some((at, place.size))
+   };
+   let behavior = |head: &[Step]| {
+      let mut fields = head.iter().take(2).filter_map(tested);
+      let flag = fields.find(|&(at, size)| size == 1 && at > mouse_down_listeners);
+      flag.map(|(at, _)| at)
    };
    let listener_len = mouse_down_listeners..mouse_down_listeners + 0x18;
    let checks_listeners = |steps: &[Step]| {
-      let mut wide = HashSet::new();
-      let mut down = false;
-      for step in steps {
-         if let Op::CmpMem {
-            base,
-            disp,
-            size: 8 | 4,
-            value: 0,
-         }
-         | Op::Load {
-            base,
-            disp,
-            size: 8 | 4,
-            ..
-         } = step.op
-            && base == first
-            && let Ok(disp) = usize::try_from(disp)
-            && disp < div.interactivity.bytes
-         {
-            down |= listener_len.contains(&disp);
-            wide.insert(disp);
-         }
-      }
-      down && wide.len() >= MIN_CHECKS
+      let fields = steps.iter().filter_map(tested);
+      let wide = fields.filter(|(_, size)| matches!(size, 4 | 8));
+      let wide = wide.map(|(at, _)| at).settled();
+      wide.len() >= MIN_CHECKS && wide.iter().any(|at| listener_len.contains(at))
    };
-   let candidates = ix
-      .heads(HEAD, |head| {
-         head
-            .iter()
-            .take(2)
-            .any(|step| behavior_check(step).is_some())
-      })
-      .filter(|func| func.size() <= MAX_SIZE && checks_listeners(&func.steps()));
-   let mut found = Vec::new();
-   for func in candidates.iter() {
-      let Some(disp) = func.head(HEAD).iter().take(2).find_map(behavior_check) else {
-         continue;
+   let candidates = ix.heads(HEAD, |head| behavior(head).is_some());
+   let candidates =
+      candidates.filter(|func| func.size() <= MAX_SIZE && checks_listeners(&func.steps()));
+   let insert_behind = |check: &Func<'_>, disp: usize| {
+      let reads_flag = |step: &Step| {
+         step.op.load().is_some_and(|(reg, from)| {
+            from.size == 1 && from.field() == Some(disp) && ix.isa.position(reg).is_some()
+         })
       };
-      let mut inserts = BTreeSet::new();
-      for caller in func.callers().iter() {
+      let mut inserts = Vec::new();
+      for caller in check.callers() {
          let steps = caller.steps();
-         for (at, step) in steps.iter().enumerate() {
-            if step.op != Op::Call(func.start) {
-               continue;
+         let mut after = &steps[..];
+         while let Some((step, rest)) = after.split_first() {
+            after = rest;
+            if step.op == Op::Call(check.start) {
+               let window = rest.iter().take(AFTER_CHECK);
+               let behind = window.skip_while(|step| !reads_flag(step)).skip(1);
+               let mut calls = behind
+                  .take(BEFORE_INSERT)
+                  .filter_map(|step| step.op.callee());
+               inserts.extend(calls.find(|&target| target != check.start));
             }
-            let window = &steps[at + 1..steps.len().min(at + 1 + AFTER_CHECK)];
-            let Some(load) = window.iter().position(|step| {
-               matches!(step.op, Op::Load { reg, disp: read, size: 1, .. }
-                  if usize::try_from(read) == Ok(disp)
-                     && ix.isa.position(reg).is_some())
-            }) else {
-               continue;
-            };
-            let insert = window[load + 1..]
-               .iter()
-               .take(BEFORE_INSERT)
-               .find_map(|step| {
-                  match step.op {
-                     Op::Call(target) if target != func.start => Some(target),
-                     _ => None,
-                  }
-               });
-            inserts.extend(insert);
          }
       }
-      if let [insert_hitbox] = inserts.into_iter().collect::<Vec<_>>()[..] {
-         found.push(HitboxBehavior {
-            disp,
-            should_insert: func.start,
-            insert_hitbox,
-         });
-      }
+      inserts.into_iter().settled().into_iter().lone()
+   };
+   let found = candidates.iter().filter_map(|func| {
+      let disp = behavior(&func.head(HEAD))?;
+      Some(HitboxBehavior {
+         disp,
+         should_insert: func.start,
+         insert_hitbox: insert_behind(func, disp)?,
+      })
+   });
+   match &found.collect::<Vec<_>>()[..] {
+      [first, rest @ ..] if rest.iter().all(|other| other.disp == first.disp) => Ok(*first),
+      found => Err(format!("hitbox behavior: {found:x?}")),
    }
-   let offsets = found
-      .iter()
-      .map(|found| found.disp)
-      .collect::<BTreeSet<_>>();
-   if offsets.len() != 1 {
-      return Err(format!("hitbox behavior: {found:x?}"));
-   }
-   found
-      .first()
-      .copied()
-      .ok_or_else(|| "hitbox behavior not found".to_owned())
 }
 
-pub fn modal(ix: &CodeMap<'_>, div_into_any: usize, div: &DivLayout) -> Found<Modal> {
-   let modal_new = modal_new(ix)?;
-   let (modal_into_any, size) = fields::boxed(ix, &hosted_type(ix, "modal::Modal"), "Modal")?;
-   let (button_into_any, _) = fields::boxed(ix, &ix.text(BUTTON_TYPE), "Button")?;
+pub fn modal(ix: &CodeMap<'_>, div_into_any: usize, div: &ShapeOfDiv) -> Found<Modal> {
+   let makes_modal = makes_modal(ix)?;
+   let (modal_into_any, size) = fields::boxed(ix, &type_of_control(ix, "modal::Modal"), "Modal")?;
+   let (button_into_any, _) = fields::boxed(ix, &ix.text(TYPE_OF_BUTTON), "Button")?;
    let most_called = |what: &str, found: Vec<Pusher>| {
       let found = found.into_iter();
       let counted = found.map(|pusher| (ix.call_sites(pusher.0).len(), pusher));
@@ -227,27 +226,27 @@ pub fn modal(ix: &CodeMap<'_>, div_into_any: usize, div: &DivLayout) -> Found<Mo
       func != modal_footer_button && push == vec_push_any && vec != footer
    });
    let (modal_child_div, _, _) = most_called("Modal::child<Div>", divs)?;
-   let builders = ix.func(modal_new)?.callers();
+   let builders = ix.func(makes_modal)?.callers();
    let called = builders.iter().flat_map(Func::calls).settled();
    let setters = called.into_iter().filter_map(|callee| {
       let setter = ix.func(callee).ok()?;
-      let fits = callee != modal_new && setter.size() <= MOST_SETTER;
-      (fits && copies(ix.isa, &setter.flat_steps(), size)).then_some(setter)
+      let fits = callee != makes_modal && setter.size() <= SETTER_LIMIT;
+      (fits && copies(ix.isa, &setter.plain_steps(), size)).then_some(setter)
    });
    let setters = setters.collect::<Vec<_>>();
    let overlay = Overlay::find(ix)?;
    Ok(Modal {
-      name_div: div_id(ix)?,
+      name_div: box_name_call(ix)?,
       dismiss: dismiss(ix, div)?,
-      places: ModalLayout {
+      places: ModalShape {
          subtitle: subtitle(ix, &setters, size)?,
-         closed:   on_close(&setters, size, ix.isa.sp())?,
-         scale:    scale(ix, modal_new, size)?,
+         closed:   runs_on_close(&setters, size, ix.isa.sp())?,
+         scale:    scale(ix, makes_modal, size)?,
       },
       overlay,
       push: vec_push_any,
       window: WindowCalls {
-         make:   modal_new,
+         make:   makes_modal,
          hold:   modal_child_div,
          add:    modal_footer_button,
          finish: modal_into_any,
@@ -263,46 +262,17 @@ pub struct Deferred {
 
 pub fn deferred(ix: &CodeMap<'_>) -> Found<Deferred> {
    const TOP_BAND: u64 = 0x5000_0000;
-   const REACH: usize = 60;
-   let child = ix.isa.slot_arg(0).ok_or("no argument registers")?;
-   let mut found = BTreeSet::new();
-   for func in ix.literal(b"overlay-dialog").iter() {
+   let child = ix.isa.slot_arg(0).ok_or("arguments aren't in registers")?;
+   let found = ix.literal(b"overlay-dialog").into_iter().flat_map(|func| {
       let steps = func.steps();
-      for (at, step) in steps.iter().enumerate() {
-         let Op::Imm {
-            reg: band,
-            value: TOP_BAND,
-         } = step.op
-         else {
-            continue;
-         };
-         let (mut priority, mut element) = (None, None);
-         for step in steps[at + 1..].iter().take(REACH) {
-            match step.op {
-               Op::Store {
-                  value: Value::Reg(value),
-                  base,
-                  disp,
-                  size: 8,
-               } if value == band => priority = Some((base, disp)),
-               Op::Offset { reg, base, disp } if reg == child => element = Some((base, disp)),
-               Op::Move { dst, src } if dst == child => element = Some((src, 0)),
-               Op::Call(target) => {
-                  if let (Some((base, at)), Some((from, start))) = (priority, element)
-                     && base == from
-                     && let Ok(priority) = usize::try_from(at - start)
-                  {
-                     found.insert((target, priority));
-                  }
-                  break;
-               },
-               _ => {},
-            }
-         }
-      }
-   }
-   let (into_any, priority) = found.into_iter().single("deferred element")?;
-   if priority != layout::ANY_ELEMENT {
+      let bands = steps.iter().enumerate().filter_map(|(at, step)| {
+         let (band, _) = step.op.constant().filter(|&(_, value)| value == TOP_BAND)?;
+         deferred_by(&steps[at + 1..], band, child)
+      });
+      bands.collect::<Vec<_>>()
+   });
+   let (into_any, priority) = found.agreed("deferred element")?;
+   if priority != layout::ELEMENT_SPACE {
       return Err(format!(
          "deferred element keeps its priority at {priority:#x}"
       ));
@@ -310,18 +280,41 @@ pub fn deferred(ix: &CodeMap<'_>) -> Found<Deferred> {
    Ok(Deferred { into_any, priority })
 }
 
-pub fn dismiss(ix: &CodeMap<'_>, div: &DivLayout) -> Found<CloseWay> {
-   let of_backdrop = |outlined: bool| {
-      let draw = overlay_draw(ix)?;
-      outside_click(ix, &draw, div, outlined)
-   };
-   let of_div = |err: String| interactivity_dismiss(ix, div)?.ok_or(err);
-   of_backdrop(false)
-      .or_else(of_div)
-      .or_else(|err| of_backdrop(true).map_err(|_| err))
+fn deferred_by(behind: &[Step], band: Reg, child: Reg) -> Option<(usize, usize)> {
+   const REACH: usize = 60;
+   let mut near = behind.iter().take(REACH);
+   let (mut priority, mut element) = (None, None);
+   let target = near.find_map(|step| {
+      let stored = step.op.stores_word().filter(|&(value, _)| value == band);
+      let passed = step.op.pointer().filter(|&(reg, _)| reg == child);
+      priority = stored.map(|(_, into)| into).or(priority);
+      element = passed.map(|(_, from)| from).or(element);
+      step.op.callee()
+   })?;
+   let (priority, element) = priority.zip(element)?;
+   let at = usize::try_from(priority.disp - element.disp).ok()?;
+   (priority.base == element.base).then_some((target, at))
 }
 
-fn interactivity_dismiss(ix: &CodeMap<'_>, div: &DivLayout) -> Found<Option<CloseWay>> {
+pub fn dismiss(ix: &CodeMap<'_>, div: &ShapeOfDiv) -> Found<CloseWay> {
+   let draw = draws_overlay(ix);
+   let of_backdrop = |outlined: bool| {
+      let draw = draw.as_ref().map_err(Clone::clone)?;
+      outside_click(ix, draw, div, outlined)
+   };
+   let mut failed = match of_backdrop(false) {
+      Err(err) => err,
+      found => return found,
+   };
+   match dismiss_by_press(ix, div) {
+      Ok(Some(way)) => return Ok(way),
+      Ok(None) => {},
+      Err(err) => failed = err,
+   }
+   of_backdrop(true).map_err(|_| failed)
+}
+
+fn dismiss_by_press(ix: &CodeMap<'_>, div: &ShapeOfDiv) -> Found<Option<CloseWay>> {
    const CLEARED_ARENA: &[u8] = b"attempted to dereference an ArenaRef after its Arena was cleared";
    const SHORT: usize = 24;
    const REACH: usize = 5;
@@ -358,7 +351,7 @@ fn interactivity_dismiss(ix: &CodeMap<'_>, div: &DivLayout) -> Found<Option<Clos
       let func = ix.func(callee).ok()?;
       let is_short = func.steps().len() <= SHORT;
       is_short
-         .then(|| on_mouse_down(ix, &func, div.interactivity.bytes, false))
+         .then(|| runs_on_press(ix, &func, div.interactivity.bytes, false))
          .flatten()
    });
    let listening = listening.collect::<Vec<_>>();
@@ -371,7 +364,7 @@ fn interactivity_dismiss(ix: &CodeMap<'_>, div: &DivLayout) -> Found<Option<Clos
    let Some(&(top, best)) = firsts.first() else {
       return Ok(None);
    };
-   let helpers = |found: &CloseWay| (found.hovered, found.passes_on);
+   let helpers = |found: &CloseWay| (found.hovered, found.lets_through);
    let agree = firsts
       .iter()
       .all(|(_, found)| helpers(found) == helpers(&best));
@@ -408,17 +401,14 @@ impl Overlay {
    fn of_main_window(ix: &CodeMap<'_>) -> Found<Self> {
       const THUNK: usize = 0x40;
       const UNSPILLED: usize = 5;
-      let draw = overlay_draw(ix)?;
+      let draw = draws_overlay(ix)?;
       let dialogs = ix.text(b"overlay-dialog");
-      let names_dialog = |func: &Func<'_>| {
-         let loads = func.loads();
-         loads.iter().any(|text| dialogs.contains(text))
-      };
+      let names_dialog = |func: &Func<'_>| func.loads().any(|text| dialogs.contains(&text));
       let lists = draw.callers().filter(names_dialog);
       if lists.is_empty() {
          return Ok(Self {
             draw:  draw.start,
-            args:  stack_arity(ix, &draw).unwrap_or(UNSPILLED),
+            args:  arguments_on_stack(ix, &draw).unwrap_or(UNSPILLED),
             scope: None,
          });
       }
@@ -428,11 +418,11 @@ impl Overlay {
       let setup = thunk.steps();
       let leaves = setup.iter().position(|step| step.op.goes_to().is_some());
       let setup = &setup[..leaves.unwrap_or(setup.len())];
-      let args = stack_arity(ix, &list).map(|arity| arity.checked_sub(1));
-      let args = args.unwrap_or_else(|| shifted_args(ix.isa, setup));
+      let args = arguments_on_stack(ix, &list).map(|arity| arity.checked_sub(1));
+      let args = args.unwrap_or_else(|| args_moved_by(ix.isa, setup));
       let args = args.ok_or("the overlay list takes unknown arguments")?;
-      if let Some(scope) = thunk_scope(ix.isa, setup)
-         && entry_hookable(ix, list.start).is_ok()
+      if let Some(scope) = scope_of_thunk(ix.isa, setup)
+         && check_entry_for_hook(ix, list.start).is_ok()
       {
          return Ok(Self {
             draw:  list.start,
@@ -443,7 +433,7 @@ impl Overlay {
       if ix.call_sites(list.start).len() > 2 {
          return Err("the main window overlay thunk is inlined and sets no scope".to_owned());
       }
-      entry_hookable(ix, thunk.start)?;
+      check_entry_for_hook(ix, thunk.start)?;
       Ok(Self {
          draw: thunk.start,
          args,
@@ -452,7 +442,7 @@ impl Overlay {
    }
 }
 
-fn thunk_scope(isa: Isa, setup: &[Step]) -> Option<Scope> {
+fn scope_of_thunk(isa: Isa, setup: &[Step]) -> Option<Scope> {
    let behind_slot = usize::from(isa == Isa::Aarch64);
    let constants = setup.iter().filter_map(|step| step.op.constant());
    let scopes = constants.filter_map(|(reg, value)| {
@@ -465,7 +455,7 @@ fn thunk_scope(isa: Isa, setup: &[Step]) -> Option<Scope> {
    scopes.lone()
 }
 
-fn shifted_args(isa: Isa, setup: &[Step]) -> Option<usize> {
+fn args_moved_by(isa: Isa, setup: &[Step]) -> Option<usize> {
    let shifted = setup.iter().filter_map(|step| {
       let Op::Move { dst, src } = step.op else {
          return None;
@@ -480,13 +470,12 @@ fn shifted_args(isa: Isa, setup: &[Step]) -> Option<usize> {
    in_turn.then_some(args)
 }
 
-fn overlay_draw<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
-   const LAYER: &[u8] = b"nav-overlay-popout-layer";
-   let layer = ix.text(LAYER).into_iter().single("overlay layer")?;
-   ix.loaders(layer..layer + 1).one("overlay draw")
+fn draws_overlay<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
+   let layer = ix.only_text(b"nav-overlay-popout-layer", "overlay layer")?;
+   ix.funcs(ix.uses(layer)).one("overlay draw")
 }
 
-fn modal_new(ix: &CodeMap<'_>) -> Found<usize> {
+fn makes_modal(ix: &CodeMap<'_>) -> Found<usize> {
    const ID: &[u8] = b"mana-modal";
    const CTOR: usize = 0x800;
    const PAGE: usize = 0x4000;
@@ -497,18 +486,18 @@ fn modal_new(ix: &CodeMap<'_>) -> Found<usize> {
    let ctors = shown.flat_map(|users| users.filter(|func| func.size() <= CTOR).starts());
    let ctors = ctors.settled().into_iter();
    let ranked = ctors.map(|ctor| (ix.call_sites(ctor).len(), ctor));
-   let modal_new = ranked.ahead("Modal::new", 4)?;
-   if takes_shared_title(ix, modal_new)? {
-      return Ok(modal_new);
+   let makes_modal = ranked.ahead("Modal::new", 4)?;
+   if takes_shared_title(ix, makes_modal)? {
+      return Ok(makes_modal);
    }
-   Err(format!("Modal::new {modal_new:#x} takes no shared title"))
+   Err(format!("Modal::new {makes_modal:#x} takes no shared title"))
 }
 
-fn takes_shared_title(ix: &CodeMap<'_>, modal_new: usize) -> Found<bool> {
+fn takes_shared_title(ix: &CodeMap<'_>, makes_modal: usize) -> Found<bool> {
    let Some(title) = ix.isa.slot_arg(0) else {
       return Ok(false);
    };
-   let steps = ix.func(modal_new)?.flat_steps();
+   let steps = ix.func(makes_modal)?.plain_steps();
    let titles = RegSet::along(ix.isa, &steps, title);
    Ok(steps
       .iter()
@@ -527,7 +516,7 @@ fn copies(isa: Isa, steps: &[Step], size: usize) -> bool {
    constants.any(|(reg, value)| counts(reg) && value == size as u64)
 }
 
-type Pusher = (usize, VecPush, usize);
+type Pusher = (usize, PushToVec, usize);
 
 fn pushers(ix: &CodeMap<'_>, element_into_any: usize, size: usize) -> Vec<Pusher> {
    let func = ix.func(element_into_any).ok();
@@ -546,8 +535,8 @@ fn pushers(ix: &CodeMap<'_>, element_into_any: usize, size: usize) -> Vec<Pusher
    let callers = entries
       .iter()
       .filter_map(|&entry| ix.func(entry).ok())
-      .flat_map(|entry| entry.flat_callers())
-      .filter(|func| func.size() <= MOST_SETTER && copies(ix.isa, &func.flat_steps(), size))
+      .flat_map(|entry| entry.plain_callers())
+      .filter(|func| func.size() <= SETTER_LIMIT && copies(ix.isa, &func.plain_steps(), size))
       .collect::<Vec<_>>();
    let shared = callers.iter().filter_map(shared_pusher).settled();
    if !shared.is_empty() {
@@ -571,43 +560,59 @@ fn shared_pusher(func: &Func<'_>) -> Option<Pusher> {
    body.lines().find_map(|line| {
       let push = line.op().goes_to()?;
       let before = &body.steps[line.at.saturating_sub(REACH)..line.at];
-      let Op::Offset { reg, base, disp } = before[last_write(before, list)?].op else {
+      let Op::Offset { reg, base, disp } = before[newest_write(before, list)?].op else {
          return None;
       };
-      let passes = matches!(line.arg(1), Val::Stack(_)) && reg == list && line.off_stack(base);
+      let passes =
+         matches!(line.arg(1), Val::Stack(_)) && reg == list && line.away_from_stack(base);
       let vec = pushed_vec(disp).filter(|_| passes)?;
-      Some((func.start, VecPush::Call(push), vec))
+      Some((func.start, PushToVec::Call(push), vec))
    })
 }
 
 fn inlined_pusher(ix: &CodeMap<'_>, func: &Func<'_>, entries: &[usize]) -> Option<Pusher> {
    const ELEMENT: u64 = 32;
-   const LEN: isize = 16;
    let (list, element) = (ix.isa.arg(0)?, ix.isa.slot_arg(0)?);
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    let elements = RegSet::along(ix.isa, &steps, ix.isa.slot_arg(1)?);
    let calls = steps.iter().enumerate();
    let mut calls = calls.filter_map(|(at, step)| Some((at, step.op.callee()?)));
    let ((converted, into_any), (grown, grow)) = (calls.next()?, calls.next()?);
-   let Op::Offset { reg, base, disp } = steps[grown - 1].op else {
-      return None;
-   };
-   let reads_len = steps[converted..grown].iter().any(|step| {
-      let read = step.op.load().map(|(_, from)| from);
-      read
-         .is_some_and(|from| from.base != ix.isa.sp() && from == Place::word(from.base, disp + LEN))
-   });
+   let between = &steps[converted + 1..grown];
+   let vec = handed_list(between, list, ix.isa.sp())?;
    let is_pusher = entries.contains(&into_any)
       && elements[converted].has(element)
-      && reg == list
-      && base != ix.isa.sp()
-      && reads_len
       && grows_elements(ix, grow, list, ELEMENT);
-   let vec = pushed_vec(disp).filter(|_| is_pusher)?;
-   Some((func.start, VecPush::Grow(grow), vec))
+   let vec = pushed_vec(vec).filter(|_| is_pusher)?;
+   Some((func.start, PushToVec::Grow(grow), vec))
 }
 
-pub fn div_id(ix: &CodeMap<'_>) -> Found<usize> {
+fn handed_list(steps: &[Step], list: Reg, sp: Reg) -> Option<isize> {
+   const LEN: isize = 16;
+   let mut handed = None::<(Reg, isize)>;
+   let mut read = Vec::new();
+   for step in steps {
+      if let Some((_, from)) = step.op.load() {
+         let from = match handed {
+            Some((base, disp)) if from.base == list => Place::word(base, disp + from.disp),
+            _ => from,
+         };
+         read.push(from);
+      }
+      handed = match (step.op, step.moved_base, handed) {
+         (Op::Offset { reg, base, disp }, ..) if reg == list => Some((base, disp)),
+         (Op::Move { dst, src }, ..) if dst == list => Some((src, 0)),
+         (_, Some((reg, by)), Some((base, disp))) if reg == list => Some((base, disp + by)),
+         (.., handed) => handed.filter(|_| !step.sets(list)),
+      };
+   }
+   let (base, disp) = handed.filter(|&(base, _)| base != sp)?;
+   read
+      .contains(&Place::word(base, disp + LEN))
+      .then_some(disp)
+}
+
+pub fn box_name_call(ix: &CodeMap<'_>) -> Found<usize> {
    const CAROUSEL: &[u8] = b"game-server-shop-carousel";
    const NONE: u64 = 0xFF;
    let texts = ix.text(CAROUSEL);
@@ -620,8 +625,8 @@ pub fn div_id(ix: &CodeMap<'_>) -> Found<usize> {
       });
       calls.map(|(_, callee)| callee).collect::<Vec<_>>()
    });
-   let div_id = named.agreed("Div::id with the id of the carousel")?;
-   let looks_for_none = ix.func(div_id)?.has(|op| {
+   let box_name_call = named.agreed("Div::id with the id of the carousel")?;
+   let looks_for_none = ix.func(box_name_call)?.has(|op| {
       match op {
          Op::Cmp { value, .. } => value == NONE,
          op => {
@@ -631,10 +636,10 @@ pub fn div_id(ix: &CodeMap<'_>) -> Found<usize> {
       }
    });
    if looks_for_none {
-      return Ok(div_id);
+      return Ok(box_name_call);
    }
    Err(format!(
-      "{div_id:#x} never looks for an element without an id"
+      "{box_name_call:#x} never looks for an element without an id"
    ))
 }
 
@@ -642,12 +647,12 @@ fn subtitle(ix: &CodeMap<'_>, setters: &[Func<'_>], size: usize) -> Found<usize>
    const STRING: usize = 24;
    let modal = ix.isa.takes(0)?;
    let ranked = setters.iter().filter_map(|setter| {
-      let field = replaced_text(ix, &setter.flat_steps(), modal)?;
+      let field = replaced_text(ix, &setter.plain_steps(), modal)?;
       let field = usize::try_from(field).ok();
       let field = field.filter(|field| field + STRING <= size)?;
       Some((ix.call_sites(setter.start).len(), field))
    });
-   ranked.ahead("Modal subtitle setter", 2)
+   ranked.ahead("giving a Modal its subtitle", 2)
 }
 
 fn replaced_text(ix: &CodeMap<'_>, steps: &[Step], modal: Reg) -> Option<isize> {
@@ -677,7 +682,7 @@ fn tested_tag(steps: &[Step]) -> Option<Place> {
    (test.op == Op::Cmp { reg, value: NONE }).then_some(tag)
 }
 
-fn on_close(setters: &[Func<'_>], size: usize, sp: Reg) -> Found<usize> {
+fn runs_on_close(setters: &[Func<'_>], size: usize, sp: Reg) -> Found<usize> {
    const SHORT: usize = 0x140;
    const CLOSURE: usize = 16;
    let short = setters.iter().filter(|setter| setter.size() <= SHORT);
@@ -701,15 +706,15 @@ fn on_close(setters: &[Func<'_>], size: usize, sp: Reg) -> Found<usize> {
    closures
       .tally()
       .into_iter()
-      .ahead("Modal on_close store", 4)
+      .ahead("where a modal keeps on_close", 4)
 }
 
-fn scale(ix: &CodeMap<'_>, modal_new: usize, size: usize) -> Found<usize> {
+fn scale(ix: &CodeMap<'_>, makes_modal: usize, size: usize) -> Found<usize> {
    const REACH: usize = 12;
-   let callers = ix.func(modal_new)?.callers().into_iter();
+   let callers = ix.func(makes_modal)?.callers().into_iter();
    let set = callers.flat_map(|caller| {
       let body = caller.body();
-      let built = body.calls().filter(|&(_, callee)| callee == modal_new);
+      let built = body.calls().filter(|&(_, callee)| callee == makes_modal);
       let set = built.flat_map(|(call, _)| {
          let next = body.after(call.at).take(REACH);
          let next = next.take_while(|line| line.op().goes_to().is_none());
@@ -724,37 +729,26 @@ fn scale(ix: &CodeMap<'_>, modal_new: usize, size: usize) -> Found<usize> {
       });
       set.collect::<Vec<_>>()
    });
-   set.tally().into_iter().ahead("Modal size store", 4)
+   set.tally()
+      .into_iter()
+      .ahead("keeping how big a Modal is", 4)
 }
 
 fn outside_click(
    ix: &CodeMap<'_>,
    overlay: &Func<'_>,
-   div: &DivLayout,
+   div: &ShapeOfDiv,
    outlined: bool,
 ) -> Found<CloseWay> {
    const REACH: usize = 0x400;
    const LEVELS: usize = 3;
-   let mut level = behind_backdrop(ix, overlay, REACH)?;
-   let mut seen = HashSet::new();
-   for _ in 0..LEVELS {
-      let mut deeper = Vec::new();
-      for callee in level {
-         if !seen.insert(callee) {
-            continue;
-         }
-         let small = ix.func(callee).ok().filter(|func| func.size() <= REACH);
-         let Some(func) = small else {
-            continue;
-         };
-         if let Some(found) = on_mouse_down(ix, &func, div.interactivity.bytes, outlined) {
-            return Ok(found);
-         }
-         deeper.extend(func.calls());
-      }
-      level = deeper;
-   }
-   Err("no on_mouse_down behind the backdrop".to_owned())
+   let near = behind_backdrop(ix, overlay, REACH)?;
+   let mut ways = ix
+      .reached(near, REACH, LEVELS)
+      .filter_map(|func| runs_on_press(ix, &func, div.interactivity.bytes, outlined));
+   ways
+      .next()
+      .ok_or_else(|| "no on_mouse_down behind the backdrop".to_owned())
 }
 
 fn behind_backdrop(ix: &CodeMap<'_>, overlay: &Func<'_>, reach: usize) -> Found<Vec<usize>> {
@@ -772,16 +766,16 @@ fn behind_backdrop(ix: &CodeMap<'_>, overlay: &Func<'_>, reach: usize) -> Found<
    Ok(near.filter_map(|step| step.op.callee()).collect())
 }
 
-fn on_mouse_down(
+fn runs_on_press(
    ix: &CodeMap<'_>,
    func: &Func<'_>,
    input_bytes: usize,
    outlined: bool,
 ) -> Option<CloseWay> {
    let (vtable, listeners) = registration(ix, func, input_bytes)?;
-   let listener = ix.func(ix.image.read_usize(vtable + 0x28)?).ok()?;
+   let listener = ix.func(ix.image.one_word_from(vtable + 0x28)?).ok()?;
    let code = if outlined {
-      listener.flat_steps()
+      listener.plain_steps()
    } else {
       listener.steps()
    };
@@ -796,7 +790,7 @@ fn registration(
    let (element, phase) = (ix.isa.arg(0)?, ix.isa.arg(2)?);
    ix.isa.arg(1)?;
    ix.isa.arg(3)?;
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    shared_push(ix, func, &steps, [element, phase], input_bytes)
       .or_else(|| inlined_push(ix, &steps, element, input_bytes))
 }
@@ -832,16 +826,16 @@ fn heard_by(ix: &CodeMap<'_>, code: &[Step], listeners: Listeners) -> Option<Clo
          .field()
          .filter(|_| from.base == event && from.size == 1)
    })?;
-   if !ix.image.is_code(hovered) {
+   if !ix.image.is_made_of_code(hovered) {
       return None;
    }
    let after = &code[at + 1..code.len().min(at + 1 + REACH)];
    let branch = after.iter().position(|step| step.op.is_branch())?;
-   let passes_on = cleared_byte(isa, &after[branch + 1..])?;
+   let lets_through = cleared_byte(isa, &after[branch + 1..])?;
    Some(CloseWay {
       listeners,
       hovered,
-      passes_on,
+      lets_through,
       button,
    })
 }
@@ -911,9 +905,11 @@ fn shared_push(
    })?;
    let listeners = Listeners {
       at:   listeners,
-      push: VecPush::Call(push),
+      push: PushToVec::Call(push),
    };
-   ix.image.is_code(push).then_some((vtable, listeners))
+   ix.image
+      .is_made_of_code(push)
+      .then_some((vtable, listeners))
 }
 
 fn inlined_push(
@@ -946,7 +942,7 @@ fn inlined_push(
    Some((vtable, listeners))
 }
 
-pub fn animation_frame(ix: &CodeMap<'_>) -> Found<usize> {
+pub fn frame_of_animation(ix: &CodeMap<'_>) -> Found<usize> {
    const NEAR: usize = 28;
    const INLINED: usize = 64;
    animation_frame_within(ix, NEAR)
@@ -955,12 +951,9 @@ pub fn animation_frame(ix: &CodeMap<'_>) -> Found<usize> {
 
 fn animation_frame_within(ix: &CodeMap<'_>, root_steps: usize) -> Found<usize> {
    const LEVELS: usize = 4;
-   const MOST_SEEN: usize = 96;
+   const SEEN_LIMIT: usize = 96;
    const MOST_FRAME: usize = 260;
-   let scrim = ix
-      .text(b"modal-layer-scrim")
-      .into_iter()
-      .single("scrim of a modal")?;
+   let scrim = ix.only_text(b"modal-layer-scrim", "scrim of a modal")?;
    let is_func = |&callee: &usize| ix.func(callee).is_ok();
    let callees = |caller: usize| {
       let calls = ix
@@ -983,7 +976,7 @@ fn animation_frame_within(ix: &CodeMap<'_>, root_steps: usize) -> Found<usize> {
    for _ in 0..LEVELS {
       let mut next = Vec::new();
       for caller in level {
-         if seen.len() > MOST_SEEN {
+         if seen.len() > SEEN_LIMIT {
             break;
          }
          let (notifiers, others): (Vec<_>, Vec<_>) = callees(caller)
@@ -999,23 +992,19 @@ fn animation_frame_within(ix: &CodeMap<'_>, root_steps: usize) -> Found<usize> {
       .map(|&(_, callee)| callee)
       .agreed("on_next_frame_notify")?;
    let parents = notifying.iter().map(|&(caller, _)| caller).settled();
-   let siblings = parents
-      .iter()
-      .flat_map(|&parent| callees(parent))
-      .collect::<HashSet<_>>();
-   let frames = ix.func(notify)?.callers().filter(|func| {
+   let siblings = parents.iter().flat_map(|&parent| callees(parent)).settled();
+   let is_small = |func: &Func<'_>| func.size() <= MOST_FRAME && !parents.contains(&func.start);
+   let frames = ix.func(notify)?.callers().filter(is_small).filter(|func| {
       let calls = callees(func.start);
-      !parents.contains(&func.start)
-         && func.size() <= MOST_FRAME
-         && (3..=5).contains(&calls.len())
+      (3..=5).contains(&calls.len())
          && calls.contains(&notify)
          && calls.iter().all(|callee| siblings.contains(callee))
-         && passes_window(func, notify)
+         && hands_window_on(func, notify)
    });
    Ok(frames.one("animation_frame")?.start)
 }
 
-fn passes_window(func: &Func<'_>, notify: usize) -> bool {
+fn hands_window_on(func: &Func<'_>, notify: usize) -> bool {
    let isa = func.index().isa;
    let steps = func.steps();
    isa.arg(0).is_some_and(|window| {

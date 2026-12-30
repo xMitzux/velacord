@@ -15,15 +15,15 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct NodeSvg {
+pub struct SvgInNode {
    pub leaf:  NodeLeaf,
    pub color: usize,
 }
 
-pub(super) fn node_svg(ix: &CodeMap<'_>, child_node: usize) -> Found<NodeSvg> {
+pub(super) fn svg_in_node(ix: &CodeMap<'_>, child_node: usize) -> Found<SvgInNode> {
    const REACH: usize = 11;
    let news = ix.text_uses(b"features_ui/partner.svg").filter_map(|site| {
-      let steps = ix.function(site)?.flat_steps();
+      let steps = ix.function(site)?.plain_steps();
       let at = steps.iter().position(|step| step.at == site)?;
       let mut after = steps.iter().skip(at + 1).take(REACH);
       after.find_map(|step| step.op.callee())
@@ -35,12 +35,12 @@ pub(super) fn node_svg(ix: &CodeMap<'_>, child_node: usize) -> Found<NodeSvg> {
    let leaves = ix.call_sites(new).into_iter();
    let leaves = leaves.filter_map(|site| pushed_leaf(ix, &ix.function(site)?.flat_body(), site));
    let leaves = leaves.settled();
-   let trees = ix.func(child_node)?.flat_callers();
+   let trees = ix.func(child_node)?.plain_callers();
    let ranked = |outlined: bool| {
       let ranked = leaves.iter().filter_map(|&(push, color)| {
          let push = ix.func(push).ok()?;
-         let size = leaf_size(ix, &push, color, outlined).ok()?;
-         let shared = push.flat_callers().and(&trees).len();
+         let size = bytes_of_leaf(ix, &push, color, outlined).ok()?;
+         let shared = push.plain_callers().and(&trees).len();
          (shared > 0).then_some((shared, (push.start, color, size)))
       });
       ranked.collect::<Vec<_>>()
@@ -53,14 +53,14 @@ pub(super) fn node_svg(ix: &CodeMap<'_>, child_node: usize) -> Found<NodeSvg> {
    let (_, (push, color, size)) = found
       .into_iter()
       .filter(|&(shared, _)| Some(shared) == most)
-      .single("node SVG leaf push")?;
+      .single("pushing an SVG node")?;
    let inside = color >= 4 && color + 4 < size;
    if !inside || !zeroed(ix, new).contains(&color) {
       return Err(format!(
          "a node SVG of {size:#x} bytes has no color at {color:#x}"
       ));
    }
-   Ok(NodeSvg {
+   Ok(SvgInNode {
       leaf: NodeLeaf { new, push, size },
       color,
    })
@@ -113,12 +113,12 @@ fn pushed_leaf(ix: &CodeMap<'_>, body: &Body, site: usize) -> Option<(usize, usi
    None
 }
 
-fn leaf_size(ix: &CodeMap<'_>, push: &Func<'_>, color: usize, outlined: bool) -> Found<usize> {
+fn bytes_of_leaf(ix: &CodeMap<'_>, push: &Func<'_>, color: usize, outlined: bool) -> Found<usize> {
    const LARGEST: usize = 0x100;
    let mut bodies = vec![push.body()];
    bodies.extend(push.call(0).ok().map(|boxer| boxer.body()));
    if outlined {
-      let steps = push.flat_steps();
+      let steps = push.plain_steps();
       let callees = steps.iter().filter_map(|step| step.op.callee());
       let callees = callees.filter_map(|callee| ix.func(callee).ok());
       bodies.extend(callees.map(|callee| callee.flat_body()));
@@ -134,7 +134,7 @@ fn leaf_size(ix: &CodeMap<'_>, push: &Func<'_>, color: usize, outlined: bool) ->
    });
    sizes
       .filter(|size| (color + 8..=LARGEST).contains(size))
-      .agreed("node SVG leaf size")
+      .agreed("bytes of an SVG node")
 }
 
 fn aligns_words(ix: &CodeMap<'_>, callee: usize) -> bool {

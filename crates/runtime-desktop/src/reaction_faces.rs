@@ -7,22 +7,38 @@ use std::{
       LazyLock,
       Mutex,
       OnceLock,
-      PoisonError,
    },
 };
 
-use phoenix_hook::image::Image;
+use phoenix_hook::{
+   image::Image,
+   x86::where_call_leads,
+};
 use phoenix_runtime::Decoration;
 use phoenix_sigs::locate::reaction_pill::reaction_pill;
 
 use crate::{
+   detour::Original,
+   located::{
+      self,
+      LazyMap,
+      OrWarn,
+   },
    os,
+   redraw::{
+      self,
+      Target,
+   },
    soon::Queue,
+   switches::{
+      ForNow,
+      locked,
+   },
 };
 
-type RenderFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
-type ListFn = unsafe extern "C" fn(usize, usize) -> usize;
-type BuildMenuFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+type RenderCall = unsafe extern "C" fn(usize, usize, usize) -> usize;
+type ListCall = unsafe extern "C" fn(usize, usize) -> usize;
+type BuildMenuCall = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 
 const VARIANT_BEFORE_COUNT: usize = 56;
 const CUSTOM_BEFORE_COUNT: usize = 48;
@@ -32,11 +48,11 @@ const UNICODE: u64 = 0x8000_0000_0000_0001;
 const SMALLEST_ID: u64 = 1 << 32;
 const FACE_SIZE: f32 = 16.0;
 const MOST_FACES: usize = 3;
-const MAX_MESSAGES: usize = 2_000;
-const MAX_NAME: usize = 64;
+const MESSAGE_LIMIT: usize = 2_000;
+const NAME_CAP: usize = 64;
 const SMOL_INLINE: u8 = 24;
 const SMOL_STATIC: u8 = 24;
-const PILLS: crate::redraw::Target = crate::redraw::Target::View(usize::MAX - 0x300);
+const PILLS: Target = Target::View(usize::MAX - 0x300);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
@@ -49,10 +65,10 @@ enum Entry {
    Ready(Vec<(Key, Vec<Arc<str>>)>),
 }
 
-static RENDER: OnceLock<RenderFn> = OnceLock::new();
+static RENDER: Original<RenderCall> = Original::new();
+static LIST: Original<ListCall> = Original::new();
+static BUILDERS: [Original<BuildMenuCall>; 2] = [const { Original::new() }; 2];
 static COUNT_AT: OnceLock<usize> = OnceLock::new();
-static LIST: OnceLock<ListFn> = OnceLock::new();
-static BUILDERS: [OnceLock<BuildMenuFn>; 2] = [OnceLock::new(), OnceLock::new()];
 static CACHE: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static ASKED: Queue = Queue::new("velacord-reaction-faces", |message, _| render(message));
 
@@ -60,129 +76,90 @@ thread_local! {
    static PILL: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::get("reaction_pill::pill", || reaction_pill(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("reaction faces: {err}");
-         return;
-      },
-   };
-   let Some(list) = callee_at(image, found.inner) else {
-      log::warn!("reaction faces: no call at {:#x}", found.inner);
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::get("reaction_pill::pill", || reaction_pill(ix));
+   let Some(found) = found.or_warn("reaction faces", "") else {
       return;
    };
+   let call = image
+      .read(found.inner, 6)
+      .or_else(|| image.read(found.inner, 5));
+   if call
+      .and_then(|code| where_call_leads(image, code, found.inner))
+      .is_none()
+   {
+      return log::warn!("reaction faces: no call at {:#x}", found.inner);
+   }
    if found.count < VARIANT_BEFORE_COUNT {
-      log::warn!(
+      return log::warn!(
          "reaction faces: no emoji before the count at +{:#x}",
          found.count
       );
+   }
+   COUNT_AT.get_or_init(|| found.count);
+   let what = "reaction faces: pill hook failed";
+   if !unsafe { RENDER.at_entry(image, found.render, render_pill, what) } {
       return;
    }
-   let _ = COUNT_AT.set(found.count);
-   let _ = LIST.set(unsafe { std::mem::transmute::<usize, ListFn>(list) });
-   let Some(render) = (unsafe {
-      crate::hook::<RenderFn>(
-         image,
+   let own = [build::<0> as BuildMenuCall, build::<1>];
+   for ((original, own), builder) in BUILDERS.iter().zip(own).zip(found.builders) {
+      unsafe { original.at_entry(image, builder, own, "reaction faces: builder hook failed") };
+   }
+   let what = "reaction faces: inner hook failed";
+   if unsafe { LIST.at_call(image, found.inner, list_faces, what) } {
+      log::info!(
+         "reaction faces: hooked @ {:#x}, inner @ {:#x}",
          found.render,
-         render_detour as *const () as usize,
-         "reaction faces: pill hook failed",
-      )
-   }) else {
-      return;
-   };
-   let _ = RENDER.set(render);
-   let detours = [
-      build_detour::<0> as *const () as usize,
-      build_detour::<1> as *const () as usize,
-   ];
-   for ((&builder, detour), slot) in found.builders.iter().zip(detours).zip(&BUILDERS) {
-      if let Some(original) = unsafe {
-         crate::hook::<BuildMenuFn>(
-            image,
-            builder,
-            detour,
-            "reaction faces: builder hook failed",
-         )
-      } {
-         let _ = slot.set(original);
-      }
+         found.inner
+      );
    }
-   match unsafe { image.hook_call(found.inner, &[], inner_detour as *const () as usize) } {
-      Ok(_) => {
-         log::info!(
-            "reaction faces: hooked @ {:#x}, inner @ {:#x}",
-            found.render,
-            found.inner
-         )
-      },
-      Err(err) => log::warn!("reaction faces: inner hook failed: {err}"),
-   }
-}
-
-fn callee_at(image: &Image<'_>, site: usize) -> Option<usize> {
-   let code = image.read(site, 6).or_else(|| image.read(site, 5))?;
-   phoenix_hook::x86::call_target(image, code, site).map(|(_, callee)| callee)
 }
 
 fn active() -> bool {
    phoenix_runtime::wasm_decorates(Decoration::ReactionFaces)
 }
 
-unsafe extern "C" fn build_detour<const AT: usize>(
+unsafe extern "C" fn build<const AT: usize>(
    out: usize,
    data: usize,
    window: usize,
    cx: usize,
 ) -> usize {
-   let build = *BUILDERS[AT].get().expect("a detour only runs once hooked");
    if window != 0 && active() {
-      unsafe { crate::redraw::capture(PILLS, window as *mut c_void) };
+      unsafe { redraw::capture(PILLS, window as *mut c_void) };
    }
-   unsafe { build(out, data, window, cx) }
+   unsafe { BUILDERS[AT].function()(out, data, window, cx) }
 }
 
-fn redraw() {
-   crate::redraw::invalidate_or_fallback(&[PILLS, crate::redraw::Target::Messages]);
+fn redraw_pills() {
+   redraw::redraw_somehow(&[PILLS, Target::Messages]);
 }
 
-unsafe extern "C" fn render_detour(message: usize, reaction: usize, props: usize) -> usize {
-   let render = *RENDER.get().expect("a detour only runs once hooked");
+unsafe extern "C" fn render_pill(message: usize, reaction: usize, props: usize) -> usize {
    let id = message as u64;
    let pill = (active() && id >= SMALLEST_ID && reaction != 0).then_some((id, reaction));
-   let before = PILL.replace(pill);
-   let result = unsafe { render(message, reaction, props) };
-   PILL.set(before);
-   result
+   let _pill = ForNow::set(&PILL, pill);
+   unsafe { RENDER.function()(message, reaction, props) }
 }
 
-unsafe extern "C" fn inner_detour(node: usize, list: usize) -> usize {
-   let original = *LIST.get().expect("a detour only runs once hooked");
-   let node = unsafe { original(node, list) };
-   let Some((message, reaction)) = PILL.take() else {
+unsafe extern "C" fn list_faces(node: usize, list: usize) -> usize {
+   let node = unsafe { LIST.function()(node, list) };
+   let pill = PILL.take().filter(|_| node != 0);
+   let faces = pill.and_then(|(message, reaction)| {
+      let key = unsafe { key_of(reaction) }?;
+      faces_for(message, &key)
+   });
+   let Some(faces) = faces else {
       return node;
    };
-   if node == 0 {
-      return node;
-   }
-   let Some(key) = (unsafe { key_of(reaction) }) else {
-      return node;
-   };
-   let Some(faces) = faces_for(message, &key) else {
-      return node;
-   };
-   let uris = faces
-      .iter()
-      .map(AsRef::as_ref)
-      .take(MOST_FACES)
-      .collect::<Vec<&str>>();
+   let uris: Vec<&str> = faces.iter().take(MOST_FACES).map(AsRef::as_ref).collect();
    crate::headers::append_faces(node as *mut c_void, &uris, FACE_SIZE) as usize
 }
 
 unsafe fn key_of(reaction: usize) -> Option<Key> {
    let count = reaction + COUNT_AT.get()?;
    let field = |before: usize| {
-      let raw = os::read_memory(count - before, size_of::<u64>())?;
+      let raw = os::copy_from_process(count - before, size_of::<u64>())?;
       Some(u64::from_le_bytes(raw.try_into().ok()?))
    };
    match field(VARIANT_BEFORE_COUNT)? {
@@ -192,14 +169,15 @@ unsafe fn key_of(reaction: usize) -> Option<Key> {
             .map(Key::Custom)
       },
       UNICODE => {
-         unsafe { smol_str(count - NAME_BEFORE_COUNT) }.map(|name| Key::Unicode(plain(&name)))
+         unsafe { text_kept_short(count - NAME_BEFORE_COUNT) }
+            .map(|name| Key::Unicode(plain(&name)))
       },
       _ => None,
    }
 }
 
-unsafe fn smol_str(at: usize) -> Option<String> {
-   let raw = os::read_memory(at, 24)?;
+unsafe fn text_kept_short(at: usize) -> Option<String> {
+   let raw = os::copy_from_process(at, 24)?;
    let tag = raw[0];
    let bytes = if tag < SMOL_INLINE {
       raw.get(1..1 + usize::from(tag))?.to_vec()
@@ -211,10 +189,10 @@ unsafe fn smol_str(at: usize) -> Option<String> {
       } else {
          (word(8) + 16, word(16))
       };
-      if ptr == 0 || len == 0 || len > MAX_NAME {
+      if ptr == 0 || len == 0 || len > NAME_CAP {
          return None;
       }
-      os::read_memory(ptr, len)?
+      os::copy_from_process(ptr, len)?
    };
    String::from_utf8(bytes)
       .ok()
@@ -235,7 +213,7 @@ fn key_from(text: &str) -> Option<Key> {
 }
 
 fn faces_for(message: u64, key: &Key) -> Option<Vec<Arc<str>>> {
-   let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut cache = locked(&CACHE);
    match cache.get(&message) {
       Some(Entry::Ready(lines)) => {
          return lines
@@ -247,7 +225,7 @@ fn faces_for(message: u64, key: &Key) -> Option<Vec<Arc<str>>> {
       Some(Entry::Pending) => return None,
       None => {},
    }
-   if cache.len() >= MAX_MESSAGES {
+   if cache.len() >= MESSAGE_LIMIT {
       cache.clear();
    }
    cache.insert(message, Entry::Pending);
@@ -268,21 +246,17 @@ fn render(message: u64) {
    });
    let lines = lines.collect::<Vec<(Key, Vec<Arc<str>>)>>();
    let is_drawn = lines.iter().any(|(_, faces)| !faces.is_empty());
-   if let Some(entry @ Entry::Pending) = CACHE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .get_mut(&message)
-   {
+   if let Some(entry @ Entry::Pending) = locked(&CACHE).get_mut(&message) {
       *entry = Entry::Ready(lines);
    }
    if is_drawn {
-      redraw();
+      redraw_pills();
    }
 }
 
 pub fn redecorate(message: Option<u64>) {
    {
-      let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+      let mut cache = locked(&CACHE);
       match message {
          Some(message) => {
             if cache.remove(&message).is_none() {
@@ -292,5 +266,5 @@ pub fn redecorate(message: Option<u64>) {
          None => cache.clear(),
       }
    }
-   redraw();
+   redraw_pills();
 }

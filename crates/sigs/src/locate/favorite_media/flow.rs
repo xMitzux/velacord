@@ -25,7 +25,7 @@ use crate::{
 };
 
 const WORD: i64 = 8;
-const STACK_ARGS: usize = 20;
+const ARGS_ON_STACK: usize = 20;
 const FLOATS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl Abi {
                x86::Abi::SysV
             }))
          },
-         _ => Err("not x86-64 code".to_owned()),
+         _ => Err("this isn't code for x86-64".to_owned()),
       }
    }
 
@@ -65,7 +65,7 @@ impl Abi {
    }
 
    const fn args(self) -> std::ops::Range<usize> {
-      0..self.regs().len() + STACK_ARGS
+      0..self.regs().len() + ARGS_ON_STACK
    }
 
    fn keeps(self, reg: Register) -> bool {
@@ -184,16 +184,17 @@ fn same_register_twice(insn: &Instruction) -> bool {
 }
 
 pub fn callee(ix: &CodeMap<'_>, insn: &Instruction) -> Option<usize> {
-   let target = match insn.flow_control() {
-      FlowControl::Call => insn.near_branch_target(),
-      FlowControl::IndirectCall if insn.is_ip_rel_memory_operand() => {
-         let slot = usize::try_from(insn.ip_rel_memory_address()).ok()?;
-         return ix.code_at(slot);
+   let address = |at: u64| usize::try_from(at).ok();
+   match insn.flow_control() {
+      FlowControl::Call => {
+         let target = address(insn.near_branch_target())?;
+         ix.image.is_made_of_code(target).then_some(target)
       },
-      _ => return None,
-   };
-   let target = usize::try_from(target).ok()?;
-   ix.image.is_code(target).then_some(target)
+      FlowControl::IndirectCall if insn.is_ip_rel_memory_operand() => {
+         ix.code_at(address(insn.ip_rel_memory_address())?)
+      },
+      _ => None,
+   }
 }
 
 pub fn decode(ix: &CodeMap<'_>, func: Func<'_>) -> Option<Vec<Instruction>> {

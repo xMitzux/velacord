@@ -35,7 +35,6 @@ use super::{
    calls::{
       Registry,
       Target,
-      hand_over,
    },
    data::{
       Document,
@@ -43,6 +42,7 @@ use super::{
       snowflake,
    },
    next_id,
+   session::Call,
    trouble::Trouble,
 };
 use crate::permissions::Links;
@@ -88,19 +88,11 @@ impl Drop for Listener {
 
 fn deliver(name: &str, doc: &Arc<Document>, targets: &[Target]) {
    for (session, tag) in targets.iter().filter_map(Target::reach) {
-      let lease = Lease::reading(doc);
-      let name = name.to_owned();
-      session.run(Box::new(move |accessor, exports| {
-         Box::pin(async move {
-            let Some(handler) = &exports.event else {
-               return Ok(());
-            };
-            let tree = hand_over(accessor, lease.root())?;
-            let told = handler.call_heard(accessor, tag, name, tree).await;
-            lease.end();
-            told
-         })
-      }));
+      session.run(Call::Heard {
+         tag,
+         event: name.to_owned(),
+         data: Lease::reading(doc),
+      });
    }
 }
 
@@ -184,8 +176,7 @@ impl events::Host for Guest {
 
 impl HostListener for Guest {
    fn drop(&mut self, listener: Resource<Listener>) -> wasmtime::Result<()> {
-      self.table.delete(listener)?;
-      Ok(())
+      self.release(listener)
    }
 }
 
@@ -216,11 +207,11 @@ impl events_edit::Host for Guest {
          return Ok(());
       }
       let account = if event.starts_with("CHANNEL_") {
-         crate::account::current_user()
+         crate::account::person_signed_in()
       } else {
          None
       };
-      crate::gateway::enqueue_for(id, json, account);
+      crate::gateway::line_up_for(id, json, account);
       Ok(())
    }
 }

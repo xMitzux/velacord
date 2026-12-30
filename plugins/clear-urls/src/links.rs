@@ -26,7 +26,7 @@ const fn fits_in_link(letter: char) -> bool {
       && !matches!(letter, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}')
 }
 
-fn link_length(text: &str) -> usize {
+fn letters_in_link(text: &str) -> usize {
    let mut link = &text[..text
       .find(|letter| !fits_in_link(letter))
       .unwrap_or(text.len())];
@@ -86,7 +86,7 @@ pub fn cleaned(text: &str) -> Option<String> {
    let mut changed = false;
    while let Some(address) = next_address(rest) {
       let (before, tail) = rest.split_at(address);
-      let (link, after) = tail.split_at(link_length(tail));
+      let (link, after) = tail.split_at(letters_in_link(tail));
       out.push_str(before);
       match without_trackers(link) {
          Some(short) => {

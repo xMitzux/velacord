@@ -1,17 +1,11 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Literal,
-      Offered,
-      Takes,
+      Slash,
    },
    screen,
 };
@@ -83,10 +77,6 @@ const DOUBLE_STRUCK_GAPS: [(char, char); 7] = [
 ];
 
 const ITALIC_GAPS: [(char, char); 1] = [('h', 'ℎ')];
-
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
 
 fn offset(base: u32, index: u32) -> Option<char> {
    char::from_u32(base + index)
@@ -204,7 +194,7 @@ fn restyle(text: &str, style: Style) -> String {
    }
 }
 
-fn text_of(invocation: &Call, name: &str) -> Option<String> {
+fn its_text(invocation: &Call, name: &str) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
          Given::Text(text) if argument.0 == name => Some(text.clone()),
@@ -213,33 +203,15 @@ fn text_of(invocation: &Call, name: &str) -> Option<String> {
    })
 }
 
-fn shape() -> Form {
-   Form::Fields(vec![
-      Field {
-         name: "text".to_owned(),
-         about: "The text to restyle".to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         longest: Some(LONGEST_INPUT as u32),
-         ..Default::default()
-      },
-      Field {
-         name: "style".to_owned(),
-         about: "How the text should look".to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         offers: STYLES
-            .iter()
-            .map(|(_, value, label)| {
-               Offered {
-                  name:  (*label).to_owned(),
-                  value: Literal::Text((*value).to_owned()),
-               }
-            })
-            .collect(),
-         ..Default::default()
-      },
-   ])
+fn shape() -> Vec<Field> {
+   vec![
+      Field::text("text", "The text to restyle")
+         .needed()
+         .up_to(LONGEST_INPUT as u32),
+      Field::text("style", "How the text should look")
+         .needed()
+         .one_of(STYLES.iter().map(|(_, value, label)| (*label, *value))),
+   ]
 }
 
 struct TextStyler;
@@ -251,24 +223,21 @@ struct TextStyler;
 )]
 impl Plugin for TextStyler {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
+      Slash::new(
          "style",
          "Restyle text with bold, italic, small capitals and more",
-         None,
-         &shape(),
       )
-      .map_err(|err| format!("no /style: {err:?}"))?;
-      COMMAND.set(Some(command));
+      .asks(shape())
+      .needed(0u32)?;
       Ok(())
    }
 
    async fn run(_tag: u32, invocation: Call) -> commands::Answer {
-      let Some(text) = text_of(&invocation, "text").filter(|text| !text.trim().is_empty()) else {
+      let Some(text) = its_text(&invocation, "text").filter(|text| !text.trim().is_empty()) else {
          screen::toast("Type the text you want to restyle");
          return commands::Answer::Nothing;
       };
-      let picked = text_of(&invocation, "style").unwrap_or_default();
+      let picked = its_text(&invocation, "style").unwrap_or_default();
       let Some((style, _, label)) = STYLES.iter().find(|(_, value, _)| *value == picked) else {
          screen::toast("Pick a style from the list");
          return commands::Answer::Nothing;

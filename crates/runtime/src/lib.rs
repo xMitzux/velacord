@@ -1,7 +1,6 @@
 mod about;
 pub mod account;
 pub mod arguments;
-pub mod atomic_file;
 pub mod badge_exit;
 pub mod calendar;
 mod choices;
@@ -28,7 +27,6 @@ pub mod own_voice;
 mod parallel;
 pub mod permissions;
 mod platform;
-mod plugin_platform;
 pub mod remote;
 pub mod repos;
 mod restarts;
@@ -37,9 +35,11 @@ pub mod seal;
 pub mod shared;
 #[path = "../../inject/src/signing.rs"] mod signing;
 pub mod store;
+mod systems_of_plugin;
 pub mod traffic;
 pub mod update;
 pub mod wasm;
+pub mod whole_file;
 
 pub use crate::{
    about::{
@@ -48,7 +48,7 @@ pub use crate::{
       Control,
       Header,
       IdKind,
-      PluginInfo,
+      PluginFacts,
       PluginStatus,
       Setting,
       join_ids,
@@ -56,105 +56,105 @@ pub use crate::{
       valid_id,
    },
    error::{
-      BadLink,
       Error,
-      NotAPlugin,
+      Refusal,
    },
    installs::{
       Uninstalled,
+      add_from_file,
       install,
-      install_file,
-      save_wasm,
+      store_code,
       uninstall,
    },
    manage::{
-      ToggleError,
+      SwitchTrouble,
       bundled,
-      code_crc,
-      code_sha256,
-      component_reach,
+      crc_of_code,
       installed_crc,
       is_installed,
       is_outdated,
+      load_all_again,
       memory_peak,
       outdated,
       plugin,
       plugins,
       press,
       reach,
+      reach_of_component,
       reload,
-      reload_all,
       set_enabled,
       set_setting,
+      sha256_of_code,
       ships,
    },
    platform::*,
-   plugin_platform::PluginSystems,
    restarts::{
-      cancel_restart,
-      offer_pending_restart,
-      request_restart,
-      restart_pending,
+      ask_for_restart,
+      awaiting_restart,
+      drop_restart,
+      propose_waiting_restart,
    },
    running::{
       Plugin,
       Started,
       State,
-      WASM_MAGIC,
-      first_time,
+      WASM_START,
+      allow_shell,
+      allow_staff,
       hook,
       hook_found,
+      is_shell_allowed,
+      is_staff_allowed,
       is_wasm,
+      mark_shell,
+      never_ran,
+      only_once,
       platform,
-      refresh_settings,
-      remote_shell_enabled,
+      redraw_settings,
       safe_mode,
       set_files_dir,
       set_platform,
-      set_remote_shell_enabled,
-      set_remote_shell_flag,
-      set_safe_mode,
-      set_staff_enabled,
-      staff_enabled,
-      start_hooked,
+      start_with_hooks,
       state,
       target,
       toast,
+      turn_safe_mode,
    },
    shared::hex,
+   systems_of_plugin::PluginSystems,
    wasm::{
       composer::{
+         before_sending as wasm_on_send,
          emoji as wasm_emoji_pick,
-         intercepts_sends as wasm_intercepts_sends,
-         on_send as wasm_on_send,
+         looks_into_sends as wasm_intercepts_sends,
          sticker as wasm_sticker_pick,
       },
       marks::{
          active as wasm_decorates,
+         draw_single as wasm_decorate_with,
          render as wasm_decorate,
-         render_one as wasm_decorate_with,
          render_tried as wasm_decorate_tried,
       },
       moves::moved as wasm_place_moved,
       tabs::opened as wasm_tab_opened,
       ui::{
          asked as wasm_action_asked,
-         double_tapped as wasm_double_tap,
          emoji_press as wasm_emoji_press,
-         gif_press as wasm_gif_press,
+         entries_below as wasm_menu_children,
+         gesture_of_two_taps as wasm_double_tap,
          join_calls as wasm_voice_join,
-         menu_asked as wasm_menu_asked,
-         menu_children as wasm_menu_children,
-         menu_press as wasm_menu_press,
          page_event as wasm_page_event,
          press as wasm_action_press,
-         press_slot as wasm_slot_press,
+         press_on_gif as wasm_gif_press,
+         press_place as wasm_slot_press,
          pressed as wasm_button_pressed,
+         pressed_in_menu as wasm_menu_press,
          single_tapped as wasm_single_tap,
          single_taps as wasm_single_taps,
          slots as wasm_slots,
          sticker_press as wasm_sticker_press,
          submitted as wasm_submitted,
+         was_menu_wanted as wasm_menu_asked,
       },
    },
 };
@@ -164,7 +164,7 @@ pub(crate) use crate::{
       add,
       add_verified,
    },
-   manage::try_set_enabled,
+   manage::try_to_switch,
    restarts::needs_restart,
 };
 

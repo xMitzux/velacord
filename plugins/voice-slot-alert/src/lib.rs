@@ -1,31 +1,20 @@
-mod cache;
-mod voice;
-
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    app,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
-   screen::{
-      self,
-      Note,
-   },
+   names,
+   past,
+   screen,
+   screen::Note,
+   voice,
 };
 
 const HOOK_VOICE: u32 = 1;
@@ -44,18 +33,16 @@ struct Watch {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   menus:   Vec<Entry>,
    limits:  HashMap<u64, usize>,
    watches: HashMap<u64, Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 async fn learn_limits() {
-   let found = cache::rows(
+   let found = past::rows(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.user_limit') FROM channels \
        WHERE json_extract(CAST(v AS TEXT), '$.type') IN (2, 13) \
        AND json_extract(CAST(v AS TEXT), '$.user_limit') > 0",
@@ -64,12 +51,8 @@ async fn learn_limits() {
    .await
    .iter()
    .filter_map(|row| {
-      let channel = cache::cell_text(row.first())?
-         .rsplit(':')
-         .next()?
-         .parse::<u64>()
-         .ok()?;
-      let limit = cache::cell_text(row.get(1))?.parse::<usize>().ok()?;
+      let channel = row.text(0)?.rsplit(':').next()?.parse::<u64>().ok()?;
+      let limit = row.number::<usize>(1)?;
       Some((channel, limit))
    })
    .collect::<HashMap<_, _>>();
@@ -78,10 +61,10 @@ async fn learn_limits() {
 
 fn learn_channel(payload: &Heard) {
    let json = payload;
-   let Some(channel) = cache::id(&json, "id") else {
+   let Some(channel) = json.id("id") else {
       return;
    };
-   cache::forget_channel(channel);
+   names::forget_channel(channel);
    let limit = json
       .id("user_limit")
       .and_then(|limit| usize::try_from(limit).ok())
@@ -105,14 +88,14 @@ async fn wait_for(channel: u64) {
       return;
    };
    let inside = voice::count_in(channel);
-   let place = cache::place_label(channel, None).await;
+   let place = names::place(channel, None).await;
    if inside < limit {
       screen::toast(&format!(
          "There is room in {place} right now ({inside} of {limit})"
       ));
       return;
    }
-   let info = cache::channel_info(channel).await;
+   let info = names::channel(channel).await;
    let added = STATE.with_borrow_mut(|state| {
       state.watches.retain(|_, watch| watch.until > app::clock());
       if state.watches.len() >= WATCH_LIMIT && !state.watches.contains_key(&channel) {
@@ -153,7 +136,7 @@ async fn check(channel: u64) {
       return;
    }
    STATE.with_borrow_mut(|state| state.watches.remove(&channel));
-   let place = cache::place_label(channel, watch.guild).await;
+   let place = names::place(channel, watch.guild).await;
    screen::notify(&Note::new(
       "A spot opened in voice",
       &format!(
@@ -164,17 +147,8 @@ async fn check(channel: u64) {
    ));
 }
 
-fn menu_row(label: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named("Bell".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+fn row_for_menu(label: &str) -> Row {
+   Row::new(label, "Bell").asking()
 }
 
 struct VoiceSlotAlert;
@@ -187,36 +161,21 @@ struct VoiceSlotAlert;
 )]
 impl Plugin for VoiceSlotAlert {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in voice::EVENTS {
-         match events::listen(HOOK_VOICE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch(voice::EVENTS.map(|event| (HOOK_VOICE, event))) {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
-      for event in ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"] {
-         if let Ok(hook) = events::listen(HOOK_CHANNELS, event, all) {
-            hooks.push(hook);
-         }
-      }
-      let mut menus = Vec::new();
+      events::watch([
+         (HOOK_CHANNELS, "CHANNEL_CREATE"),
+         (HOOK_CHANNELS, "CHANNEL_UPDATE"),
+         (HOOK_CHANNELS, "CHANNEL_DELETE"),
+      ]);
       for (tag, label) in [
          (MENU_WAIT, "Tell me when there is room"),
          (MENU_STOP, "Stop waiting for room"),
       ] {
-         match menus::add(tag, On::Channel, &menu_row(label)) {
-            Ok(action) => menus.push(action),
-            Err(err) => app::note(&format!("no channel menu row: {}", err.name())),
-         }
+         menus::add(tag, On::Channel, &row_for_menu(label))
+            .offer("the menu of channels stays without its row");
       }
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.menus = menus;
-      });
       learn_limits().await;
       Ok(())
    }
@@ -226,7 +185,7 @@ impl Plugin for VoiceSlotAlert {
          learn_channel(payload);
          return;
       }
-      let changes = voice::handle(&payload.name.clone(), payload);
+      let changes = voice::handle(&payload.name, payload);
       let mut left = Vec::new();
       for change in changes {
          if let Some(channel) = change.left()

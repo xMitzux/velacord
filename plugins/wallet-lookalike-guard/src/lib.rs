@@ -1,7 +1,8 @@
-use velacord_sdk::ToJson as _;
+use velacord_sdk::{
+   Hold,
+   ToJson as _,
+};
 mod pay;
-
-use std::cell::RefCell;
 
 use velacord_sdk::{
    Spot,
@@ -19,7 +20,7 @@ const KNOWN: &str = "known";
 const MOST_KNOWN: usize = 500;
 const CONFIRM_MS: u64 = 60_000;
 const RESTORE: u32 = 1;
-const RESTORE_DELAY_MS: u32 = 300;
+const WAIT_BEFORE_RESTORE: u32 = 300;
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Known {
@@ -39,12 +40,10 @@ struct State {
    known:     Vec<Known>,
    held:      Option<Held>,
    restoring: Option<String>,
-   send:      Option<typing::Watch>,
-   paste:     Option<typing::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_known() -> Vec<Known> {
@@ -118,21 +117,10 @@ struct WalletLookalikeGuard;
 )]
 impl Plugin for WalletLookalikeGuard {
    async fn start() -> Result<(), String> {
-      let paste = match typing::follow(0u32, Moment::Paste) {
-         Ok(hook) => Some(hook),
-         Err(err) => {
-            app::note(&format!(
-               "wallet-lookalike-guard: no paste hook: {}",
-               err.name()
-            ));
-            None
-         },
-      };
-      let hook = typing::follow(0u32, Moment::Send)?;
+      typing::follow(0u32, Moment::Paste).offer("no paste hook");
+      typing::follow(0u32, Moment::Send).hold()?;
       STATE.with_borrow_mut(|state| {
          state.known = load_known();
-         state.send = Some(hook);
-         state.paste = paste;
       });
       Ok(())
    }
@@ -174,7 +162,7 @@ impl Plugin for WalletLookalikeGuard {
       if tag != RESTORE {
          return;
       }
-      app::sleep(RESTORE_DELAY_MS).await;
+      app::sleep(WAIT_BEFORE_RESTORE).await;
       let Some(text) = STATE.with_borrow_mut(|state| state.restoring.take()) else {
          return;
       };

@@ -294,15 +294,15 @@ impl Image<'_> {
    }
 
    #[must_use]
-   pub fn function_bounds(&self, addr: usize) -> Option<Span> {
+   pub fn ends_of_function(&self, addr: usize) -> Option<Span> {
       let index = self.table.last_up_to(self, addr)?;
       self.table.span(self, index).filter(|(_, end)| addr < *end)
    }
 
    #[must_use]
-   pub fn function_containing(&self, addr: usize) -> Option<usize> {
+   pub fn function_around(&self, addr: usize) -> Option<usize> {
       if self.has_pdata() {
-         return Some(self.function_bounds(addr)?.0);
+         return Some(self.ends_of_function(addr)?.0);
       }
       self.table.start(self, self.table.last_up_to(self, addr)?)
    }
@@ -311,10 +311,10 @@ impl Image<'_> {
    pub fn is_function(&self, addr: usize) -> bool {
       let could_be_missing = match &self.table {
          FunctionTable::Unlisted => true,
-         FunctionTable::Unwind(_) => self.function_bounds(addr).is_none() && self.lists_around(addr),
+         FunctionTable::Unwind(_) => self.ends_of_function(addr).is_none() && self.lists_around(addr),
          _ => false,
       };
-      if could_be_missing { self.is_code(addr) } else { self.function_containing(addr) == Some(addr) }
+      if could_be_missing { self.is_made_of_code(addr) } else { self.function_around(addr) == Some(addr) }
    }
 
    fn lists_around(&self, addr: usize) -> bool {
@@ -353,9 +353,9 @@ mod tests {
       let starts = FunctionStarts::new(0x9000, list.len(), 0);
       let image = image(Format::MachO, 0x9000, list, FunctionTable::Starts(starts));
       assert_eq!(image.functions(), [(0x4000, 0x4010), (0x4010, 0x4030), (0x4030, 0x4100)]);
-      assert_eq!(image.function_bounds(0x4015), Some((0x4010, 0x4030)));
-      assert_eq!(image.function_bounds(0x4100), None);
-      assert_eq!((image.function_containing(0x4100), image.function_containing(0x3FFF)), (Some(0x4030), None));
+      assert_eq!(image.ends_of_function(0x4015), Some((0x4010, 0x4030)));
+      assert_eq!(image.ends_of_function(0x4100), None);
+      assert_eq!((image.function_around(0x4100), image.function_around(0x3FFF)), (Some(0x4030), None));
       assert_eq!((image.is_function(0x4010), image.is_function(0x4011)), (true, false));
    }
 
@@ -365,7 +365,7 @@ mod tests {
       let table = Pdata::new(0x8664, 0x1000, 0x9000, rows.len()).unwrap();
       let intel = image(Format::Pe, 0x9000, rows, FunctionTable::Pdata(table));
       assert_eq!(intel.functions(), [(0x4000, 0x4010), (0x4020, 0x4050)]);
-      assert_eq!((intel.function_containing(0x400F), intel.function_containing(0x4010)), (Some(0x4000), None));
+      assert_eq!((intel.function_around(0x400F), intel.function_around(0x4010)), (Some(0x4000), None));
       assert_eq!((intel.base(), intel.is_function(0x4020), intel.is_function(0x4010)), (0x1000, true, false));
 
       let rows = words(&[0x3000, 0x8018, 0x3010, 4 << 2 | 1, 0x3020, 3, 0x0004_0009]);
@@ -391,13 +391,13 @@ mod tests {
       put(0x80, &[[0x14, 0, 0, 0], [0x54, 0, 0, 0], to(0x4040, AT + 0x88), [0x10, 0, 0, 0]].concat());
       let mut image = image(Format::Elf, AT, bytes, FunctionTable::Unwind(Unwind::new(AT)));
       assert_eq!(image.functions(), [(0x4000, 0x4020), (0x4040, 0x4050)]);
-      assert_eq!(image.function_bounds(0x401F), Some((0x4000, 0x4020)));
-      assert_eq!(image.function_bounds(0x4020), None);
-      assert_eq!(image.function_containing(0x4020), Some(0x4000));
+      assert_eq!(image.ends_of_function(0x401F), Some((0x4000, 0x4020)));
+      assert_eq!(image.ends_of_function(0x4020), None);
+      assert_eq!(image.function_around(0x4020), Some(0x4000));
       let known = [0x4000, 0x4001, 0x4020, 0x4030, 0x4050].map(|addr| image.is_function(addr));
       assert_eq!(known, [true, false, true, true, false]);
 
       image.segments[1].bytes.to_mut()[3] = 0;
-      assert_eq!((image.functions(), image.function_containing(0x4000)), (vec![], None));
+      assert_eq!((image.functions(), image.function_around(0x4000)), (vec![], None));
    }
 }

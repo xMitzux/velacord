@@ -26,7 +26,7 @@ fn starts_replies_quiet_or_strips_the_ping() {
          "message_reference": { "message_id": "900" },
          "allowed_mentions": { "replied_user": true },
       }));
-      let reply = reply.expect("the reply is sent");
+      let reply = reply.expect("the reply goes out");
       let pings = reply
          .maybe("/allowed_mentions/replied_user")
          .is_some_and(|pings| pings == true);

@@ -1,18 +1,19 @@
 use std::{
    fs,
-   io::ErrorKind,
    path::{
       Path,
       PathBuf,
    },
 };
 
+use crate::whole_file::if_present;
+
 pub const NAME_LIMIT: usize = 96;
 pub const FILE_LIMIT: u64 = 8 * 1024 * 1024;
 pub const TOTAL_LIMIT: u64 = 300 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileError {
+pub enum FileTrouble {
    BadName,
    TooLarge,
    Full,
@@ -69,7 +70,7 @@ fn stored(dir: &Path) -> Vec<(String, u64)> {
       .collect()
 }
 
-pub fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), FileError> {
+pub fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), FileTrouble> {
    put_capped(dir, name, bytes, FILE_LIMIT, TOTAL_LIMIT)
 }
 
@@ -79,13 +80,13 @@ fn put_capped(
    bytes: &[u8],
    file_limit: u64,
    total_limit: u64,
-) -> Result<(), FileError> {
+) -> Result<(), FileTrouble> {
    if !valid_name(name) {
-      return Err(FileError::BadName);
+      return Err(FileTrouble::BadName);
    }
    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
    if size > file_limit {
-      return Err(FileError::TooLarge);
+      return Err(FileTrouble::TooLarge);
    }
    let others: u64 = stored(dir)
       .into_iter()
@@ -93,9 +94,9 @@ fn put_capped(
       .map(|(_, len)| len)
       .sum();
    if others.saturating_add(size) > total_limit {
-      return Err(FileError::Full);
+      return Err(FileTrouble::Full);
    }
-   crate::atomic_file::replace(&dir.join(name), bytes).map_err(|_| FileError::Disk)
+   crate::whole_file::replace(&dir.join(name), bytes).map_err(|_| FileTrouble::Disk)
 }
 
 #[must_use]
@@ -111,14 +112,13 @@ pub fn get(dir: &Path, name: &str) -> Option<Vec<u8>> {
    fs::read(path).ok()
 }
 
-pub fn remove(dir: &Path, name: &str) -> Result<(), FileError> {
+pub fn remove(dir: &Path, name: &str) -> Result<(), FileTrouble> {
    if !valid_name(name) {
-      return Err(FileError::BadName);
+      return Err(FileTrouble::BadName);
    }
-   match fs::remove_file(dir.join(name)) {
-      Ok(()) => Ok(()),
-      Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-      Err(_) => Err(FileError::Disk),
+   match if_present(fs::remove_file(dir.join(name))) {
+      Ok(_) => Ok(()),
+      Err(_) => Err(FileTrouble::Disk),
    }
 }
 
@@ -138,7 +138,7 @@ mod tests {
 
    use super::{
       FILE_LIMIT,
-      FileError,
+      FileTrouble,
       NAME_LIMIT,
       dir_for,
       get,
@@ -215,8 +215,8 @@ mod tests {
    #[test]
    fn bad_names_never_touch_the_disk() {
       let dir = scratch("names");
-      assert_eq!(put(&dir, "../outside", b"x"), Err(FileError::BadName));
-      assert_eq!(remove(&dir, "../outside"), Err(FileError::BadName));
+      assert_eq!(put(&dir, "../outside", b"x"), Err(FileTrouble::BadName));
+      assert_eq!(remove(&dir, "../outside"), Err(FileTrouble::BadName));
       assert_eq!(get(&dir, "../outside"), None);
       assert!(!dir.exists());
    }
@@ -235,7 +235,7 @@ mod tests {
    fn sizes_are_capped() {
       let dir = scratch("caps");
       let big = vec![0u8; usize::try_from(FILE_LIMIT).unwrap() + 1];
-      assert_eq!(put(&dir, "big.bin", &big), Err(FileError::TooLarge));
+      assert_eq!(put(&dir, "big.bin", &big), Err(FileTrouble::TooLarge));
       assert!(list(&dir).is_empty());
       let _ = std::fs::remove_dir_all(&dir);
    }
@@ -249,11 +249,11 @@ mod tests {
       }
       assert_eq!(
          put_capped(&dir, "one-more", &chunk, 50, 100),
-         Err(FileError::Full)
+         Err(FileTrouble::Full)
       );
       assert_eq!(
          put_capped(&dir, "big", &[0u8; 51], 50, 1000),
-         Err(FileError::TooLarge)
+         Err(FileTrouble::TooLarge)
       );
       put_capped(&dir, "part-0", &chunk, 50, 100).unwrap();
       remove(&dir, "part-0").unwrap();

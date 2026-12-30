@@ -1,25 +1,25 @@
 use super::super::{
-   actions::OnClick,
+   actions::CalledOnClick,
    chrome::Ui,
-   raw::RawDiv,
+   raw::BareBox,
 };
 use crate::{
-   discord_pins,
    discord_version,
    settings,
    switches::Flag,
+   tested_builds,
 };
 
-pub(super) const fn restart() -> Option<OnClick> {
+pub(super) const fn restart() -> Option<CalledOnClick> {
    None
 }
 
-pub(super) fn rows(ui: &Ui) -> Vec<RawDiv> {
+pub(super) fn rows(ui: &Ui) -> Vec<BareBox> {
    static ASKED: Flag = Flag::off();
-   let Some(pins) = discord_pins::last() else {
+   let Some(pins) = tested_builds::last() else {
       if ASKED.turn(true) {
          std::thread::spawn(|| {
-            if discord_pins::fetch().is_ok() {
+            if tested_builds::fetch().is_ok() {
                settings::refresh();
             }
          });
@@ -30,6 +30,6 @@ pub(super) fn rows(ui: &Ui) -> Vec<RawDiv> {
    if about.is_empty() {
       Vec::new()
    } else {
-      vec![ui.kit.text_block("Discord", &about)]
+      vec![ui.kit.block_of_text("Discord", &about)]
    }
 }

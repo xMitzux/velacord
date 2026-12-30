@@ -1,39 +1,34 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
+   ToJson,
    Tree,
    Trouble,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Heard,
       Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
       Entry,
-      Menu,
       On,
       Row,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -54,7 +49,7 @@ use velacord_sdk::{
 };
 
 const NAMES_KEY: &str = "names";
-const LONGEST_NAME: usize = 32;
+const LETTERS_PER_NAME: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -82,59 +77,10 @@ struct Held {
    _rest:    Vec<rest::Watch>,
 }
 
-thread_local! {
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static NAMES: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
-   static EDITING: RefCell<Option<Editing>> = const { RefCell::new(None) };
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
-fn load_names() {
-   let Some(text) = store::read(NAMES_KEY) else {
-      return;
-   };
-   let Some(saved) = Tree::parse(&text) else {
-      app::warn("edit-users: saved names could not be read");
-      return;
-   };
-   let names = saved
-      .entries()
-      .into_iter()
-      .filter_map(|(id, name)| Some((id.parse().ok()?, name.as_text()?)))
-      .collect();
-   NAMES.set(names);
-}
-
-fn save_names() -> bool {
-   let text = NAMES.with_borrow(|names| {
-      let fields = names
-         .iter()
-         .map(|(id, name)| format!("{}:{}", quoted(&id.to_string()), quoted(name)))
-         .collect::<Vec<_>>();
-      format!("{{{}}}", fields.join(","))
-   });
-   match store::write(NAMES_KEY, &text) {
-      Ok(()) => true,
-      Err(err) => {
-         app::warn(&format!("edit-users: saving names: {}", err.name()));
-         false
-      },
-   }
+velacord_sdk::memory! {
+   HELD: Option<Held>;
+   NAMES: BTreeMap<u64, String>;
+   EDITING: Option<Editing>;
 }
 
 fn name_for(user: u64) -> Option<String> {
@@ -143,7 +89,7 @@ fn name_for(user: u64) -> Option<String> {
 
 fn rename_user_object(holder: &Tree, key: &str, name: &str) {
    if let Some(user) = holder.field(key) {
-      user.change("global_name", &quoted(name));
+      user.change("global_name", &name.to_json());
    }
 }
 
@@ -152,7 +98,7 @@ fn rename_member_object(holder: &Tree, key: &str, name: &str) {
       .field(key)
       .filter(|member| member.sort() == Kind::Object)
    {
-      member.change("nick", &quoted(name));
+      member.change("nick", &name.to_json());
    }
 }
 
@@ -179,25 +125,12 @@ fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
 }
 
 fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, style)))
 }
 
-fn open_editor(user: u64) -> Result<(), Trouble> {
+fn show_editor(user: u64) -> Result<(), Trouble> {
    let current = name_for(user).unwrap_or_default();
-   let stack = Stack {
-      gap:   Gap::Small,
-      align: Align::Stretch,
-      wraps: false,
-   };
+   let stack = Stack::new(Gap::Small, Align::Stretch);
    let root = node(Hook::Part, &Part::Column(stack))?;
    let field = node(
       Hook::Field,
@@ -237,7 +170,7 @@ fn open_editor(user: u64) -> Result<(), Trouble> {
 }
 
 fn start_editing(user: u64) {
-   if let Err(err) = open_editor(user) {
+   if let Err(err) = show_editor(user) {
       app::warn(&format!("edit-users: {}", err.name()));
       screen::toast("The nickname editor could not be opened");
    }
@@ -249,9 +182,9 @@ fn save(draft: &str, user: u64) {
       screen::toast("Type a nickname first, or remove it instead");
       return;
    }
-   let name = name.chars().take(LONGEST_NAME).collect::<String>();
+   let name = name.chars().take(LETTERS_PER_NAME).collect::<String>();
    NAMES.with_borrow_mut(|names| names.insert(user, name.clone()));
-   if save_names() {
+   if NAMES.with_borrow(|names| store::keep(NAMES_KEY, names)) {
       screen::toast(&format!(
          "Saved. You now see them as {name} in new messages."
       ));
@@ -265,7 +198,7 @@ fn remove(user: u64) {
    let had = NAMES.with_borrow_mut(|names| names.remove(&user)).is_some();
    if !had {
       screen::toast("There was no local nickname to remove");
-   } else if save_names() {
+   } else if NAMES.with_borrow(|names| store::keep(NAMES_KEY, names)) {
       screen::toast("Local nickname removed");
    } else {
       screen::toast("The nickname could not be removed");
@@ -285,22 +218,10 @@ struct EditUsers;
 )]
 impl Plugin for EditUsers {
    async fn start() -> Result<(), String> {
-      load_names();
-      let entry = Row {
-         face:       Choice {
-            label:  "Set local nickname".to_owned(),
-            icon:   Some(Icon::Named("Pencil".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      };
-      let action = match menus::add(Hook::Row, On::Person, &entry) {
-         Err(Trouble::OtherSystem) => menus::add(Hook::Row, Menu::Message, &entry),
-         placed => placed,
-      }
-      .map_err(|err| err.name().to_owned())?;
+      NAMES.set(store::load(NAMES_KEY).unwrap_or_default());
+      let entry = Row::new("Set local nickname", "Pencil");
+      let action =
+         menus::add_somewhere(Hook::Row, On::Person, entry).map_err(|err| err.name().to_owned())?;
       let all = Only::ALL;
       let mut gateway = vec![
          events::listen_first(Hook::Messages, events::Event::MessageCreate, all)?,
@@ -331,7 +252,7 @@ impl Plugin for EditUsers {
          Hook::Messages => rename_message(payload),
          Hook::Member => {
             if let Some(name) = user_id(payload, "user").and_then(name_for) {
-               payload.change("nick", &quoted(&name));
+               payload.change("nick", &name.to_json());
             }
          },
          _ => {},
@@ -340,7 +261,7 @@ impl Plugin for EditUsers {
    }
 
    async fn held(tag: Hook, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
-      if status != 200 || NAMES.with_borrow(HashMap::is_empty) {
+      if status != 200 || NAMES.with_borrow(BTreeMap::is_empty) {
          return None;
       }
       match (tag, body.sort()) {
@@ -359,7 +280,7 @@ impl Plugin for EditUsers {
    async fn message_chosen(_tag: Hook, _child: Option<u32>, message: &Message) {
       match message.author() {
          Some(user) => start_editing(user),
-         None => screen::toast("This message has no author to rename"),
+         None => screen::toast("Nobody wrote this message, so there's no name to change"),
       }
    }
 

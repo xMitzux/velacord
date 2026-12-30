@@ -1,7 +1,7 @@
 use phoenix_runtime::{
-   console::url_encoded,
+   console::as_url_part,
    discord::{
-      AUTHORIZE_TIMEOUT,
+      AUTHORIZE_LIMIT,
       ApiFault,
       AppConsent,
    },
@@ -43,7 +43,7 @@ fn path(asked: &AppConsent) -> String {
       ("redirect_uri", &asked.return_to),
       ("scope", &asked.scopes.join(" ")),
    ];
-   let query = query.map(|(name, value)| format!("{name}={}", url_encoded(value)));
+   let query = query.map(|(name, value)| format!("{name}={}", as_url_part(value)));
    format!("{PATH}?{}", query.join("&"))
 }
 
@@ -58,14 +58,14 @@ fn agrees(app: &str, asked: &AppConsent) -> bool {
    let text = DialogSection::Text {
       title: None,
       text:  format!(
-         "{app} asks for: {}. Discord sends you back to {}.",
+         "{app} wants to use: {}. Afterwards Discord returns you to {}.",
          asked.scopes.join(", "),
          asked.return_to
       ),
    };
    let options = vec![option("Authorize"), option("Cancel")];
    let title = format!("Authorize {app}?");
-   modal::ask(title, Some(text), options, AUTHORIZE_TIMEOUT) == AGREED
+   modal::ask(title, Some(text), options, AUTHORIZE_LIMIT) == AGREED
 }
 
 fn text_in(response: &Response, find: impl FnOnce(&Value) -> &Value) -> Result<String, ApiFault> {
@@ -74,7 +74,7 @@ fn text_in(response: &Response, find: impl FnOnce(&Value) -> &Value) -> Result<S
    text.ok_or_else(|| {
       ApiFault::Network {
          path:    PATH.to_owned(),
-         message: format!("unexpected answer, status {}", response.status),
+         message: format!("Discord answered with status {}", response.status),
       }
    })
 }
@@ -84,16 +84,21 @@ mod tests {
    use super::*;
 
    #[test]
-   fn everything_asked_for_is_in_the_path() {
-      let asked = AppConsent {
-         client_id:   "42".to_owned(),
-         answer_type: "code".to_owned(),
-         return_to:   "https://example.com/a?b".to_owned(),
-         scopes:      vec!["identify".to_owned(), "guilds".to_owned()],
-      };
-      let expected = "/oauth2/authorize?client_id=42&response_type=code&redirect_uri=https%3A%2F%\
-                      2Fexample.com%2Fa%3Fb&scope=identify%20guilds";
-      assert_eq!(path(&asked), expected);
+   fn the_address_carries_the_whole_question() {
+      let text = |text: &str| text.to_owned();
+      let path = path(&AppConsent {
+         scopes:      ["email", "rpc", "messages.read"].map(text).to_vec(),
+         return_to:   text("http://localhost:80/?a&b"),
+         answer_type: text("token"),
+         client_id:   text("7203"),
+      });
+      let parts = [
+         "/oauth2/authorize?client_id=7203",
+         "response_type=token",
+         "redirect_uri=http%3A%2F%2Flocalhost%3A80%2F%3Fa%26b",
+         "scope=email%20rpc%20messages.read",
+      ];
+      assert_eq!(path, parts.join("&"));
    }
 
    #[test]
@@ -114,7 +119,7 @@ mod tests {
          r#"{"application":{"name":1}}"#,
       ] {
          let err = name(body).unwrap_err().to_string();
-         assert!(err.contains("unexpected answer, status 403"), "{err}");
+         assert!(err.contains("Discord answered with status 403"), "{err}");
       }
    }
 }

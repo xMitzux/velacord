@@ -1,82 +1,56 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
-   past::{
-      self,
-      Cell,
-      Table,
-   },
+   names,
+   past,
+   rest,
    rest::{
-      self,
       Method,
       Request,
       Route,
       Target,
    },
-   screen::{
-      self,
-      Note,
-   },
+   screen,
+   screen::Note,
+   stay,
 };
 
 const NUKE_WINDOW_MS: u64 = 60_000;
 const NUKE_COOLDOWN_MS: u64 = 10 * 60_000;
 const OWN_CHANGE_MS: u64 = 30_000;
-const SETTLE_MS: u32 = 4_000;
+const CALM_DOWN: u32 = 4_000;
 const SERVER_LIMIT: usize = 1_000;
 const MIN_THRESHOLD: f64 = 3.0;
 const MAX_THRESHOLD: f64 = 50.0;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "ownerChange",
-      title = "New owner",
-      about = "Tell me when a server I am in gets a new owner",
-      usual = true
-   )]
-   owner_change: bool,
-   #[option(
-      key = "rename",
-      title = "Server renamed",
-      about = "Tell me when a server I am in gets a new name",
-      usual = true
-   )]
-   rename:       bool,
-   #[option(
-      key = "vanity",
-      title = "Custom invite link changed",
-      about = "Tell me when a server's custom invite link changes or is removed",
-      usual = true
-   )]
-   vanity:       bool,
-   #[option(
-      key = "nuke",
-      title = "Mass deletions",
-      about = "Tell me when many channels or roles of one server are deleted within a minute, which often means it was hacked",
-      usual = true
-   )]
-   nuke:         bool,
-   #[option(
-      key = "threshold",
-      title = "Deletions that count as mass",
-      about = "How many channels or roles deleted within a minute trigger the alert, from 3 to 50",
-      usual = 5.0
-   )]
-   threshold:    f64,
+velacord_sdk::options! {
+   owner_change = switch(on),
+      "New owner",
+      "Tell me when a server I am in gets a new owner";
+
+   rename = switch(on),
+      "Server renamed",
+      "Tell me when a server I am in gets a new name";
+
+   vanity = switch(on),
+      "Custom invite link changed",
+      "Tell me when a server's custom invite link changes or is removed";
+
+   nuke = switch(on),
+      "Mass deletions",
+      "Tell me when many channels or roles of one server are deleted within a minute, which often means it was hacked";
+
+   threshold = number(5.0),
+      "Deletions that count as mass",
+      "How many channels or roles deleted within a minute trigger the alert, from 3 to 50";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -122,38 +96,10 @@ struct State {
    own_edits:  HashMap<u64, u64>,
    own_delete: u64,
    pending:    Vec<Alert>,
-   hooks:      Vec<Listener>,
-   watchers:   Vec<rest::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn snowflake(value: &Tree) -> Option<u64> {
-   match value.sort() {
-      Kind::Text => value.as_text()?.trim().parse().ok(),
-      _ => value.as_id(),
-   }
-   .filter(|id| *id != 0)
-}
-
-fn cell_text(rows: &Table, row: usize, column: usize) -> Option<String> {
-   match rows.rows.get(row)?.get(column)? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Number(_) | Cell::Nothing => None,
-   }
-}
-
-fn key_id(key: &str) -> Option<u64> {
-   key.rsplit(':')
-      .next()?
-      .trim()
-      .parse()
-      .ok()
-      .filter(|id| *id != 0)
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn field(guild: &Tree, key: &str) -> Option<Tree> {
@@ -163,19 +109,19 @@ fn field(guild: &Tree, key: &str) -> Option<Tree> {
       .or_else(|| guild.field(key))
 }
 
-fn text_of(value: &Tree) -> Option<String> {
+fn its_text(value: &Tree) -> Option<String> {
    value.as_text().filter(|text| !text.trim().is_empty())
 }
 
 fn snapshot_of(guild: &Tree) -> Snapshot {
    Snapshot {
-      name:   field(guild, "name").as_ref().and_then(text_of),
-      owner:  field(guild, "owner_id").as_ref().and_then(snowflake),
+      name:   field(guild, "name").as_ref().and_then(its_text),
+      owner:  field(guild, "owner_id").as_ref().and_then(Tree::as_id),
       vanity: field(guild, "vanity_url_code").map(|code| {
          if code.sort() == Kind::Nothing {
             None
          } else {
-            text_of(&code)
+            its_text(&code)
          }
       }),
    }
@@ -202,22 +148,21 @@ async fn learn_all() {
    let rows = match past::ask(query, Vec::new()).await {
       Ok(rows) => rows,
       Err(err) => {
-         app::warn(&format!("could not read servers: {err}"));
+         app::warn(&format!("servers can't be read: {err}"));
          return;
       },
    };
    let mut learned = HashMap::new();
-   for row in 0..rows.rows.len() {
-      let Some(id) = cell_text(&rows, row, 0).and_then(|key| key_id(&key)) else {
+   for row in &rows.rows {
+      let Some(id) = row.id(0) else {
          continue;
       };
-      let vanity =
-         cell_text(&rows, row, 4).map(|_| cell_text(&rows, row, 3).filter(|code| !code.is_empty()));
-      learned.insert(id, Snapshot {
-         name: cell_text(&rows, row, 1).filter(|name| !name.trim().is_empty()),
-         owner: cell_text(&rows, row, 2).and_then(|owner| owner.parse().ok()),
-         vanity,
-      });
+      let snapshot = Snapshot {
+         name:   row.text(1),
+         owner:  row.id(2),
+         vanity: row.any_text(4).map(|_| row.text(3)),
+      };
+      learned.insert(id, snapshot);
    }
    STATE.with_borrow_mut(|state| {
       for (id, snapshot) in learned {
@@ -247,27 +192,8 @@ fn remember(guild: u64, snapshot: Snapshot) {
 }
 
 async fn person(user: u64) -> String {
-   let rows = past::ask(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{user:020}")],
-   )
-   .await;
-   rows
-      .ok()
-      .and_then(|rows| {
-         let display = cell_text(&rows, 0, 0).filter(|name| !name.trim().is_empty());
-         let username = cell_text(&rows, 0, 1).filter(|name| !name.trim().is_empty());
-         match (display, username) {
-            (Some(display), Some(username)) if display != username => {
-               Some(format!("{display} (@{username})"))
-            },
-            (_, Some(username)) => Some(format!("@{username}")),
-            (display, None) => display,
-         }
-      })
-      .unwrap_or_else(|| format!("user {user}"))
+   let name = names::profile(user).await.and_then(|person| person.full());
+   name.unwrap_or_else(|| format!("user {user}"))
 }
 
 fn server_label(snapshot: &Snapshot) -> String {
@@ -424,12 +350,12 @@ fn deleted(guild: u64, role: bool) {
 }
 
 async fn flush() {
-   app::sleep(SETTLE_MS).await;
+   app::sleep(CALM_DOWN).await;
    let at = app::clock();
    let ready = STATE.with_borrow_mut(|state| {
       let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.pending)
          .into_iter()
-         .partition(|alert| at.saturating_sub(alert.at) >= u64::from(SETTLE_MS) - 500);
+         .partition(|alert| at.saturating_sub(alert.at) >= u64::from(CALM_DOWN) - 500);
       state.pending = waiting;
       ready
          .into_iter()
@@ -461,39 +387,37 @@ struct ServerTakeoverAlert;
 )]
 impl Plugin for ServerTakeoverAlert {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::GuildCreate, Event::GuildCreate.name()),
          (Hook::GuildUpdate, "GUILD_UPDATE"),
          (Hook::GuildDelete, Event::GuildDelete.name()),
          (Hook::ChannelDelete, Event::ChannelDelete.name()),
          (Hook::RoleDelete, "GUILD_ROLE_DELETE"),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{event} is not tracked: {}", err.name())),
-         }
-      }
-      let watchers = vec![
-         rest::follow(Hook::OwnEdit, &route(Method::Patch, "/guilds/")),
-         rest::follow(Hook::OwnChannelDelete, &route(Method::Delete, "/channels/")),
-         rest::follow(Hook::OwnGuildDelete, &route(Method::Delete, "/guilds/")),
-      ];
+      ]);
+      stay(rest::follow(
+         Hook::OwnEdit,
+         &route(Method::Patch, "/guilds/"),
+      ));
+      stay(rest::follow(
+         Hook::OwnChannelDelete,
+         &route(Method::Delete, "/channels/"),
+      ));
+      stay(rest::follow(
+         Hook::OwnGuildDelete,
+         &route(Method::Delete, "/guilds/"),
+      ));
       STATE.with_borrow_mut(|state| {
          state.me = app::me();
-         state.hooks = hooks;
-         state.watchers = watchers;
       });
       app::later(Hook::Load, 0);
       Ok(())
    }
 
    async fn later(tag: Hook, _id: u64) {
-      match tag {
-         Hook::Load => learn_all().await,
-         Hook::Flush => flush().await,
-         _ => {},
+      if tag == Hook::Load {
+         learn_all().await;
+      } else {
+         flush().await;
       }
    }
 
@@ -535,22 +459,12 @@ impl Plugin for ServerTakeoverAlert {
             if json.truth("unavailable") == Some(true) {
                return;
             }
-            if let Some(guild) = json
-               .at("id")
-               .as_ref()
-               .and_then(snowflake)
-               .or_else(|| payload.guild())
-            {
+            if let Some(guild) = json.id("id").or_else(|| payload.guild()) {
                remember(guild, snapshot_of(&json));
             }
          },
          Hook::GuildUpdate => {
-            if let Some(guild) = json
-               .at("id")
-               .as_ref()
-               .and_then(snowflake)
-               .or_else(|| payload.guild())
-            {
+            if let Some(guild) = json.id("id").or_else(|| payload.guild()) {
                guild_updated(&json, guild).await;
             }
          },
@@ -558,12 +472,7 @@ impl Plugin for ServerTakeoverAlert {
             if json.truth("unavailable") == Some(true) {
                return;
             }
-            if let Some(guild) = json
-               .at("id")
-               .as_ref()
-               .and_then(snowflake)
-               .or_else(|| payload.guild())
-            {
+            if let Some(guild) = json.id("id").or_else(|| payload.guild()) {
                STATE.with_borrow_mut(|state| {
                   state.servers.remove(&guild);
                   state.deletions.remove(&guild);
@@ -571,9 +480,7 @@ impl Plugin for ServerTakeoverAlert {
             }
          },
          Hook::ChannelDelete | Hook::RoleDelete => {
-            let guild = payload
-               .guild()
-               .or_else(|| json.at("guild_id").as_ref().and_then(snowflake));
+            let guild = payload.guild().or_else(|| json.guild());
             if let Some(guild) = guild {
                deleted(guild, tag == Hook::RoleDelete);
             }

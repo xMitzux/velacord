@@ -6,43 +6,26 @@ use std::{
 };
 
 use crate::{
-   ThemeSpec,
+   ThemePlan,
    files,
    is_theme_file,
 };
 
-pub const MAX_THEME_BYTES: usize = 1 << 20;
-const LONGEST_NAME: usize = 64;
+pub const THEME_LIMIT: usize = 1 << 20;
+const LETTERS_PER_NAME: usize = 64;
 
 #[derive(Debug, flub::Error)]
-pub enum ImportError {
-   #[error("the theme is larger than {MAX_THEME_BYTES} bytes")]
-   TooLarge,
-   #[error("the theme is not UTF-8 text")]
-   NotUtf8,
-   #[error("{reason}")]
-   Invalid { reason: String },
-   #[error("the theme sets no colors Velacord can apply")]
-   NoColors,
-   #[error("{file} is not a theme file name")]
-   BadName { file: String },
-   #[error("{doing} {file}: {source}")]
-   Disk {
-      doing:  &'static str,
-      file:   String,
-      #[source]
-      source: io::Error,
-   },
-}
+#[error("{0}")]
+pub struct ImportTrouble(String);
 
 #[derive(Debug)]
-pub struct ReadTheme {
+pub struct LoadTheme {
    pub file: String,
    pub text: String,
-   pub spec: ThemeSpec,
+   pub spec: ThemePlan,
 }
 
-fn last_part(address: &str) -> &str {
+fn ending_of(address: &str) -> &str {
    let path = address.split(['?', '#']).next().unwrap_or_default();
    path.rsplit(['/', '\\']).next().unwrap_or_default()
 }
@@ -59,7 +42,7 @@ fn slug(text: &str) -> Option<String> {
    let short: String = slug
       .trim_matches(['-', '_'])
       .chars()
-      .take(LONGEST_NAME)
+      .take(LETTERS_PER_NAME)
       .collect();
    Some(short.trim_end_matches(['-', '_']).to_owned()).filter(|slug| !slug.is_empty())
 }
@@ -81,18 +64,18 @@ fn file_name(name: &str, title: &str) -> String {
    format!("{}.theme.{kind}", stem.as_deref().unwrap_or("theme"))
 }
 
-pub fn prepare(address: &str, bytes: &[u8]) -> Result<ReadTheme, ImportError> {
-   if bytes.len() > MAX_THEME_BYTES {
-      return Err(ImportError::TooLarge);
+pub fn prepare(address: &str, bytes: &[u8]) -> Result<LoadTheme, ImportTrouble> {
+   let refused = |why: &str| ImportTrouble(format!("the theme {why}"));
+   if bytes.len() > THEME_LIMIT {
+      return Err(refused(&format!("holds more than {THEME_LIMIT} bytes")));
    }
-   let text = str::from_utf8(bytes).map_err(|_| ImportError::NotUtf8)?;
-   let name = last_part(address);
-   let spec =
-      ThemeSpec::parse_file(name, text).map_err(|reason| ImportError::Invalid { reason })?;
+   let text = str::from_utf8(bytes).map_err(|_| refused("has bytes that aren't UTF-8"))?;
+   let name = ending_of(address);
+   let spec = ThemePlan::parse_file(name, text).map_err(ImportTrouble)?;
    if !spec.is_active() {
-      return Err(ImportError::NoColors);
+      return Err(refused("has no colors that work in Velacord"));
    }
-   Ok(ReadTheme {
+   Ok(LoadTheme {
       file: file_name(name, &spec.meta.name),
       text: text.to_owned(),
       spec,
@@ -102,31 +85,25 @@ pub fn prepare(address: &str, bytes: &[u8]) -> Result<ReadTheme, ImportError> {
 fn on_disk<T>(
    folder: &Path,
    file: &str,
-   doing: &'static str,
+   doing: &str,
    work: impl FnOnce(&Path) -> io::Result<T>,
-) -> Result<T, ImportError> {
+) -> Result<T, ImportTrouble> {
    if !is_theme_file(file) {
-      return Err(ImportError::BadName {
-         file: file.to_owned(),
-      });
+      return Err(ImportTrouble(format!(
+         "{file} can't be the file of a theme"
+      )));
    }
-   work(&folder.join(file)).map_err(|source| {
-      ImportError::Disk {
-         doing,
-         file: file.to_owned(),
-         source,
-      }
-   })
+   work(&folder.join(file)).map_err(|err| ImportTrouble(format!("{doing} {file}: {err}")))
 }
 
-pub fn save(folder: &Path, theme: &ReadTheme) -> Result<bool, ImportError> {
+pub fn save(folder: &Path, theme: &LoadTheme) -> Result<bool, ImportTrouble> {
    on_disk(folder, &theme.file, "saving", |path| {
       let replaced = path.is_file();
       files::replace(path, &theme.text).map(|()| replaced)
    })
 }
 
-pub fn delete(folder: &Path, file: &str) -> Result<(), ImportError> {
+pub fn delete(folder: &Path, file: &str) -> Result<(), ImportTrouble> {
    on_disk(folder, file, "deleting", |path| fs::remove_file(path))
 }
 
@@ -151,14 +128,18 @@ mod tests {
          ("", "", "theme.theme.css"),
          ("main", "", "main.theme.css"),
          ("日本 - x\0y.css", "", "日本-xy.theme.css"),
-         (&long, "", &format!("{}.theme.css", &long[..LONGEST_NAME])),
          (
-            &format!("{}_-_b", &long[..LONGEST_NAME - 2]),
+            &long,
             "",
-            &format!("{}.theme.css", &long[..LONGEST_NAME - 2]),
+            &format!("{}.theme.css", &long[..LETTERS_PER_NAME]),
+         ),
+         (
+            &format!("{}_-_b", &long[..LETTERS_PER_NAME - 2]),
+            "",
+            &format!("{}.theme.css", &long[..LETTERS_PER_NAME - 2]),
          ),
       ] {
-         let file = file_name(last_part(address), title);
+         let file = file_name(ending_of(address), title);
          assert_eq!(file, expected, "{address:?}");
          assert!(is_theme_file(&file), "{file}");
       }
@@ -169,17 +150,17 @@ mod tests {
       let refused = |name: &str, bytes: &[u8]| prepare(name, bytes).unwrap_err().to_string();
       assert_eq!(
          refused("a.css", b"body { color: red }"),
-         "the theme sets no colors Velacord can apply"
+         "the theme has no colors that work in Velacord"
       );
       assert_eq!(
          refused("a.css", &[0xFF, 0xFE]),
-         "the theme is not UTF-8 text"
+         "the theme has bytes that aren't UTF-8"
       );
       assert_eq!(
-         refused("a.css", &vec![b' '; MAX_THEME_BYTES + 1]),
-         "the theme is larger than 1048576 bytes"
+         refused("a.css", &vec![b' '; THEME_LIMIT + 1]),
+         "the theme holds more than 1048576 bytes"
       );
-      assert!(refused("a.json", b"{").starts_with("invalid theme json"));
+      assert!(refused("a.json", b"{").starts_with("this theme isn't JSON"));
       assert!(
          refused(
             "a.json",

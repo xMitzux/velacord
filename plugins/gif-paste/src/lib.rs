@@ -1,7 +1,4 @@
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
    Tree,
@@ -17,10 +14,11 @@ use velacord_sdk::{
       Target,
    },
    screen,
+   stay,
 };
 
 const ALLOW_MS: u64 = 10 * 60 * 1000;
-const MOST_SEEN: usize = 4_000;
+const SEEN_AT_MOST: usize = 4_000;
 const TRIES: usize = 10;
 const TRY_GAP: u32 = 100;
 
@@ -35,16 +33,15 @@ struct State {
    seen:    HashSet<String>,
    allowed: Vec<(String, u64)>,
    pending: Vec<String>,
-   hooks:   Vec<rest::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn remember(url: &str) {
    STATE.with_borrow_mut(|state| {
-      if state.seen.len() >= MOST_SEEN {
+      if state.seen.len() >= SEEN_AT_MOST {
          state.seen.clear();
       }
       state.seen.insert(url.to_owned());
@@ -129,15 +126,14 @@ struct GifPaste;
 )]
 impl Plugin for GifPaste {
    async fn start() -> Result<(), String> {
-      let send = rest::hold_requests(
+      stay(rest::hold_requests(
          Hook::Send,
          &Route::to(Endpoint::Messages).only(Method::Post),
-      );
-      let gifs = rest::hold_answers(
+      ));
+      stay(rest::hold_answers(
          Hook::Gifs,
          &Route::to(Target::Path("/gifs/".to_owned())).only(Method::Get),
-      );
-      STATE.with_borrow_mut(|state| state.hooks = vec![send, gifs]);
+      ));
       load_favorites().await;
       Ok(())
    }

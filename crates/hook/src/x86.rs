@@ -19,7 +19,7 @@ pub use crate::patch::{
    HeldRegs,
    observe,
 };
-pub use crate::process::read_memory;
+pub use crate::process::copy_from_process;
 use crate::image::Image;
 
 pub struct Line {
@@ -29,7 +29,7 @@ pub struct Line {
    pub len:    usize,
 }
 
-pub struct CodeRef {
+pub struct ReferenceInCode {
    pub function: usize,
    pub line:     Line,
 }
@@ -143,12 +143,12 @@ fn relative(code: &[u8], at: usize, len: usize) -> Option<usize> {
 }
 
 #[must_use]
-pub fn call_target(image: &Image<'_>, code: &[u8], at: usize) -> Option<(usize, usize)> {
+pub fn where_call_leads(image: &Image<'_>, code: &[u8], at: usize) -> Option<(usize, usize)> {
    match code {
       [0xE8, ..] => Some((5, relative(code, at, 5)?)),
       [0xFF, 0x15, ..] => {
-         let callee = image.read_usize(relative(code, at, 6)?)?;
-         image.is_code(callee).then_some((6, callee))
+         let callee = image.one_word_from(relative(code, at, 6)?)?;
+         image.is_made_of_code(callee).then_some((6, callee))
       },
       _ => None,
    }
@@ -158,28 +158,28 @@ pub fn call_target(image: &Image<'_>, code: &[u8], at: usize) -> Option<(usize, 
 pub fn jump_target(image: &Image<'_>, code: &[u8], at: usize) -> Option<usize> {
    match code {
       [0xE9, ..] => relative(code, at, 5),
-      [0xFF, 0x25, ..] => image.read_usize(relative(code, at, 6)?),
+      [0xFF, 0x25, ..] => image.one_word_from(relative(code, at, 6)?),
       _ => None,
    }
 }
 
 #[must_use]
-pub fn code_refs(image: &Image<'_>, targets: Range<usize>) -> Vec<CodeRef> {
+pub fn references_in_code(image: &Image<'_>, targets: Range<usize>) -> Vec<ReferenceInCode> {
    let mut formatter = IntelFormatter::new();
    let refers = |(field, to): (usize, usize)| {
-      let (function, end) = image.function_bounds(field)?;
+      let (function, end) = image.ends_of_function(field)?;
       let mut code = instructions(image.read(function, end - function)?, function);
       let instruction = code.find(|instruction| place(instruction.next_ip()) > field)?;
       let line = (target(&instruction) == Some(to)).then(|| line(&instruction, &mut formatter))?;
-      Some(CodeRef { function, line })
+      Some(ReferenceInCode { function, line })
    };
-   image.rip_refs(targets).into_iter().filter_map(refers).collect()
+   image.relative_references(targets).into_iter().filter_map(refers).collect()
 }
 
 #[must_use]
-pub fn literal_loads(image: &Image<'_>, at: usize) -> Vec<CodeRef> {
+pub fn loads_of_literals(image: &Image<'_>, at: usize) -> Vec<ReferenceInCode> {
    const LONGEST_LITERAL: usize = 512;
-   let mut loads = code_refs(image, at.saturating_sub(LONGEST_LITERAL)..at + 1);
+   let mut loads = references_in_code(image, at.saturating_sub(LONGEST_LITERAL)..at + 1);
    let closest = loads.iter().map(|load| load.line.target).max().flatten();
    loads.retain(|load| load.line.target == closest);
    loads
@@ -232,14 +232,14 @@ mod tests {
       let lea = [0x90, 0x48, 0x8D, 0x05, 0xF8, 0x5F, 0, 0, 0xC3];
       let near = [0x48, 0x8D, 0x05, 0xE5, 0x5F, 0, 0, 0xC3];
       let image = program(&[&lea, &near]);
-      let refs = code_refs(&image, 0x8000..0x8001);
+      let refs = references_in_code(&image, 0x8000..0x8001);
       assert_eq!(refs.len(), 1);
       let line = &refs[0].line;
       assert_eq!((refs[0].function, line.addr, line.len, line.target), (TEXT, TEXT + 1, 7, Some(0x8000)));
       assert_eq!(line.text, "lea rax,[8000h]");
-      let loads: Vec<usize> = literal_loads(&image, 0x8004).iter().map(|load| load.function).collect();
+      let loads: Vec<usize> = loads_of_literals(&image, 0x8004).iter().map(|load| load.function).collect();
       assert_eq!(loads, [TEXT]);
-      let loads: Vec<usize> = literal_loads(&image, 0x7FFE).iter().map(|load| load.function).collect();
+      let loads: Vec<usize> = loads_of_literals(&image, 0x7FFE).iter().map(|load| load.function).collect();
       assert_eq!(loads, [TEXT + 16]);
    }
 
@@ -249,11 +249,11 @@ mod tests {
       image.segments[1].bytes.to_mut().extend((TEXT as u64).to_le_bytes());
       let slot = 0x8000 + 12;
       let through = |second: u8| [&[0xFF, second][..], &((slot - TEXT - 6) as u32).to_le_bytes()].concat();
-      assert_eq!(call_target(&image, &[0xE8, 0xFB, 0xFF, 0xFF, 0xFF], TEXT), Some((5, TEXT)));
-      assert_eq!(call_target(&image, &through(0x15), TEXT), Some((6, TEXT)));
+      assert_eq!(where_call_leads(&image, &[0xE8, 0xFB, 0xFF, 0xFF, 0xFF], TEXT), Some((5, TEXT)));
+      assert_eq!(where_call_leads(&image, &through(0x15), TEXT), Some((6, TEXT)));
       assert_eq!(jump_target(&image, &through(0x25), TEXT), Some(TEXT));
       assert_eq!(jump_target(&image, &[0xE9, 1, 0, 0, 0], TEXT), Some(TEXT + 6));
-      assert_eq!((call_target(&image, &[0xE8, 0], TEXT), jump_target(&image, &[0xC3], TEXT)), (None, None));
+      assert_eq!((where_call_leads(&image, &[0xE8, 0], TEXT), jump_target(&image, &[0xC3], TEXT)), (None, None));
       assert_eq!((Abi::of(&image).arg(1), Abi::SysV.arg(1)), (Register::RDX, Register::RSI));
    }
 }

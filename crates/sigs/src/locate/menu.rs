@@ -9,20 +9,21 @@ pub(super) use self::targets::{
    item_select,
 };
 pub use self::{
-   icons::icon_names,
+   icons::names_of_icons,
    message::{
-      MenuLayout,
-      MessageMenu,
-      message_context_menu,
+      MenuOnMessage,
+      MenuShape,
+      menu_for_message,
    },
    submenu::{
-      SubmenuLayout,
+      SubmenuShape,
       submenu,
    },
    targets::{
+      AddRow,
       ItemMenu,
       TargetMenu,
       TargetMenus,
-      target_menus,
+      menus_on_target,
    },
 };

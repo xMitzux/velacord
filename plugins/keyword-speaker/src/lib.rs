@@ -1,34 +1,21 @@
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    Trouble,
-   app::{
-      self,
-      Level,
-   },
+   app,
+   app::Level,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
-   sound::{
-      self,
-      Speaker,
-   },
+   sound,
+   sound::Speaker,
 };
 
 const LONGEST_SPOKEN: usize = 180;
@@ -40,52 +27,34 @@ enum Hook {
    Message,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Reading {
-   #[default]
-   #[offer(value = "short", label = "Only who said the keyword and where")]
-   Short,
-   #[offer(value = "whole", label = "The whole message")]
-   Whole,
-}
+velacord_sdk::options! {
+   keywords = line,
+      "Keywords",
+      "Separate them with commas, for example: raid, giveaway, your name. Whole words only, upper and lower case do not matter";
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "keywords",
-      title = "Keywords",
-      about = "Separate them with commas, for example: raid, giveaway, your name. Whole words only, upper and lower case do not matter",
-      usual = ""
-   )]
-   keywords:  String,
-   #[option(
-      key = "servers",
-      title = "Only in these servers",
-      about = "Leave empty to listen in every server",
-      usual = "",
-      ids = "servers"
-   )]
-   servers:   String,
-   #[option(key = "dms", title = "Also in direct messages", usual = true)]
-   dms:       bool,
-   #[option(key = "reading", title = "What to read out", usual = Reading::Short)]
-   reading:   Reading,
-   #[option(key = "skipBots", title = "Skip bots", usual = true)]
-   skip_bots: bool,
-   #[option(
-      key = "volume",
-      title = "Voice volume",
-      about = "From 0 to 100",
-      usual = 80.0
-   )]
-   volume:    f64,
-   #[option(
-      key = "speed",
-      title = "Speaking speed",
-      about = "From -10 (slow) to 10 (fast)",
-      usual = 0.0
-   )]
-   speed:     f64,
+   servers = servers,
+      "Only in these servers",
+      "Leave empty to listen in every server";
+
+   dms = switch(on),
+      "Also in direct messages";
+
+   reading = one_of Reading {
+      *Short "Only who said the keyword and where",
+      Whole "The whole message",
+   },
+      "What to read out";
+
+   skip_bots = switch(on),
+      "Skip bots";
+
+   volume = number(80.0),
+      "Voice volume",
+      "From 0 to 100";
+
+   speed = number(0.0),
+      "Speaking speed",
+      "From -10 (slow) to 10 (fast)";
 }
 
 struct Prepared {
@@ -104,11 +73,10 @@ impl Prepared {
    }
 }
 
-thread_local! {
-   static PREPARED: RefCell<Option<Prepared>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static BUSY_UNTIL: Flag<u64> = const { Flag::new(0) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   PREPARED: Option<Prepared>;
+   BUSY_UNTIL: Cell<u64>;
+   WARNED: Cell<bool>;
 }
 
 fn keywords_in(text: &str) -> Vec<String> {
@@ -198,28 +166,28 @@ fn spoken_text(content: &str) -> String {
    format!("{cut}, and more")
 }
 
-fn text_of(value: Option<Tree>) -> Option<String> {
-   value?.as_text().filter(|text| !text.trim().is_empty())
-}
-
-fn author_name(json: &Tree) -> String {
+fn name_of_author(json: &Tree) -> String {
    let author = json.at("author");
-   text_of(json.at("member").and_then(|member| member.at("nick")))
-      .or_else(|| text_of(author.as_ref().and_then(|author| author.at("global_name"))))
-      .or_else(|| text_of(author.as_ref().and_then(|author| author.at("username"))))
+   json
+      .at("member")
+      .and_then(|member| member.at("nick"))
+      .and_then(|value| value.word(""))
+      .or_else(|| {
+         author
+            .as_ref()
+            .and_then(|author| author.at("global_name"))
+            .and_then(|value| value.word(""))
+      })
+      .or_else(|| {
+         author
+            .as_ref()
+            .and_then(|author| author.at("username"))
+            .and_then(|value| value.word(""))
+      })
       .unwrap_or_else(|| "Someone".to_owned())
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-   .filter(|text| !text.trim().is_empty())
-}
-
-async fn channel_name(channel: u64) -> Option<String> {
+async fn name_of_channel(channel: u64) -> Option<String> {
    let rows = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1"
          .to_owned(),
@@ -233,13 +201,17 @@ async fn channel_name(channel: u64) -> Option<String> {
       )
    })
    .ok()?;
-   cell_text(rows.rows.first()?.first()).map(|name| name.replace(['-', '_'], " "))
+   rows
+      .rows
+      .first()?
+      .text(0)
+      .map(|name| name.replace(['-', '_'], " "))
 }
 
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0..=100 first"
+   reason = "it stays between 0 and 100"
 )]
 fn volume(options: &Options) -> u8 {
    if options.volume.is_finite() {
@@ -249,7 +221,10 @@ fn volume(options: &Options) -> u8 {
    }
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "clamped to -10..=10 first")]
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "it stays between -10 and 10"
+)]
 fn rate(options: &Options) -> i8 {
    if options.speed.is_finite() {
       options.speed.clamp(-10.0, 10.0).round() as i8
@@ -321,13 +296,13 @@ async fn message(payload: &Heard) {
    }) else {
       return;
    };
-   let name = author_name(&json);
+   let name = name_of_author(&json);
    let text = match options.reading {
       Reading::Whole => format!("{name} says: {}", spoken_text(&content)),
       Reading::Short => {
          let place = match (guild, payload.channel()) {
             (Some(_), Some(channel)) => {
-               channel_name(channel).await.map_or_else(
+               name_of_channel(channel).await.map_or_else(
                   || "a server channel".to_owned(),
                   |name| format!("channel {name}"),
                )
@@ -354,9 +329,8 @@ struct KeywordSpeaker;
 impl Plugin for KeywordSpeaker {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hook = events::listen(Hook::Message, Event::MessageCreate, all)
-         .map_err(|err| format!("messages are not available: {}", err.name()))?;
-      HOOKS.set(vec![hook]);
+      events::listen(Hook::Message, Event::MessageCreate, all)
+         .needed("messages are not available")?;
       Ok(())
    }
 

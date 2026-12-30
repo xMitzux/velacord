@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    screen,
@@ -21,10 +20,6 @@ const PREFIXES: [&str; 8] = [
    "https://www.discordapp.com/channels/",
    "http://discord.com/channels/",
 ];
-
-thread_local! {
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-}
 
 fn matches_at(text: &str, at: usize, prefix: &str) -> bool {
    text
@@ -68,7 +63,7 @@ struct NormalizeMessageLinks;
 )]
 impl Plugin for NormalizeMessageLinks {
    async fn start() -> Result<(), String> {
-      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
+      typing::follow(0u32, Moment::Send).hold()?;
       Ok(())
    }
 

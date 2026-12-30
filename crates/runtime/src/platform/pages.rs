@@ -1,14 +1,14 @@
 use crate::{
-   ButtonStyle,
    IconChoice,
-   RowLook,
+   LookOfButton,
+   LookOfRow,
 };
 
 #[derive(Clone, Debug)]
-pub struct PageSpec {
-   pub dialog: Option<DialogSpec>,
+pub struct PagePlan {
+   pub dialog: Option<DialogPlan>,
    pub title:  String,
-   pub root:   PageNode,
+   pub root:   NodeOnPage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,16 +20,16 @@ pub enum DialogSize {
 }
 
 #[derive(Clone, Debug)]
-pub struct DialogSpec {
+pub struct DialogPlan {
    pub size:     DialogSize,
    pub subtitle: Option<String>,
-   pub footer:   Option<PageNode>,
+   pub footer:   Option<NodeOnPage>,
 }
 
 #[derive(Clone, Debug)]
-pub struct PageNode {
+pub struct NodeOnPage {
    pub children: Vec<Self>,
-   pub kind:     PageKind,
+   pub kind:     KindOfPage,
    pub key:      u32,
 }
 
@@ -77,7 +77,7 @@ pub enum TextStyle {
 }
 
 #[derive(Clone, Debug)]
-pub enum PageKind {
+pub enum KindOfPage {
    Column {
       align: Align,
       gap:   Space,
@@ -131,7 +131,7 @@ pub enum PageKind {
    Button {
       icon:     Option<IconChoice>,
       label:    String,
-      style:    ButtonStyle,
+      style:    LookOfButton,
       active:   bool,
       disabled: bool,
    },
@@ -154,25 +154,25 @@ pub enum PageKind {
       min:   f32,
       max:   f32,
       step:  f32,
-      marks: Vec<SliderMark>,
+      marks: Vec<MarkOnSlider>,
    },
    Select {
-      entries:  Vec<SelectEntry>,
+      entries:  Vec<EntryInSelect>,
       selected: Option<String>,
    },
    Segmented {
       selected: Option<String>,
-      entries:  Vec<SelectEntry>,
+      entries:  Vec<EntryInSelect>,
    },
    Radio {
-      entries:  Vec<SelectEntry>,
+      entries:  Vec<EntryInSelect>,
       selected: Option<String>,
    },
    ListItem(ListItem),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PageControl {
+pub enum PageCommand {
    Badge,
    Card,
    Checkbox,
@@ -186,13 +186,13 @@ pub enum PageControl {
 }
 
 #[derive(Clone, Debug)]
-pub struct SelectEntry {
+pub struct EntryInSelect {
    pub label: String,
    pub value: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct SliderMark {
+pub struct MarkOnSlider {
    pub label: Option<String>,
    pub value: f32,
 }
@@ -203,7 +203,7 @@ pub struct ListItem {
    pub label:     String,
    pub color:     Option<u32>,
    pub profile:   Option<Person>,
-   pub menu:      Vec<RowLook>,
+   pub menu:      Vec<LookOfRow>,
    pub active:    bool,
    pub pressable: bool,
 }

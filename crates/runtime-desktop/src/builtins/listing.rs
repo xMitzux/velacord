@@ -6,7 +6,7 @@ use std::{
 
 use phoenix_runtime::arguments::{
    ArgumentRule,
-   ParameterKind,
+   KindOfValue,
    leaves,
 };
 use phoenix_sigs::locate::commands::{
@@ -80,7 +80,7 @@ impl Listing {
 pub fn shown(parameters: &[ArgumentRule]) -> impl Iterator<Item = &ArgumentRule> {
    parameters
       .iter()
-      .filter(|parameter| parameter.kind != ParameterKind::Attachment)
+      .filter(|parameter| parameter.kind != KindOfValue::Attachment)
 }
 
 pub fn suggested(command: &Entry) -> impl Iterator<Item = &ArgumentRule> {
@@ -98,7 +98,7 @@ pub fn latest() -> Option<&'static Listing> {
 
 pub fn current(table: &CommandTable) -> &'static Listing {
    static KEPT: Mutex<Vec<&'static Listing>> = Mutex::new(Vec::new());
-   let generation = commands::generation();
+   let generation = commands::GENERATION.now();
    let mut now = locked(&NOW);
    if let Some((built, listing)) = *now
       && built == generation
@@ -180,7 +180,7 @@ impl Words {
    }
 }
 
-fn put_words(record: &mut [u8], at: usize, words: [usize; 2]) {
+fn write_words(record: &mut [u8], at: usize, words: [usize; 2]) {
    for (place, word) in record[at..].as_chunks_mut::<WORD>().0.iter_mut().zip(words) {
       *place = word.to_ne_bytes();
    }
@@ -188,7 +188,7 @@ fn put_words(record: &mut [u8], at: usize, words: [usize; 2]) {
 
 fn put_text(record: &mut [u8], at: usize, text: &str) {
    let text: &'static str = String::leak(text.to_owned());
-   put_words(record, at, [text.as_ptr().expose_provenance(), text.len()]);
+   write_words(record, at, [text.as_ptr().expose_provenance(), text.len()]);
 }
 
 unsafe fn build(table: &CommandTable, commands: Vec<Entry>) -> &'static Listing {
@@ -214,7 +214,7 @@ unsafe fn build(table: &CommandTable, commands: Vec<Entry>) -> &'static Listing 
       put_text(record, table.field.name_at, &command.name);
       put_text(record, table.field.key_at, LABEL_KEY);
       put_text(record, field(entry::ABOUT), description);
-      put_words(record, field(entry::OPTIONS), [options.ptr, options.len]);
+      write_words(record, field(entry::OPTIONS), [options.ptr, options.len]);
       CatalogPlugin {
          at: record.as_ptr().expose_provenance(),
          command,
@@ -257,8 +257,8 @@ fn options(parameters: &[ArgumentRule]) -> Parts {
 #[cfg(test)]
 pub mod tests {
    use phoenix_runtime::arguments::{
+      KindOfBranch,
       Subcommand,
-      SubcommandKind,
    };
    use phoenix_sigs::locate::commands::{
       EntryFields,
@@ -268,7 +268,7 @@ pub mod tests {
    use super::*;
    use crate::host::{
       peek,
-      text_at,
+      words_at,
    };
 
    pub fn command(name: &str, parameters: Vec<ArgumentRule>) -> Entry {
@@ -281,7 +281,7 @@ pub mod tests {
       }
    }
 
-   pub fn parameter(name: &str, kind: ParameterKind) -> ArgumentRule {
+   pub fn parameter(name: &str, kind: KindOfValue) -> ArgumentRule {
       ArgumentRule {
          name: name.to_owned(),
          kind,
@@ -293,33 +293,33 @@ pub mod tests {
       Subcommand {
          name:        name.to_owned(),
          description: name.to_uppercase(),
-         kind:        SubcommandKind::Leaf(parameters),
+         kind:        KindOfBranch::Leaf(parameters),
       }
    }
 
    fn text(address: usize) -> String {
       let [start, len] = peek(address).unwrap();
-      let text = unsafe { text_at(std::ptr::with_exposed_provenance(start), len) };
+      let text = unsafe { words_at(std::ptr::with_exposed_provenance(start), len) };
       text.unwrap().to_owned()
    }
 
    #[test]
    fn subcommands_are_listed_one_by_one() {
       let group = Subcommand {
-         name:        "config".to_owned(),
+         name:        "setup".to_owned(),
          description: String::new(),
-         kind:        SubcommandKind::Group(vec![leaf("show", Vec::new())]),
+         kind:        KindOfBranch::Group(vec![leaf("open", Vec::new())]),
       };
-      let file = parameter("file", ParameterKind::Attachment);
-      let note = parameter("note", ParameterKind::Text);
+      let file = parameter("file", KindOfValue::Attachment);
+      let note = parameter("note", KindOfValue::Text);
       let entry = Entry {
-         subcommands: vec![leaf("add", vec![file, note]), group],
-         ..command("notes", Vec::new())
+         subcommands: vec![leaf("put", vec![file, note]), group],
+         ..command("shelf", Vec::new())
       };
       let commands = listable(vec![entry], &[]);
       let names = commands.iter().map(|command| command.name.as_str());
-      assert_eq!(Vec::from_iter(names), ["notes add", "notes config show"]);
-      assert_eq!(commands[0].description, "ADD");
+      assert_eq!(Vec::from_iter(names), ["shelf put", "shelf setup open"]);
+      assert_eq!(commands[0].description, "PUT");
       let options = shown(&commands[0].parameters).map(|option| option.name.as_str());
       assert_eq!(Vec::from_iter(options), ["note"]);
    }
@@ -355,12 +355,12 @@ pub mod tests {
          names:  Vec::new(),
          copies: Vec::new(),
       };
-      let file = parameter("file", ParameterKind::Attachment);
+      let file = parameter("file", KindOfValue::Attachment);
       let size = ArgumentRule {
          required: true,
-         ..parameter("size", ParameterKind::Integer)
+         ..parameter("size", KindOfValue::Integer)
       };
-      let note = parameter("note", ParameterKind::Text);
+      let note = parameter("note", KindOfValue::Text);
       let commands = vec![
          command("one", Vec::new()),
          command("two", vec![file, size, note]),
@@ -389,7 +389,7 @@ pub mod tests {
 
    #[test]
    fn a_line_starts_with_a_whole_name() {
-      let commands = ["calc", "notes add"].map(|name| {
+      let commands = ["calc", "shelf put"].map(|name| {
          CatalogPlugin {
             at:      0,
             command: command(name, Vec::new()),
@@ -406,10 +406,10 @@ pub mod tests {
       };
       assert_eq!(start("CALC 1 + 2"), Some(("calc", " 1 + 2")));
       assert_eq!(start("calc"), Some(("calc", "")));
-      assert_eq!(start("notes add text:x"), Some(("notes add", " text:x")));
+      assert_eq!(start("shelf put text:x"), Some(("shelf put", " text:x")));
       assert_eq!(start("calcs"), None);
       assert_eq!(start("cal"), None);
-      assert!(listing.named("Notes Add").is_some());
-      assert!(listing.named("notes").is_none());
+      assert!(listing.named("Shelf Put").is_some());
+      assert!(listing.named("shelf").is_none());
    }
 }

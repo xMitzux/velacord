@@ -1,19 +1,14 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
@@ -139,11 +134,10 @@ struct Note {
 struct State {
    notes:     Vec<Note>,
    decorator: Option<Marker>,
-   action:    Option<Entry>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn number_text(value: f64) -> String {
@@ -303,19 +297,14 @@ struct UnitConverter;
 impl Plugin for UnitConverter {
    async fn start() -> Result<(), String> {
       let decorator = marks::add(0u32, Place::MessageContent, 0)?;
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Convert units".to_owned(),
-            icon:   Some(Icon::Named("ArrowsLeftRight".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   vec![],
-      })?;
+      menus::add(
+         0u32,
+         Menu::Message,
+         &Row::new("Convert units", "ArrowsLeftRight").asking(),
+      )
+      .hold()?;
       STATE.with_borrow_mut(|state| {
          state.decorator = Some(decorator);
-         state.action = Some(action);
       });
       Ok(())
    }
@@ -350,13 +339,6 @@ impl Plugin for UnitConverter {
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let text = note_of(id)?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: Some(MUTED),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(text, MUTED))
    }
 }

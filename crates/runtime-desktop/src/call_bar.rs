@@ -4,7 +4,7 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::calls;
 
 use crate::{
-   accessories::invalidate_discord_windows,
+   accessories::redraw_all_windows,
    detour::Original,
    located::{
       self,
@@ -13,12 +13,12 @@ use crate::{
    switches::Flag,
 };
 
-type ButtonsFn = unsafe extern "C" fn(*mut usize, *const c_void, u64) -> *mut usize;
+type ButtonsCall = unsafe extern "C" fn(*mut usize, *const c_void, u64) -> *mut usize;
 
 const NO_BUTTON: usize = usize::MAX;
 
 static VIDEO_AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static BUTTONS: Original<ButtonsFn> = Original::new();
+static BUTTONS: Original<ButtonsCall> = Original::new();
 static HIDDEN: Flag = Flag::off();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
@@ -37,7 +37,7 @@ pub fn ready() -> bool {
 
 pub fn hide(on: bool) {
    if HIDDEN.turn(on) {
-      invalidate_discord_windows();
+      redraw_all_windows();
    }
 }
 

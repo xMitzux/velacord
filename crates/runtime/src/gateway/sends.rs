@@ -20,7 +20,7 @@ use crate::{
    },
 };
 
-pub const BLOCKED_SEND_OPS: [u32; 2] = [2, 6];
+pub const OPS_NOT_SENT: [u32; 2] = [2, 6];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SendVerdict {
@@ -30,7 +30,7 @@ pub enum SendVerdict {
 }
 
 #[derive(Clone)]
-pub(crate) struct WasmSend {
+pub(crate) struct SendByPlugin {
    pub(crate) id:      u64,
    pub(crate) plugin:  String,
    pub(crate) op:      u32,
@@ -38,27 +38,22 @@ pub(crate) struct WasmSend {
    pub(crate) tag:     u32,
 }
 
-static HOOKS: Mutex<Vec<WasmSend>> = Mutex::new(Vec::new());
+static HOOKS: Mutex<Vec<SendByPlugin>> = Mutex::new(Vec::new());
 static ANY: AtomicBool = AtomicBool::new(false);
 
-fn change(change: impl FnOnce(&mut Vec<WasmSend>)) {
+fn change(change: impl FnOnce(&mut Vec<SendByPlugin>)) {
    let mut hooks = held(&HOOKS);
    change(&mut hooks);
    ANY.store(!hooks.is_empty(), Ordering::Release);
 }
 
-pub(crate) fn register_send_hook(
-   plugin: &str,
-   op: u32,
-   session: Weak<Session>,
-   tag: u32,
-) -> Option<u64> {
+pub(crate) fn watch_sends(plugin: &str, op: u32, session: Weak<Session>, tag: u32) -> Option<u64> {
    static NEXT: AtomicU64 = AtomicU64::new(1);
 
-   if BLOCKED_SEND_OPS.contains(&op) {
+   if OPS_NOT_SENT.contains(&op) {
       return None;
    }
-   let hook = WasmSend {
+   let hook = SendByPlugin {
       id: NEXT.fetch_add(1, Ordering::Relaxed),
       plugin: plugin.to_owned(),
       op,
@@ -70,21 +65,21 @@ pub(crate) fn register_send_hook(
    Some(id)
 }
 
-pub fn unregister_send_hook(id: u64) {
+pub fn unwatch_sends(id: u64) {
    change(|hooks| hooks.retain(|hook| hook.id != id));
 }
 
-pub(crate) fn send_hook_registered(id: u64) -> bool {
+pub(crate) fn watches_sends(id: u64) -> bool {
    held(&HOOKS).iter().any(|hook| hook.id == id)
 }
 
-fn matching_send_hooks(op: u32) -> Vec<WasmSend> {
+fn send_watchers_for(op: u32) -> Vec<SendByPlugin> {
    let hooks = held(&HOOKS);
    hooks.iter().filter(|hook| hook.op == op).cloned().collect()
 }
 
 #[must_use]
-pub fn observe_send(frame: &str) -> SendVerdict {
+pub fn see_send(frame: &str) -> SendVerdict {
    #[derive(serde::Deserialize)]
    struct Frame {
       op: u32,
@@ -96,7 +91,7 @@ pub fn observe_send(frame: &str) -> SendVerdict {
    let Ok(Frame { op }) = serde_json::from_str(frame) else {
       return SendVerdict::Pass;
    };
-   let hooks = matching_send_hooks(op);
+   let hooks = send_watchers_for(op);
    if hooks.is_empty() {
       return SendVerdict::Pass;
    }
@@ -108,14 +103,14 @@ mod tests {
    use super::*;
 
    fn add(op: u32) -> Option<u64> {
-      register_send_hook("sends-test", op, Weak::new(), 7)
+      watch_sends("sends-test", op, Weak::new(), 7)
    }
 
    #[test]
    fn signing_in_and_resuming_stay_out_of_reach() {
-      for op in BLOCKED_SEND_OPS {
+      for op in OPS_NOT_SENT {
          assert_eq!(add(op), None);
-         assert!(matching_send_hooks(op).is_empty());
+         assert!(send_watchers_for(op).is_empty());
       }
    }
 
@@ -123,13 +118,13 @@ mod tests {
    fn a_hook_is_found_by_its_op_until_it_goes() {
       const OP: u32 = 9001;
       let ids = [add(OP), add(OP)].map(Option::unwrap);
-      let found = matching_send_hooks(OP);
+      let found = send_watchers_for(OP);
       assert_eq!([found[0].id, found[1].id], ids);
       assert_eq!((&*found[0].plugin, found[0].tag), ("sends-test", 7));
-      assert!(matching_send_hooks(OP + 1).is_empty());
-      unregister_send_hook(ids[0]);
-      assert!(!send_hook_registered(ids[0]) && send_hook_registered(ids[1]));
-      unregister_send_hook(ids[1]);
-      assert!(!send_hook_registered(ids[1]));
+      assert!(send_watchers_for(OP + 1).is_empty());
+      unwatch_sends(ids[0]);
+      assert!(!watches_sends(ids[0]) && watches_sends(ids[1]));
+      unwatch_sends(ids[1]);
+      assert!(!watches_sends(ids[1]));
    }
 }

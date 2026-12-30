@@ -99,9 +99,9 @@ fn install() {
          log::info!("frame limit: this Windows has no {name}");
          continue;
       };
-      match unsafe { Inline::attach_into(target, detour, slot) } {
+      match unsafe { Inline::attach_within(target, detour, slot) } {
          Ok(_) => hooked += 1,
-         Err(err) => log::warn!("frame limit: could not hook {name}: {err}"),
+         Err(err) => log::warn!("frame limit: can't follow {name}: {err}"),
       }
    }
    READY.store(hooked > 0, Ordering::Release);
@@ -121,7 +121,9 @@ fn thread_name() -> Option<String> {
    if unsafe { GetThreadDescription(GetCurrentThread(), &raw mut name) } < 0 || name.is_null() {
       return None;
    }
-   let len = (0..256).take_while(|&at| unsafe { *name.add(at) } != 0).count();
+   let len = (0..256)
+      .take_while(|&at| unsafe { *name.add(at) } != 0)
+      .count();
    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) });
    unsafe { LocalFree(name.cast()) };
    Some(text)
@@ -136,7 +138,10 @@ fn too_early(since: Duration, frames: u32, refresh: Duration) -> bool {
 
 fn hold_back(refresh: Duration) -> bool {
    std::panic::catch_unwind(AssertUnwindSafe(|| {
-      let (front, behind) = (IN_FRONT.load(Ordering::Acquire), BEHIND.load(Ordering::Acquire));
+      let (front, behind) = (
+         IN_FRONT.load(Ordering::Acquire),
+         BEHIND.load(Ordering::Acquire),
+      );
       if front == 0 && behind == 0 || !paces_frames() {
          return false;
       }

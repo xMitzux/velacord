@@ -8,7 +8,7 @@ use std::sync::{
    mpsc::Sender,
 };
 
-use phoenix_runtime::ShortcutSpec;
+use phoenix_runtime::ShortcutPlan;
 use phoenix_ui_desktop::Shortcut;
 
 use crate::{
@@ -16,9 +16,9 @@ use crate::{
    switches::locked,
 };
 
-const LONGEST_NAME: usize = 32;
+const LETTERS_PER_NAME: usize = 32;
 
-static HELD: Mutex<Vec<(u64, ShortcutSpec)>> = Mutex::new(Vec::new());
+static HELD: Mutex<Vec<(u64, ShortcutPlan)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modifiers {
@@ -28,7 +28,7 @@ pub struct Modifiers {
 }
 
 impl Modifiers {
-   const fn of(shortcut: &ShortcutSpec) -> Self {
+   const fn of(shortcut: &ShortcutPlan) -> Self {
       Self {
          ctrl:  shortcut.ctrl,
          shift: shortcut.shift,
@@ -39,14 +39,14 @@ impl Modifiers {
 
 fn seen_by_discord() -> bool {
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   return crate::gpui_shortcuts::ready();
+   return crate::window_keys::ready();
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    false
 }
 
-pub fn hold(id: u64, shortcut: ShortcutSpec) {
+pub fn hold(id: u64, shortcut: ShortcutPlan) {
    if !seen_by_discord() {
-      phoenix_ui_desktop::set_shortcut_handler(take_from_system);
+      phoenix_ui_desktop::on_shortcut(take_from_system);
    }
    locked(&HELD).push((id, shortcut));
 }
@@ -55,13 +55,13 @@ pub fn release(id: u64) {
    locked(&HELD).retain(|&(held, _)| held != id);
 }
 
-pub fn key_name(key: &str) -> Option<Arc<str>> {
+pub fn name_of_key(key: &str) -> Option<Arc<str>> {
    let is_plain = matches!(key.as_bytes(), [key] if key.is_ascii_alphanumeric());
    (is_name(key) && (is_plain || seen_by_discord())).then(|| key.to_ascii_lowercase().into())
 }
 
 fn is_name(key: &str) -> bool {
-   (1..=LONGEST_NAME).contains(&key.len()) && !key.contains(char::is_control)
+   (1..=LETTERS_PER_NAME).contains(&key.len()) && !key.contains(char::is_control)
 }
 
 fn take_from_system(shortcut: Shortcut) -> bool {
@@ -80,8 +80,8 @@ pub fn take(key: &str, modifiers: Modifiers, repeats: bool) -> bool {
    !pressed.is_empty() && (repeats || tell(pressed))
 }
 
-fn holders(held: &[(u64, ShortcutSpec)], key: &str, modifiers: Modifiers) -> Vec<u64> {
-   let is_pressed = |shortcut: &ShortcutSpec| {
+fn holders(held: &[(u64, ShortcutPlan)], key: &str, modifiers: Modifiers) -> Vec<u64> {
+   let is_pressed = |shortcut: &ShortcutPlan| {
       shortcut.key.eq_ignore_ascii_case(key) && Modifiers::of(shortcut) == modifiers
    };
    let held = held.iter().filter(|(_, shortcut)| is_pressed(shortcut));
@@ -117,9 +117,9 @@ mod tests {
       ..PLAIN
    };
 
-   fn shortcut(key: &str, modifiers: Modifiers) -> ShortcutSpec {
+   fn shortcut(key: &str, modifiers: Modifiers) -> ShortcutPlan {
       let Modifiers { ctrl, shift, alt } = modifiers;
-      ShortcutSpec {
+      ShortcutPlan {
          alt,
          ctrl,
          shift,
@@ -149,11 +149,11 @@ mod tests {
 
    #[test]
    fn names_of_keys_are_short_and_plain() {
-      assert_eq!(key_name("K").as_deref(), Some("k"));
-      assert_eq!(key_name("7").as_deref(), Some("7"));
-      let longest = "x".repeat(LONGEST_NAME + 1);
+      assert_eq!(name_of_key("K").as_deref(), Some("k"));
+      assert_eq!(name_of_key("7").as_deref(), Some("7"));
+      let longest = "x".repeat(LETTERS_PER_NAME + 1);
       for name in ["", "\n", "ä", "f8", longest.as_str()] {
-         assert_eq!(key_name(name), None, "{name:?}");
+         assert_eq!(name_of_key(name), None, "{name:?}");
       }
       assert!(is_name("page up") && is_name("ä") && is_name(&longest[1..]));
       assert!(!is_name("") && !is_name("f\n") && !is_name(&longest));

@@ -1,45 +1,31 @@
 use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-mod names;
-mod page;
-
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
-use velacord_sdk::{
+   Hold,
    Spot,
+   ToJson as _,
    Tree,
    app,
+   build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-      Switch,
-   },
+   names,
+   options,
+   options::OptionRow,
+   page,
    screen,
    store,
    view::{
@@ -48,9 +34,8 @@ use velacord_sdk::{
       Node,
       Touch,
    },
+   wording,
 };
-
-use crate::page::Page;
 
 const PEOPLE_LIMIT: usize = 2000;
 const SERVER_LIMIT: usize = 300;
@@ -63,6 +48,9 @@ const HOOK_SAVE: u32 = 2;
 const COMMAND: u32 = 3;
 const SECTION: u32 = 4;
 const PAGE_ROOT: u32 = 10;
+const VIOLET: u32 = 0x7C_5CF6;
+const BLUE: u32 = 0x5B_8DEF;
+const GOLD: u32 = 0xF6_C453;
 const COPY_TEXT: u32 = 11;
 const RESET: u32 = 12;
 
@@ -106,18 +94,11 @@ struct Stats {
    servers: Vec<Server>,
 }
 
-struct Held {
-   _hooks:   Vec<Listener>,
-   _command: Option<Command>,
-   section:  Option<Marker>,
-}
-
-thread_local! {
-   static DATA: RefCell<Option<(u64, Stats)>> = const { RefCell::new(None) };
-   static SKIP_BOTS: Flag<bool> = const { Flag::new(true) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   DATA: Option<(u64, Stats)>;
+   SKIP_BOTS: Cell<bool> = true;
+   SAVING: Cell<bool>;
+   SECTION_MARK: Option<Marker>;
 }
 
 fn storage_key(me: u64) -> String {
@@ -154,7 +135,7 @@ fn current_stats() -> Option<Stats> {
    Some(with_stats(me, |stats| stats.clone()))
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -187,40 +168,32 @@ fn save_now() {
    }
 }
 
-fn switch_setting(key: &str, default: bool) -> bool {
+fn setting_with_switch(key: &str, default: bool) -> bool {
    match options::read(key) {
       options::Value::Switch(on) => on,
       _ => default,
    }
 }
 
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:     "skipBots".to_owned(),
-         title:   "Ignore bots".to_owned(),
-         about:   Some("Don't count mentions from bots and apps".to_owned()),
-         control: Control::Switch(Switch {
-            on:    true,
-            holds: None,
-         }),
-      },
-      OptionRow {
-         key:     "open".to_owned(),
-         title:   "Open mention stats".to_owned(),
-         about:   Some(
-            "See who mentions you most and where. You can also type /mentionstats".to_owned(),
-         ),
-         control: Control::Button(None),
-      },
+      OptionRow::switch(
+         [
+            "skipBots",
+            "Ignore bots",
+            "Don't count mentions from bots and apps",
+         ],
+         true,
+      ),
+      OptionRow::button([
+         "open",
+         "Open mention stats",
+         "See who mentions you most and where. You can also type /mentionstats",
+      ]),
    ]);
 }
 
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   value?.as_id()
-}
-
-fn display_name(user: &Tree) -> String {
+fn name_shown(user: &Tree) -> String {
    ["global_name", "username"]
       .into_iter()
       .find_map(|key| {
@@ -242,10 +215,10 @@ async fn on_message(json: &Tree) {
    else {
       return;
    };
-   let Some(author_id) = id_of(author.at("id")) else {
+   let Some(id_of_author) = author.id("id") else {
       return;
    };
-   if author_id == me {
+   if id_of_author == me {
       return;
    }
    if SKIP_BOTS.get() && author.truth("bot") == Some(true) {
@@ -256,22 +229,22 @@ async fn on_message(json: &Tree) {
    let listed = json
       .list("mentions")
       .iter()
-      .any(|user| id_of(user.at("id")).or_else(|| user.as_id()) == Some(me));
+      .any(|user| user.id("id").or_else(|| user.as_id()) == Some(me));
    let replied_to_me = json
       .at("referenced_message")
       .filter(|reference| reference.sort() == data::Kind::Object)
-      .and_then(|reference| id_of(reference.at("author")?.at("id")))
+      .and_then(|reference| reference.at("author")?.id("id"))
       == Some(me);
    let reply_ping = !direct && listed && replied_to_me;
    if !direct && !reply_ping {
       return;
    }
-   let Some(id) = id_of(json.at("id")) else {
+   let Some(id) = json.id("id") else {
       return;
    };
-   let at = (id >> 22) + 1_420_070_400_000;
-   let name = display_name(&author);
-   let guild = id_of(json.at("guild_id")).unwrap_or(0);
+   let at = clock::made(id);
+   let name = name_shown(&author);
+   let guild = json.guild().unwrap_or(0);
    let known_server = with_stats(me, |stats| {
       stats.servers.iter().any(|server| server.id == guild)
    });
@@ -281,7 +254,7 @@ async fn on_message(json: &Tree) {
       Some("Direct messages".to_owned())
    } else {
       Some(
-         names::server_name(guild)
+         names::server(guild)
             .await
             .unwrap_or_else(|| "Unknown server".to_owned()),
       )
@@ -294,7 +267,7 @@ async fn on_message(json: &Tree) {
       match stats
          .people
          .iter_mut()
-         .find(|person| person.id == author_id)
+         .find(|person| person.id == id_of_author)
       {
          Some(person) => {
             person.count += 1;
@@ -315,7 +288,7 @@ async fn on_message(json: &Tree) {
                stats.people.truncate(PEOPLE_LIMIT);
             }
             stats.people.push(Person {
-               id:      author_id,
+               id:      id_of_author,
                name:    name.clone(),
                count:   1,
                replies: u64::from(reply_ping),
@@ -338,12 +311,12 @@ async fn on_message(json: &Tree) {
          },
       }
    });
-   HELD.with_borrow(|held| {
-      if let Some(section) = held.as_ref().and_then(|held| held.section.as_ref()) {
-         section.refresh(Some(author_id));
+   SECTION_MARK.with_borrow(|section| {
+      if let Some(section) = section {
+         section.refresh(Some(id_of_author));
       }
    });
-   save_soon();
+   write_shortly();
    refresh_page();
 }
 
@@ -351,7 +324,7 @@ fn when(at: u64) -> String {
    if clock::day(at) == clock::day(app::clock()) {
       format!("today at {}", clock::time(at))
    } else {
-      format!("on {}, {}", clock::date(at), clock::time(at))
+      format!("on {}, {}", clock::short_date(at), clock::time(at))
    }
 }
 
@@ -378,7 +351,11 @@ fn ranked_servers(stats: &Stats) -> Vec<Server> {
 }
 
 fn person_detail(person: &Person) -> String {
-   let mut detail = format!("{}, last {}", page::times(person.count), when(person.last));
+   let mut detail = format!(
+      "{}, last {}",
+      wording::count(person.count, "time", "times"),
+      when(person.last)
+   );
    if person.replies > 0 {
       detail.push_str(&format!(" · {} by replying", person.replies));
    }
@@ -391,10 +368,10 @@ fn summary(stats: &Stats) -> String {
    }
    format!(
       "{} in total: {} direct and {} by replying to you, from {}.",
-      page::plural(stats.total, "mention", "mentions"),
+      wording::count(stats.total, "mention", "mentions"),
       stats.total - stats.replies,
       stats.replies,
-      page::plural(
+      wording::count(
          u64::try_from(stats.people.len()).unwrap_or(0),
          "person",
          "people"
@@ -404,37 +381,37 @@ fn summary(stats: &Stats) -> String {
 
 fn content_node(stats: &Stats) -> Option<Node> {
    let column = build::column(0, Gap::Medium)?;
-   if let Some(overview) = build::card(Some("Overview"), Some(page::VIOLET)) {
+   if let Some(overview) = build::card(Some("Overview"), Some(VIOLET)) {
       page::tiles(&overview, &[
          (
             "Mentions",
-            page::count_or_dash(stats.total),
+            wording::or_dash(stats.total),
             Some("in total".to_owned()),
-            Some(page::VIOLET),
+            Some(VIOLET),
          ),
          (
             "Direct",
-            page::count_or_dash(stats.total - stats.replies),
+            wording::or_dash(stats.total - stats.replies),
             Some("pinged by name".to_owned()),
-            Some(page::BLUE),
+            Some(BLUE),
          ),
          (
             "Replies",
-            page::count_or_dash(stats.replies),
+            wording::or_dash(stats.replies),
             Some("pinged by replying".to_owned()),
-            Some(page::BLUE),
+            Some(BLUE),
          ),
          (
             "People",
-            page::count_or_dash(u64::try_from(stats.people.len()).unwrap_or(0)),
+            wording::or_dash(u64::try_from(stats.people.len()).unwrap_or(0)),
             Some("who mentioned you".to_owned()),
-            Some(page::GOLD),
+            Some(GOLD),
          ),
       ]);
-      page::body(&overview, &summary(stats));
-      page::muted(
+      page::plain(&overview, &summary(stats));
+      page::quiet(
          &overview,
-         &format!("Counting since {}", clock::date(stats.since)),
+         &format!("Counting since {}", clock::short_date(stats.since)),
       );
       column.put(&overview, None);
    }
@@ -458,7 +435,7 @@ fn content_node(stats: &Stats) -> Option<Node> {
             server.name.clone(),
             format!(
                "{}, last {}",
-               page::plural(server.count, "mention", "mentions"),
+               wording::count(server.count, "mention", "mentions"),
                when(server.last)
             ),
          )
@@ -472,47 +449,31 @@ fn content_node(stats: &Stats) -> Option<Node> {
       &servers,
    );
    page::actions(&column, &[
-      (COPY_TEXT, "Copy as text", ButtonLook::Second),
+      (COPY_TEXT, "Copy it as text", ButtonLook::Second),
       (RESET, "Reset mention stats", ButtonLook::Danger),
    ]);
    Some(column)
 }
 
 fn refresh_page() {
-   if PAGE.with_borrow(Option::is_none) {
-      return;
-   }
-   let Some(stats) = current_stats() else {
-      return;
-   };
-   let Some(fresh) = content_node(&stats) else {
-      return;
-   };
-   PAGE.with_borrow_mut(|page| {
-      if let Some(page) = page.as_mut() {
-         page.fill(fresh);
-      }
-   });
+   page::refresh(|| content_node(&current_stats()?));
 }
 
 fn open_stats() {
-   PAGE.set(None);
    if app::me().is_none() {
+      page::close();
       screen::toast("Mention stats are not ready yet, try again in a moment");
-      return;
-   }
-   match Page::open("Mention stats", PAGE_ROOT) {
-      Some(page) => {
-         PAGE.set(Some(page));
-         refresh_page();
-      },
-      None => screen::toast("Couldn't open mention stats"),
+   } else if page::open("Mention stats", PAGE_ROOT) {
+      refresh_page();
    }
 }
 
 fn as_text(stats: &Stats) -> String {
    let mut lines = vec![
-      format!("Mention stats, counting since {}", clock::date(stats.since)),
+      format!(
+         "Mention stats, counting since {}",
+         clock::short_date(stats.since)
+      ),
       summary(stats),
       String::new(),
       "Who mentions you most:".to_owned(),
@@ -526,7 +487,7 @@ fn as_text(stats: &Stats) -> String {
       lines.push(format!(
          "{}: {}",
          server.name,
-         page::plural(server.count, "mention", "mentions")
+         wording::count(server.count, "mention", "mentions")
       ));
    }
    lines.join("\n")
@@ -540,7 +501,7 @@ async fn reset() {
    )
    .await
    {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    let Some(me) = app::me() else {
@@ -553,8 +514,8 @@ async fn reset() {
       };
    });
    save_now();
-   HELD.with_borrow(|held| {
-      if let Some(section) = held.as_ref().and_then(|held| held.section.as_ref()) {
+   SECTION_MARK.with_borrow(|section| {
+      if let Some(section) = section {
          section.refresh(None);
       }
    });
@@ -562,7 +523,7 @@ async fn reset() {
    screen::toast("Mention stats reset");
 }
 
-fn section_text(user: u64) -> Option<String> {
+fn words_of_section(user: u64) -> Option<String> {
    DATA.with_borrow(|data| {
       let (me, stats) = data.as_ref()?;
       if *me == user {
@@ -574,7 +535,7 @@ fn section_text(user: u64) -> Option<String> {
          .find(|person| person.id == user && person.count > 0)?;
       Some(format!(
          "Mentioned you {}, last {}",
-         page::times(person.count),
+         wording::count(person.count, "time", "times"),
          when(person.last)
       ))
    })
@@ -591,32 +552,14 @@ struct MentionStats;
 )]
 impl Plugin for MentionStats {
    async fn start() -> Result<(), String> {
-      define_settings();
-      SKIP_BOTS.set(switch_setting("skipBots", true));
+      set_up_settings();
+      SKIP_BOTS.set(setting_with_switch("skipBots", true));
       let all = Only::ALL;
-      let hook = events::listen(HOOK_MESSAGE, events::Event::MessageCreate, all)?;
-      let command = commands::add(
-         COMMAND,
-         "mentionstats",
-         "Shows who mentions you most and where",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("mention-stats: no /mentionstats: {err:?}")))
-      .ok();
-      let section = marks::add_section(SECTION, "Mentions", 60)
-         .inspect_err(|err| {
-            app::note(&format!(
-               "mention-stats: no profile section: {}",
-               err.name()
-            ))
-         })
-         .ok();
-      HELD.set(Some(Held {
-         _hooks: vec![hook],
-         _command: command,
-         section,
-      }));
+      events::listen(HOOK_MESSAGE, events::Event::MessageCreate, all).hold()?;
+      Slash::new("mentionstats", "Shows who mentions you most and where").offer(COMMAND);
+      SECTION_MARK.set(
+         marks::add_section(SECTION, "Mentions", 60).noted("the profile stays without its section"),
+      );
       if let Some(me) = app::me() {
          with_stats(me, |_| ());
       }
@@ -637,7 +580,7 @@ impl Plugin for MentionStats {
 
    async fn changed(key: String, _value: options::Value) {
       if key == "skipBots" {
-         SKIP_BOTS.set(switch_setting("skipBots", true));
+         SKIP_BOTS.set(setting_with_switch("skipBots", true));
       }
    }
 
@@ -654,7 +597,7 @@ impl Plugin for MentionStats {
 
    async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (PAGE_ROOT, Touch::Closed) => page::close(),
          (COPY_TEXT, Touch::Pressed) => {
             if let Some(stats) = current_stats() {
                screen::copy(&as_text(&stats));
@@ -667,14 +610,7 @@ impl Plugin for MentionStats {
    }
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
-      let text = section_text(id)?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: None,
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      let text = words_of_section(id)?;
+      Some(Drawing::words(text, None))
    }
 }

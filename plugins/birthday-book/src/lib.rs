@@ -1,39 +1,31 @@
 use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-use std::cell::RefCell;
-
-use velacord_sdk::{
    Spot,
-   app::{
-      self,
-      Level,
+   ToJson as _,
+   app,
+   build,
+   clock,
+   clock::{
+      Date,
+      Moment,
    },
+   commands,
    commands::{
-      self,
       Branch,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Step,
+      Slash,
       Takes,
+      step,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   screen,
    screen::{
-      self,
       Note,
       Shown,
    },
@@ -56,20 +48,6 @@ const BOOK_KEY: &str = "book";
 const REMINDED_KEY: &str = "reminded";
 const PINK: u32 = 0xEB_459E;
 const PINK_TEXT: u32 = 0xFFEB_459E;
-const MONTHS: [&str; 12] = [
-   "January",
-   "February",
-   "March",
-   "April",
-   "May",
-   "June",
-   "July",
-   "August",
-   "September",
-   "October",
-   "November",
-   "December",
-];
 const MONTH_WORDS: [(&str, u32); 14] = [
    ("jan", 1),
    ("feb", 2),
@@ -88,22 +66,14 @@ const MONTH_WORDS: [(&str, u32); 14] = [
 ];
 const MORE_MONTH_WORDS: [(&str, u32); 2] = [("dec", 12), ("dez", 12)];
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "notify",
-      title = "Notify me on the day",
-      about = "Sends a notification on the morning of a birthday you saved",
-      usual = true
-   )]
-   notify:     bool,
-   #[option(
-      key = "dayBefore",
-      title = "Also remind me a day before",
-      about = "Sends a second notification the day before, so there is time for a present",
-      usual = false
-   )]
-   day_before: bool,
+velacord_sdk::options! {
+   notify = switch(on),
+      "Notify me on the day",
+      "Sends a notification on the morning of a birthday you saved";
+
+   day_before = switch(off),
+      "Also remind me a day before",
+      "Sends a second notification the day before, so there is time for a present";
 }
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -130,13 +100,14 @@ struct Page {
 struct State {
    book:    Option<Vec<Birthday>>,
    options: Option<(bool, bool)>,
-   command: Option<Command>,
    section: Option<Marker>,
    page:    Option<Page>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+const LEAP_YEAR: i64 = 2000;
+
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn with_book<T>(read: impl FnOnce(&mut Vec<Birthday>) -> T) -> T {
@@ -164,22 +135,8 @@ fn options() -> (bool, bool) {
    })
 }
 
-fn is_leap(year: i64) -> bool {
-   (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn days_in(month: u32, year: Option<i64>) -> u32 {
-   match month {
-      2 => {
-         if year.is_some_and(|year| !is_leap(year)) {
-            28
-         } else {
-            29
-         }
-      },
-      4 | 6 | 9 | 11 => 30,
-      _ => 31,
-   }
+fn days_in(month: u32, year: Option<i64>) -> i64 {
+   clock::days_in(year.unwrap_or(LEAP_YEAR), i64::from(month))
 }
 
 fn month_from_word(word: &str) -> Option<u32> {
@@ -241,10 +198,11 @@ fn parse_date(text: &str) -> Option<(u32, u32, u32)> {
       }
       (day?, month?, year)
    };
+   let this_year = u32::try_from(Moment::here(app::clock()).date().year).unwrap_or(2100);
    let year = match year {
       0 => 0,
       two_digits @ 1..=99 => {
-         let current = u32::try_from(clock::civil(clock::day(app::clock())).0 % 100).unwrap_or(0);
+         let current = this_year % 100;
          if two_digits > current {
             1900 + two_digits
          } else {
@@ -253,42 +211,23 @@ fn parse_date(text: &str) -> Option<(u32, u32, u32)> {
       },
       full => full,
    };
-   let this_year = u32::try_from(clock::civil(clock::day(app::clock())).0).unwrap_or(2100);
    if !(1..=12).contains(&month) || year != 0 && !(1900..=this_year).contains(&year) {
       return None;
    }
    let known_year = (year != 0).then_some(i64::from(year));
-   (day >= 1 && day <= days_in(month, known_year)).then_some((day, month, year))
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let before = usize::try_from(month - 1).unwrap_or(0);
-   clock::new_year(year) + clock::month_lengths(year).iter().take(before).sum::<i64>() + day - 1
-}
-
-fn celebrated_on(birthday: &Birthday, year: i64) -> i64 {
-   let day = if birthday.month == 2 && birthday.day == 29 && !is_leap(year) {
-      28
-   } else {
-      birthday.day
-   };
-   days_from_civil(year, i64::from(birthday.month), i64::from(day))
+   (1..=days_in(month, known_year))
+      .contains(&i64::from(day))
+      .then_some((day, month, year))
 }
 
 fn next_birthday(birthday: &Birthday, today: i64) -> (i64, Option<i64>) {
-   let (this_year, ..) = clock::civil(today);
-   let mut year = this_year;
-   let mut at = celebrated_on(birthday, year);
-   if at < today {
-      year += 1;
-      at = celebrated_on(birthday, year);
-   }
-   let turns = (birthday.year != 0).then(|| year - i64::from(birthday.year));
-   (at - today, turns)
+   let [year, month, day] = [birthday.year, birthday.month, birthday.day].map(i64::from);
+   let next = Date::new(year, month, day).again(today);
+   (next.number() - today, (year != 0).then(|| next.year - year))
 }
 
 fn date_text(birthday: &Birthday) -> String {
-   let month = MONTHS[usize::try_from(birthday.month.saturating_sub(1)).unwrap_or(0)];
+   let month = Date::new(0, i64::from(birthday.month), 1).month_name();
    if birthday.year == 0 {
       format!("{} {month}", birthday.day)
    } else {
@@ -314,25 +253,9 @@ fn upcoming_line(birthday: &Birthday, today: i64) -> String {
    }
 }
 
-async fn name_of(user: u64) -> String {
-   let found = past::ask(
-      "SELECT COALESCE(NULLIF(json_extract(CAST(v AS TEXT), '$.global_name'), ''), \
-       json_extract(CAST(v AS TEXT), '$.username')) FROM users WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{user:020}")],
-   )
-   .await;
-   let name = match found {
-      Ok(rows) => rows.rows.into_iter().flatten().next(),
-      Err(err) => {
-         app::log(Level::Debug, &format!("birthday-book: name: {err}"));
-         None
-      },
-   };
-   match name {
-      Some(Cell::Text(name)) if !name.is_empty() => name,
-      _ => format!("User {user}"),
-   }
+async fn its_name(user: u64) -> String {
+   let name = names::find_person(user).await;
+   name.unwrap_or_else(|| format!("User {user}"))
 }
 
 fn refresh_section(user: Option<u64>) {
@@ -343,7 +266,7 @@ fn refresh_section(user: Option<u64>) {
    });
 }
 
-fn user_of(invocation: &Call) -> Option<u64> {
+fn person_of(invocation: &Call) -> Option<u64> {
    invocation.given.iter().find_map(|argument| {
       match argument.1 {
          Given::Person(user) if argument.0 == "person" => Some(user),
@@ -352,7 +275,7 @@ fn user_of(invocation: &Call) -> Option<u64> {
    })
 }
 
-fn text_of(invocation: &Call, name: &str) -> Option<String> {
+fn its_text(invocation: &Call, name: &str) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
          Given::Text(text) if argument.0 == name => Some(text.clone()),
@@ -362,11 +285,11 @@ fn text_of(invocation: &Call, name: &str) -> Option<String> {
 }
 
 async fn set(invocation: &Call) {
-   let Some(user) = user_of(invocation) else {
+   let Some(user) = person_of(invocation) else {
       screen::toast("Pick the person whose birthday it is");
       return;
    };
-   let Some((day, month, year)) = text_of(invocation, "date").and_then(|text| parse_date(&text))
+   let Some((day, month, year)) = its_text(invocation, "date").and_then(|text| parse_date(&text))
    else {
       screen::toast("Write the date like 14.03, 14 March or 14.03.1999");
       return;
@@ -395,15 +318,19 @@ async fn set(invocation: &Call) {
    save_book();
    let today = clock::day(app::clock());
    if next_birthday(&entry, today).0 == 0 {
-      mark_reminded(user, today, false);
+      let mut reminded = load_reminded(today);
+      if !reminded.today.contains(&user) {
+         reminded.today.push(user);
+         save_reminded(&reminded);
+      }
    }
    refresh_section(Some(user));
-   let name = name_of(user).await;
+   let name = its_name(user).await;
    screen::toast(&format!("Saved: {name}, {}", date_text(&entry)));
 }
 
 async fn remove(invocation: &Call) {
-   let Some(user) = user_of(invocation) else {
+   let Some(user) = person_of(invocation) else {
       screen::toast("Pick the person to remove");
       return;
    };
@@ -437,19 +364,6 @@ fn save_reminded(reminded: &Reminded) {
    }
 }
 
-fn mark_reminded(user: u64, today: i64, before: bool) {
-   let mut reminded = load_reminded(today);
-   let list = if before {
-      &mut reminded.before
-   } else {
-      &mut reminded.today
-   };
-   if !list.contains(&user) {
-      list.push(user);
-      save_reminded(&reminded);
-   }
-}
-
 async fn look_once() {
    let (notify_on_day, day_before) = options();
    if !notify_on_day && !day_before {
@@ -464,7 +378,7 @@ async fn look_once() {
       if in_days == 0 && notify_on_day && !reminded.today.contains(&birthday.user) {
          reminded.today.push(birthday.user);
          changed = true;
-         let name = name_of(birthday.user).await;
+         let name = its_name(birthday.user).await;
          let body = match turns {
             Some(turns) => format!("{name} turns {turns} today"),
             None => format!("It's {name}'s birthday today"),
@@ -473,7 +387,7 @@ async fn look_once() {
       } else if in_days == 1 && day_before && !reminded.before.contains(&birthday.user) {
          reminded.before.push(birthday.user);
          changed = true;
-         let name = name_of(birthday.user).await;
+         let name = its_name(birthday.user).await;
          let body = match turns {
             Some(turns) => format!("{name} turns {turns} tomorrow"),
             None => format!("It's {name}'s birthday tomorrow"),
@@ -496,7 +410,7 @@ async fn list() {
    book.sort_by_key(|birthday| next_birthday(birthday, today).0);
    let mut names = Vec::with_capacity(book.len());
    for birthday in &book {
-      names.push(name_of(birthday.user).await);
+      names.push(its_name(birthday.user).await);
    }
    STATE.with_borrow_mut(|state| state.page = None);
    match show(&book, &names, today) {
@@ -577,40 +491,29 @@ fn show(book: &[Birthday], names: &[String], today: i64) -> Option<Page> {
 }
 
 fn person_option(description: &str) -> Field {
-   Field {
-      name: "person".to_owned(),
-      about: description.to_owned(),
-      takes: Takes::Person,
-      needed: true,
-      ..Default::default()
-   }
+   Field::new(Takes::Person, "person", description).needed()
 }
 
-fn shape() -> Form {
-   Form::Branches(vec![
-      Branch::Step(Step {
-         name:   "set".to_owned(),
-         about:  "Save someone's birthday".to_owned(),
-         fields: vec![person_option("Whose birthday it is"), Field {
-            name: "date".to_owned(),
-            about: "Like 14.03, 14 March or 14.03.1999 (the year is optional)".to_owned(),
-            takes: Takes::Text,
-            needed: true,
-            longest: Some(40),
-            ..Default::default()
-         }],
-      }),
-      Branch::Step(Step {
-         name:   "remove".to_owned(),
-         about:  "Forget someone's birthday".to_owned(),
-         fields: vec![person_option("Whose birthday to forget")],
-      }),
-      Branch::Step(Step {
-         name:   "list".to_owned(),
-         about:  "Show all saved birthdays, the next one first".to_owned(),
-         fields: Vec::new(),
-      }),
-   ])
+fn shape() -> Vec<Branch> {
+   vec![
+      step("set", "Save someone's birthday", [
+         person_option("Whose birthday it is"),
+         Field::text(
+            "date",
+            "Like 14.03, 14 March or 14.03.1999 (the year is optional)",
+         )
+         .needed()
+         .up_to(40),
+      ]),
+      step("remove", "Forget someone's birthday", [person_option(
+         "Whose birthday to forget",
+      )]),
+      step(
+         "list",
+         "Show all saved birthdays, the next one first",
+         Vec::new(),
+      ),
+   ]
 }
 
 struct BirthdayBook;
@@ -625,14 +528,9 @@ struct BirthdayBook;
 )]
 impl Plugin for BirthdayBook {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
-         "birthday",
-         "Save, remove and list birthdays",
-         None,
-         &shape(),
-      )
-      .map_err(|err| format!("no /birthday: {err:?}"))?;
+      Slash::new("birthday", "Save, remove and list birthdays")
+         .splits(shape())
+         .needed(0u32)?;
       let section = marks::add_section(SECTION, "Birthday", 60)
          .inspect_err(|err| {
             app::note(&format!(
@@ -642,7 +540,6 @@ impl Plugin for BirthdayBook {
          })
          .ok();
       STATE.with_borrow_mut(|state| {
-         state.command = Some(command);
          state.section = section;
       });
       app::later(LOOP, 0);
@@ -674,18 +571,14 @@ impl Plugin for BirthdayBook {
       let birthday = with_book(|book| book.iter().find(|known| known.user == id).cloned())?;
       let today = clock::day(app::clock());
       let (in_days, _) = next_birthday(&birthday, today);
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    format!(
-               "{} · {}",
-               date_text(&birthday),
-               upcoming_line(&birthday, today)
-            ),
-            color:   (in_days == 0).then_some(PINK_TEXT),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(
+         format!(
+            "{} · {}",
+            date_text(&birthday),
+            upcoming_line(&birthday, today)
+         ),
+         (in_days == 0).then_some(PINK_TEXT),
+      ))
    }
 
    async fn touched(tag: u32, event: Touch, _place: Spot) {

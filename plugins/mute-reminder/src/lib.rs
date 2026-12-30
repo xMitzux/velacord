@@ -1,31 +1,24 @@
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    Tree,
    Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    screen,
-   sound::{
-      self,
-      Clip,
-   },
+   sound,
+   sound::Clip,
    tone::{
       Note,
       melody,
    },
 };
 
-const MINUTE_MS: f64 = 60_000.0;
+const ONE_MINUTE: f64 = 60_000.0;
 const LONGEST_WAIT_MINUTES: f64 = 240.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -34,29 +27,18 @@ enum Hook {
    Remind,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "minutes",
-      title = "Remind me every",
-      about = "Minutes between reminders, at least 1",
-      usual = 5.0
-   )]
-   minutes:  f64,
-   #[option(
-      key = "deafened",
-      title = "Also while deafened",
-      about = "Remind you too while your sound is off, not just your microphone",
-      usual = false
-   )]
-   deafened: bool,
-   #[option(
-      key = "volume",
-      title = "Volume",
-      about = "From 0 to 100",
-      usual = 50.0
-   )]
-   volume:   f64,
+velacord_sdk::options! {
+   minutes = number(5.0),
+      "Remind me every",
+      "Minutes between reminders, at least 1";
+
+   deafened = switch(off),
+      "Also while deafened",
+      "Remind you too while your sound is off, not just your microphone";
+
+   volume = number(50.0),
+      "Volume",
+      "From 0 to 100";
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -92,12 +74,11 @@ impl Seat {
    }
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static SEAT: Flag<Seat> = Flag::new(Seat::default());
-   static ROUND: Flag<u64> = const { Flag::new(0) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   SEAT: Cell<Seat>;
+   ROUND: Cell<u64>;
+   WARNED: Cell<bool>;
 }
 
 fn options() -> Options {
@@ -107,7 +88,7 @@ fn options() -> Options {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0..=100 first"
+   reason = "it stays between 0 and 100"
 )]
 fn volume(options: &Options) -> u8 {
    if options.volume.is_finite() {
@@ -120,7 +101,7 @@ fn volume(options: &Options) -> u8 {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 1..=240 minutes first"
+   reason = "it stays between 1 and 240 minutes"
 )]
 fn wait_ms(options: &Options) -> u32 {
    let minutes = if options.minutes.is_finite() {
@@ -128,7 +109,7 @@ fn wait_ms(options: &Options) -> u32 {
    } else {
       5.0
    };
-   (minutes.clamp(1.0, LONGEST_WAIT_MINUTES) * MINUTE_MS).round() as u32
+   (minutes.clamp(1.0, LONGEST_WAIT_MINUTES) * ONE_MINUTE).round() as u32
 }
 
 fn double_tone() -> Vec<u8> {
@@ -142,15 +123,11 @@ fn double_tone() -> Vec<u8> {
    )
 }
 
-fn flag(json: &Tree, key: &str) -> bool {
-   json.field(key).and_then(|value| value.as_truth()) == Some(true)
-}
-
 fn seat_of(json: &Tree) -> Seat {
    Seat {
-      channel:  json.id("channel_id"),
-      muted:    flag(json, "self_mute"),
-      deafened: flag(json, "self_deaf"),
+      channel:  json.channel(),
+      muted:    json.yes("self_mute"),
+      deafened: json.yes("self_deaf"),
    }
 }
 
@@ -221,9 +198,8 @@ struct MuteReminder;
 impl Plugin for MuteReminder {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hook = events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
-         .map_err(|err| format!("voice events are not available: {}", err.name()))?;
-      HOOKS.set(vec![hook]);
+      events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
+         .needed("voice events are not available")?;
       Ok(())
    }
 

@@ -1,37 +1,24 @@
-mod clock;
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Spot,
    Tree,
    Verdict,
-   app::{
-      self,
-      Level,
-   },
+   app,
    build,
    data,
+   events,
    events::{
-      self,
       Heard,
       Listener,
       Only,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
-   past::{
-      self,
-      Cell,
-   },
+   options,
+   options::OptionRow,
+   past,
    rest,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -42,10 +29,8 @@ use velacord_sdk::{
       Node,
       Touch,
    },
-   wire::{
-      self,
-      Op,
-   },
+   wire,
+   wire::Op,
 };
 
 const HOOK_READY: u32 = 1;
@@ -60,7 +45,7 @@ const HOOK_VOICE_SENT: u32 = 9;
 const HOOK_CHANNEL_NAME: u32 = 10;
 const HOOK_AUDIENCE: u32 = 11;
 const HOOK_SERVERS: u32 = 12;
-const HOOK_START: u32 = 13;
+const ON_START: u32 = 13;
 const PAGE_ROOT: u32 = 30;
 
 const RED: u32 = 0xED_4245;
@@ -138,26 +123,18 @@ struct Held {
    _sends: Vec<wire::Watch>,
 }
 
-thread_local! {
-   static FOOTPRINT: RefCell<Footprint> = RefCell::default();
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HELD: RefCell<Held> = RefCell::default();
+velacord_sdk::memory! {
+   FOOTPRINT: Footprint;
+   PAGE: Option<Page>;
+   HELD: Held;
 }
 
-fn define_settings() {
-   options::show(&[OptionRow {
-      key:     "open".to_owned(),
-      title:   "Open LeakAudit".to_owned(),
-      about:   Some("See what your Discord client is broadcasting about you right now.".to_owned()),
-      control: Control::Button(None),
-   }]);
-}
-
-fn text_of(json: &Tree, key: &str) -> Option<String> {
-   json
-      .field(key)
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.is_empty())
+fn set_up_settings() {
+   options::show(&[OptionRow::button([
+      "open",
+      "Open LeakAudit",
+      "See what your Discord client is broadcasting about you right now.",
+   ])]);
 }
 
 fn activities_from(json: Option<Tree>) -> Vec<Activity> {
@@ -168,12 +145,12 @@ fn activities_from(json: Option<Tree>) -> Vec<Activity> {
       .map(|activity| {
          Activity {
             kind:    activity.whole("type").unwrap_or(0),
-            name:    text_of(activity, "name").unwrap_or_else(|| "something".to_owned()),
-            details: text_of(activity, "details"),
-            state:   text_of(activity, "state"),
-            emoji:   activity
-               .at("emoji")
-               .and_then(|emoji| text_of(&emoji, "name")),
+            name:    activity
+               .word("name")
+               .unwrap_or_else(|| "something".to_owned()),
+            details: activity.word("details"),
+            state:   activity.word("state"),
+            emoji:   activity.word("emoji/name"),
             start:   activity.id("timestamps/start"),
          }
       })
@@ -187,12 +164,12 @@ fn sessions_from(json: &Tree) -> Vec<Session> {
       .map(|session| {
          let info = session.at("client_info");
          Session {
-            id:         text_of(session, "session_id").unwrap_or_default(),
+            id:         session.word("session_id").unwrap_or_default(),
             client:     info
                .as_ref()
-               .and_then(|info| text_of(info, "client"))
+               .and_then(|info| info.word("client"))
                .unwrap_or_default(),
-            status:     text_of(session, "status").unwrap_or_default(),
+            status:     session.word("status").unwrap_or_default(),
             activities: activities_from(session.at("activities")),
          }
       })
@@ -200,19 +177,15 @@ fn sessions_from(json: &Tree) -> Vec<Session> {
 }
 
 fn voice_from(json: &Tree) -> Option<VoiceNow> {
-   let flag = |key: &str| {
-      json
-         .field(key)
-         .and_then(|value| value.as_truth())
-         .unwrap_or(false)
-   };
+   let channel = json.channel()?;
+   let on = |what: &str| json.truth(&format!("self_{what}")) == Some(true);
    Some(VoiceNow {
-      channel: json.id("channel_id")?,
-      guild:   json.id("guild_id"),
-      mute:    flag("self_mute"),
-      deaf:    flag("self_deaf"),
-      stream:  flag("self_stream"),
-      video:   flag("self_video"),
+      channel,
+      guild: json.guild(),
+      mute: on("mute"),
+      deaf: on("deaf"),
+      stream: on("stream"),
+      video: on("video"),
    })
 }
 
@@ -296,36 +269,16 @@ fn count_friend(up: bool) {
    redraw();
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(found) => found.rows.into_iter().next().unwrap_or_default(),
-      Err(err) => {
-         app::log(Level::Debug, &format!("reading the cache: {err}"));
-         Vec::new()
-      },
-   }
-}
-
 async fn resolve_channel(channel: u64) {
-   let row = first_row(
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.type') \
        FROM channels WHERE k LIKE ? LIMIT 1",
       vec![format!("%:{channel:020}")],
    )
    .await;
-   let kind = cell_text(row.get(1)).and_then(|kind| kind.parse::<i64>().ok());
-   let name = match (cell_text(row.first()), kind) {
-      (_, Some(1)) => "a direct call".to_owned(),
+   let kind = row.number::<i64>(1);
+   let name = match (row.text(0), kind) {
+      (_, Some(1)) => "called directly".to_owned(),
       (Some(name), Some(3)) => format!("the group call {name}"),
       (None, Some(3)) => "a group call".to_owned(),
       (Some(name), _) => format!("#{name}"),
@@ -336,7 +289,7 @@ async fn resolve_channel(channel: u64) {
 }
 
 async fn resolve_audience() {
-   count_servers().await;
+   servers_counted().await;
    if let Ok(response) = rest::get("/users/@me/relationships".to_owned()).await
       && response.status == 200
       && let Some(list) = response.body.tree()
@@ -352,9 +305,9 @@ async fn resolve_audience() {
    redraw();
 }
 
-async fn count_servers() {
-   let row = first_row("SELECT COUNT(*) FROM guilds", Vec::new()).await;
-   if let Some(servers) = cell_text(row.first()).and_then(|count| count.parse::<usize>().ok())
+async fn servers_counted() {
+   let row = past::first("SELECT COUNT(*) FROM guilds", Vec::new()).await;
+   if let Some(servers) = row.number::<usize>(0)
       && servers > 0
    {
       FOOTPRINT.with_borrow_mut(|footprint| {
@@ -457,7 +410,7 @@ fn rows() -> Vec<Row> {
          None => {
             rows.push(Row {
                label: "Status".to_owned(),
-               value: "not seen yet".to_owned(),
+               value: "not so far".to_owned(),
                level: Exposure::Info,
                hint:  Some("Shows up after your next status change or reconnect.".to_owned()),
             });
@@ -474,7 +427,7 @@ fn rows() -> Vec<Row> {
       if platforms.is_empty() {
          rows.push(Row {
             label: "Platform".to_owned(),
-            value: "not seen yet".to_owned(),
+            value: "not so far".to_owned(),
             level: Exposure::Info,
             hint:  Some("Shows up when Discord next reports your sessions.".to_owned()),
          });
@@ -692,13 +645,13 @@ struct LeakAudit;
 )]
 impl Plugin for LeakAudit {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (HOOK_READY, events::Event::Ready.name()),
          (HOOK_SESSIONS, "SESSIONS_REPLACE"),
-         (HOOK_START, events::Event::ReadySupplemental.name()),
+         (ON_START, events::Event::ReadySupplemental.name()),
          (HOOK_VOICE, events::Event::VoiceStateUpdate.name()),
          (HOOK_RELATION_ADD, events::Event::RelationshipAdd.name()),
          (
@@ -740,7 +693,7 @@ impl Plugin for LeakAudit {
       match tag {
          HOOK_PRESENCE_SENT => {
             FOOTPRINT.with_borrow_mut(|footprint| {
-               if let Some(status) = text_of(&json, "status") {
+               if let Some(status) = json.word("status") {
                   footprint.sent_status = Some(status);
                }
                footprint.sent_afk = json.truth("afk").unwrap_or(false);
@@ -780,7 +733,7 @@ impl Plugin for LeakAudit {
                redraw();
             }
          },
-         HOOK_START => {
+         ON_START => {
             if let Some(voice) = me().and_then(|me| own_voice(&json, me)) {
                learn_voice(&voice, false);
             }
@@ -812,7 +765,7 @@ impl Plugin for LeakAudit {
          HOOK_CHANNEL_NAME => resolve_channel(id).await,
          HOOK_AUDIENCE => resolve_audience().await,
          HOOK_SERVERS => {
-            count_servers().await;
+            servers_counted().await;
             redraw();
          },
          _ => {},

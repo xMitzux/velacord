@@ -12,18 +12,18 @@ use base64::{
 use misstep::ResultExt as _;
 use phoenix_runtime::Plugin;
 use phoenix_sigs::{
-   PLUGIN_BUNDLE,
-   WASM_SUFFIX,
+   PLUGIN_KIND,
+   WASM_ENDING,
 };
 
 pub fn plugins() -> Vec<Plugin> {
    let Some(library) = crate::attach::library() else {
       return Vec::new();
    };
-   match read(&library.with_file_name(PLUGIN_BUNDLE)) {
+   match read(&library.with_file_name(PLUGIN_KIND)) {
       Ok(plugins) => plugins,
       Err(err) => {
-         log::error!("plugin bundle: {err}");
+         log::error!("trouble with the plugin bundle: {err}");
          Vec::new()
       },
    }
@@ -36,7 +36,7 @@ fn read(file: &Path) -> misstep::Result<Vec<Plugin>> {
    };
    let mut plugins = Vec::new();
    for (file, content) in serde_json::from_slice::<BTreeMap<String, String>>(&packed)? {
-      let Some(name) = file.strip_suffix(WASM_SUFFIX) else {
+      let Some(name) = file.strip_suffix(WASM_ENDING) else {
          log::warn!("plugin bundle: {file} is not a plugin");
          continue;
       };

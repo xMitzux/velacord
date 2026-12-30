@@ -7,7 +7,7 @@ use serde::{
 use crate::{
    Choice,
    Control,
-   PluginInfo,
+   PluginFacts,
    Setting,
    permissions::Permission,
 };
@@ -23,7 +23,7 @@ where
    }
 }
 
-impl Serialize for Shown<'_, PluginInfo> {
+impl Serialize for Shown<'_, PluginFacts> {
    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
       let plugin = self.0;
       let mut fields = to.serialize_map(None)?;

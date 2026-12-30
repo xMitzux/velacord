@@ -1,11 +1,18 @@
-use std::sync::OnceLock;
-
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::sticker;
 
-type RailFn = unsafe extern "C" fn(*mut Source, *const u8, u64, *const u8, usize) -> *mut Source;
-type HeaderFn = unsafe extern "C" fn(*mut Source, *const Icon, *const u8) -> *mut Source;
-type SourceFn = unsafe extern "C" fn(*const u8, usize) -> Source;
+use crate::{
+   detour::Original,
+   located::{
+      self,
+      LazyMap,
+      OrWarn,
+   },
+};
+
+type RailCall = unsafe extern "C" fn(*mut Source, *const u8, u64, *const u8, usize) -> *mut Source;
+type HeaderCall = unsafe extern "C" fn(*mut Source, *const Icon, *const u8) -> *mut Source;
+type SourceCall = unsafe extern "C" fn(*const u8, usize) -> Source;
 
 #[repr(C)]
 struct Source([usize; 3]);
@@ -17,38 +24,19 @@ struct Icon {
    len:    usize,
 }
 
-static FROM_STR: OnceLock<SourceFn> = OnceLock::new();
-static RAIL: OnceLock<RailFn> = OnceLock::new();
-static HEADER: OnceLock<HeaderFn> = OnceLock::new();
+static FROM_STR: Original<SourceCall> = Original::new();
+static RAIL: Original<RailCall> = Original::new();
+static HEADER: Original<HeaderCall> = Original::new();
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::get("sticker::server_icons", || sticker::server_icons(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("sticker server icons: {err}, the sticker picker shows no server pictures");
-         return;
-      },
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::get("sticker::server_icons", || sticker::server_icons(ix));
+   let without = "the sticker picker shows no server pictures";
+   let Some(found) = found.or_warn("sticker server icons", without) else {
+      return;
    };
-   let _ = FROM_STR.set(unsafe { std::mem::transmute::<usize, SourceFn>(found.from_str) });
-   if let Some(original) = unsafe {
-      crate::hook_sret::<RailFn>(
-         image,
-         found.rail,
-         rail as *const () as usize,
-         "sticker rail icons",
-      )
-   } {
-      let _ = RAIL.set(original);
-   }
-   if let Some(original) = unsafe {
-      crate::hook_sret::<HeaderFn>(
-         image,
-         found.header,
-         header as *const () as usize,
-         "sticker header icons",
-      )
-   } {
-      let _ = HEADER.set(original);
+   FROM_STR.point_at(found.from_str);
+   unsafe { RAIL.at_builder(image, found.rail, rail, "sticker rail icons") };
+   if unsafe { HEADER.at_builder(image, found.header, header, "sticker header icons") } {
       log::info!("sticker server icons: hooked @ {:#x}", found.header);
    }
 }
@@ -61,6 +49,14 @@ unsafe fn whole_address(text: *const u8, len: usize) -> bool {
       && unsafe { std::slice::from_raw_parts(text, SCHEME.len()) } == SCHEME
 }
 
+unsafe fn is_written(out: *mut Source, text: *const u8, len: usize) -> bool {
+   let is_whole = unsafe { whole_address(text, len) };
+   if is_whole {
+      unsafe { out.write(FROM_STR.function()(text, len)) };
+   }
+   is_whole
+}
+
 unsafe extern "C" fn rail(
    out: *mut Source,
    closure: *const u8,
@@ -68,20 +64,18 @@ unsafe extern "C" fn rail(
    text: *const u8,
    len: usize,
 ) -> *mut Source {
-   if unsafe { whole_address(text, len) } {
-      unsafe { out.write(FROM_STR.wait()(text, len)) };
+   if unsafe { is_written(out, text, len) } {
       return out;
    }
-   unsafe { RAIL.wait()(out, closure, server, text, len) }
+   unsafe { RAIL.function()(out, closure, server, text, len) }
 }
 
 unsafe extern "C" fn header(out: *mut Source, icon: *const Icon, media: *const u8) -> *mut Source {
    let &Icon { text, len, .. } = unsafe { &*icon };
-   if unsafe { whole_address(text, len) } {
-      unsafe { out.write(FROM_STR.wait()(text, len)) };
+   if unsafe { is_written(out, text, len) } {
       return out;
    }
-   unsafe { HEADER.wait()(out, icon, media) }
+   unsafe { HEADER.function()(out, icon, media) }
 }
 
 #[cfg(test)]

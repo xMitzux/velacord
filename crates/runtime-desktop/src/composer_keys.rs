@@ -14,7 +14,7 @@ use phoenix_runtime::{
       Paste,
    },
 };
-use phoenix_sigs::locate::gpui::KeyDown;
+use phoenix_sigs::locate::gpui::KeyPressed;
 
 const NO_TEXT: usize = usize::MAX;
 const MOST_KEY_BYTES: usize = 32;
@@ -24,8 +24,8 @@ static KEYS: AtomicBool = AtomicBool::new(false);
 static PASTES: AtomicBool = AtomicBool::new(false);
 
 fn available() -> bool {
-   crate::gpui_shortcuts::ready()
-      && crate::ctrl_enter::focus_known()
+   crate::window_keys::ready()
+      && crate::enter_to_send::focus_known()
       && crate::composer::input::located()
 }
 
@@ -97,7 +97,7 @@ unsafe fn string_at(event: *const u8, at: usize, most: usize) -> Option<String> 
    std::str::from_utf8(raw).ok().map(str::to_owned)
 }
 
-pub unsafe fn pressed(event: *const u8, layout: &KeyDown, ctrl: bool) -> Option<Pressed> {
+pub unsafe fn pressed(event: *const u8, layout: &KeyPressed, ctrl: bool) -> Option<Pressed> {
    let key = unsafe { string_at(event, layout.name, MOST_KEY_BYTES) }?;
    let text = unsafe { string_at(event, layout.typed, MOST_TEXT_BYTES) };
    let (alt, shift) = unsafe {
@@ -127,7 +127,7 @@ pub enum Outcome {
 }
 
 pub unsafe fn handle(window: *const c_void, app: *mut c_void, pressed: &Pressed) -> Outcome {
-   if !wanted() || !unsafe { crate::ctrl_enter::message_box_focused(window) } {
+   if !wanted() || !unsafe { crate::enter_to_send::message_box_focused(window) } {
       return Outcome::Pass;
    }
    if PASTES.load(Ordering::Acquire)

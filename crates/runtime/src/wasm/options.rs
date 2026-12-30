@@ -62,7 +62,8 @@ fn fits(wish: &Wish, chosen: &Chosen) -> bool {
    }
 }
 
-fn control(wish: &Wish, chosen: Option<&Chosen>) -> Control {
+#[must_use]
+pub fn control(wish: &Wish, chosen: Option<&Chosen>) -> Control {
    let chosen = chosen.filter(|chosen| fits(wish, chosen));
    let text = |default: &String| {
       match chosen {
@@ -125,8 +126,8 @@ const fn ids(kind: IdKind) -> crate::IdKind {
 impl Host for Guest {
    fn show(&mut self, rows: Vec<OptionRow>) {
       *lock(&self.plugin.specs) = rows;
-      self.sync_holds();
-      crate::refresh_settings();
+      self.match_holds();
+      crate::redraw_settings();
    }
 
    fn show_ids(&mut self, rows: Vec<IdRow>) {
@@ -135,7 +136,7 @@ impl Host for Guest {
          .map(|row| (row.key, ids(row.kind)))
          .collect();
       *lock(&self.plugin.id_lists) = kinds;
-      crate::refresh_settings();
+      crate::redraw_settings();
    }
 
    fn read(&mut self, key: String) -> Value {
@@ -164,7 +165,7 @@ impl Host for Guest {
          let newest = lock(&plugin.chosen).get(&key).cloned();
          if let Some(newest) = newest {
             crate::set_setting(&plugin.name, &key, newest);
-            crate::refresh_settings();
+            crate::redraw_settings();
          }
       });
       started.is_ok()
@@ -172,9 +173,9 @@ impl Host for Guest {
 
    fn needs_restart(&mut self, needed: bool) {
       if needed {
-         crate::request_restart(&self.plugin.name);
+         crate::ask_for_restart(&self.plugin.name);
       } else {
-         crate::cancel_restart(&self.plugin.name);
+         crate::drop_restart(&self.plugin.name);
       }
    }
 }

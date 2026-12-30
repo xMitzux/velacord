@@ -1,29 +1,19 @@
-mod names;
-
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
+   Hold,
    Tree,
+   Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    marks::{
-      self,
       Drawing,
-      Marker,
-      Piece,
+      Notes,
       Place,
    },
    past,
@@ -35,58 +25,35 @@ const BODY: u32 = 2;
 const CREATED: u32 = 3;
 const LOOKUP: u32 = 4;
 const LOAD_NAMES: u32 = 5;
-const KEPT: usize = 8192;
 const GOLD: u32 = 0xF0B232;
 const SHORTEST_NAME: usize = 3;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "extra",
-      title = "Other names you go by",
-      about = "Nicknames or short forms people use for you, one per line. Your username, display name and server nicknames are included already",
-      usual = "",
-      lines
-   )]
-   extra: String,
-   #[option(
-      key = "tint",
-      title = "Color the message text too",
-      about = "Gives those messages a light gold shade",
-      usual = true
-   )]
-   tint:  bool,
-   #[option(
-      key = "bots",
-      title = "Include bots",
-      about = "Also mark messages from bots that say your name",
-      usual = false
-   )]
-   bots:  bool,
+velacord_sdk::options! {
+   extra = lines,
+      "Other names you go by",
+      "Nicknames or short forms people use for you, one per line. Your username, display name and server nicknames are included already";
+
+   tint = switch(on),
+      "Color the message text too",
+      "Gives those messages a light gold shade";
+
+   bots = switch(off),
+      "Include bots",
+      "Also mark messages from bots that say your name";
 }
 
 #[derive(Default)]
 struct State {
-   global:  Vec<String>,
-   nicks:   HashMap<u64, String>,
-   extra:   Vec<String>,
-   tint:    bool,
-   bots:    bool,
-   marked:  HashMap<u64, bool>,
-   order:   VecDeque<u64>,
-   pending: HashSet<u64>,
-   header:  Option<Marker>,
-   body:    Option<Marker>,
-   hooks:   Vec<Listener>,
+   marked: Notes<()>,
+   global: Vec<String>,
+   nicks:  HashMap<u64, String>,
+   extra:  Vec<String>,
+   tint:   bool,
+   bots:   bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn usable(name: &str) -> Option<String> {
@@ -99,21 +66,12 @@ fn usable(name: &str) -> Option<String> {
       .then_some(name)
 }
 
-fn reset_marks(state: &mut State) {
-   state.marked.clear();
-   state.order.clear();
-   state.pending.clear();
-   for decorator in [&state.header, &state.body].into_iter().flatten() {
-      decorator.refresh(None);
-   }
-}
-
 fn apply(options: &Options) {
    STATE.with_borrow_mut(|state| {
       state.extra = options.extra.lines().filter_map(usable).collect();
       state.tint = options.tint;
       state.bots = options.bots;
-      reset_marks(state);
+      state.marked.start_over();
    });
 }
 
@@ -130,44 +88,39 @@ async fn load_names() {
       app::note(&format!("{PLUGIN}: no account yet"));
       return;
    };
-   let rows = names::rows(
-      PLUGIN,
+   let rows = past::rows(
       "SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me' LIMIT 1",
       Vec::new(),
    )
    .await;
    let profile = rows
       .first()
-      .and_then(|row| names::cell_text(row.first()))
+      .and_then(|row| row.text(0))
       .and_then(|text| Tree::parse(&text));
    let mut global = Vec::new();
    for key in ["username", "global_name"] {
       if let Some(name) = profile
          .as_ref()
-         .and_then(|me| me.field(key)?.as_text())
+         .and_then(|me| me.text(key))
          .and_then(|name| usable(&name))
          && !global.contains(&name)
       {
          global.push(name);
       }
    }
-   let nick_rows = names::rows(
-      PLUGIN,
-      "SELECT substr(k, 1, 20), json_extract(CAST(v AS TEXT), '$.nick') FROM members WHERE k LIKE ?",
-      vec![format!("%:{me:020}")],
-   )
+   let nick_rows = past::rows("SELECT substr(k, 1, 20), json_extract(CAST(v AS TEXT), '$.nick') FROM members WHERE k LIKE ?", vec![format!("%:{me:020}")])
    .await;
    let nicks = nick_rows
       .iter()
       .filter_map(|row| {
-         let guild = names::cell_text(row.first())?.parse().ok()?;
-         Some((guild, usable(&names::cell_text(row.get(1))?)?))
+         let guild = row.number(0)?;
+         Some((guild, usable(&row.text(1)?)?))
       })
       .collect();
    STATE.with_borrow_mut(|state| {
       state.global = global;
       state.nicks = nicks;
-      reset_marks(state);
+      state.marked.start_over();
    });
 }
 
@@ -200,7 +153,7 @@ fn says_my_name(message: &Tree) -> bool {
       return false;
    };
    let author = message.at("author");
-   if author.as_ref().and_then(|author| id_of(author.at("id"))) == Some(me) {
+   if author.as_ref().and_then(|author| author.id("id")) == Some(me) {
       return false;
    }
    let bot = author
@@ -211,7 +164,7 @@ fn says_my_name(message: &Tree) -> bool {
    let pinged = message
       .list("mentions")
       .iter()
-      .any(|user| id_of(user.at("id")) == Some(me));
+      .any(|user| user.id("id") == Some(me));
    let everyone = message.truth("mention_everyone").unwrap_or(false);
    if pinged || everyone {
       return false;
@@ -226,7 +179,7 @@ fn says_my_name(message: &Tree) -> bool {
       .collect::<Vec<_>>()
       .join(" ")
       .to_lowercase();
-   let guild = id_of(message.at("guild_id"));
+   let guild = message.guild();
    STATE.with_borrow(|state| {
       if bot && !state.bots {
          return false;
@@ -241,24 +194,8 @@ fn says_my_name(message: &Tree) -> bool {
    })
 }
 
-fn remember(id: u64, marked: bool) {
-   STATE.with_borrow_mut(|state| {
-      state.pending.remove(&id);
-      let before = state.marked.insert(id, marked);
-      if before.is_none() {
-         state.order.push_back(id);
-      }
-      while state.order.len() > KEPT {
-         if let Some(old) = state.order.pop_front() {
-            state.marked.remove(&old);
-         }
-      }
-      if before != Some(marked) {
-         for decorator in [&state.header, &state.body].into_iter().flatten() {
-            decorator.refresh(Some(id));
-         }
-      }
-   });
+fn note(id: u64, marked: bool) {
+   STATE.with_borrow_mut(|state| state.marked.set(id, marked.then_some(())));
 }
 
 struct NameMentions;
@@ -272,24 +209,15 @@ struct NameMentions;
 )]
 impl Plugin for NameMentions {
    async fn start() -> Result<(), String> {
-      let header =
-         marks::add(HEADER, Place::MessageHeader, 3).map_err(|err| err.name().to_owned())?;
-      let body = marks::add(BODY, Place::MessageText, 0)
-         .inspect_err(|err| app::note(&format!("{PLUGIN}: no text color: {}", err.name())))
-         .ok();
-      let all = Only::ALL;
-      let hooks = match events::listen(CREATED, Event::MessageCreate, all) {
-         Ok(hook) => vec![hook],
-         Err(err) => {
-            app::note(&format!("{PLUGIN}: no new messages: {err:?}"));
-            Vec::new()
-         },
-      };
       STATE.with_borrow_mut(|state| {
-         state.header = Some(header);
-         state.body = body;
-         state.hooks = hooks;
-      });
+         state.marked.draws_at(HEADER, Place::MessageHeader, 3)?;
+         if let Err(err) = state.marked.draws_at(BODY, Place::MessageText, 0) {
+            app::note(&format!("the text stays without its color: {}", err.name()));
+         }
+         Ok::<_, Trouble>(())
+      })?;
+      let all = Only::ALL;
+      events::listen(CREATED, Event::MessageCreate, all).offer("no new messages");
       apply(&Options::load());
       app::later(LOAD_NAMES, 0);
       Ok(())
@@ -297,52 +225,28 @@ impl Plugin for NameMentions {
 
    fn draw(tag: u32, id: u64) -> Option<Drawing> {
       STATE.with_borrow_mut(|state| {
-         if state.global.is_empty() && state.extra.is_empty() {
+         let nameless = state.global.is_empty() && state.extra.is_empty();
+         if nameless || state.marked.of(id, LOOKUP).is_none() {
             return None;
          }
-         let Some(marked) = state.marked.get(&id).copied() else {
-            if state.pending.insert(id) {
-               app::later(LOOKUP, id);
-            }
-            return None;
-         };
-         if !marked {
-            return None;
+         if tag == HEADER {
+            return Some(Drawing::words("said your name", 0xFF00_0000 | GOLD));
          }
-         if tag == BODY {
-            return state.tint.then(|| {
-               Drawing {
-                  pieces: Vec::new(),
-                  wash:   Some(0x5500_0000 | GOLD),
-               }
-            });
-         }
-         Some(Drawing {
-            pieces: vec![Piece {
-               text:    "said your name".to_owned(),
-               color:   Some(0xFF00_0000 | GOLD),
-               symbols: Vec::new(),
-            }],
-            wash:   None,
-         })
+         state.tint.then(|| Drawing::wash(0x5500_0000 | GOLD))
       })
    }
 
    async fn later(tag: u32, id: u64) {
       if tag == LOAD_NAMES {
-         load_names().await;
-         return;
+         return load_names().await;
       }
-      let marked = past::message(id)
-         .await
-         .is_some_and(|message| says_my_name(&message));
-      remember(id, marked);
+      let message = past::message(id).await;
+      note(id, message.as_ref().is_some_and(says_my_name));
    }
 
-   async fn heard(_tag: u32, payload: &Heard) {
-      let json = payload;
-      if let Some(id) = id_of(json.at("id")) {
-         remember(id, says_my_name(&json));
+   async fn heard(_tag: u32, message: &Heard) {
+      if let Some(id) = message.id("id") {
+         note(id, says_my_name(message));
       }
    }
 

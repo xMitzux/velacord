@@ -1,32 +1,24 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   screen,
    screen::{
-      self,
       Note,
       PictureShape,
    },
@@ -36,29 +28,18 @@ use velacord_sdk::{
 const PICKED_KEY: &str = "picked";
 const SNIPPET_CHARS: usize = 120;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "users",
-      title = "People to watch",
-      about = "User IDs separated by commas. You can also right-click someone and pick Message alerts",
-      usual = ""
-   )]
-   users:        String,
-   #[option(
-      key = "openChannel",
-      title = "Also in the open channel",
-      about = "Alert even when the message lands in the channel you are looking at",
-      usual = false
-   )]
-   open_channel: bool,
-   #[option(
-      key = "showPreview",
-      title = "Show what they wrote",
-      about = "Put the start of the message in the alert",
-      usual = true
-   )]
-   show_preview: bool,
+velacord_sdk::options! {
+   users = line,
+      "People to watch",
+      "User IDs separated by commas. You can also right-click someone and pick Message alerts";
+
+   open_channel = switch(off),
+      "Also in the open channel",
+      "Alert even when the message lands in the channel you are looking at";
+
+   show_preview = switch(on),
+      "Show what they wrote",
+      "Put the start of the message in the alert";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -70,12 +51,10 @@ enum Hook {
 #[derive(Default)]
 struct State {
    picked: BTreeSet<u64>,
-   hook:   Option<Listener>,
-   menu:   Option<Entry>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn ids_in(text: &str) -> BTreeSet<u64> {
@@ -107,21 +86,13 @@ fn watched(user: u64) -> bool {
       || STATE.with_borrow(|state| state.picked.contains(&user))
 }
 
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
 async fn lookup(query: &str, key: String) -> Option<String> {
    let rows = past::ask(query.to_owned(), vec![key]).await.ok()?;
-   text_of(rows.rows.first()?.first()).filter(|text| !text.is_empty())
+   rows.rows.first()?.text(0)
 }
 
 async fn place_name(channel: Option<u64>, guild: Option<u64>) -> String {
-   let channel_name =
+   let name_of_channel =
       match channel {
          Some(channel) => lookup(
             "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1",
@@ -130,7 +101,7 @@ async fn place_name(channel: Option<u64>, guild: Option<u64>) -> String {
          .await,
          None => None,
       };
-   let guild_name = match guild {
+   let how_server_is_called = match guild {
       Some(guild) => {
          lookup(
             "SELECT json_extract(CAST(v AS TEXT), '$.properties.name') FROM guilds WHERE k = ? LIMIT 1",
@@ -140,7 +111,7 @@ async fn place_name(channel: Option<u64>, guild: Option<u64>) -> String {
       },
       None => None,
    };
-   match (guild_name, channel_name) {
+   match (how_server_is_called, name_of_channel) {
       (Some(guild), Some(channel)) => format!("#{channel} in {guild}"),
       (None, Some(channel)) if guild.is_some() => format!("#{channel}"),
       (Some(guild), None) => guild,
@@ -164,10 +135,10 @@ async fn alert(payload: &Heard) {
    let Some(author) = json.at("author") else {
       return;
    };
-   let Some(author_id) = author.id("id") else {
+   let Some(id_of_author) = author.id("id") else {
       return;
    };
-   if Some(author_id) == app::me() || !watched(author_id) {
+   if Some(id_of_author) == app::me() || !watched(id_of_author) {
       return;
    }
    let kind = json.id("type").unwrap_or(0);
@@ -198,28 +169,18 @@ async fn alert(payload: &Heard) {
    let title = format!("{name} sent a message");
    match author.text("avatar") {
       Some(avatar) if !avatar.is_empty() => {
-         let url = format!("https://cdn.discordapp.com/avatars/{author_id}/{avatar}.png?size=128");
+         let url =
+            format!("https://cdn.discordapp.com/avatars/{id_of_author}/{avatar}.png?size=128");
          screen::notify(&Note::new(&title, &body).with(&url, PictureShape::Circle));
       },
       _ => screen::notify(&Note::new(&title, &body)),
    }
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Message alerts".to_owned(),
-         icon:   Some(Icon::Named("Bell".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   vec![Choice {
-         label:  "Alert me when they post".to_owned(),
-         icon:   None,
-         danger: false,
-      }],
-   }
+fn row_for_menu() -> Row {
+   Row::new("Message alerts", "Bell")
+      .asking()
+      .with(vec![Choice::new("Alert me when they post")])
 }
 
 struct MessageNotifier;
@@ -235,15 +196,11 @@ struct MessageNotifier;
 impl Plugin for MessageNotifier {
    async fn start() -> Result<(), String> {
       let picked = load_picked();
-      let hook = events::listen(Hook::Created, Event::MessageCreate, Only::ALL)
-         .map_err(|err| format!("no message events: {err:?}"))?;
-      let menu = menus::add(Hook::Menu, On::Person, &menu_row())
-         .inspect_err(|err| app::note(&format!("no menu row on people: {}", err.name())))
-         .ok();
+      events::listen(Hook::Created, Event::MessageCreate, Only::ALL).needed("no message events")?;
+      menus::add(Hook::Menu, On::Person, &row_for_menu())
+         .offer("the menu of people stays without its row");
       STATE.with_borrow_mut(|state| {
          state.picked = picked;
-         state.hook = Some(hook);
-         state.menu = menu;
       });
       Ok(())
    }
@@ -262,11 +219,7 @@ impl Plugin for MessageNotifier {
       } else {
          "Alert me when they post"
       };
-      vec![Choice {
-         label:  label.to_owned(),
-         icon:   None,
-         danger: false,
-      }]
+      vec![Choice::new(label)]
    }
 
    async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {

@@ -16,29 +16,26 @@ use super::{
    },
 };
 use crate::{
-   edge_scroll,
+   border_scroll,
    gpui::{
       self,
+      BareBox,
       ClosureTable,
-      RawDiv,
-      W_FULL,
+      chrome::faded,
       gpui_px,
    },
    layout::Rect,
    mana_theme::{
-      color_to_hsla,
+      color_as_hsla,
       velacord_palette,
    },
    modal,
 };
 
-const ABSOLUTE: u8 = 1;
 const HIDDEN: u8 = 2;
 const CENTER: u8 = 4;
-const JUSTIFY_CENTER: u8 = 4;
+const CENTER_PACKED: u8 = 4;
 const NOWRAP: u8 = 1;
-const LEFT_BUTTON: u8 = 2;
-const BUTTON: usize = 0x10;
 
 static PRESS: ClosureTable = ClosureTable::zst(press as *const c_void);
 static MOVE: ClosureTable = ClosureTable::zst(moved as *const c_void);
@@ -71,7 +68,7 @@ fn color(tone: Tone) -> [f32; 4] {
       Tone::Text => (palette.text, 1.0),
       Tone::Muted => (palette.quiet_text, 1.0),
    };
-   color_to_hsla(color, Some(alpha))
+   faded(color_as_hsla(color), alpha)
 }
 
 const fn cursor(cursor: Cursor) -> Option<u8> {
@@ -86,23 +83,16 @@ const fn cursor(cursor: Cursor) -> Option<u8> {
    }
 }
 
-fn placed(area: Rect) -> Option<RawDiv> {
-   let mut div = gpui::h_row(0.0, false)?;
-   gpui::style_div(&mut div, |s| {
-      s.set(s.at.position, ABSOLUTE);
-      s.length(s.at.inset[0], gpui_px(area.top));
-      s.length(s.at.inset[3], gpui_px(area.left));
-      s.length(s.at.size[0], gpui_px(area.wide.max(0.0)));
-      s.length(s.at.size[1], gpui_px(area.tall.max(0.0)));
-   });
-   Some(div)
+fn placed(area: Rect) -> Option<BareBox> {
+   let [left, top, wide, tall] = area.numbers();
+   gpui::placed([left, top, wide.max(0.0), tall.max(0.0)])
 }
 
-fn drawn(shape: &Shape) -> Option<RawDiv> {
-   let mut div = placed(shape.area)?;
-   gpui::style_div(&mut div, |s| {
+fn drawn(shape: &Shape) -> Option<BareBox> {
+   let mut div = gpui::flex(placed(shape.area)?)?;
+   gpui::dress_box(&mut div, |s| {
       if shape.fill != Tone::None {
-         s.solid_background(color(shape.fill));
+         s.plain_ground(color(shape.fill));
       }
       if let Some((tone, wide)) = shape.border {
          s.lengths(&s.at.border.widths, gpui_px(wide));
@@ -117,11 +107,11 @@ fn drawn(shape: &Shape) -> Option<RawDiv> {
          s.set(s.at.overflow.y, HIDDEN);
          s.set(s.at.flex.align, CENTER);
          if *align == Align::Center {
-            s.set(s.at.flex.justify, JUSTIFY_CENTER);
+            s.set(s.at.flex.justify, CENTER_PACKED);
          }
          s.set(s.at.text.wrap, NOWRAP);
          s.length(s.at.text.size, gpui_px(*size));
-         s.length(s.at.text.line_height, gpui_px(size + 4.0));
+         s.length(s.at.text.height_of_line, gpui_px(size + 4.0));
          s.hsla(s.at.text.color, color(*tone));
          if let Some(field) = s.at.text.weight {
             s.float(field, *weight);
@@ -129,35 +119,29 @@ fn drawn(shape: &Shape) -> Option<RawDiv> {
       }
    });
    if let Some((text, ..)) = &shape.text {
-      let mut text = gpui::str_to_any(text)?;
-      if !gpui::push_any(&mut div, &mut text) {
+      let mut text = gpui::words_as_any(text)?;
+      if !gpui::append_any(&mut div, &mut text) {
          return None;
       }
    }
    Some(div)
 }
 
-pub fn layer(scene: &Scene, listens: bool) -> Option<RawDiv> {
-   let mut layer = gpui::raw_div()?;
-   gpui::style_div(&mut layer, |s| {
-      s.set(s.at.position, ABSOLUTE);
-      s.length(s.at.inset[0], gpui_px(0.0));
-      s.length(s.at.inset[3], gpui_px(0.0));
-      s.lengths(&s.at.size, W_FULL);
-   });
+pub fn layer(scene: &Scene, listens: bool) -> Option<BareBox> {
+   let mut layer = gpui::covering()?;
    modal::block_mouse(&mut layer);
    if listens {
-      modal::swallow_presses(&mut layer);
-      edge_scroll::listen_moves(&mut layer, ptr::dangling_mut::<u8>(), &MOVE);
+      modal::eat_presses(&mut layer);
+      border_scroll::listen_moves(&mut layer, ptr::dangling_mut::<u8>(), &MOVE);
    }
    for shape in &scene.shapes {
-      layer = gpui::push_div(layer, drawn(shape)?);
+      layer = gpui::append_box(layer, drawn(shape)?);
    }
    if listens {
       for (index, (area, _)) in scene.hits.iter().enumerate() {
          let mut target = placed(*area)?;
-         modal::listen_mouse_down(&mut target, ptr::without_provenance_mut(index + 1), &PRESS);
-         layer = gpui::push_div(layer, target);
+         modal::on_mouse_press(&mut target, ptr::without_provenance_mut(index + 1), &PRESS);
+         layer = gpui::append_box(layer, target);
       }
    }
    Some(layer)
@@ -172,11 +156,11 @@ unsafe fn press(
    app: *mut u8,
 ) {
    let handled = std::panic::catch_unwind(|| {
-      if phase != modal::PHASE_BUBBLE || event.is_null() || !modal::hovered(hit_area, window) {
+      if phase != modal::BUBBLING || event.is_null() || !modal::hovered(hit_area, window) {
          return;
       }
       unsafe { modal::stop_propagation(app) };
-      if unsafe { event.add(BUTTON).read() } == LEFT_BUTTON {
+      if unsafe { modal::is_left(event) } {
          super::press_at(data.addr().wrapping_sub(1));
       }
    });
@@ -194,10 +178,10 @@ unsafe fn moved(
    _app: *mut u8,
 ) {
    let handled = std::panic::catch_unwind(|| {
-      if phase != modal::PHASE_CAPTURE {
+      if phase != modal::CAPTURING {
          return;
       }
-      if let Some((point, held)) = unsafe { edge_scroll::moved(event) } {
+      if let Some((point, held)) = unsafe { border_scroll::moved(event) } {
          let point: Point = point;
          super::watch(point, held);
       }

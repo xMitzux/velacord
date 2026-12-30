@@ -59,10 +59,10 @@ pub fn clickable(ix: &CodeMap<'_>) -> Found<Clickable> {
    let named = ix.literal(TYPE_NAME);
    let into_any = named.iter().max_by_key(|func| func.callers().len());
    let into_any = into_any.ok_or("no code names the type Clickable")?;
-   let placed = toolbar_placement(ix).or_else(|missed| {
+   let placed = where_toolbar_goes(ix).or_else(|missed| {
       let mut missed = vec![missed];
       for copy in [Copy::Inline, Copy::Called, Copy::Simd] {
-         match element_placement(ix, into_any, copy) {
+         match where_element_goes(ix, into_any, copy) {
             Ok(placed) => return Ok(placed),
             Err(err) => missed.push(err),
          }
@@ -70,7 +70,7 @@ pub fn clickable(ix: &CodeMap<'_>) -> Found<Clickable> {
       Err(missed.join("; "))
    });
    let Placed { new, size, tooltip } = placed?;
-   let (at, bytes) = inner_block(ix, &ix.func(new)?)
+   let (at, bytes) = block_inside(ix, &ix.func(new)?)
       .ok_or_else(|| format!("Clickable::new {new:#x} moves no Div into its value"))?;
    Ok(Clickable {
       element: Element {
@@ -101,8 +101,8 @@ impl Placed {
    }
 }
 
-fn toolbar_placement(ix: &CodeMap<'_>) -> Found<Placed> {
-   let toolbar = channel::channel_toolbar(ix)?;
+fn where_toolbar_goes(ix: &CodeMap<'_>) -> Found<Placed> {
+   let toolbar = channel::toolbar_of_channel(ix)?;
    let button = ix.func(toolbar.button.make)?;
    let callees = button.calls().into_iter();
    let callees = callees.filter_map(|callee| ix.function(callee));
@@ -118,19 +118,19 @@ fn toolbar_placement(ix: &CodeMap<'_>) -> Found<Placed> {
    placed.inside()
 }
 
-fn element_placement(ix: &CodeMap<'_>, into_any: &Func<'_>, copy: Copy) -> Found<Placed> {
-   let div = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?.div.bytes;
+fn where_element_goes(ix: &CodeMap<'_>, into_any: &Func<'_>, copy: Copy) -> Found<Placed> {
+   let div = gpui_layout::all_shapes(ix, &gpui::gpui(ix)?)?.div.bytes;
    let simd = copy == Copy::Simd;
    let builds_clickable = |func: &Func<'_>| {
       let inner = if simd {
-         inner_block(ix, func)
+         block_inside(ix, func)
       } else {
-         inner_copy(ix, func, copy)
+         copy_inside(ix, func, copy)
       };
       let Some((inner, _)) = inner.filter(|&(_, size)| size == div) else {
          return false;
       };
-      let unset = || unset_bytes(ix, func, simd);
+      let unset = || bytes_left_out(ix, func, simd);
       names_by_text(ix, func) && unset().iter().any(|&byte| byte >= inner + div)
    };
    let users = into_any.callers().into_iter();
@@ -144,7 +144,7 @@ fn element_placement(ix: &CodeMap<'_>, into_any: &Func<'_>, copy: Copy) -> Found
    let (new, tooltip) = if simd {
       let mut missed = None;
       let mut tooltips = builders.iter().filter_map(|(_, new)| {
-         match tooltip_of(ix, new, copy) {
+         match tooltip_behind(ix, new, copy) {
             Ok(tooltip) => Some((new.start, tooltip)),
             Err(err) => {
                missed.get_or_insert(err);
@@ -157,9 +157,9 @@ fn element_placement(ix: &CodeMap<'_>, into_any: &Func<'_>, copy: Copy) -> Found
    } else {
       let most = builders.iter().max_by_key(|&&(times, _)| times);
       let (_, new) = most.ok_or_else(none)?;
-      (new.start, tooltip_of(ix, new, copy)?)
+      (new.start, tooltip_behind(ix, new, copy)?)
    };
-   let size = copied_len(ix.isa, &into_any.flat_steps())
+   let size = copied_len(ix.isa, &into_any.plain_steps())
       .or_else(|| copied_len(ix.isa, &into_any.steps()))
       .ok_or_else(|| format!("{into_any:?} boxes no Clickable"))?;
    Placed { new, size, tooltip }.inside()
@@ -187,7 +187,7 @@ fn names_by_text(ix: &CodeMap<'_>, new: &Func<'_>) -> bool {
    if named_by_literal(ix, new, name, length) {
       return true;
    }
-   let steps = new.flat_steps();
+   let steps = new.plain_steps();
    [name, length].into_iter().all(|entry| {
       let mut read = false;
       flow::follow(isa, &steps, entry, |step, holds| {
@@ -235,9 +235,9 @@ fn named_by_literal(ix: &CodeMap<'_>, new: &Func<'_>, name: Reg, length: Reg) ->
    })
 }
 
-fn tooltip_of(ix: &CodeMap<'_>, new: &Func<'_>, copy: Copy) -> Found<usize> {
+fn tooltip_behind(ix: &CodeMap<'_>, new: &Func<'_>, copy: Copy) -> Found<usize> {
    const STUB: usize = 12;
-   let unset = unset_bytes(ix, new, copy == Copy::Simd);
+   let unset = bytes_left_out(ix, new, copy == Copy::Simd);
    let stubs = new.callers().filter(|caller| {
       let steps = ix.outlined(caller.start, STUB).unwrap_or_default();
       steps
@@ -246,10 +246,10 @@ fn tooltip_of(ix: &CodeMap<'_>, new: &Func<'_>, copy: Copy) -> Found<usize> {
    });
    let enters = |called: usize| called == new.start || stubs.starts_with(called);
    let mut tooltips = BTreeMap::<usize, bool>::new();
-   for caller in new.flat_callers() {
+   for caller in new.plain_callers() {
       let placed = placement(ix.isa, &caller, copy).filter(|placed| enters(placed.new));
       let placed = placed.map(|placed| (placed.tooltip, placed.constant));
-      let stored = stored_after(ix.isa, &caller, enters).into_iter();
+      let stored = stores_after(ix.isa, &caller, enters).into_iter();
       let found = placed
          .into_iter()
          .chain(stored.map(|tooltip| (tooltip, true)));
@@ -265,7 +265,7 @@ fn tooltip_of(ix: &CodeMap<'_>, new: &Func<'_>, copy: Copy) -> Found<usize> {
       .ok_or_else(|| format!("callers of {new:?} place tooltips at {tooltips:x?}"))
 }
 
-fn stored_after(isa: Isa, func: &Func<'_>, enters: impl Fn(usize) -> bool) -> Vec<usize> {
+fn stores_after(isa: Isa, func: &Func<'_>, enters: impl Fn(usize) -> bool) -> Vec<usize> {
    let Some(out) = isa.slot() else {
       return Vec::new();
    };
@@ -383,13 +383,13 @@ fn placement(isa: Isa, func: &Func<'_>, copy: Copy) -> Option<Placement> {
    })
 }
 
-fn unset_bytes(ix: &CodeMap<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
+fn bytes_left_out(ix: &CodeMap<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
    const UNSET: u8 = 0xFF;
    let mut numbers = HashMap::<Reg, u64>::new();
    let mut vectors = HashMap::<Reg, u64>::new();
    let mut shifts = HashMap::<Reg, isize>::new();
    let mut unset = Vec::new();
-   for step in new.flat_steps() {
+   for step in new.plain_steps() {
       let vector = step.op.vectors().map(|(_, _, place)| place);
       let place = step.op.store().map(|(_, place)| place).or(vector);
       let number = match step.op {
@@ -436,10 +436,10 @@ fn unset_bytes(ix: &CodeMap<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
    unset
 }
 
-fn inner_copy(ix: &CodeMap<'_>, new: &Func<'_>, copy: Copy) -> Option<(usize, usize)> {
+fn copy_inside(ix: &CodeMap<'_>, new: &Func<'_>, copy: Copy) -> Option<(usize, usize)> {
    const NEAR: usize = 4;
    let (to, len) = copy.regs(ix.isa)?;
-   let steps = new.flat_steps();
+   let steps = new.plain_steps();
    let targets = steps.iter().enumerate().filter_map(|(at, step)| {
       match step.op {
          Op::Offset { reg, disp, .. } if reg == to => Some((at, usize::try_from(disp).ok()?)),
@@ -455,10 +455,10 @@ fn inner_copy(ix: &CodeMap<'_>, new: &Func<'_>, copy: Copy) -> Option<(usize, us
    copies.max_by_key(|&(_, size)| size)
 }
 
-fn inner_block(ix: &CodeMap<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
-   inner_copy(ix, new, Copy::Inline)
-      .or_else(|| inner_copy(ix, new, Copy::Called))
-      .or_else(|| moved_block(ix.isa, &new.flat_steps()))
+fn block_inside(ix: &CodeMap<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
+   copy_inside(ix, new, Copy::Inline)
+      .or_else(|| copy_inside(ix, new, Copy::Called))
+      .or_else(|| block_that_moves(ix.isa, &new.plain_steps()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -481,7 +481,7 @@ impl Piece {
    }
 }
 
-fn moved_block(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
+fn block_that_moves(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
    let mut moves = Moves::default();
    for step in steps {
       moves.pass(isa, step);

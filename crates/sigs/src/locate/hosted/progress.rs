@@ -64,9 +64,11 @@ pub fn progress(ix: &CodeMap<'_>) -> Found<Option<Progress>> {
       callee != new
          && ix
             .func(callee)
-            .is_ok_and(|func| func.flat_steps().iter().take(16).any(looks_at_text))
+            .is_ok_and(|func| func.plain_steps().iter().take(16).any(looks_at_text))
    });
-   texts.next().ok_or("ProgressBar::value_text not found")?;
+   texts
+      .next()
+      .ok_or("nothing looks like ProgressBar::value_text")?;
    let named = ix.literal(b"::progress::ProgressBar");
    let finish = setters.find_map(|callee| {
       let inner = ix.func(callee).ok()?.calls();
@@ -76,7 +78,7 @@ pub fn progress(ix: &CodeMap<'_>) -> Found<Option<Progress>> {
 
    let element = Element {
       make:   new,
-      finish: finish.ok_or("ProgressBar's into_any_element not found")?,
+      finish: finish.ok_or("nothing turns a ProgressBar into an element")?,
       bytes:  built.extent(8)?,
    };
    fits("ProgressBar", element.bytes, &[

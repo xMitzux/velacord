@@ -13,9 +13,9 @@ use phoenix_sigs::{
    index::Isa,
    locate::{
       folder_icon::{
+         BYTES_PER_ID,
          FOLDER,
-         FolderGrid,
-         ID_BYTES,
+         GridOfFolder,
       },
       parts::ElementId,
    },
@@ -30,9 +30,9 @@ use crate::{
    },
    gpui::{
       self,
-      RawDiv,
+      BareBox,
+      FULL_WIDTH,
       RawElement,
-      W_FULL,
       gpui_px,
    },
    located::{
@@ -51,10 +51,10 @@ use crate::{
    },
 };
 
-const OVERFLOW_HIDDEN: u8 = 1;
+const CLIPS_OVERFLOW: u8 = 1;
 
 #[repr(C, align(8))]
-struct Id([u8; ID_BYTES]);
+struct Id([u8; BYTES_PER_ID]);
 
 type Grid = unsafe extern "C" fn(
    *const u8,
@@ -71,7 +71,7 @@ type Grid = unsafe extern "C" fn(
 ) -> RawElement;
 
 static GRID: Original<Grid> = Original::new();
-static FOUND: OnceLock<(FolderGrid, ElementId)> = OnceLock::new();
+static FOUND: OnceLock<(GridOfFolder, ElementId)> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = located::FOLDER_GRID.get(ix).and_then(|grid| {
@@ -87,12 +87,12 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let (grid, _) = match found {
       Ok(found) => FOUND.get_or_init(|| found),
       Err(err) => {
-         log::warn!("folder icons: {err}, no folder pictures");
+         log::warn!("folder icons: {err}, folders keep their look");
          return;
       },
    };
    if unsafe { GRID.at_entry(image, grid.draw, on_grid, "folder icons") } {
-      log::info!("folder icons: hooked the folder grid @ {:#x}", grid.draw);
+      log::info!("folder icons: following folders at {:#x}", grid.draw);
    }
 }
 
@@ -148,7 +148,7 @@ fn picture_for(folder: u64) -> Option<Arc<str>> {
       .map(|newest| Arc::clone(&newest.url))
 }
 
-fn key_of(grid: &FolderGrid, at: &ElementId, folder: u64) -> Option<u64> {
+fn key_of(grid: &GridOfFolder, at: &ElementId, folder: u64) -> Option<u64> {
    type Named = unsafe extern "C" fn(*const u8, usize, u64) -> Id;
 
    let Some(named) = grid.make_id else {
@@ -161,8 +161,8 @@ fn key_of(grid: &FolderGrid, at: &ElementId, folder: u64) -> Option<u64> {
 
 unsafe fn key_at(at: &ElementId, id: *const u8) -> Option<u64> {
    unsafe {
-      let is_folder = !id.is_null() && id.add(at.kind.at).read() == at.kind.value;
-      is_folder.then(|| id.add(at.key).cast::<u64>().read_unaligned())
+      let asks_if_folder = !id.is_null() && id.add(at.kind.at).read() == at.kind.value;
+      asks_if_folder.then(|| id.add(at.key).cast::<u64>().read_unaligned())
    }
 }
 
@@ -172,36 +172,36 @@ fn picture_of(id: *const u8) -> Option<Arc<str>> {
 }
 
 struct Cover {
-   whole:   RawDiv,
+   whole:   BareBox,
    picture: RawElement,
 }
 
 impl Cover {
    fn new(url: &str, slide: f32) -> Option<Self> {
-      let picture = gpui::image_over(url, 1.0, [W_FULL; 2], arrange::folder_corners())?;
-      let moved = styled(gpui::raw_div()?, |s| {
+      let picture = gpui::image_over(url, 1.0, [FULL_WIDTH; 2], arrange::folder_corners())?;
+      let moved = styled(gpui::bare_box()?, |s| {
          s.set(s.at.position, ABSOLUTE);
          s.length(s.at.inset[TOP], gpui_px(slide.round()));
          s.length(s.at.inset[LEFT], gpui_px(0.0));
-         s.length(s.at.size[WIDE], W_FULL);
-         s.length(s.at.size[TALL], W_FULL);
+         s.length(s.at.size[WIDE], FULL_WIDTH);
+         s.length(s.at.size[TALL], FULL_WIDTH);
       });
       Some(Self {
-         whole:   styled(gpui::raw_div()?, |s| {
+         whole:   styled(gpui::bare_box()?, |s| {
             s.float(s.at.flex.shrink, 0.0);
-            s.set(s.at.overflow.x, OVERFLOW_HIDDEN);
-            s.set(s.at.overflow.y, OVERFLOW_HIDDEN);
+            s.set(s.at.overflow.x, CLIPS_OVERFLOW);
+            s.set(s.at.overflow.y, CLIPS_OVERFLOW);
          }),
-         picture: around(moved, picture).and_then(gpui::div_any)?,
+         picture: around(moved, picture).and_then(gpui::box_as_any)?,
       })
    }
 
    fn over(mut self, mut folder: RawElement) -> RawElement {
-      if !gpui::push_any(&mut self.whole, &mut folder) {
+      if !gpui::append_any(&mut self.whole, &mut folder) {
          return folder;
       }
-      gpui::push_any(&mut self.whole, &mut self.picture);
-      gpui::div_any(self.whole).unwrap_or(folder)
+      gpui::append_any(&mut self.whole, &mut self.picture);
+      gpui::box_as_any(self.whole).unwrap_or(folder)
    }
 }
 
@@ -220,7 +220,7 @@ unsafe extern "C" fn on_grid(
 ) -> RawElement {
    let cover = guarded(|| {
       let url = picture_of(id)?;
-      gpui::with_app(app, || Cover::new(&url, slide))
+      gpui::inside_app(app, || Cover::new(&url, slide))
    })
    .flatten();
    let count = if cover.is_some() { 0 } else { count };
@@ -243,7 +243,7 @@ mod tests {
    };
 
    use phoenix_sigs::{
-      layout::ANY_ELEMENT,
+      layout::ELEMENT_SPACE,
       locate::parts::Tag,
    };
 
@@ -255,8 +255,8 @@ mod tests {
       key:  8,
    };
 
-   fn grid(folder_id: Option<usize>) -> FolderGrid {
-      FolderGrid {
+   fn grid(folder_id: Option<usize>) -> GridOfFolder {
+      GridOfFolder {
          draw:       0,
          arity:      None,
          make_id:    folder_id,
@@ -267,7 +267,7 @@ mod tests {
 
    unsafe extern "C" fn named(name: *const u8, len: usize, folder: u64) -> Id {
       let name = unsafe { std::slice::from_raw_parts(name, len) };
-      let mut id = Id([0; ID_BYTES]);
+      let mut id = Id([0; BYTES_PER_ID]);
       id.0[1] = if name == FOLDER && folder != 9 { 7 } else { 0 };
       id.0[8..16].copy_from_slice(&(folder + 1).to_ne_bytes());
       id
@@ -281,7 +281,7 @@ mod tests {
       )));
       assert_eq!(key_of(&named, &AT, 5), Some(6));
       assert_eq!(key_of(&named, &AT, 9), None);
-      let mut id = Id([0; ID_BYTES]);
+      let mut id = Id([0; BYTES_PER_ID]);
       id.0[8..16].copy_from_slice(&77_u64.to_ne_bytes());
       assert_eq!(unsafe { key_at(&AT, id.0.as_ptr()) }, None);
       id.0[1] = 7;
@@ -308,7 +308,7 @@ mod tests {
       ) -> RawElement {
          assert_eq!((count, name_span, app.addr()), (3, 4, PASSED));
          assert!((slide - 2.5).abs() < f32::EPSILON);
-         RawElement([9; ANY_ELEMENT])
+         RawElement([9; ELEMENT_SPACE])
       }
 
       #[repr(C)]
@@ -339,7 +339,7 @@ mod tests {
       });
       assert_eq!(
          unsafe { caller.drawn.assume_init_ref() }.0,
-         [9; ANY_ELEMENT]
+         [9; ELEMENT_SPACE]
       );
       assert_eq!(caller.kept, [5; 512]);
    }

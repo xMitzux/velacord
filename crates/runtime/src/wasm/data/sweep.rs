@@ -12,7 +12,7 @@ pub(super) struct Sweeping<'a> {
    pub(super) how:     Sweep,
 }
 
-fn owner_of(fields: &Map<String, Json>) -> Option<u64> {
+fn who_owns(fields: &Map<String, Json>) -> Option<u64> {
    let person = fields.get("user").and_then(|user| user.get("id"));
    person.or_else(|| fields.get("id")).and_then(snowflake)
 }
@@ -25,7 +25,7 @@ impl Sweeping<'_> {
             touched |= self.go(item, above);
          }
       } else if let Json::Object(fields) = json {
-         let owner = owner_of(fields).or(above);
+         let owner = who_owns(fields).or(above);
          if self.sparing.is_none() || self.sparing != owner {
             for name in self.names {
                touched |= self.strip(fields, name);

@@ -1,6 +1,6 @@
 use crate::{
    IconChoice,
-   RowLook,
+   LookOfRow,
    wasm::{
       Guest,
       bindings::velacord::api::{
@@ -21,7 +21,7 @@ impl From<Icon> for IconChoice {
    }
 }
 
-impl From<Choice> for RowLook {
+impl From<Choice> for LookOfRow {
    fn from(choice: Choice) -> Self {
       Self {
          icon:   choice.icon.map(IconChoice::from),
@@ -54,12 +54,12 @@ impl Guest {
       }
    }
 
-   pub(super) fn choice(&self, choice: Choice) -> Result<RowLook, Trouble> {
+   pub(super) fn choice(&self, choice: Choice) -> Result<LookOfRow, Trouble> {
       self.may_show(choice.icon.as_ref().and_then(picture))?;
       Ok(choice.into())
    }
 
-   pub(super) fn choices(&self, choices: Vec<Choice>) -> Result<Vec<RowLook>, Trouble> {
+   pub(super) fn choices(&self, choices: Vec<Choice>) -> Result<Vec<LookOfRow>, Trouble> {
       choices
          .into_iter()
          .map(|choice| self.choice(choice))

@@ -1,10 +1,5 @@
 use velacord_sdk::Tree;
 
-use crate::history::{
-   message_id,
-   text_of,
-};
-
 const VOICE_MESSAGE_FLAG: u64 = 1 << 13;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,15 +41,8 @@ pub struct Item {
    pub embedded: bool,
 }
 
-fn number(value: &Tree, key: &str) -> u64 {
-   value
-      .field(key)
-      .and_then(|number| number.as_id())
-      .unwrap_or(0)
-}
-
 fn side(value: &Tree, key: &str) -> u32 {
-   u32::try_from(number(value, key)).unwrap_or(0)
+   u32::try_from(value.id(key).unwrap_or(0)).unwrap_or(0)
 }
 
 fn extension(name: &str) -> String {
@@ -107,31 +95,33 @@ fn site_name(url: &str) -> String {
 }
 
 pub fn items_in(message: &Tree) -> Vec<Item> {
-   if message_id(message).is_none() {
+   if message.id("id").is_none() {
       return Vec::new();
    }
-   let voice = number(message, "flags") & VOICE_MESSAGE_FLAG != 0;
+   let voice = message.id("flags").unwrap_or(0) & VOICE_MESSAGE_FLAG != 0;
    let mut found = Vec::new();
    for attachment in message.list("attachments") {
-      let Some(url) = text_of(&attachment, "url") else {
+      let Some(url) = attachment.word("url") else {
          continue;
       };
-      let name = text_of(&attachment, "filename").unwrap_or_else(|| "file".to_owned());
-      let content_type = text_of(&attachment, "content_type").unwrap_or_default();
+      let name = attachment
+         .word("filename")
+         .unwrap_or_else(|| "file".to_owned());
+      let content_type = attachment.word("content_type").unwrap_or_default();
       let sort = sort_of(&content_type, &name, voice);
       found.push(Item {
          sort,
-         preview: text_of(&attachment, "proxy_url").or_else(|| Some(url.clone())),
+         preview: attachment.word("proxy_url").or_else(|| Some(url.clone())),
          url,
          name,
-         size: number(&attachment, "size"),
+         size: attachment.id("size").unwrap_or(0),
          width: side(&attachment, "width"),
          height: side(&attachment, "height"),
          embedded: false,
       });
    }
    for embed in message.list("embeds") {
-      let kind = text_of(&embed, "type").unwrap_or_default();
+      let kind = embed.word("type").unwrap_or_default();
       let sort = match kind.as_str() {
          "image" => Sort::Picture,
          "gifv" => Sort::Gif,
@@ -139,20 +129,21 @@ pub fn items_in(message: &Tree) -> Vec<Item> {
          _ => continue,
       };
       let picture = embed.at("thumbnail").or_else(|| embed.at("image"));
-      let url = text_of(&embed, "url")
-         .or_else(|| picture.as_ref().and_then(|picture| text_of(picture, "url")));
+      let url = embed
+         .word("url")
+         .or_else(|| picture.as_ref().and_then(|picture| picture.word("url")));
       let Some(url) = url else {
          continue;
       };
       let preview = picture
          .as_ref()
-         .and_then(|picture| text_of(picture, "proxy_url").or_else(|| text_of(picture, "url")));
+         .and_then(|picture| picture.word("proxy_url").or_else(|| picture.word("url")));
       let (width, height) = picture.as_ref().map_or((0, 0), |picture| {
          (side(picture, "width"), side(picture, "height"))
       });
       found.push(Item {
          sort,
-         name: text_of(&embed, "title").unwrap_or_else(|| site_name(&url)),
+         name: embed.word("title").unwrap_or_else(|| site_name(&url)),
          url,
          preview,
          size: 0,

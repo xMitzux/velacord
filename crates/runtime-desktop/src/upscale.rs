@@ -1,16 +1,22 @@
-use std::sync::{
-   OnceLock,
-   atomic::{
-      AtomicU8,
-      Ordering,
-   },
+use std::sync::atomic::{
+   AtomicU8,
+   Ordering,
 };
 
 use phoenix_hook::image::Image;
 
-type ModeFn = unsafe extern "C" fn(*const usize, u32) -> u8;
-type RenewFn = unsafe extern "C" fn(*const usize, u32);
-type PlatformFn = unsafe extern "C" fn() -> u8;
+use crate::{
+   detour::Original,
+   located::{
+      LazyMap,
+      OrWarn,
+      STREAM_UPSCALE,
+   },
+};
+
+type ModeCall = unsafe extern "C" fn(*const usize, u32) -> u8;
+type RenewCall = unsafe extern "C" fn(*const usize, u32);
+type PlatformCall = unsafe extern "C" fn() -> u8;
 
 const UNTOUCHED: u8 = 0;
 
@@ -21,41 +27,23 @@ pub enum Upscaler {
    Nvidia  = 3,
 }
 
-struct Calls {
-   mode:     ModeFn,
-   renew:    RenewFn,
-   platform: PlatformFn,
-}
-
-static CALLS: OnceLock<Calls> = OnceLock::new();
+static MODE: Original<ModeCall> = Original::new();
+static RENEW: Original<RenewCall> = Original::new();
+static PLATFORM: Original<PlatformCall> = Original::new();
 static WANTED: AtomicU8 = AtomicU8::new(UNTOUCHED);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::STREAM_UPSCALE.get(ix) {
-      Ok(found) => found,
-      Err(err) => return log::warn!("sharper streams: {err}"),
-   };
-   let hooked = unsafe {
-      crate::hook::<ModeFn>(
-         image,
-         found.mode,
-         mode as *const () as usize,
-         "sharper streams",
-      )
-   };
-   if let Some(original) = hooked {
-      let _ = CALLS.set(unsafe {
-         Calls {
-            mode:     original,
-            renew:    std::mem::transmute::<usize, RenewFn>(found.refresh),
-            platform: std::mem::transmute::<usize, PlatformFn>(found.platform),
-         }
-      });
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = STREAM_UPSCALE.get(ix).or_warn("sharper streams", "");
+   if let Some(found) = found
+      && unsafe { MODE.at_entry(image, found.mode, mode, "sharper streams") }
+   {
+      PLATFORM.point_at(found.platform);
+      RENEW.point_at(found.refresh);
    }
 }
 
 pub fn ready() -> bool {
-   CALLS.get().is_some()
+   RENEW.is_hooked()
 }
 
 pub fn set(upscaler: Option<Upscaler>) {
@@ -63,7 +51,7 @@ pub fn set(upscaler: Option<Upscaler>) {
    if WANTED.swap(wanted, Ordering::AcqRel) == wanted {
       return;
    }
-   let Some(calls) = CALLS.get() else {
+   let (Some(renew), Some(platform)) = (RENEW.known(), PLATFORM.known()) else {
       return;
    };
    #[cfg(any(windows, target_os = "linux"))]
@@ -71,7 +59,7 @@ pub fn set(upscaler: Option<Upscaler>) {
    #[cfg(not(any(windows, target_os = "linux")))]
    let clients: [usize; 0] = [];
    for arc in &clients {
-      unsafe { (calls.renew)(arc, (calls.platform)().into()) };
+      unsafe { renew(arc, platform().into()) };
    }
    log::info!(
       "sharper streams: mode {wanted} for {} clients",
@@ -79,9 +67,9 @@ pub fn set(upscaler: Option<Upscaler>) {
    );
 }
 
-extern "C" fn mode(client: *const usize, platform: u32) -> u8 {
+unsafe extern "C" fn mode(client: *const usize, platform: u32) -> u8 {
    match WANTED.load(Ordering::Acquire) {
-      UNTOUCHED => unsafe { (CALLS.wait().mode)(client, platform) },
+      UNTOUCHED => unsafe { MODE.function()(client, platform) },
       wanted => wanted,
    }
 }

@@ -1,34 +1,25 @@
-mod cache;
-mod clock;
-mod opts;
-mod page;
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    Spot,
-   Tree,
    app,
    build,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   names,
    options,
-   screen::{
-      self,
-      Note,
-   },
+   options::OptionRow,
+   page,
+   past,
+   screen,
+   screen::Note,
    travel,
    view::{
       ButtonLook,
@@ -37,17 +28,18 @@ use velacord_sdk::{
       Node,
       Touch,
    },
+   wording,
 };
 
 const HOOK_READY: u32 = 1;
-const HOOK_START: u32 = 2;
+const ON_START: u32 = 2;
 const COMMAND: u32 = 3;
 const PAGE_ROOT: u32 = 10;
 const RELOAD: u32 = 11;
 const ROWS: u32 = 1000;
 const WAIT_STEP_MS: u32 = 2000;
 const WAIT_STEPS: u32 = 20;
-const SETTLE_MS: u32 = 8000;
+const CALM_DOWN: u32 = 8000;
 const NAMED: usize = 4;
 const SHOWN: usize = 60;
 const VIOLET: u32 = 0x7C_5CF6;
@@ -63,47 +55,43 @@ struct Unread {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
-   shown:   Vec<(u64, Option<u64>)>,
+   shown: Vec<(u64, Option<u64>)>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static READY: Flag<bool> = const { Flag::new(false) };
-   static DONE: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   READY: Cell<bool>;
+   DONE: Cell<bool>;
 }
 
-async fn chat_label(channel: u64, info: &cache::ChannelInfo) -> String {
+async fn chat_label(channel: u64, info: &names::Channel) -> String {
    match info.kind {
-      Some(cache::DM) => {
-         let row = cache::first_row(
-            "SELECT json_extract(CAST(v AS TEXT), '$.recipient_ids[0]'), \
-             json_extract(CAST(v AS TEXT), '$.recipients[0].id') FROM channels WHERE k LIKE ? LIMIT 1",
-            vec![format!("%:{channel:020}")],
-         )
+      Some(names::DM) => {
+         let row = past::first("SELECT json_extract(CAST(v AS TEXT), '$.recipient_ids[0]'), \
+             json_extract(CAST(v AS TEXT), '$.recipients[0].id') FROM channels WHERE k LIKE ? LIMIT 1", vec![format!("%:{channel:020}")])
          .await;
-         let partner = cache::cell_text(row.first())
-            .or_else(|| cache::cell_text(row.get(1)))
+         let partner = row
+            .text(0)
+            .or_else(|| row.text(1))
             .and_then(|id| id.parse::<u64>().ok())
             .filter(|id| Some(*id) != app::me());
          match partner {
-            Some(partner) => format!("DM with {}", cache::user_name(partner).await),
+            Some(partner) => format!("DM with {}", names::person(partner).await),
             None => "A direct message".to_owned(),
          }
       },
-      Some(cache::GROUP_DM) => {
+      Some(names::GROUP_CHAT) => {
          info
             .name
             .clone()
             .unwrap_or_else(|| "A group chat".to_owned())
       },
-      _ => cache::place_label(channel, info.guild).await,
+      _ => names::place(channel, info.guild).await,
    }
 }
 
 async fn unread() -> Vec<Unread> {
-   let rows = cache::rows(
+   let rows = past::rows(
       "SELECT k, CAST(v AS TEXT) FROM read_states \
        WHERE json_extract(CAST(v AS TEXT), '$.mention_count') > 0",
       Vec::new(),
@@ -111,19 +99,20 @@ async fn unread() -> Vec<Unread> {
    .await;
    let mut found = Vec::new();
    for row in rows {
-      let Some(channel) =
-         cache::cell_text(row.first()).and_then(|key| key.rsplit(':').next()?.parse::<u64>().ok())
+      let Some(channel) = row
+         .text(0)
+         .and_then(|key| key.rsplit(':').next()?.parse::<u64>().ok())
       else {
          continue;
       };
-      let Some(state) = cache::cell_text(row.get(1)).and_then(|text| Tree::parse(&text)) else {
+      let Some(state) = row.tree(1) else {
          continue;
       };
       let mentions = state.id("mention_count").unwrap_or(0);
       if mentions == 0 {
          continue;
       }
-      let info = cache::channel_info(channel).await;
+      let info = names::channel(channel).await;
       if info.kind.is_none() {
          continue;
       }
@@ -159,8 +148,8 @@ async fn digest() {
    screen::notify(&Note::new(
       &format!(
          "While you were away: {} in {}",
-         cache::plural(total, "unread mention", "unread mentions"),
-         cache::plural(list.len() as u64, "chat", "chats")
+         wording::count(total, "unread mention", "unread mentions"),
+         wording::count(list.len() as u64, "chat", "chats")
       ),
       &format!("{}. Use /unread to go through them.", parts.join(", ")),
    ));
@@ -199,7 +188,7 @@ async fn build() -> Option<Node> {
             &format!(
                "{} \u{b7} {}",
                unread.label,
-               cache::plural(unread.mentions, "mention", "mentions")
+               wording::count(unread.mentions, "mention", "mentions")
             ),
             Lettering::Normal,
          ),
@@ -235,31 +224,15 @@ struct StartupDigest;
 )]
 impl Plugin for StartupDigest {
    async fn start() -> Result<(), String> {
-      options::show(&[opts::button(
+      options::show(&[OptionRow::button([
          "open",
          "Show unread mentions",
          "Lists every chat with unread mentions",
-      )]);
+      ])]);
       let all = Only::ALL;
-      let mut hooks = Vec::new();
-      match events::listen(HOOK_READY, "READY", all) {
-         Ok(hook) => hooks.push(hook),
-         Err(err) => app::note(&format!("READY is not followed: {err:?}")),
-      }
-      let command = commands::add(
-         COMMAND,
-         "unread",
-         "See where you have unread mentions",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /unread: {err:?}")))
-      .ok();
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
-      });
-      app::later(HOOK_START, 0);
+      events::listen(HOOK_READY, "READY", all).offer("READY is not followed");
+      Slash::new("unread", "See where you have unread mentions").offer(COMMAND);
+      app::later(ON_START, 0);
       Ok(())
    }
 
@@ -268,7 +241,7 @@ impl Plugin for StartupDigest {
    }
 
    async fn later(tag: u32, _id: u64) {
-      if tag == HOOK_START {
+      if tag == ON_START {
          for _ in 0..WAIT_STEPS {
             if READY.get() {
                break;
@@ -278,7 +251,7 @@ impl Plugin for StartupDigest {
          if !READY.get() {
             return;
          }
-         app::sleep(SETTLE_MS).await;
+         app::sleep(CALM_DOWN).await;
          digest().await;
       }
    }

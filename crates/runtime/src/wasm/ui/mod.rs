@@ -17,37 +17,39 @@ pub(crate) use icons::picture;
 pub(crate) use lenses::plugin_stopped;
 pub use mounts::{
    Shown,
-   menu_toggled,
-   press_slot,
+   press_place,
    pressed,
    slots,
    submitted,
+   switched_in_menu,
 };
 pub(crate) use mounts::{
    hold,
-   let_go,
+   release_hold,
 };
 pub use node::Node;
 pub use pages::event as page_event;
+pub(crate) use pages::redraw;
 pub use panel::UserPanel;
 pub use rows::{
    Entry,
    asked,
    emoji_press,
-   gif_press,
-   menu_asked,
-   menu_children,
-   menu_press,
+   entries_below,
    press,
+   press_on_gif,
+   pressed_in_menu,
    sticker_press,
+   was_menu_wanted,
 };
 pub use taps::{
    Watch,
-   double_tapped,
+   gesture_of_two_taps,
    join_calls,
    single_tapped,
    single_taps,
 };
+pub(crate) use tree::Tree;
 use wasmtime::component::{
    Accessor,
    HasSelf,
@@ -79,7 +81,7 @@ use super::{
    },
 };
 use crate::{
-   permissions::url_host,
+   permissions::host_in_url,
    platform::BannerImage,
 };
 
@@ -97,9 +99,9 @@ impl Host for Guest {
       let picture = note.picture.as_ref().and_then(|(url, shape)| {
          let allowed = url.starts_with("https://") && plugin.permissions.image(url);
          if !allowed {
-            let host = url_host(url);
+            let host = host_in_url(url);
             log::warn!(
-               "[{}] notify: no picture from {}",
+               "[{}] a notice comes without its picture from {}",
                plugin.name,
                host.as_deref().unwrap_or("that URL")
             );
@@ -128,7 +130,7 @@ impl Host for Guest {
       if text.len() > MOST_PASTE_BYTES {
          return Err(Trouble::Failed);
       }
-      platform()?.insert_composer(&text)?;
+      platform()?.write_in_composer(&text)?;
       Ok(())
    }
 
@@ -136,7 +138,7 @@ impl Host for Guest {
       if !self.plugin.permissions.link(&url) {
          return Err(Trouble::NotAllowed);
       }
-      platform()?.open_url(&url)?;
+      platform()?.follow_link(&url)?;
       Ok(())
    }
 
@@ -158,11 +160,11 @@ impl Host for Guest {
       root: Resource<Node>,
       footer: Option<Resource<Node>>,
    ) -> Result<Resource<Shown>, Trouble> {
-      self.show_dialog(dialog, &root, footer.as_ref())
+      self.put_up_dialog(dialog, &root, footer.as_ref())
    }
 
    fn shortcut(&mut self, tag: u32, keys: Keys) -> Result<Resource<Shown>, Trouble> {
-      self.mount_shortcut(tag, keys)
+      self.place_shortcut(tag, keys)
    }
 
    fn folder_icon(&mut self, folder: u64, url: String) -> Result<Resource<Shown>, Trouble> {

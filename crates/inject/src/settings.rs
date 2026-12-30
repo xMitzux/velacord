@@ -64,7 +64,7 @@ impl Settings {
       let folder = if own.is_dir() {
          own
       } else {
-         discord::data_dir(local, app).join("velacord")
+         discord::folder_for_data(local, app).join("velacord")
       };
       let file = folder.join("launcher.conf");
       let text = match fs::read_to_string(&file) {
@@ -90,7 +90,7 @@ impl Settings {
       let text = self
          .text
          .as_deref()
-         .map_err(|err| format!("Velacord couldn't read {}: {err}", self.file.display()))?;
+         .map_err(|err| format!("{} can't be read: {err}", self.file.display()))?;
       if self.channel() == channel {
          return Ok(());
       }
@@ -102,7 +102,7 @@ impl Settings {
       lines.push(format!("channel={}\n", channel.name()));
       save(&self.file, &lines.join("\n")).explain(|| {
          format!(
-            "Velacord couldn't save its channel in {}.",
+            "The channel you picked couldn't be saved in {}.",
             self.file.display()
          )
       })
@@ -146,48 +146,51 @@ mod tests {
 
    #[test]
    fn updates_stay_on_until_somebody_turns_them_off() {
-      for on in [
-         "",
-         "auto_update=true",
-         "auto_update",
-         "auto_updates=false",
-         "x=auto_update=false",
+      for (text, on) in [
+         ("channel=stable", true),
+         ("auto_update=", true),
+         ("auto_update=False", true),
+         ("no_auto_update=false", true),
+         ("auto_update false", true),
+         ("note=auto_update=false", true),
+         ("auto_update=false", false),
+         ("onboarded=true\r\n\tauto_update =false\r\n", false),
+         ("auto_update=true\nauto_update=false", false),
+         ("auto_update=false\nauto_update=yes", false),
       ] {
-         assert!(with(on).updates(), "{on}");
-      }
-      for off in [
-         "auto_update=false",
-         "a=b\r\n auto_update = false \r\nc=d",
-         "auto_update=false\nauto_update=true",
-      ] {
-         assert!(!with(off).updates(), "{off}");
+         assert_eq!(with(text).updates(), on, "{text:?}");
       }
    }
 
    #[test]
    fn the_last_channel_counts_and_an_unknown_one_is_stable() {
-      for (text, channel) in [
-         ("", Channel::Stable),
-         ("channel = prerelease\r\n", Channel::Prerelease),
-         ("channel=prerelease\nchannel=stable", Channel::Stable),
-         ("channel=prerelease\nchannel=nightly", Channel::Stable),
-         ("channels=prerelease", Channel::Stable),
+      let picks_prerelease = |text: &&str| with(text).channel() == Channel::Prerelease;
+      let texts = [
+         "auto_update=false",
+         "channel=prerelease",
+         "channel=stable\r\nchannel =  prerelease \r\nonboarded=true",
+         "channel=prerelease\r\nchannel=stable",
+         "channel=prerelease\r\nchannel=beta",
+         "last_channel=prerelease",
+         "channel prerelease",
+      ];
+      let picked = texts.iter().filter(|text| picks_prerelease(text));
+      assert!(picked.eq(&texts[1..3]));
+   }
+
+   #[test]
+   fn each_channel_has_its_own_builds_and_folder() {
+      for (channel, built, folder) in [
+         (Channel::Stable, "2099.01.31.0815-0dd1e5f00", "http://a.b/c"),
+         (
+            Channel::Prerelease,
+            "2099.01.31.0815-0dd1e5f00-pre.77",
+            "http://a.b/c/prerelease",
+         ),
       ] {
-         assert_eq!(with(text).channel(), channel, "{text}");
+         assert_eq!(Channel::that_built(built), channel);
+         assert_eq!(channel.on("http://a.b/c"), folder);
       }
-      assert_eq!(
-         Channel::that_built("2026.12.07.1200-abc1234-pre.3"),
-         Channel::Prerelease
-      );
-      assert_eq!(
-         Channel::that_built("2026.12.07.1200-abc1234"),
-         Channel::Stable
-      );
-      assert_eq!(Channel::Stable.on("https://a.test"), "https://a.test");
-      assert_eq!(
-         Channel::Prerelease.on("https://a.test"),
-         "https://a.test/prerelease"
-      );
    }
 
    #[test]
@@ -231,7 +234,7 @@ mod tests {
          .unwrap_err()
          .for_people();
       assert!(
-         told.starts_with(&format!("Velacord couldn't read {}: ", file.display())),
+         told.starts_with(&format!("{} can't be read: ", file.display())),
          "{told}"
       );
    }

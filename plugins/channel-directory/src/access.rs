@@ -2,10 +2,8 @@ use std::collections::HashMap;
 
 use velacord_sdk::Tree;
 
-use crate::shared::snowflake;
-
 pub const ADMINISTRATOR: u64 = 1 << 3;
-pub const VIEW_CHANNEL: u64 = 1 << 10;
+pub const SEES_CHANNEL: u64 = 1 << 10;
 
 #[derive(Clone)]
 pub struct Role {
@@ -21,25 +19,14 @@ pub struct Overwrite {
    pub deny:   u64,
 }
 
-fn bits(value: Option<Tree>) -> u64 {
-   let Some(value) = value else {
-      return 0;
-   };
-   value
-      .as_text()
-      .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.as_id())
-      .unwrap_or(0)
-}
-
 pub fn roles_of(guild: &Tree) -> Vec<Role> {
    guild
       .list("roles")
       .into_iter()
       .filter_map(|role| {
          Some(Role {
-            id:          snowflake(role.at("id"))?,
-            permissions: bits(role.at("permissions")),
+            id:          role.id("id")?,
+            permissions: role.id("permissions").unwrap_or(0),
          })
       })
       .collect()
@@ -59,10 +46,10 @@ pub fn overwrites_of(channel: &Tree) -> Vec<Overwrite> {
             })
             .unwrap_or(0);
          Some(Overwrite {
-            id:     snowflake(entry.at("id"))?,
+            id:     entry.id("id")?,
             member: kind == 1,
-            allow:  bits(entry.at("allow")),
-            deny:   bits(entry.at("deny")),
+            allow:  entry.id("allow").unwrap_or(0),
+            deny:   entry.id("deny").unwrap_or(0),
          })
       })
       .collect()

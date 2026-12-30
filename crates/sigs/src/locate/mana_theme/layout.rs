@@ -65,7 +65,7 @@ pub(super) fn refs(ix: &CodeMap<'_>, drop: usize, size: usize) -> Found<Refs> {
       .position(|step| matches!(step.op, Op::Atomic { .. }));
    let first = whole.words().next();
    let first = first.filter(|&(at, _)| counts.is_none_or(|counts| at < counts));
-   let (_, theme) = first.ok_or_else(|| format!("{drop:#x} drops no theme"))?;
+   let (_, theme) = first.ok_or_else(|| format!("no theme is dropped by {drop:#x}"))?;
    let (colors, inner) = whole
       .hands_on(theme)
       .ok_or_else(|| format!("{drop:#x} hands on no colors"))?;
@@ -100,7 +100,7 @@ pub(super) fn compared(
    let eqs = ix.funcs(callers.iter().flat_map(Func::calls));
    let eqs = eqs.filter(|func| (SMALLEST..=LARGEST).contains(&func.size()));
    let layouts = eqs.iter().filter_map(|func| {
-      let steps = func.flat_steps();
+      let steps = func.plain_steps();
       let calls = steps.iter().any(|step| step.op.callee().is_some());
       let layout = compares(ix, &steps, size).filter(|_| !calls)?;
       Some((layout, func.start))
@@ -153,24 +153,25 @@ fn tested(steps: &[Step], at: usize) -> Option<(Place, u64)> {
 fn arcs(steps: &[Step]) -> Option<(usize, usize)> {
    const NEAR: usize = 4;
    const INLINE: u64 = 2;
-   let inner = |mut steps: std::iter::Take<std::slice::Iter<'_, Step>>| {
-      steps.find_map(|step| {
-         let Op::Offset { disp, .. } = step.op else {
-            return None;
-         };
-         let inner = usize::try_from(disp).ok()?;
-         ((8..0x200).contains(&inner) && inner.is_multiple_of(8)).then_some(inner)
-      })
+   let inner = |steps: &[Step]| {
+      let fields = steps.iter().filter_map(|step| step.op.offset()?.1.field());
+      let mut inner = fields.filter(|at| (8..0x200).contains(at) && at.is_multiple_of(8));
+      inner.next()
    };
-   steps.windows(2).enumerate().find_map(|(at, pair)| {
-      let (Op::Cmp { value: INLINE, .. }, Op::Fork(target)) = (pair[0].op, pair[1].op) else {
-         return None;
-      };
-      let behind = &steps[at + 2..];
-      let split = behind.iter().position(|step| step.at >= target);
-      let (falls, jumps) = behind.split_at(split.unwrap_or(behind.len()));
-      let falls = inner(falls.iter().take(falls.len()))?;
-      let jumps = inner(jumps.iter().take(NEAR))?;
-      (falls != jumps).then_some((falls, jumps))
-   })
+   let mut behind = steps;
+   while let [test, rest @ ..] = behind {
+      behind = rest;
+      if matches!(test.op, Op::Cmp { value: INLINE, .. })
+         && let [branch, after @ ..] = rest
+         && let Op::Fork(target) = branch.op
+      {
+         let falls = after.iter().take_while(|step| step.at < target).count();
+         let (falls, jumps) = after.split_at(falls);
+         let sides = inner(falls).zip(inner(&jumps[..jumps.len().min(NEAR)]));
+         if let Some(sides) = sides.filter(|(falls, jumps)| falls != jumps) {
+            return Some(sides);
+         }
+      }
+   }
+   None
 }

@@ -32,21 +32,21 @@ pub struct WindowValidation {
 }
 
 const FIRST_MESSAGE: u32 = 0x401;
-const FORCE_UPDATE: u32 = 0x405;
+const UPDATE_NOW: u32 = 0x405;
 
 pub fn window_validation(ix: &CodeMap<'_>) -> Found<WindowValidation> {
-   const WHAT: &str = "GPUI window validation check";
+   const WHAT: &str = "GPUI checking a window";
    let (disp, message) = match (ix.isa, ix.image.format) {
       (Isa::Aarch64, Format::Pe) => {
-         let offsets = arm64_checks(&window_proc(ix)?.steps()).into_iter();
-         (offsets.single(WHAT)?, FORCE_UPDATE)
+         let offsets = arm64_checks(&procedure_of_window(ix)?.steps()).into_iter();
+         (offsets.single(WHAT)?, UPDATE_NOW)
       },
       (Isa::X86_64 { win64: true }, _) => {
-         let steps = window_proc(ix)?.steps();
+         let steps = procedure_of_window(ix)?.steps();
          let checks = (0..steps.len()).filter_map(|at| x86_check(ix, &steps, at));
          checks.agreed(WHAT)?
       },
-      _ => return Err("GPUI's window procedure is Windows only".to_owned()),
+      _ => return Err("only Windows has a window procedure of GPUI".to_owned()),
    };
    if !(0x400..=0x4000).contains(&disp) {
       return Err(format!("{WHAT} reads far off at {disp:#x}"));
@@ -213,7 +213,7 @@ fn arm64_checks(steps: &[Step]) -> Vec<usize> {
 fn arm64_check(steps: &[Step]) -> Option<Place> {
    const REACH: usize = 10;
    const FRAME: [Reg; 2] = [29, 31];
-   const SHIPPED: u64 = (FORCE_UPDATE - FIRST_MESSAGE) as u64;
+   const SHIPPED: u64 = (UPDATE_NOW - FIRST_MESSAGE) as u64;
    let (first, rest) = steps.split_first()?;
    let near = &rest[..rest.len().min(REACH)];
    let index = arm_word(first)
@@ -239,7 +239,7 @@ fn arm64_check(steps: &[Step]) -> Option<Place> {
    (near.iter().any(is_bound) && !FRAME.contains(&owner.base)).then_some(owner)
 }
 
-fn window_proc<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
+fn procedure_of_window<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    const PROC: isize = 8;
    const CLASS_NAME: isize = 0x40;
    let name = "Zed::Window\0".encode_utf16().flat_map(u16::to_le_bytes);

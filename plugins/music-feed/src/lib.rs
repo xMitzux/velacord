@@ -1,37 +1,23 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod cache;
-mod clock;
-mod opts;
-mod page;
-mod presence;
-
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Spot,
+   ToJson as _,
    app,
+   build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   friends,
+   names,
    options,
+   options::OptionRow,
+   page,
    screen,
    store,
    view::{
@@ -41,6 +27,7 @@ use velacord_sdk::{
       Node,
       Touch,
    },
+   wording,
 };
 
 const HOOK_PRESENCE: u32 = 1;
@@ -70,15 +57,13 @@ struct Song {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
-   shown:   Vec<String>,
+   shown: Vec<String>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static SONGS: RefCell<Option<Vec<Song>>> = const { RefCell::new(None) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   SONGS: Option<Vec<Song>>;
+   SAVING: Cell<bool>;
 }
 
 fn with_songs<R>(work: impl FnOnce(&mut Vec<Song>) -> R) -> R {
@@ -88,7 +73,7 @@ fn with_songs<R>(work: impl FnOnce(&mut Vec<Song>) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -107,8 +92,8 @@ fn save_now() {
    }
 }
 
-async fn on_seen(seen: presence::Seen) {
-   if !presence::is_friend(seen.user) {
+async fn on_seen(seen: friends::Seen) {
+   if !friends::is_friend(seen.user) {
       return;
    }
    let Some(act) = seen.after.listening().cloned() else {
@@ -128,7 +113,7 @@ async fn on_seen(seen: presence::Seen) {
    if repeat {
       return;
    }
-   let name = cache::user_name(seen.user).await;
+   let name = names::person(seen.user).await;
    with_songs(|songs| {
       songs.push(Song {
          user: seen.user,
@@ -139,7 +124,7 @@ async fn on_seen(seen: presence::Seen) {
          at: app::clock(),
       });
    });
-   save_soon();
+   write_shortly();
 }
 
 fn song_words(title: &str, artist: &str) -> String {
@@ -157,8 +142,8 @@ fn build() -> Option<Node> {
    let mut shown = Vec::new();
    let now_card = build::card(Some("Listening right now"), Some(GREEN))?;
    let mut anyone = false;
-   for (user, presence) in presence::everyone() {
-      if !presence::is_friend(user) {
+   for (user, presence) in friends::everyone() {
+      if !friends::is_friend(user) {
          continue;
       }
       if let Some(act) = presence.listening()
@@ -166,7 +151,7 @@ fn build() -> Option<Node> {
       {
          anyone = true;
          let artist = act.state.clone().unwrap_or_default();
-         let name = cache::known_user(user).unwrap_or_else(|| "A friend".to_owned());
+         let name = names::known(user).unwrap_or_else(|| "A friend".to_owned());
          build::add(
             &now_card,
             build::text(
@@ -210,7 +195,7 @@ fn build() -> Option<Node> {
             build::text(
                &format!(
                   "{artist} \u{b7} {} \u{b7} {}",
-                  cache::plural(*count, "song", "songs"),
+                  wording::count(*count, "song", "songs"),
                   people.join(", ")
                ),
                Lettering::Normal,
@@ -236,7 +221,7 @@ fn build() -> Option<Node> {
          build::text(
             &format!(
                "{} \u{b7} {} \u{b7} {}",
-               clock::ago(song.at),
+               clock::short_ago(song.at),
                song.name,
                song_words(&song.title, &song.artist)
             ),
@@ -276,41 +261,21 @@ struct MusicFeed;
 )]
 impl Plugin for MusicFeed {
    async fn start() -> Result<(), String> {
-      options::show(&[opts::button(
+      options::show(&[OptionRow::button([
          "open",
          "Open the music feed",
          "Shows what your friends listen to",
-      )]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in presence::EVENTS {
-         match events::listen(HOOK_PRESENCE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      ])]);
+      if !events::watch(friends::EVENTS.map(|event| (HOOK_PRESENCE, event))) {
          return Err("This Discord version doesn't share what friends listen to".to_owned());
       }
-      let command = commands::add(
-         COMMAND,
-         "musicfeed",
-         "See what your friends listen to",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /musicfeed: {err:?}")))
-      .ok();
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
-      });
-      presence::load_friends().await;
+      Slash::new("musicfeed", "See what your friends listen to").offer(COMMAND);
+      friends::load().await;
       Ok(())
    }
 
    async fn heard(_tag: u32, payload: &Heard) {
-      for seen in presence::handle(&payload.name.clone(), payload) {
+      for seen in friends::handle(&payload.name, payload) {
          on_seen(seen).await;
       }
    }

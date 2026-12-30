@@ -108,8 +108,7 @@ impl Host for Guest {
 
 impl HostWatch for Guest {
    fn drop(&mut self, watch: Resource<Watch>) -> wasmtime::Result<()> {
-      self.table.delete(watch)?;
-      Ok(())
+      self.release(watch)
    }
 }
 
@@ -223,12 +222,12 @@ pub fn sticker(sticker: u64, channel: Option<u64>) -> bool {
 }
 
 #[must_use]
-pub fn intercepts_sends() -> bool {
+pub fn looks_into_sends() -> bool {
    watches(Moment::Send).has(|()| true)
 }
 
 #[must_use]
-pub fn on_send(mut text: String, channel: Option<&str>) -> Option<String> {
+pub fn before_sending(mut text: String, channel: Option<&str>) -> Option<String> {
    let targets = watching(Moment::Send);
    if targets.is_empty() {
       return Some(text);
@@ -248,7 +247,10 @@ pub fn on_send(mut text: String, channel: Option<&str>) -> Option<String> {
          .permissions
          .added(&Links::scan(&text), &Links::scan(&new), |_| false);
       if let Some(host) = stranger {
-         log::warn!("[{}] dropped a send rewrite adding {host:?}", plugin.name);
+         log::warn!(
+            "[{}] a message was changed to add {host:?}, that change is left out",
+            plugin.name
+         );
       } else {
          text = new;
       }
@@ -288,6 +290,9 @@ mod tests {
       assert_eq!(paste("text"), Paste::Keep);
       assert_eq!(emoji(1, None), None);
       assert!(!sticker(1, None));
-      assert_eq!(on_send("text".to_owned(), None).as_deref(), Some("text"));
+      assert_eq!(
+         before_sending("text".to_owned(), None).as_deref(),
+         Some("text")
+      );
    }
 }

@@ -77,7 +77,7 @@ pub fn text(url: &str, limit: Duration) -> Result<String> {
       whole.extend_from_slice(part);
       Ok(())
    })?;
-   String::from_utf8(whole).map_err(|_| format!("{url}: the answer is not text").into())
+   String::from_utf8(whole).map_err(|_| format!("{url} sent something that isn't text").into())
 }
 
 pub fn download(
@@ -120,7 +120,7 @@ fn get(
       let part = match arriving.recv_timeout(left) {
          Ok(part) if !left.is_zero() => part.explain(|| url.to_owned())?,
          Err(RecvTimeoutError::Disconnected) => return Err(format!("{url}: it broke off").into()),
-         _ => return Err(format!("{url} took over {} s", limit.as_secs_f32()).into()),
+         _ => return Err(format!("{url} needed longer than {} s", limit.as_secs_f32()).into()),
       };
       let part = match part {
          Arrived::Size(size) => {
@@ -132,7 +132,7 @@ fn get(
       };
       size += part.len();
       if size > at_most {
-         return Err(format!("{url} is larger than {at_most} bytes").into());
+         return Err(format!("{url} holds more than {at_most} bytes").into());
       }
       take(&part, whole)?;
    }
@@ -150,15 +150,15 @@ impl Address {
       let wrong = |what: &str| Trouble::from(format!("{url} {what}"));
       let (scheme, rest) = url
          .split_once("://")
-         .ok_or_else(|| wrong("is not an address"))?;
+         .ok_or_else(|| wrong("can't be read as an address"))?;
       let secure = match scheme {
          "https" => true,
          "http" => false,
-         _ => return Err(wrong("is not an http(s) address")),
+         _ => return Err(wrong("doesn't start with http:// or https://")),
       };
       let (place, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
       if place.contains(['?', '#', '@']) {
-         return Err(wrong("has no plain host"));
+         return Err(wrong("has no plain name of a server"));
       }
       let (host, after) = match place.strip_prefix('[') {
          Some(six) => {
@@ -452,7 +452,7 @@ pub mod tests {
       let url = format!("http://{}/x", server.local_addr().unwrap());
       let started = Instant::now();
       let late = text(&url, Duration::from_millis(400)).unwrap_err();
-      assert_eq!(late.to_string(), format!("{url} took over 0.4 s"));
+      assert_eq!(late.to_string(), format!("{url} needed longer than 0.4 s"));
       assert!(started.elapsed() < Duration::from_secs(3));
    }
 }

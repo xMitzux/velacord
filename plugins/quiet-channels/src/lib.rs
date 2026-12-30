@@ -1,50 +1,30 @@
-use std::{
-   cell::{
-      Cell as Counter,
-      RefCell,
-   },
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
+   Hold,
    app,
+   clock,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
 };
 
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const LOOK_EVERY_MS: u32 = 2_000;
 const REFRESH_EVERY_MS: u64 = 60_000;
 const QUIET_GREY: u32 = 0xFF94_9BA4;
 const TEXT_LIKE: [u64; 4] = [0, 5, 15, 16];
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Quiet {
-   #[offer(value = "7", label = "1 week")]
-   Week,
-   #[default]
-   #[offer(value = "30", label = "30 days")]
-   Month,
-   #[offer(value = "90", label = "90 days")]
-   Quarter,
-}
 
 impl Quiet {
    const fn days(self) -> u64 {
@@ -56,15 +36,14 @@ impl Quiet {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "quiet",
-      title = "Quiet after",
-      about = "Mark channels where nobody wrote for at least this long",
-      usual = Quiet::Month
-   )]
-   quiet: Quiet,
+velacord_sdk::options! {
+   quiet = one_of Quiet {
+      Week as "7" "1 week",
+      *Month as "30" "30 days",
+      Quarter as "90" "90 days",
+   },
+      "Quiet after",
+      "Mark channels where nobody wrote for at least this long";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -81,21 +60,11 @@ struct State {
    days:       u64,
    quiet:      BTreeMap<u64, String>,
    shown:      Vec<(u64, String)>,
-   hooks:      Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static ROUND: Counter<u64> = const { Counter::new(0) };
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   match cell? {
-      Cell::Text(text) => text.trim().parse().ok(),
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
-      _ => None,
-   }
+velacord_sdk::memory! {
+   STATE: State;
+   ROUND: Cell<u64>;
 }
 
 fn age(days: u64) -> String {
@@ -128,10 +97,10 @@ async fn quiet_channels(server: u64, days: u64) -> BTreeMap<u64, String> {
       .rows
       .iter()
       .filter_map(|row| {
-         let channel = cell_id(row.first())?;
-         let kind = cell_id(row.get(1))?;
-         let last = cell_id(row.get(2))?;
-         let silent_days = at.saturating_sub((last >> 22) + DISCORD_EPOCH_MS) / DAY_MS;
+         let channel = row.id(0)?;
+         let kind = row.id(1)?;
+         let last = row.id(2)?;
+         let silent_days = at.saturating_sub(clock::made(last)) / ONE_DAY;
          (TEXT_LIKE.contains(&kind) && silent_days >= days).then(|| (channel, age(silent_days)))
       })
       .collect()
@@ -228,15 +197,10 @@ impl Plugin for QuietChannels {
       }
       let list_rules = lists::rules(Which::Channels).map_err(|err| err.name().to_owned())?;
       let all = Only::ALL;
-      let hooks = events::listen(Hook::Created, Event::MessageCreate, all)
-         .inspect_err(|err| app::warn(&format!("no message events: {err:?}")))
-         .ok()
-         .into_iter()
-         .collect();
+      events::listen(Hook::Created, Event::MessageCreate, all).offer("no message events");
       let days = Options::load().quiet.days();
       STATE.with_borrow_mut(|state| {
          state.rules = Some(list_rules);
-         state.hooks = hooks;
          state.days = days;
          state.server = None;
          state.checked_at = 0;

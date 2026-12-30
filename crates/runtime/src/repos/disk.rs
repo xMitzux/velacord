@@ -1,10 +1,6 @@
-use std::{
-   fs,
-   io::ErrorKind,
-   path::{
-      Path,
-      PathBuf,
-   },
+use std::path::{
+   Path,
+   PathBuf,
 };
 
 use serde::{
@@ -12,42 +8,35 @@ use serde::{
    de::DeserializeOwned,
 };
 
-use super::RepoError;
-use crate::atomic_file;
+use crate::{
+   Error,
+   io_error,
+   whole_file,
+};
 
 pub fn in_home(name: &str) -> Option<PathBuf> {
    crate::state().map(|state| state.home.join(name))
 }
 
 pub fn read<T: DeserializeOwned + Default>(file: &Path) -> T {
-   let problem = match fs::read(file) {
-      Ok(saved) => {
-         match serde_json::from_slice(&saved) {
-            Ok(value) => return value,
-            Err(error) => error.to_string(),
-         }
-      },
-      Err(error) if error.kind() == ErrorKind::NotFound => return T::default(),
-      Err(error) => error.to_string(),
-   };
-   log::warn!("{}: {problem}", file.display());
-   T::default()
+   let saved = whole_file::load_json(file).and_then(|saved| Ok(saved?));
+   saved.unwrap_or_else(|error| {
+      log::warn!("{}: {error}", file.display());
+      T::default()
+   })
 }
 
-pub fn write(file: &Path, value: &impl Serialize) -> Result<(), RepoError> {
+pub fn write(file: &Path, value: &impl Serialize) -> Result<(), Error> {
    let written = serde_json::to_vec_pretty(value)
       .map_err(Into::into)
-      .and_then(|json| atomic_file::write_if_changed(file, &json));
-   written.map_err(|source| {
-      RepoError::Io {
-         path: file.to_owned(),
-         source,
-      }
-   })
+      .and_then(|json| whole_file::write_only_changes(file, &json));
+   written.map_err(io_error(file))
 }
 
 #[cfg(test)]
 pub mod tests {
+   use std::fs;
+
    use super::*;
 
    pub fn folder(name: &str) -> PathBuf {

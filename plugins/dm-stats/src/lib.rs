@@ -1,55 +1,38 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
-   Icon,
    Spot,
+   ToJson as _,
    Tree,
-   app::{
-      self,
-      Level,
-   },
+   app,
+   build,
+   clock,
    data,
+   events,
    events::{
-      self,
       Heard,
       Listener,
       Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-      Switch,
-   },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   options,
+   options::OptionRow,
+   past,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
+      Fixed,
+      Fixture,
       Note,
       Shown,
       Slot,
@@ -57,6 +40,7 @@ use velacord_sdk::{
    store,
    view::{
       Align,
+      Button,
       ButtonLook,
       Gap,
       Lettering,
@@ -66,6 +50,7 @@ use velacord_sdk::{
       Stack,
       Touch,
    },
+   wording,
 };
 
 const CONTACTS_KEY: &str = "contacts";
@@ -79,14 +64,12 @@ const MAX_WARNINGS: usize = 2000;
 const OPAQUE: u32 = 0xFF00_0000;
 const AMBER: u32 = 0xF0_B232;
 const SAVE_DELAY_MS: u32 = 5000;
-const RECENT_MS: u64 = 14 * DAY_MS;
-const DAY_MS: u64 = 86_400_000;
+const RECENT_MS: u64 = 14 * ONE_DAY;
+const ONE_DAY: u64 = 86_400_000;
 const HOUR_MS: u64 = 3_600_000;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
-
 const HOOK_MESSAGE: u32 = 1;
 const HOOK_VOICE: u32 = 2;
-const HOOK_CALL: u32 = 3;
+const ON_CALL: u32 = 3;
 const HOOK_GUILD: u32 = 4;
 const HOOK_SUPPLEMENTAL: u32 = 5;
 const HOOK_SAVE: u32 = 6;
@@ -177,12 +160,6 @@ struct Page {
    pinned:   Option<u64>,
 }
 
-struct ChatButton {
-   node:     Node,
-   _mounted: Shown,
-   label:    String,
-}
-
 struct Held {
    _hooks:    Vec<Listener>,
    decorator: Option<Marker>,
@@ -194,17 +171,18 @@ struct Warnings {
    order: Vec<u64>,
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static CONTACTS: RefCell<Option<Vec<Contact>>> = const { RefCell::new(None) };
-   static KINDS: RefCell<HashMap<u64, Option<i64>>> = RefCell::default();
-   static VOICE: RefCell<HashMap<u64, (u64, u64)>> = RefCell::default();
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static BUTTON: RefCell<Option<ChatButton>> = const { RefCell::new(None) };
-   static WATCHING: Flag<bool> = const { Flag::new(false) };
-   static WARNINGS: RefCell<Warnings> = RefCell::default();
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN_LABEL: Option<String>;
+   OPTIONS: Option<Options>;
+   CONTACTS: Option<Vec<Contact>>;
+   KINDS: HashMap<u64, Option<i64>>;
+   VOICE: HashMap<u64, (u64, u64)>;
+   SAVING: Cell<bool>;
+   PAGE: Option<Page>;
+   static BUTTON: Fixture = Fixture::new(Slot::ComposerActions, CHAT_BUTTON);
+   WATCHING: Cell<bool>;
+   WARNINGS: Warnings;
+   HELD: Option<Held>;
 }
 
 fn switch(key: &str, default: bool) -> bool {
@@ -238,52 +216,12 @@ fn options() -> Options {
    OPTIONS.with_borrow_mut(|options| options.get_or_insert_with(load_options).clone())
 }
 
-fn picker(
-   key: &str,
-   title: &str,
-   description: &str,
-   choices: &[(&str, &str)],
-   default: &str,
-) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Choice(options::Choice {
-         offers: choices
-            .iter()
-            .map(|&(value, label)| {
-               options::Offer {
-                  value: value.to_owned(),
-                  label: label.to_owned(),
-               }
-            })
-            .collect(),
-         usual:  default.to_owned(),
-      }),
-   }
-}
-
-fn define_settings() {
+fn set_up_settings() {
    let switch_spec = |key: &str, title: &str, description: &str, default: bool| {
-      OptionRow {
-         key:     key.to_owned(),
-         title:   title.to_owned(),
-         about:   Some(description.to_owned()),
-         control: Control::Switch(Switch {
-            on:    default,
-            holds: None,
-         }),
-      }
+      OptionRow::switch([key, title, description], default)
    };
-   let button_spec = |key: &str, title: &str, description: &str| {
-      OptionRow {
-         key:     key.to_owned(),
-         title:   title.to_owned(),
-         about:   Some(description.to_owned()),
-         control: Control::Button(None),
-      }
-   };
+   let button_spec =
+      |key: &str, title: &str, description: &str| OptionRow::button([key, title, description]);
    options::show(&[
       switch_spec(
          "trackVoice",
@@ -291,29 +229,30 @@ fn define_settings() {
          "Record voice activity so the plugin can show call streaks and total time spent in calls with each person.",
          true,
       ),
-      picker(
-         "conversationGap",
-         "Conversation gap",
-         "How long a silence has to be before the next message counts as a new conversation instead of a reply. Anything past this point is excluded from the average response time and counted as someone starting a new conversation.",
-         &[
-            ("2", "2 hours"),
-            ("4", "4 hours"),
-            ("8", "8 hours"),
-            ("24", "1 day"),
-            ("72", "3 days"),
-            ("168", "7 days"),
+      OptionRow::one_of(
+         [
+            "conversationGap",
+            "Conversation gap",
+            "How long a silence has to be before the next message counts as a new conversation instead of a reply. Anything past this point is excluded from the average response time and counted as someone starting a new conversation.",
          ],
          "24",
+         &[
+            ["2", "2 hours"],
+            ["4", "4 hours"],
+            ["8", "8 hours"],
+            ["24", "1 day"],
+            ["72", "3 days"],
+            ["168", "7 days"],
+         ],
       ),
-      OptionRow {
-         key:         "ignoredUsers".to_owned(),
-         title:       "Excluded users".to_owned(),
-         about: Some(
-            "Discord user IDs the plugin should ignore completely. Separate multiple IDs with commas."
-               .to_owned(),
-         ),
-         control:        Control::Line(String::new()),
-      },
+      OptionRow::line(
+         [
+            "ignoredUsers",
+            "Excluded users",
+            "Discord user IDs the plugin should ignore completely. Separate multiple IDs with commas.",
+         ],
+         "",
+      ),
       switch_spec(
          "silenceWarning",
          "Hacked friend warning",
@@ -321,27 +260,37 @@ fn define_settings() {
           Hacked accounts message old contacts exactly like this.",
          true,
       ),
-      picker(
-         "silenceDays",
-         "Silence days",
-         "How many days without messages count as a long silence for that warning.",
-         &[
-            ("30", "30 days"),
-            ("60", "60 days"),
-            ("90", "90 days"),
-            ("180", "180 days"),
-            ("365", "1 year"),
+      OptionRow::one_of(
+         [
+            "silenceDays",
+            "Silence days",
+            "How many days without messages count as a long silence for that warning.",
          ],
          "60",
+         &[
+            ["30", "30 days"],
+            ["60", "60 days"],
+            ["90", "90 days"],
+            ["180", "180 days"],
+            ["365", "1 year"],
+         ],
       ),
-      button_spec("open", "Open DM Stats", "Open the dashboard with your top contacts this month."),
-      button_spec("export", "Export data (JSON)", "Copy everything DM Stats collected as JSON."),
-      button_spec("wipe", "Wipe all data", "Delete all locally collected DM Stats data."),
+      button_spec(
+         "open",
+         "Open DM Stats",
+         "Open the dashboard with your top contacts this month.",
+      ),
+      button_spec(
+         "export",
+         "Export data (JSON)",
+         "Copy everything DM Stats collected as JSON.",
+      ),
+      button_spec(
+         "wipe",
+         "Wipe all data",
+         "Delete all locally collected DM Stats data.",
+      ),
    ]);
-}
-
-fn sent_at(id: u64) -> u64 {
-   (id >> 22) + DISCORD_EPOCH
 }
 
 fn with_contacts<R>(work: impl FnOnce(&mut Vec<Contact>) -> R) -> R {
@@ -370,7 +319,7 @@ fn contact_by_channel(channel: u64) -> Option<Contact> {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -394,36 +343,16 @@ fn save_now() {
    }
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-async fn query_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(found) => found.rows.into_iter().next().unwrap_or_default(),
-      Err(err) => {
-         app::log(Level::Debug, &format!("reading the cache: {err}"));
-         Vec::new()
-      },
-   }
-}
-
-async fn channel_kind(channel: u64) -> Option<i64> {
+async fn kind_of_channel(channel: u64) -> Option<i64> {
    if let Some(known) = KINDS.with_borrow(|kinds| kinds.get(&channel).copied()) {
       return known;
    }
-   let row = query_row(
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.type') FROM channels WHERE k LIKE ? LIMIT 1",
       vec![format!("%:{channel:020}")],
    )
    .await;
-   let kind = cell_text(row.first()).and_then(|kind| kind.parse().ok());
+   let kind = row.number(0);
    if kind.is_some() {
       KINDS.with_borrow_mut(|kinds| kinds.insert(channel, kind));
    }
@@ -431,7 +360,7 @@ async fn channel_kind(channel: u64) -> Option<i64> {
 }
 
 async fn partner_of(channel: u64, me: u64) -> Option<u64> {
-   let row = query_row(
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.recipient_ids[0]'), \
        json_extract(CAST(v AS TEXT), '$.recipients[0].id'), \
        json_extract(CAST(v AS TEXT), '$.recipients[0]'), \
@@ -442,29 +371,19 @@ async fn partner_of(channel: u64, me: u64) -> Option<u64> {
    )
    .await;
    row.iter()
-      .filter_map(|cell| cell_text(Some(cell))?.parse::<u64>().ok())
+      .filter_map(|cell| cell.number::<u64>())
       .find(|&id| id != me)
 }
 
-async fn user_name(user: u64) -> Option<String> {
-   let row = query_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1",
-      vec![format!("{user:020}")],
-   )
-   .await;
-   cell_text(row.first()).or_else(|| cell_text(row.get(1)))
-}
-
 async fn earlier_message_at(channel: u64, id: u64) -> Option<u64> {
-   let row = query_row(
+   let row = past::first(
       "SELECT k FROM messages WHERE k > ? AND k < ? ORDER BY k DESC LIMIT 1",
       vec![format!("{channel:020}:"), format!("{channel:020}:{id:020}")],
    )
    .await;
-   let key = cell_text(row.first())?;
+   let key = row.text(0)?;
    let earlier = key.split_once(':')?.1.parse::<u64>().ok()?;
-   Some(sent_at(earlier))
+   Some(clock::made(earlier))
 }
 
 fn everyday(url: &str) -> bool {
@@ -598,12 +517,12 @@ async fn on_message(json: &Tree) {
    {
       return;
    }
-   let (Some(id), Some(channel)) = (json.id("id"), json.id("channel_id")) else {
+   let (Some(id), Some(channel)) = (json.id("id"), json.channel()) else {
       return;
    };
    let kind = match json.whole("channel_type") {
       Some(kind) => Some(kind),
-      None => channel_kind(channel).await,
+      None => kind_of_channel(channel).await,
    };
    if kind != Some(1) {
       return;
@@ -614,10 +533,10 @@ async fn on_message(json: &Tree) {
    let Some(author) = json.at("author") else {
       return;
    };
-   let Some(author_id) = author.id("id") else {
+   let Some(id_of_author) = author.id("id") else {
       return;
    };
-   let mine = author_id == me;
+   let mine = id_of_author == me;
    let known = contact_by_channel(channel);
    let (partner, name) = if mine {
       match &known {
@@ -626,7 +545,7 @@ async fn on_message(json: &Tree) {
             let Some(partner) = partner_of(channel, me).await else {
                return;
             };
-            let name = user_name(partner)
+            let name = names::find_person(partner)
                .await
                .unwrap_or_else(|| "Unknown user".to_owned());
             (partner, name)
@@ -642,13 +561,13 @@ async fn on_message(json: &Tree) {
                .filter(|name| !name.is_empty())
          })
          .unwrap_or_else(|| "Unknown user".to_owned());
-      (author_id, name)
+      (id_of_author, name)
    };
    let options = options();
    if options.ignored.contains(&partner) {
       return;
    }
-   let at = sent_at(id);
+   let at = clock::made(id);
    if !mine
       && options.warn
       && app::clock().saturating_sub(at) < RECENT_MS
@@ -665,7 +584,7 @@ async fn on_message(json: &Tree) {
          .filter(|&before| before < at)
          .max();
       if let Some(before) = before {
-         let days = (at - before) / DAY_MS;
+         let days = (at - before) / ONE_DAY;
          if days >= options.silence {
             let (title, body) = warning_text(&name, days, risk);
             if !show_warning(id, format!("{title} {body}")) {
@@ -705,7 +624,7 @@ async fn on_message(json: &Tree) {
       }
       count(contact, mine, at, shared, options.gap_ms);
    });
-   save_soon();
+   write_shortly();
    refresh_page();
 }
 
@@ -728,7 +647,7 @@ fn add_call_time(partner: u64, ms: u64) {
          }
       }
    });
-   save_soon();
+   write_shortly();
 }
 
 fn partners() -> HashSet<u64> {
@@ -788,7 +707,7 @@ fn read_voice(json: &Tree) {
       },
       data::Kind::Object => {
          if let Some(user) = json.id("user_id") {
-            track_voice(user, json.id("channel_id"));
+            track_voice(user, json.channel());
          }
          for key in ["voice_states", "guilds"] {
             if let Some(inner) = json.field(key) {
@@ -916,17 +835,17 @@ async fn look_up_warning(id: u64) {
    {
       return;
    }
-   let (Some(channel), Some(author)) = (json.id("channel_id"), json.at("author")) else {
+   let (Some(channel), Some(author)) = (json.channel(), json.at("author")) else {
       return;
    };
-   let Some(author_id) = author.id("id") else {
+   let Some(id_of_author) = author.id("id") else {
       return;
    };
-   if Some(author_id) == app::me() || options.ignored.contains(&author_id) {
+   if Some(id_of_author) == app::me() || options.ignored.contains(&id_of_author) {
       return;
    }
-   let at = sent_at(id);
-   if app::clock().saturating_sub(at) >= RECENT_MS || channel_kind(channel).await != Some(1) {
+   let at = clock::made(id);
+   if app::clock().saturating_sub(at) >= RECENT_MS || kind_of_channel(channel).await != Some(1) {
       return;
    }
    let Some(risk) = risk_in(&json) else {
@@ -942,7 +861,7 @@ async fn look_up_warning(id: u64) {
    else {
       return;
    };
-   let days = (at - before) / DAY_MS;
+   let days = (at - before) / ONE_DAY;
    if days < options.silence {
       return;
    }
@@ -969,19 +888,8 @@ fn rendered_warning(id: u64) -> Option<Drawing> {
          return None;
       },
    };
-   Some(Drawing {
-      pieces: vec![Piece {
-         text,
-         color: Some(OPAQUE | AMBER),
-         symbols: Vec::new(),
-      }],
-      wash:   None,
-   })
+   Some(Drawing::words(text, OPAQUE | AMBER))
 }
-
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
 
 fn round_div(value: u64, by: u64) -> u64 {
    (value + by / 2) / by
@@ -994,10 +902,10 @@ fn fmt_short(ms: u64) -> String {
       format!("{}s", round_div(ms, 1000))
    } else if ms < HOUR_MS {
       format!("{}m", round_div(ms, 60_000))
-   } else if ms < DAY_MS {
+   } else if ms < ONE_DAY {
       format!("{}h", round_div(ms, HOUR_MS))
    } else {
-      format!("{}d", round_div(ms, DAY_MS))
+      format!("{}d", round_div(ms, ONE_DAY))
    }
 }
 
@@ -1045,20 +953,7 @@ fn fmt_date(at: u64) -> String {
    if at == 0 {
       return "\u{2014}".to_owned();
    }
-   let (year, month, day) = clock::civil(clock::day(at));
-   format!("{day:02} {} {year}", MONTHS[month])
-}
-
-fn thousands(value: u64) -> String {
-   let digits = value.to_string();
-   let mut out = String::new();
-   for (index, digit) in digits.chars().enumerate() {
-      if index > 0 && (digits.len() - index) % 3 == 0 {
-         out.push(',');
-      }
-      out.push(digit);
-   }
-   out
+   format!("{:0>11}", clock::short_date(at))
 }
 
 fn average(samples: &[u64]) -> u64 {
@@ -1151,15 +1046,7 @@ fn person_node(contact: &Contact, can_go_back: bool) -> Option<Node> {
       build::add(&bar, build::button(BACK, "\u{2190} Back", ButtonLook::Bare));
       column.put(&bar, None);
    }
-   let header = Node::new(
-      0,
-      &Part::Row(Stack {
-         gap:   Gap::Medium,
-         align: Align::Middle,
-         wraps: false,
-      }),
-   )
-   .ok()?;
+   let header = Node::new(0, &Part::Row(Stack::new(Gap::Medium, Align::Middle))).ok()?;
    build::add(&header, avatar(contact, 48));
    let identity = build::column(0, Gap::Tiny)?;
    build::add(&identity, build::text(name, Lettering::Title));
@@ -1169,7 +1056,7 @@ fn person_node(contact: &Contact, can_go_back: bool) -> Option<Node> {
       build::text(
          &format!(
             "{} messages \u{b7} since {}",
-            thousands(total),
+            wording::grouped(total, ","),
             fmt_date(contact.first_at)
          ),
          Lettering::Quiet,
@@ -1179,11 +1066,17 @@ fn person_node(contact: &Contact, can_go_back: bool) -> Option<Node> {
    column.put(&header, None);
 
    let (messages, tiles) = section("Messages", VIOLET)?;
-   tile(&tiles, "You sent", &thousands(contact.mine), None, VIOLET);
+   tile(
+      &tiles,
+      "You sent",
+      &wording::grouped(contact.mine, ","),
+      None,
+      VIOLET,
+   );
    tile(
       &tiles,
       &format!("{name} sent"),
-      &thousands(contact.theirs),
+      &wording::grouped(contact.theirs, ","),
       None,
       VIOLET,
    );
@@ -1192,7 +1085,7 @@ fn person_node(contact: &Contact, can_go_back: bool) -> Option<Node> {
       &tiles,
       "Active days",
       &days_word(active),
-      Some(&format!("{} in total", thousands(total))),
+      Some(&format!("{} in total", wording::grouped(total, ","))),
       VIOLET,
    );
    column.put(&messages, None);
@@ -1334,7 +1227,10 @@ fn picker_node(page: &mut Page) -> Option<Node> {
       build::add(&line, avatar(contact, 40));
       let words = build::column(0, Gap::Tiny)?;
       build::add(&words, build::text(&contact.name, Lettering::Title));
-      let mut summary = format!("{} messages", thousands(month_messages(contact)));
+      let mut summary = format!(
+         "{} messages",
+         wording::grouped(month_messages(contact), ",")
+      );
       let voice = contact.call_ms / 60_000;
       if voice > 0 {
          summary.push_str(&format!(" \u{b7} {voice}m voice"));
@@ -1397,7 +1293,7 @@ async fn dm_partner(channel: Option<u64>) -> Option<u64> {
    if let Some(contact) = contact_by_channel(channel) {
       return Some(contact.user);
    }
-   if channel_kind(channel).await != Some(1) {
+   if kind_of_channel(channel).await != Some(1) {
       return None;
    }
    partner_of(channel, app::me()?).await
@@ -1488,40 +1384,17 @@ fn button_label(contact: Option<&Contact>) -> String {
    parts.join(" \u{b7} ")
 }
 
-fn sync_button(channel: Option<u64>, in_dm: bool) {
-   if !in_dm {
-      BUTTON.set(None);
+fn match_button(channel: Option<u64>, in_dm: bool) {
+   let label = in_dm.then(|| button_label(channel.and_then(contact_by_channel).as_ref()));
+   if SHOWN_LABEL.with_borrow(|shown| *shown == label) {
       return;
    }
-   let label = button_label(channel.and_then(contact_by_channel).as_ref());
-   let look = build::face(
-      &label,
-      ButtonLook::Symbol,
-      Some(Icon::Drawn(STATS_ICON.to_owned())),
-   );
-   let updated = BUTTON.with_borrow_mut(|button| {
-      let button = button.as_mut()?;
-      if button.label != label {
-         let _ = button.node.change(&look);
-         button.label = label.clone();
-      }
-      Some(())
+   BUTTON.show(label.is_some(), || {
+      Button::new(label.clone().unwrap_or_default(), ButtonLook::Symbol)
+         .drawn(STATS_ICON)
+         .into()
    });
-   if updated.is_some() {
-      return;
-   }
-   let made = Node::new(CHAT_BUTTON, &look)
-      .and_then(|node| Ok((screen::place(Slot::ComposerActions, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         BUTTON.set(Some(ChatButton {
-            node,
-            _mounted: mounted,
-            label,
-         }));
-      },
-      Err(err) => app::note(&format!("no chat bar button: {}", err.name())),
-   }
+   SHOWN_LABEL.set(label);
 }
 
 async fn watch_chat() {
@@ -1533,14 +1406,14 @@ async fn watch_chat() {
       let channel = place.channel;
       let in_dm = match channel {
          Some(channel) => {
-            match channel_kind(channel).await {
+            match kind_of_channel(channel).await {
                Some(kind) => kind == 1,
                None => place.guild.is_none(),
             }
          },
          None => false,
       };
-      sync_button(channel, in_dm);
+      match_button(channel, in_dm);
       app::sleep(WATCH_EVERY_MS).await;
    }
 }
@@ -1556,7 +1429,7 @@ struct DmStats;
 )]
 impl Plugin for DmStats {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       OPTIONS.set(Some(load_options()));
       let all = Only::ALL;
       let mut hooks = vec![events::listen(
@@ -1566,7 +1439,7 @@ impl Plugin for DmStats {
       )?];
       for (hook, event) in [
          (HOOK_VOICE, events::Event::VoiceStateUpdate.name()),
-         (HOOK_CALL, events::Event::CallCreate.name()),
+         (ON_CALL, events::Event::CallCreate.name()),
          (HOOK_GUILD, events::Event::GuildCreate.name()),
          (HOOK_SUPPLEMENTAL, events::Event::ReadySupplemental.name()),
       ] {

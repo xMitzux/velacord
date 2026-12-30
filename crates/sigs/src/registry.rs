@@ -4,6 +4,7 @@ use std::{
       BTreeSet,
       HashMap,
    },
+   fmt,
    iter,
 };
 
@@ -30,15 +31,22 @@ const MESSAGES: &str = "MESSAGE_CREATE";
 const EDITS: &str = "MESSAGE_UPDATE";
 const SESSIONS: &str = "READY_SUPPLEMENTAL";
 
-#[derive(Debug, flub::Error)]
-pub enum Error {
-   #[error("no gateway table holds {holding}")]
-   NotFound { holding: &'static str },
-   #[error("{} gateway tables hold {holding}", .slots.len())]
-   Ambiguous {
-      holding: &'static str,
-      slots:   Vec<usize>,
-   },
+#[derive(Debug)]
+pub struct Error {
+   holding: &'static str,
+   slots:   Vec<usize>,
+}
+
+impl std::error::Error for Error {}
+
+impl fmt::Display for Error {
+   fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+      let Self { holding, slots } = self;
+      match slots.len() {
+         0 => write!(out, "{holding} isn't in any gateway table"),
+         count => write!(out, "{holding} is in {count} gateway tables"),
+      }
+   }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,43 +69,21 @@ pub struct EventRow {
 #[derive(Default)]
 pub struct EventTable {
    entries: Vec<EventRow>,
-   by_name: HashMap<String, EventNumber>,
+   by_name: HashMap<String, usize>,
 }
 
 impl EventTable {
    pub fn locate(image: &Image<'_>) -> Result<Self, Error> {
-      let tables = Tables { image, word: WORD };
-      let mut entries = tables.messages()?;
-      match tables.sessions() {
-         Ok(found) => {
-            for table in found {
-               merge(&mut entries, table);
-            }
-         },
-         Err(Error::NotFound { .. }) => {},
-         Err(err) => return Err(err),
-      }
-      let lists_edits = entries.iter().any(|entry| entry.name == EDITS);
-      for table in tables.edits() {
-         if !lists_edits {
-            entries.retain(|known| {
-               let mut same = table.iter().filter(|entry| entry.name == known.name);
-               same.all(|entry| entry.handler == known.handler)
-            });
-         }
-         merge(&mut entries, table);
-      }
-      Ok(Self::from_entries(entries))
+      Tables { image }.rows().map(Self::from_entries)
    }
 
    #[must_use]
    pub fn from_entries(entries: Vec<EventRow>) -> Self {
-      let ids = (0..).map(EventNumber);
-      let names = entries.iter().map(|entry| entry.name.clone());
-      Self {
-         by_name: names.zip(ids).collect(),
-         entries,
+      let mut by_name = HashMap::with_capacity(entries.len());
+      for (place, row) in entries.iter().enumerate() {
+         by_name.insert(row.name.clone(), place);
       }
+      Self { entries, by_name }
    }
 
    #[must_use]
@@ -107,19 +93,19 @@ impl EventTable {
 
    #[must_use]
    pub fn id(&self, name: &str) -> Option<EventNumber> {
-      self.by_name.get(name).copied()
+      Some(EventNumber(*self.by_name.get(name)?))
    }
 
    #[must_use]
    pub fn entry(&self, id: EventNumber) -> &EventRow {
-      &self.entries[id.index()]
+      &self.entries[id.0]
    }
 
    pub fn iter(&self) -> impl Iterator<Item = (EventNumber, &EventRow)> {
       (0..).map(EventNumber).zip(&self.entries)
    }
 
-   pub fn ok_word(&self, image: &Image<'_>, isa: Isa) -> Found<u64> {
+   pub fn word_for_ok(&self, image: &Image<'_>, isa: Isa) -> Found<u64> {
       let handlers = self.entries.iter().map(|entry| entry.handler);
       let handlers = handlers.collect::<BTreeSet<_>>();
       let functions = image.functions();
@@ -144,7 +130,7 @@ impl EventTable {
    }
 }
 
-fn merge(into: &mut Vec<EventRow>, table: Vec<EventRow>) {
+fn merge(into: &mut Vec<EventRow>, table: impl IntoIterator<Item = EventRow>) {
    for entry in table {
       let Some(known) = into.iter_mut().find(|known| known.name == entry.name) else {
          into.push(entry);
@@ -171,19 +157,41 @@ enum Domain {
    Plain,
 }
 
+impl Domain {
+   const fn list_at(self) -> usize {
+      match self {
+         Self::Numbered => 3 * WORD,
+         Self::Plain => 2 * WORD,
+      }
+   }
+}
+
 struct Tables<'img> {
    image: &'img Image<'img>,
-   word:  usize,
 }
 
 impl Tables<'_> {
-   const fn entry_size(&self) -> usize {
-      3 * self.word
+   fn rows(&self) -> Result<Vec<EventRow>, Error> {
+      let mut rows = self.messages()?;
+      merge(&mut rows, self.sessions()?);
+      let lists_edits = rows.iter().any(|row| row.name == EDITS);
+      for edits in self.edits() {
+         if !lists_edits {
+            rows.retain(|row| {
+               let moved = |edit: &EventRow| edit.name == row.name && edit.handler != row.handler;
+               !edits.iter().any(moved)
+            });
+         }
+         merge(&mut rows, edits);
+      }
+      Ok(rows)
    }
 
+   const ENTRY_SIZE: usize = 3 * WORD;
+
    fn pair(&self, at: usize) -> Option<(usize, usize)> {
-      let first = self.image.read_usize(at)?;
-      Some((first, self.image.read_usize(at + self.word)?))
+      let first = self.image.one_word_from(at)?;
+      Some((first, self.image.one_word_from(at + WORD)?))
    }
 
    fn name(&self, at: usize, is_letter: impl Fn(&u8) -> bool) -> Option<String> {
@@ -199,7 +207,7 @@ impl Tables<'_> {
    }
 
    fn handler(&self, slot: usize) -> Option<usize> {
-      let handler = self.image.read_usize(slot + 2 * self.word)?;
+      let handler = self.image.one_word_from(slot + 2 * WORD)?;
       self.image.is_function(handler).then_some(handler)
    }
 
@@ -212,20 +220,20 @@ impl Tables<'_> {
    }
 
    fn first_entry(&self, slot: usize) -> usize {
-      first_of_run(slot, self.entry_size(), |slot| self.entry(slot).is_some())
+      first_of_run(slot, Self::ENTRY_SIZE, |slot| self.entry(slot).is_some())
    }
 
    fn table(&self, slot: usize) -> Vec<EventRow> {
-      let slots = (self.first_entry(slot)..).step_by(self.entry_size());
+      let slots = (self.first_entry(slot)..).step_by(Self::ENTRY_SIZE);
       slots.map_while(|slot| self.entry(slot)).collect()
    }
 
    fn naming(&self, event: &'static str) -> impl Iterator<Item = BTreeSet<usize>> {
-      let texts = self.image.find_bytes_iter(event.as_bytes());
+      let texts = self.image.each_match(event.as_bytes());
       texts.map(|text| {
-         let slots = self.image.pointers_to(text).into_iter();
+         let slots = self.image.words_leading_to(text).into_iter();
          let slots = slots.filter(|&slot| {
-            self.image.read_usize(slot + self.word) == Some(event.len())
+            self.image.one_word_from(slot + WORD) == Some(event.len())
                && self.handler(slot).is_some()
          });
          slots.collect()
@@ -234,30 +242,30 @@ impl Tables<'_> {
 
    fn messages(&self) -> Result<Vec<EventRow>, Error> {
       let slots = self.naming(MESSAGES).find(|slots| !slots.is_empty());
-      let slots = slots.ok_or(Error::NotFound { holding: MESSAGES })?;
+      let slots = slots.unwrap_or_default();
       let domains = slots.iter().map(|&slot| {
          let first = self.first_entry(slot);
          self.domains_with(first, Domain::Numbered)
       });
-      if let Some(domains) = domains.collect::<Option<Vec<_>>>() {
+      let domains = domains.collect::<Option<Vec<_>>>();
+      if let Some(domains) = domains.filter(|domains| !domains.is_empty()) {
          let mut entries = Vec::new();
-         for table in domains {
-            merge(&mut entries, table);
-         }
+         merge(&mut entries, domains.into_iter().flatten());
          return Ok(entries);
       }
-      match Vec::from_iter(slots)[..] {
+      let slots = Vec::from_iter(slots);
+      match slots[..] {
          [slot] => Ok(self.table(slot)),
-         ref slots => {
-            Err(Error::Ambiguous {
+         _ => {
+            Err(Error {
                holding: MESSAGES,
-               slots:   slots.to_vec(),
+               slots,
             })
          },
       }
    }
 
-   fn sessions(&self) -> Result<Vec<Vec<EventRow>>, Error> {
+   fn sessions(&self) -> Result<Vec<EventRow>, Error> {
       let tables = self.naming(SESSIONS).map(|slots| {
          let tables = slots.into_iter().map(|slot| (slot, self.table(slot)));
          tables
@@ -267,17 +275,17 @@ impl Tables<'_> {
       let mut tables = tables.filter(|tables| !tables.is_empty());
       let mut tables = tables.next().unwrap_or_default().into_iter();
       let Some((slot, table)) = tables.next() else {
-         return Err(Error::NotFound { holding: SESSIONS });
+         return Ok(Vec::new());
       };
       if !tables.as_slice().is_empty() {
          let others = tables.map(|(slot, _)| slot);
-         return Err(Error::Ambiguous {
+         return Err(Error {
             holding: SESSIONS,
             slots:   iter::once(slot).chain(others).collect(),
          });
       }
-      let whole = self.session_domains(&table);
-      Ok(iter::once(table).chain(whole).collect())
+      let whole = self.session_domains(&table).unwrap_or_default();
+      Ok(table.into_iter().chain(whole).collect())
    }
 
    fn session_domains(&self, table: &[EventRow]) -> Option<Vec<EventRow>> {
@@ -297,35 +305,28 @@ impl Tables<'_> {
       slots.into_iter().map(|slot| self.table(slot))
    }
 
-   const fn list_at(&self, domain: Domain) -> usize {
-      match domain {
-         Domain::Numbered => 3 * self.word,
-         Domain::Plain => 2 * self.word,
-      }
-   }
-
    fn domain(&self, at: usize, domain: Domain) -> Option<Vec<EventRow>> {
       const LARGEST_NUMBER: usize = 1024;
       const MOST_ENTRIES: usize = 256;
       self.name(at, u8::is_ascii_lowercase)?;
       if matches!(domain, Domain::Numbered)
-         && self.image.read_usize(at + 2 * self.word)? > LARGEST_NUMBER
+         && self.image.one_word_from(at + 2 * WORD)? > LARGEST_NUMBER
       {
          return None;
       }
-      let (list, len) = self.pair(at + self.list_at(domain))?;
-      if len > MOST_ENTRIES || !list.is_multiple_of(self.word) {
+      let (list, len) = self.pair(at + domain.list_at())?;
+      if len > MOST_ENTRIES || !list.is_multiple_of(WORD) {
          return None;
       }
-      let entries = (0..len).map(|index| self.entry(list + index * self.entry_size()));
+      let entries = (0..len).map(|index| self.entry(list + index * Self::ENTRY_SIZE));
       entries.collect()
    }
 
    fn domains_with(&self, list: usize, kind: Domain) -> Option<Vec<EventRow>> {
-      let list_at = self.list_at(kind);
-      let size = list_at + 2 * self.word;
+      let list_at = kind.list_at();
+      let size = list_at + 2 * WORD;
       let is_domain = |at: usize| self.domain(at, kind).is_some();
-      let naming = self.image.pointers_to(list).into_iter();
+      let naming = self.image.words_leading_to(list).into_iter();
       let holding = naming.filter_map(|slot| slot.checked_sub(list_at));
       let holding = holding.filter(|&at| is_domain(at));
       let firsts = holding.map(|at| first_of_run(at, size, is_domain));

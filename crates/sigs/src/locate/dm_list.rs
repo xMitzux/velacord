@@ -2,14 +2,14 @@ use crate::{
    Found,
    index::{
       CodeMap,
-      Op,
-      flow,
+      Func,
+      passes,
    },
-   one,
+   pick::Pick,
 };
 
 const SOURCE: &str = "sidebar/dms.rs";
-const LOOKUP_MOST: usize = 0x200;
+const LOOKUP_LIMIT: usize = 0x200;
 const CHANNELS_READERS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24,61 +24,38 @@ pub fn dm_list(ix: &CodeMap<'_>) -> Found<DmList> {
    if drawn.is_empty() {
       return Err(format!("nothing is built in {SOURCE}"));
    }
-   let inside = drawn.iter().map(|func| func.start).collect::<Vec<usize>>();
-   let mut found = Vec::new();
-   for row in drawn.iter() {
-      let calls = row.calls();
-      let mut seen = Vec::new();
-      for &lookup in &calls {
-         if inside.contains(&lookup) || seen.contains(&lookup) {
-            continue;
+   let found = drawn.iter().flat_map(|row| {
+      let calls = row.calls().into_iter();
+      let calls = calls.filter(|&callee| !drawn.starts_with(callee)).settled();
+      let is_reader = |channels: &usize| {
+         let func = ix.func(*channels);
+         func.is_ok_and(|func| func.callers().len() <= CHANNELS_READERS)
+      };
+      let channels_of = |&lookup: &usize| {
+         let func = ix.func(lookup).ok()?;
+         if func.size() > LOOKUP_LIMIT || func.callers().len() != 1 {
+            return None;
          }
-         seen.push(lookup);
-         let Ok(func) = ix.func(lookup) else {
-            continue;
-         };
-         if func.size() > LOOKUP_MOST || func.callers().len() != 1 {
-            continue;
-         }
-         let mut inner = func.calls();
-         crate::distinct(&mut inner);
-         inner.retain(|channels| {
-            calls.contains(channels)
-               && !inside.contains(channels)
-               && ix
-                  .func(*channels)
-                  .is_ok_and(|func| func.callers().len() <= CHANNELS_READERS)
-         });
-         if let [channels] = inner[..]
-            && passes_index(ix, row.start, lookup)
-         {
-            found.push(DmList {
-               row: row.start,
-               lookup,
-               channels,
-            });
-         }
-      }
-   }
-   found.sort_unstable_by_key(|found| (found.row, found.lookup));
-   found.dedup();
-   let found = one("the DM list's row and its channel lookup", &found)?;
-   crate::locate::entry_hookable(ix, found.row)?;
-   Ok(found)
+         let inner = func
+            .calls()
+            .into_iter()
+            .filter(|inner| calls.contains(inner));
+         let channels = inner.filter(is_reader).settled().into_iter().lone()?;
+         passes_index(ix, row, lookup).then_some((row.start, lookup, channels))
+      };
+      calls.iter().filter_map(channels_of).collect::<Vec<_>>()
+   });
+   let (row, lookup, channels) = found.agreed("the DM list's row and its channel lookup")?;
+   crate::locate::check_entry_for_hook(ix, row)?;
+   Ok(DmList {
+      row,
+      lookup,
+      channels,
+   })
 }
 
-fn passes_index(ix: &CodeMap<'_>, row: usize, lookup: usize) -> bool {
-   let (Some(index), Some(wanted)) = (ix.isa.slot_arg(2), ix.isa.arg(2)) else {
-      return false;
-   };
-   let Ok(func) = ix.func(row) else {
-      return false;
-   };
-   let mut passed = false;
-   flow::follow(ix.isa, &func.flat_steps(), index, |step, holds| {
-      if step.op == Op::Call(lookup) && holds(wanted) {
-         passed = true;
-      }
-   });
-   passed
+fn passes_index(ix: &CodeMap<'_>, row: &Func<'_>, lookup: usize) -> bool {
+   let [_, _, wanted] = ix.isa.first_args();
+   let index = ix.isa.slot_arg(2);
+   index.is_some_and(|index| passes(ix.isa, &row.plain_steps(), index, lookup, wanted))
 }

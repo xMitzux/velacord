@@ -21,17 +21,17 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 
 ## Features
 
-- **413 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
+- **414 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
 - **Shield:** warnings for scam messages, phishing links, fake invites and dangerous files, right in your chats.
 - **Privacy tools:** QuickBlur (blur anything on screen with one key), Secret Leak Guard (asks before you send a password, token, email address or PayPal account), StreamProof, Hidden Chats, FakeLive and more.
 - **Theme Studio:** your own colors, pictures and font. Drag the server bar, lists, panel and chat where you want them, also to the bottom or the middle. Type /theme, every change shows right away. Your pictures and themes stay on your PC until you save a theme as a file and send it to someone.
 - **Fonts and emojis:** add any font from Google Fonts with its name or link (Font Changer), and show Discord's emojis in the Apple style (Emoji Style). Both download only when you ask, straight from Google Fonts or jsDelivr, and keep the files on your PC. Windows only for now.
 - **Less memory:** on Windows, Velacord hands memory Discord isn't using back to Windows, also during a call. If you like, limit how often Discord draws, for example to 30 FPS while a game is in front. Both are in Velacord's settings under "Performance".
 - **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for, and the note in the catalog tells you what a plugin sends or keeps before you install it.
-- **Open source:** the core, the plugin interface, the kit for writing plugins and all 413 plugins are in this repository.
+- **Open source:** the core, the plugin interface, the kit for writing plugins and all 414 plugins are in this repository.
 - **Write your own:** plugins are written in Rust. See [Write a plugin](https://velacord.dev/write-a-plugin/).
 - **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins. What Velacord changes in Windows is in the [FAQ](#faq).
-- **Automatic updates:** every downloaded file is checked against a published checksum before it is used. Inside Discord and in the Windows launcher, Velacord also checks the signature of the update list. The start scripts for macOS and Linux don't check the signature yet.
+- **Automatic updates:** press "What's new" under **Updater** in Discord's settings to read what an update changes before you install it. Every downloaded file is checked against a published checksum before it is used. Inside Discord and in the Windows launcher, Velacord also checks the signature of the update list. The start scripts for macOS and Linux don't check the signature yet.
 
 ## Download
 
@@ -54,7 +54,7 @@ The code is right here. Plugins run in a sandbox with the permissions listed on 
 It comes with the Global Badges plugin and is off until you turn it on. Velacord asks you once, and your ID is only sent after you say yes. If you turn on "Velacord User badge" in its settings, velacord.dev keeps your Discord ID until 7 days after you last used Velacord and a short hash of your IP address for one day. Turning the setting off deletes your ID there. While Global Badges is on, the IDs of people on your screen are looked up on velacord.dev to show their badges.
 
 **Can I get banned for using it?**
-Using any client mod is against Discord's Terms of Service. No bans for using Velacord have been reported so far, but use it at your own risk.
+Using any client mod is against Discord's Terms of Service. No bans for using Velacord have been reported so far, but use it at your own risk. Plugins with a higher risk, like Quest Completer, say so in red in the catalog and on their page.
 
 **Why does my antivirus warn me?**
 The files are not code-signed yet, so Windows SmartScreen or an antivirus may flag them. You can build Velacord yourself from this repository.
@@ -65,14 +65,17 @@ On Windows in `%LOCALAPPDATA%\VelacordData`, one folder for Discord, PTB and Can
 **What does it change in Windows?**
 Discord's own files stay as they are. Velacord adds its own shortcuts to your desktop and Start menu, and it takes over two entries that belong to Discord, so Discord opens with Velacord there too:
 
-- **Start with Windows:** if Discord starts with Windows, it starts through Velacord. If you turned on "Start Velacord on login", Discord's own entry is removed, so Discord doesn't start twice.
+- **Start with Windows:** if Discord starts with Windows, it starts through Velacord. If you turned on "Open with your computer", Discord's own entry is removed, so Discord doesn't start twice.
 - **Links:** `discord://` links, like invites you open from your browser, go through Velacord.
 
 If your Discord is too old for Velacord, you get a "Download" button. Press it and Velacord gets the newer version from Discord's own servers and puts it into Discord's folder at the next restart. It doesn't change anything in it.
 
 If you have the older Discord Phoenix app, its shortcuts open Velacord too. Uninstalling gives the entries back to Discord. Only an entry that was removed doesn't come back by itself, turn it on again in Discord's settings.
 
-**How do I uninstall it?**
+**How do I remove a plugin?**
+Open Discord's settings, go to **Plugins**, press the gear on the plugin and then **Uninstall**. Only this plugin is removed. Your settings for it stay on your computer, and you can get it back from the Plugin Catalog any time.
+
+**How do I uninstall Velacord?**
 Open Discord's settings, go to **Velacord** and press **Uninstall** at the bottom. You are asked first, and you choose if your Velacord settings are deleted too. Discord closes, and Discord itself and your login stay. If you delete your settings, fonts you added with Font Changer are removed from Windows too.
 
 Three things to do first:

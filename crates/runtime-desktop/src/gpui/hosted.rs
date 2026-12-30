@@ -7,8 +7,8 @@ use phoenix_sigs::locate::{
    hosted::{
       Chooser,
       badge::{
-         TextBadge,
-         text_badge,
+         BadgeWithText,
+         badge_with_text,
       },
       checkbox::{
          self,
@@ -25,11 +25,11 @@ use phoenix_sigs::locate::{
       segmented,
       slider::{
          self,
-         MARK_LABEL,
-         MARK_SIZE,
-         MARK_VALUE,
+         LABEL_OF_MARK,
+         MARK_EDGE,
+         ShapeOfState,
          Slider,
-         StateLayout,
+         VALUE_OF_MARK,
       },
    },
    parts::NamedId,
@@ -38,8 +38,8 @@ use phoenix_sigs::locate::{
 use super::{
    raw::{
       ClosureTable,
-      ElementIdBuf,
       Handler,
+      IdSpace,
       RawElement,
       TextRef,
       intern_str,
@@ -54,7 +54,7 @@ use super::{
       Make2,
       Make3,
       Widget,
-      host_alloc,
+      discords_alloc,
       toolkit,
    },
 };
@@ -72,7 +72,7 @@ type NewProgress =
    unsafe extern "C" fn(*mut Raw, Text, usize, *mut TextRef, *const c_void) -> *mut Raw;
 type NewCheckbox = unsafe extern "C" fn(*mut Raw, Text, usize, *mut TextRef, bool) -> *mut Raw;
 type NewSegment = unsafe extern "C" fn(*mut u8, Text, usize, Text, usize) -> *mut u8;
-type NewSliderState = unsafe extern "C" fn(*mut c_void, *mut c_void, *const f32) -> *mut c_void;
+type FreshSlider = unsafe extern "C" fn(*mut c_void, *mut c_void, *const f32) -> *mut c_void;
 
 const WORD: usize = align_of::<usize>();
 
@@ -80,7 +80,7 @@ static SEGMENTED: OnceLock<Chooser> = OnceLock::new();
 static PROGRESS: OnceLock<Progress> = OnceLock::new();
 static RADIO: OnceLock<Radio> = OnceLock::new();
 static CHECKBOX: OnceLock<Checkbox> = OnceLock::new();
-static BADGE: OnceLock<TextBadge> = OnceLock::new();
+static BADGE: OnceLock<BadgeWithText> = OnceLock::new();
 static SLIDER: OnceLock<Slider> = OnceLock::new();
 
 fn chooser_calls(chooser: &mut Chooser) -> Vec<&mut usize> {
@@ -112,8 +112,8 @@ pub fn locate(ix: &LazyMap<'_>) {
    );
    let radio = get("hosted::radio", || radio::radio(ix)).and_then(|found| {
       let id = found.as_ref().map_or(0, |found| found.id_bytes);
-      if id > size_of::<ElementIdBuf>() {
-         return Err(format!("RadioGroup takes a {id:#x}-byte ElementId"));
+      if id > size_of::<IdSpace>() {
+         return Err(format!("a RadioGroup wants an ElementId of {id:#x} bytes"));
       }
       Ok(found)
    });
@@ -137,10 +137,10 @@ pub fn locate(ix: &LazyMap<'_>) {
    Widget {
       name:     "TextBadge",
       without:  WITHOUT,
-      size:     |found: &TextBadge| found.element.bytes,
+      size:     |found: &BadgeWithText| found.element.bytes,
       builders: |found| found.element.calls().into(),
    }
-   .keep(&BADGE, get("hosted::badge", || text_badge(ix)));
+   .keep(&BADGE, get("hosted::badge", || badge_with_text(ix)));
    Widget {
       name:     "Slider",
       without:  WITHOUT,
@@ -153,27 +153,27 @@ pub fn locate(ix: &LazyMap<'_>) {
    .keep(&SLIDER, get("hosted::slider", || slider::slider(ix)));
 }
 
-pub fn has_segmented() -> bool {
+pub fn can_draw_segments() -> bool {
    SEGMENTED.get().is_some()
 }
 
-pub fn has_progress() -> bool {
+pub fn can_draw_progress() -> bool {
    PROGRESS.get().is_some()
 }
 
-pub fn has_radio() -> bool {
+pub fn can_draw_radio() -> bool {
    RADIO.get().is_some()
 }
 
-pub fn has_checkbox() -> bool {
+pub fn can_draw_checkbox() -> bool {
    CHECKBOX.get().is_some()
 }
 
-pub fn has_badge() -> bool {
+pub fn can_draw_badge() -> bool {
    BADGE.get().is_some()
 }
 
-pub fn has_slider() -> bool {
+pub fn can_draw_slider() -> bool {
    SLIDER.get().is_some()
 }
 
@@ -185,7 +185,7 @@ fn list_of<T>(
    if items.is_empty() {
       return Some(Parts::empty(WORD));
    }
-   let block = host_alloc(items.len().checked_mul(bytes)?, WORD)?;
+   let block = discords_alloc(items.len().checked_mul(bytes)?, WORD)?;
    for (at, item) in items.iter().enumerate() {
       write(block.wrapping_add(at * bytes), at, item)?;
    }
@@ -233,7 +233,7 @@ pub fn radio(
    value: u64,
 ) -> Option<RawElement> {
    let (kit, found) = (toolkit()?, RADIO.get()?);
-   let new: Make1<Raw, *mut ElementIdBuf> = function_at(found.chooser.element.make);
+   let new: Make1<Raw, *mut IdSpace> = function_at(found.chooser.element.make);
    let new_option: Make2<u8, *mut Parts, *mut Parts> = function_at(found.chooser.option.make);
    let choose: Make2<Raw, *mut Raw, *mut Parts> = function_at(found.chooser.choose);
    let options = list_of(labels, found.chooser.option.bytes, |place, at, label| {
@@ -242,7 +242,7 @@ pub fn radio(
       unsafe { new_option(place, &raw mut key, &raw mut label) };
       Some(())
    })?;
-   let mut id = ElementIdBuf::zeroed();
+   let mut id = IdSpace::zeroed();
    let NamedId {
       id: at,
       name: name_at,
@@ -306,17 +306,16 @@ pub fn progress(id: &str, value: f32, label: &str) -> Option<RawElement> {
    Some(finished(kit, found.element.finish, control))
 }
 
-pub fn slider_state() -> Option<StateLayout> {
+pub fn slider_parts() -> Option<ShapeOfState> {
    SLIDER.get().map(|found| found.state.places)
 }
 
-pub unsafe fn new_slider_state(out: *mut c_void, app: *mut c_void, value: f32) -> bool {
-   let Some(found) = SLIDER.get() else {
-      return false;
-   };
-   let new: NewSliderState = function_at(found.state.make);
-   unsafe { new(out, app, &raw const value) };
-   true
+pub unsafe fn fresh_slider(out: *mut c_void, app: *mut c_void, value: f32) -> bool {
+   let made = SLIDER.get().map(|found| {
+      let new: FreshSlider = function_at(found.state.make);
+      unsafe { new(out, app, &raw const value) }
+   });
+   made.is_some()
 }
 
 pub unsafe fn slider(
@@ -327,8 +326,8 @@ pub unsafe fn slider(
    const NO_LABEL: u8 = 0xFF;
    let (kit, found) = (toolkit()?, SLIDER.get()?);
    let new: Make3<Raw, Text, usize, *const c_void> = function_at(found.element.make);
-   let ticks = list_of(marks, MARK_SIZE, |place, _, &(value, label)| {
-      let at = place.wrapping_add(MARK_LABEL);
+   let ticks = list_of(marks, MARK_EDGE, |place, _, &(value, label)| {
+      let at = place.wrapping_add(LABEL_OF_MARK);
       unsafe {
          match label {
             Some(label) => {
@@ -338,7 +337,7 @@ pub unsafe fn slider(
             None => at.write(NO_LABEL),
          }
          place
-            .wrapping_add(MARK_VALUE)
+            .wrapping_add(VALUE_OF_MARK)
             .cast::<f32>()
             .write_unaligned(value);
       }

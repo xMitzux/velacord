@@ -1,44 +1,26 @@
-mod clock;
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      VecDeque,
-   },
-};
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Spot,
    Tree,
    Trouble,
-   app::{
-      self,
-      Level,
-   },
+   app,
    build,
+   clock,
    data::mark,
    marks::{
-      self,
       Drawing,
-      Marker,
-      Piece,
+      Notes,
       Place,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -57,13 +39,11 @@ use velacord_sdk::{
 const ROW: u32 = 1;
 const CLOSE: u32 = 2;
 const OPEN: u32 = 3;
-const COPY_LINK: u32 = 4;
+const COPY_ITS_LINK: u32 = 4;
 const LONGEST_TEXT: usize = 300;
 const FORWARD: u64 = 1;
 const NOTE: u32 = 5;
 const MUTED: u32 = 0xFF80_848E;
-const MAX_REMEMBERED: usize = 2000;
-
 struct Reference {
    guild:   Option<u64>,
    channel: Option<u64>,
@@ -77,11 +57,11 @@ struct Snapshot {
 }
 
 struct Origin {
-   guild_name:   Option<String>,
-   channel_name: Option<String>,
-   channel_kind: Option<i64>,
-   key_guild:    Option<u64>,
-   known:        bool,
+   how_server_is_called: Option<String>,
+   name_of_channel:      Option<String>,
+   kind_of_channel:      Option<i64>,
+   key_guild:            Option<u64>,
+   known:                bool,
 }
 
 struct Target {
@@ -96,45 +76,13 @@ struct Shown {
    target:   Option<Target>,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static NOTES: RefCell<Notes> = RefCell::new(Notes::default());
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   NOTES: Notes<String>;
 }
 
-#[derive(Default)]
-struct Notes {
-   found: HashMap<u64, Option<String>>,
-   order: VecDeque<u64>,
-}
-
-impl Notes {
-   fn remember(&mut self, id: u64, note: Option<String>) {
-      if self.found.insert(id, note).is_none() {
-         self.order.push_back(id);
-      }
-      while self.order.len() > MAX_REMEMBERED {
-         if let Some(old) = self.order.pop_front() {
-            self.found.remove(&old);
-         }
-      }
-   }
-}
-
-fn snowflake_of(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
-}
-
-fn field_id(value: &Tree, key: &str) -> Option<u64> {
-   value.field(key).as_ref().and_then(snowflake_of)
-}
-
-fn word(value: &Tree, key: &str) -> Option<String> {
-   value
-      .field(key)
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.trim().is_empty())
+fn id_in_field(value: &Tree, key: &str) -> Option<u64> {
+   value.field(key).as_ref().and_then(Tree::as_id)
 }
 
 fn shortened(text: &str) -> String {
@@ -151,9 +99,9 @@ fn reference_of(json: &Tree) -> Option<Reference> {
       return None;
    }
    Some(Reference {
-      guild:   field_id(&reference, "guild_id"),
-      channel: field_id(&reference, "channel_id"),
-      message: field_id(&reference, "message_id"),
+      guild:   id_in_field(&reference, "guild_id"),
+      channel: id_in_field(&reference, "channel_id"),
+      message: id_in_field(&reference, "message_id"),
    })
 }
 
@@ -188,7 +136,9 @@ fn snapshot_of(message: &Message) -> Option<Snapshot> {
    {
       let author = inner.text("author/username").or_else(|| {
          let author = inner.at("author")?;
-         word(&author, "global_name").or_else(|| word(&author, "username"))
+         author
+            .word("global_name")
+            .or_else(|| author.word("username"))
       });
       return Some(Snapshot {
          text: shortened(&inner.content().unwrap_or_default()),
@@ -199,81 +149,60 @@ fn snapshot_of(message: &Message) -> Option<Snapshot> {
    let snapshots = message.at("message_snapshots")?;
    let first = snapshots.items().into_iter().next()?;
    let inner = first.at("message")?;
-   let author = inner
-      .at("author")
-      .and_then(|author| word(&author, "global_name").or_else(|| word(&author, "username")));
+   let author = inner.at("author").and_then(|author| {
+      author
+         .word("global_name")
+         .or_else(|| author.word("username"))
+   });
    Some(Snapshot {
-      text: shortened(&word(&inner, "content").unwrap_or_default()),
+      text: shortened(&inner.word("content").unwrap_or_default()),
       extras: extras_of(&inner),
       author,
    })
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Number(_) | Cell::Nothing => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(found) => found.rows.into_iter().next().unwrap_or_default(),
-      Err(err) => {
-         app::log(Level::Debug, &format!("forward-origin: cache: {err}"));
-         Vec::new()
-      },
-   }
-}
-
 async fn locate(reference: &Reference) -> Origin {
    let mut place = Origin {
-      guild_name:   None,
-      channel_name: None,
-      channel_kind: None,
-      key_guild:    None,
-      known:        false,
+      how_server_is_called: None,
+      name_of_channel:      None,
+      kind_of_channel:      None,
+      key_guild:            None,
+      known:                false,
    };
    if let Some(channel) = reference.channel {
-      let row = first_row(
-         "SELECT k, json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.type') \
-          FROM channels WHERE k LIKE ? LIMIT 1",
-         vec![format!("%:{channel:020}")],
-      )
+      let row = past::first("SELECT k, json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.type') \
+          FROM channels WHERE k LIKE ? LIMIT 1", vec![format!("%:{channel:020}")])
       .await;
-      if let Some(key) = cell_text(row.first()) {
+      if let Some(key) = row.text(0) {
          place.known = true;
          place.key_guild = key
             .split_once(':')
             .and_then(|(guild, _)| guild.parse::<u64>().ok())
             .filter(|guild| *guild != 0);
-         place.channel_name = cell_text(row.get(1));
-         place.channel_kind = cell_text(row.get(2)).and_then(|kind| kind.parse().ok());
+         place.name_of_channel = row.text(1);
+         place.kind_of_channel = row.number(2);
       }
    }
    if let Some(guild) = reference.guild.or(place.key_guild) {
-      let row = first_row(
+      let row = past::first(
          "SELECT coalesce(json_extract(CAST(v AS TEXT), '$.properties.name'), \
           json_extract(CAST(v AS TEXT), '$.name')) FROM guilds WHERE k = ? LIMIT 1",
          vec![format!("{guild:020}")],
       )
       .await;
-      place.guild_name = cell_text(row.first());
+      place.how_server_is_called = row.text(0);
    }
    place
 }
 
 fn where_line(reference: &Reference, place: &Origin) -> String {
    if reference.guild.or(place.key_guild).is_some() {
-      return place.guild_name.as_ref().map_or_else(
+      return place.how_server_is_called.as_ref().map_or_else(
          || "A server you are not in".to_owned(),
          |name| format!("Server: {name}"),
       );
    }
-   match place.channel_kind {
+   match place.kind_of_channel {
       Some(1) => "A direct message".to_owned(),
       Some(3) => "A group chat".to_owned(),
       _ if place.known => "A private chat".to_owned(),
@@ -282,16 +211,13 @@ fn where_line(reference: &Reference, place: &Origin) -> String {
 }
 
 fn channel_line(reference: &Reference, place: &Origin) -> Option<String> {
-   if reference.guild.or(place.key_guild).is_none() {
-      return place
-         .channel_name
-         .as_ref()
-         .map(|name| format!("Chat: {name}"));
+   let is_on_that_server = reference.guild.or(place.key_guild).is_some();
+   match (&place.name_of_channel, is_on_that_server) {
+      (Some(name), true) => Some(format!("Channel: #{name}")),
+      (Some(name), false) => Some(format!("Chat: {name}")),
+      (None, true) => Some("Channel: not visible to you".to_owned()),
+      (None, false) => None,
    }
-   Some(place.channel_name.as_ref().map_or_else(
-      || "Channel: not visible to you".to_owned(),
-      |name| format!("Channel: #{name}"),
-   ))
 }
 
 fn open_button(enabled: bool) -> Option<Node> {
@@ -302,13 +228,7 @@ fn open_button(enabled: bool) -> Option<Node> {
    };
    Node::new(
       OPEN,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     ButtonLook::Main,
-         active:   false,
-         disabled: !enabled,
-      }),
+      &Part::from(Button::new(label, ButtonLook::Main).locked(!enabled)),
    )
    .ok()
 }
@@ -331,20 +251,20 @@ fn show(
 ) -> Option<()> {
    let root = build::column(0, Gap::Medium)?;
    let stats = build::row(0, Gap::Small)?;
-   let forwarded_at = clock::snowflake_ms(forward_id);
+   let forwarded_at = clock::made(forward_id);
    if let Some(original) = reference.message {
-      let written_at = clock::snowflake_ms(original);
+      let written_at = clock::made(original);
       build::add(
          &stats,
-         build::stat("Written", &clock::full(written_at), None, None),
+         build::stat("Written", &clock::long_stamp(written_at), None, None),
       );
       let gap = forwarded_at.saturating_sub(written_at);
-      let later = format!("{} later", clock::span(gap));
+      let later = format!("{} later", clock::words(gap));
       build::add(
          &stats,
          build::stat(
             "Forwarded",
-            &clock::full(forwarded_at),
+            &clock::long_stamp(forwarded_at),
             Some(later.as_str()),
             None,
          ),
@@ -352,7 +272,7 @@ fn show(
    } else {
       build::add(
          &stats,
-         build::stat("Forwarded", &clock::full(forwarded_at), None, None),
+         build::stat("Forwarded", &clock::long_stamp(forwarded_at), None, None),
       );
    }
    build::add(&root, Some(stats));
@@ -402,7 +322,7 @@ fn show(
    if target.is_some() {
       build::add(
          &footer,
-         build::button(COPY_LINK, "Copy link to original", ButtonLook::Second),
+         build::button(COPY_ITS_LINK, "Copy link to original", ButtonLook::Second),
       );
    }
    build::add(&footer, open_button(place.known && target.is_some()));
@@ -449,24 +369,24 @@ fn open_original() {
    }
 }
 
-fn source_text(reference: &Reference, place: &Origin) -> String {
+fn words_of_source(reference: &Reference, place: &Origin) -> String {
    if reference.guild.or(place.key_guild).is_some() {
-      return match (&place.channel_name, &place.guild_name) {
+      return match (&place.name_of_channel, &place.how_server_is_called) {
          (Some(channel), Some(guild)) => format!("#{channel} in {guild}"),
          (None, Some(guild)) => format!("a channel in {guild} you can't see"),
          (Some(channel), None) => format!("#{channel}"),
          (None, None) => "a server you are not in".to_owned(),
       };
    }
-   match place.channel_kind {
+   match place.kind_of_channel {
       Some(1) => {
-         place.channel_name.as_ref().map_or_else(
+         place.name_of_channel.as_ref().map_or_else(
             || "a direct message".to_owned(),
             |name| format!("a direct message with {name}"),
          )
       },
       Some(3) => {
-         place.channel_name.as_ref().map_or_else(
+         place.name_of_channel.as_ref().map_or_else(
             || "a group chat".to_owned(),
             |name| format!("the group chat {name}"),
          )
@@ -482,29 +402,20 @@ async fn note_for(message: &Message) -> Option<String> {
    }
    let reference = reference_of(message)?;
    let place = locate(&reference).await;
-   let mut text = format!("Forwarded from {}", source_text(&reference, &place));
+   let mut text = format!("Forwarded from {}", words_of_source(&reference, &place));
    if let (Some(original), Some(forward)) = (reference.message, message.id("id")) {
-      let gap = clock::snowflake_ms(forward).saturating_sub(clock::snowflake_ms(original));
+      let gap = clock::made(forward).saturating_sub(clock::made(original));
       if gap >= 3_600_000 {
-         text.push_str(&format!(" \u{b7} written {} earlier", clock::span(gap)));
+         text.push_str(&format!(" \u{b7} written {} earlier", clock::words(gap)));
       }
    }
    Some(text)
 }
 
-async fn look_up(id: u64) {
-   let note = match past::message(id).await {
-      Some(message) => note_for(&message).await,
-      None => None,
-   };
-   let shown = note.is_some();
-   NOTES.with_borrow_mut(|notes| notes.remember(id, note));
-   if shown {
-      DECORATOR.with_borrow(|decorator| {
-         if let Some(decorator) = decorator {
-            decorator.refresh(Some(id));
-         }
-      });
+async fn search_for(id: u64) {
+   if let Some(message) = past::message(id).await {
+      let note = note_for(&message).await;
+      NOTES.with_borrow_mut(|notes| notes.set(id, note));
    }
 }
 
@@ -518,47 +429,24 @@ struct ForwardOrigin;
 )]
 impl Plugin for ForwardOrigin {
    async fn start() -> Result<(), String> {
-      let action = menus::add(ROW, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Where was this forwarded from".to_owned(),
-            icon:   Some(Icon::Named("CircleInformation".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
-      if let Ok(decorator) = marks::add(NOTE, Place::MessageContent, 0) {
-         DECORATOR.set(Some(decorator));
-      }
+      menus::keep(
+         ROW,
+         Menu::Message,
+         Row::new("Where was this forwarded from", "CircleInformation").asking(),
+      )?;
+      NOTES
+         .with_borrow_mut(|notes| notes.draws_at(NOTE, Place::MessageContent, 0))
+         .offer("no line under messages");
       Ok(())
    }
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
-      let text = NOTES.with_borrow_mut(|notes| {
-         match notes.found.get(&id) {
-            Some(note) => note.clone(),
-            None => {
-               notes.remember(id, None);
-               app::later(NOTE, id);
-               None
-            },
-         }
-      })?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    format!("\u{21aa} {text}"),
-            color:   Some(MUTED),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      let text = NOTES.with_borrow_mut(|notes| notes.of(id, NOTE).cloned())?;
+      Some(Drawing::words(format!("\u{21aa} {text}"), MUTED))
    }
 
    async fn later(_tag: u32, id: u64) {
-      look_up(id).await;
+      search_for(id).await;
    }
 
    fn message_fits(_tag: u32, message: &Message) -> bool {
@@ -588,7 +476,7 @@ impl Plugin for ForwardOrigin {
       match (tag, event) {
          (CLOSE, Touch::Pressed) | (_, Touch::Closed) => SHOWN.set(None),
          (OPEN, Touch::Pressed) => open_original(),
-         (COPY_LINK, Touch::Pressed) => {
+         (COPY_ITS_LINK, Touch::Pressed) => {
             match SHOWN.with_borrow(|shown| shown.as_ref()?.target.as_ref().map(link_of)) {
                Some(link) => {
                   screen::copy(&link);

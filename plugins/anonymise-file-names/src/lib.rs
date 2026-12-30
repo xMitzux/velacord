@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    ToJson as _,
    Tree,
@@ -15,9 +13,10 @@ use velacord_sdk::{
       Target,
    },
    screen,
+   stay,
 };
 
-const LONGEST_NAME: usize = 32;
+const LETTERS_PER_NAME: usize = 32;
 const LONGEST_ENDING: usize = 10;
 const FALLBACK_NAME: &str = "image";
 const SPOILER: &str = "SPOILER_";
@@ -33,50 +32,26 @@ enum Hook {
    Command,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Naming {
-   #[offer(value = "random", label = "Random characters")]
-   Random,
-   #[offer(value = "consistent", label = "Consistent name")]
-   Consistent,
-   #[offer(value = "timestamp", label = "Timestamp")]
-   Timestamp,
-}
+velacord_sdk::options! {
+   method = one_of Naming {
+      *Random "Random characters",
+      Consistent "Consistent name",
+      Timestamp "Timestamp",
+   },
+      "Anonymising method",
+      "What the new names look like";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      title = "Anonymising method",
-      about = "What the new names look like",
-      key = "method",
-      usual = Naming::Random
-   )]
-   method:            Naming,
-   #[option(
-      key = "randomisedLength",
-      title = "Random characters length",
-      about = "How many random letters and numbers a name gets, from 1 to 32",
-      usual = 10.0
-   )]
-   randomised_length: f64,
-   #[option(
-      key = "consistent",
-      title = "Consistent name",
-      about = "The name every file gets when you picked Consistent name above",
-      usual = "image"
-   )]
-   consistent:        String,
-   #[option(
-      key = "prefix",
-      title = "Prefix",
-      about = "Every name starts with this. Only A to Z, numbers, - and _ are used",
-      usual = ""
-   )]
-   prefix:            String,
-}
+   randomised_length = number(10.0),
+      "How many random characters",
+      "How many random letters and numbers a name gets, from 1 to 32";
 
-thread_local! {
-   static INTERCEPTORS: RefCell<Vec<rest::Watch>> = const { RefCell::new(Vec::new()) };
+   consistent = line("image"),
+      "Consistent name",
+      "The name every file gets when you picked Consistent name above";
+
+   prefix = line,
+      "Prefix",
+      "Every name starts with this. Only A to Z, numbers, - and _ are used";
 }
 
 fn plain(typed: &str) -> String {
@@ -119,7 +94,7 @@ fn new_name(old: &str, options: &Options) -> String {
    };
    let name = match options.method {
       Naming::Random => {
-         random_name((options.randomised_length.round() as usize).clamp(1, LONGEST_NAME))
+         random_name((options.randomised_length.round() as usize).clamp(1, LETTERS_PER_NAME))
       },
       Naming::Timestamp => app::clock().to_string(),
       Naming::Consistent => {
@@ -175,11 +150,12 @@ impl Plugin for AnonymiseFileNames {
          (Hook::ForumPost, path("/channels/", Some("/threads"))),
          (Hook::Command, path("/interactions", None)),
       ];
-      let interceptors = routes
-         .into_iter()
-         .map(|(hook, endpoint)| rest::hold_requests(hook, &Route::to(endpoint).only(Method::Post)))
-         .collect();
-      INTERCEPTORS.set(interceptors);
+      for (hook, endpoint) in routes {
+         stay(rest::hold_requests(
+            hook,
+            &Route::to(endpoint).only(Method::Post),
+         ));
+      }
       Ok(())
    }
 

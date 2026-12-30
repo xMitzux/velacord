@@ -6,31 +6,31 @@ use std::ffi::c_void;
 
 use super::{
    raw::{
+      BareBox,
+      BareButton,
       ClosureTable,
       Handler,
-      RawButton,
-      RawDiv,
       RawElement,
       gpui_px,
    },
    style::{
-      ALIGN_CENTER,
+      CENTERED_ITEMS,
       JUSTIFY_BETWEEN,
       POINTING_HAND,
       Style,
    },
    toolkit::{
-      BtnSize,
+      ButtonHeight,
       ButtonKind,
       Toolkit,
       toolkit,
    },
 };
 
-impl RawDiv {
+impl BareBox {
    pub fn with(self, child: Self) -> Self {
       match toolkit() {
-         Some(kit) => kit.with_div(self, child),
+         Some(kit) => kit.on_box(self, child),
          None => self,
       }
    }
@@ -39,7 +39,7 @@ impl RawDiv {
       children.into_iter().fold(self, Self::with)
    }
 
-   pub fn with_button(self, button: RawButton) -> Self {
+   pub fn with_button(self, button: BareButton) -> Self {
       match toolkit() {
          Some(kit) => kit.with_button(self, button),
          None => self,
@@ -47,11 +47,11 @@ impl RawDiv {
    }
 
    pub fn holding(mut self, mut element: RawElement) -> Option<Self> {
-      push_any(&mut self, &mut element).then_some(self)
+      append_any(&mut self, &mut element).then_some(self)
    }
 
    pub fn styled(mut self, look: impl FnOnce(&Style)) -> Self {
-      style_div(&mut self, look);
+      dress_box(&mut self, look);
       self
    }
 
@@ -61,15 +61,15 @@ impl RawDiv {
 }
 
 impl Toolkit {
-   pub fn stacked(&self, gap: u64) -> RawDiv {
+   pub fn stacked(&self, gap: u64) -> BareBox {
       let stack = self.flex_down(self.div());
       stack.styled(|s| s.lengths(&s.at.flex.gap, gap))
    }
 
-   pub fn lined_up(&self, gap: u64, spread: bool) -> RawDiv {
+   pub fn lined_up(&self, gap: u64, spread: bool) -> BareBox {
       self.flex(self.div()).styled(|s| {
          s.lengths(&s.at.flex.gap, gap);
-         s.set(s.at.flex.align, ALIGN_CENTER);
+         s.set(s.at.flex.align, CENTERED_ITEMS);
          if spread {
             s.set(s.at.flex.justify, JUSTIFY_BETWEEN);
          }
@@ -77,105 +77,143 @@ impl Toolkit {
    }
 }
 
-pub fn raw_div() -> Option<RawDiv> {
+pub fn bare_box() -> Option<BareBox> {
    toolkit().map(Toolkit::div)
 }
 
-pub fn flex(div: RawDiv) -> Option<RawDiv> {
+pub fn flex(div: BareBox) -> Option<BareBox> {
    toolkit().map(|kit| kit.flex(div))
 }
 
-pub fn v_stack(gap: f32) -> Option<RawDiv> {
+pub fn pile_up(gap: f32) -> Option<BareBox> {
    toolkit().map(|kit| kit.stacked(gpui_px(gap)))
 }
 
-pub fn h_row(gap: f32, spread: bool) -> Option<RawDiv> {
+pub fn line_up(gap: f32, spread: bool) -> Option<BareBox> {
    toolkit().map(|kit| kit.lined_up(gpui_px(gap), spread))
 }
 
-pub fn push_div(parent: RawDiv, child: RawDiv) -> RawDiv {
+pub fn append_box(parent: BareBox, child: BareBox) -> BareBox {
    parent.with(child)
 }
 
-pub fn push_raw_button(parent: RawDiv, button: RawButton) -> RawDiv {
+pub fn append_bare_button(parent: BareBox, button: BareButton) -> BareBox {
    parent.with_button(button)
 }
 
-pub fn push_any(parent: &mut RawDiv, child: &mut RawElement) -> bool {
+pub fn append_any(parent: &mut BareBox, child: &mut RawElement) -> bool {
    toolkit().is_some_and(|kit| unsafe { kit.push(parent, child) })
+}
+
+pub unsafe fn moved_into(mut around: BareBox, element: *const RawElement) -> Option<BareBox> {
+   let mut element = unsafe { element.read() };
+   append_any(&mut around, &mut element).then_some(around)
 }
 
 pub fn push_child(list: *mut c_void, child: &mut RawElement) -> bool {
    toolkit().is_some_and(|kit| unsafe { kit.push_into(list, child) })
 }
 
-pub fn str_to_any(text: &str) -> Option<RawElement> {
+pub fn words_as_any(text: &str) -> Option<RawElement> {
    toolkit()?.text(text)
 }
 
-pub fn text_block(title: &str, text: &str) -> Option<RawDiv> {
-   toolkit().map(|kit| kit.text_block(title, text))
+pub fn block_of_text(title: &str, text: &str) -> Option<BareBox> {
+   toolkit().map(|kit| kit.block_of_text(title, text))
 }
 
-pub fn write_any(div: RawDiv, out: *mut RawElement) {
+pub fn store_any(div: BareBox, out: *mut RawElement) {
    if let Some(kit) = toolkit() {
       unsafe { kit.finish(div, out) };
    }
 }
 
-pub fn div_any(div: RawDiv) -> Option<RawElement> {
+pub fn box_as_any(div: BareBox) -> Option<RawElement> {
    div.into_element()
 }
 
-pub fn build_raw_button(
+pub fn make_bare_button(
    id: &str,
    label: &str,
    variant: ButtonKind,
-   size: BtnSize,
-   on_click: *const ClosureTable,
+   size: ButtonHeight,
+   called_on_click: *const ClosureTable,
    value: u64,
-) -> Option<RawButton> {
+) -> Option<BareButton> {
    let kit = toolkit()?;
-   let on_click = Handler::new(kit, on_click, value);
-   Some(kit.button(id, label, (variant, size), on_click))
+   let called_on_click = Handler::new(kit, called_on_click, value);
+   Some(kit.button(id, label, (variant, size), called_on_click))
 }
 
-pub fn style_div(div: &mut RawDiv, look: impl FnOnce(&Style)) {
+pub fn dress_box(div: &mut BareBox, look: impl FnOnce(&Style)) {
    let style = toolkit().and_then(|kit| unsafe { kit.style(div) });
    if let Some(style) = style {
       look(&style);
    }
+}
+
+pub fn absolute(place: impl FnOnce(&Style)) -> Option<BareBox> {
+   const ABSOLUTE: u8 = 1;
+
+   let mut div = bare_box()?;
+   dress_box(&mut div, |style| {
+      style.set(style.at.position, ABSOLUTE);
+      place(style);
+   });
+   Some(div)
+}
+
+pub fn covering() -> Option<BareBox> {
+   absolute(|style| {
+      style.lengths(&style.at.inset, gpui_px(0.0));
+      style.lengths(&style.at.size, super::FULL_WIDTH);
+   })
+}
+
+pub fn placed([left, top, width, height]: [f32; 4]) -> Option<BareBox> {
+   absolute(|style| {
+      let [above, _, _, before] = style.at.inset;
+      let [across, down] = style.at.size;
+      for (field, px) in [
+         (above, top),
+         (before, left),
+         (across, width),
+         (down, height),
+      ] {
+         style.length(field, gpui_px(px));
+      }
+   })
 }
 
 #[cfg(all(windows, x86_desktop))]
-pub unsafe fn style_at(div: *mut RawDiv, look: impl FnOnce(&Style)) {
+pub unsafe fn style_behind(div: *mut BareBox, look: impl FnOnce(&Style)) {
    let style = toolkit().and_then(|kit| unsafe { kit.style(div) });
    if let Some(style) = style {
       look(&style);
    }
 }
 
-pub fn pointing(div: &mut RawDiv) {
-   style_div(div, |s| s.set(s.at.cursor, POINTING_HAND));
+pub fn pointing(div: &mut BareBox) {
+   dress_box(div, |s| s.set(s.at.cursor, POINTING_HAND));
 }
 
 #[cfg(not(x86_desktop))]
-pub const fn hover_background(_div: &mut RawDiv, _id: &str, _color: [f32; 4]) {}
+pub const fn ground_on_hover(_div: &mut BareBox, _id: &str, _color: [f32; 4]) {}
 
 #[cfg(not(x86_desktop))]
-pub const fn supports_hover_style() -> bool {
+pub const fn can_dress_on_hover() -> bool {
    false
 }
 
 #[cfg(x86_desktop)]
-pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
-   hover_style(div, id, |s| s.solid_background(color));
+pub fn ground_on_hover(div: &mut BareBox, id: &str, color: [f32; 4]) {
+   dress_hover(div, id, |s| s.plain_ground(color));
 }
 
 #[cfg(x86_desktop)]
-pub fn supports_hover_style() -> bool {
+pub fn can_dress_on_hover() -> bool {
    let fresh = toolkit().and_then(FreshStyle::of);
-   fresh.is_some() && crate::modal::supports_div_id()
+   fresh.is_some() && crate::modal::can_set_box_name()
 }
 
 #[cfg(x86_desktop)]
@@ -218,7 +256,7 @@ impl FreshStyle {
 
 #[cfg(x86_desktop)]
 #[expect(clippy::cast_ptr_alignment, reason = "the slot holds a word")]
-pub fn hover_style(div: &mut RawDiv, id: &str, look: impl FnOnce(&Style)) -> bool {
+pub fn dress_hover(div: &mut BareBox, id: &str, look: impl FnOnce(&Style)) -> bool {
    const ALIGN: usize = 8;
    let Some(kit) = toolkit() else {
       return false;
@@ -226,7 +264,7 @@ pub fn hover_style(div: &mut RawDiv, id: &str, look: impl FnOnce(&Style)) -> boo
    let (Some(hover), Some(fresh)) = (kit.hover, FreshStyle::of(kit)) else {
       return false;
    };
-   if !crate::modal::set_div_id(div, id) {
+   if !crate::modal::set_box_name(div, id) {
       return false;
    }
    let interactivity = div.pointer(kit.layout.div.interactivity.at);

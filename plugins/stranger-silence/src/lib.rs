@@ -1,47 +1,32 @@
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
+   Hold,
    app,
    data::mark,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
 };
 
 const FRIEND: u64 = 1;
 const DM: u64 = 1;
-const GROUP_DM: u64 = 3;
+const GROUP_CHAT: u64 = 3;
 const MESSAGES: u32 = 1;
 const FRIENDS: u32 = 2;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "groups",
-      title = "Also group chats",
-      about = "Messages from people who aren't your friends in group chats stay quiet too",
-      usual = true
-   )]
-   groups:  bool,
-   #[option(
-      key = "allowed",
-      title = "People who still notify you",
-      about = "People who aren't your friends but whose messages should still notify you",
-      usual = "",
-      ids = "people"
-   )]
-   allowed: String,
+velacord_sdk::options! {
+   groups = switch(on),
+      "Also group chats",
+      "Messages from people who aren't your friends in group chats stay quiet too";
+
+   allowed = people,
+      "People who still notify you",
+      "People who aren't your friends but whose messages should still notify you";
 }
 
 struct Cached {
@@ -67,20 +52,10 @@ struct State {
    options: Option<Cached>,
    friends: HashSet<u64>,
    loaded:  bool,
-   hooks:   Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 async fn load_friends() {
@@ -99,8 +74,8 @@ async fn load_friends() {
    let friends = rows
       .rows
       .iter()
-      .filter(|row| cell_text(row.get(1)).and_then(|kind| kind.parse::<u64>().ok()) == Some(FRIEND))
-      .filter_map(|row| cell_text(row.first())?.parse::<u64>().ok())
+      .filter(|row| row.number::<u64>(1) == Some(FRIEND))
+      .filter_map(|row| row.number::<u64>(0))
       .collect();
    STATE.with_borrow_mut(|state| {
       state.friends = friends;
@@ -129,7 +104,7 @@ fn silence(payload: &Heard) -> bool {
       };
       let place_ok = match kind {
          Some(DM) => true,
-         Some(GROUP_DM) => options.groups,
+         Some(GROUP_CHAT) => options.groups,
          _ => false,
       };
       place_ok
@@ -151,15 +126,12 @@ struct StrangerSilence;
 impl Plugin for StrangerSilence {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![events::listen_first(MESSAGES, Event::MessageCreate, all)?];
-      for event in ["RELATIONSHIP_ADD", "RELATIONSHIP_REMOVE"] {
-         match events::listen(FRIENDS, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("stranger-silence: no {event}: {err:?}")),
-         }
-      }
+      events::listen_first(MESSAGES, Event::MessageCreate, all).hold()?;
+      events::watch([
+         (FRIENDS, "RELATIONSHIP_ADD"),
+         (FRIENDS, "RELATIONSHIP_REMOVE"),
+      ]);
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.options = Some(Options::load().into());
       });
       load_friends().await;

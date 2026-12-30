@@ -1,24 +1,15 @@
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
-   Icon,
    Tree,
    Trouble,
    app,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
    screen,
 };
 
@@ -35,9 +26,8 @@ const CHOICES: [(u64, &str); 5] = [
    (600, "10 minutes"),
 ];
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static RUNNING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   RUNNING: Cell<bool>;
 }
 
 struct Channel {
@@ -59,7 +49,7 @@ fn channels_word(count: usize) -> String {
    }
 }
 
-fn retry_ms(body: &str) -> u32 {
+fn next_try(body: &str) -> u32 {
    let seconds = Tree::parse(body)
       .and_then(|body| body.at("retry_after"))
       .and_then(|value| value.as_number())
@@ -118,7 +108,7 @@ async fn change(channel: u64, seconds: u64) -> Change {
       match sent {
          Ok(response) if (200..300).contains(&response.status) => return Change::Done,
          Ok(response) if response.status == 429 => {
-            app::sleep(retry_ms(&response.body.text())).await
+            app::sleep(next_try(&response.body.text())).await
          },
          Ok(response) if response.status == 403 => return Change::Refused,
          Ok(response) => {
@@ -149,20 +139,12 @@ async fn confirm(label: &str, seconds: u64, count: usize) -> bool {
       (count as u64 * u64::from(PACE_MS)).div_ceil(1000).max(1)
    );
    let picked = screen::ask(Some(title), Some(message), vec![
-      Choice {
-         label:  if seconds == 0 {
-            "Turn off".to_owned()
-         } else {
-            "Set slow mode".to_owned()
-         },
-         icon:   None,
-         danger: false,
-      },
-      Choice {
-         label:  "Cancel".to_owned(),
-         icon:   None,
-         danger: false,
-      },
+      Choice::new(if seconds == 0 {
+         "Turn off".to_owned()
+      } else {
+         "Set slow mode".to_owned()
+      }),
+      Choice::new("Cancel"),
    ])
    .await;
    picked == Some(0)
@@ -241,27 +223,16 @@ struct SlowmodeAll;
 )]
 impl Plugin for SlowmodeAll {
    async fn start() -> Result<(), String> {
-      let action = menus::add(MENU, On::Guild, &Row {
-         face:       Choice {
-            label:  "Slow mode everywhere".to_owned(),
-            icon:   Some(Icon::Named("ChatSlowMode".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   CHOICES
-            .iter()
-            .map(|(_, label)| {
-               Choice {
-                  label:  (*label).to_owned(),
-                  icon:   None,
-                  danger: false,
-               }
-            })
-            .collect(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         MENU,
+         On::Guild,
+         Row::new("Slow mode everywhere", "ChatSlowMode").with(
+            CHOICES
+               .iter()
+               .map(|(_, label)| Choice::new((*label).to_owned()))
+               .collect(),
+         ),
+      )?;
       Ok(())
    }
 

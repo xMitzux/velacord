@@ -14,20 +14,20 @@ use phoenix_hook::{
 };
 use phoenix_runtime::lists::SideList;
 use phoenix_sigs::locate::rows::{
-   DmRow,
    NameSpot,
-   PersonRow,
    Recipient,
+   RowOfDirect,
+   RowOfPerson,
 };
 
 use super::{
-   append_to_node,
    append_to_row,
+   attach_to_node,
    is_drawn_on,
 };
 use crate::{
    detour::Original,
-   host::word_at,
+   host::nth_word,
 };
 
 type AddChild = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
@@ -48,15 +48,15 @@ pub fn dm_names_hooked() -> bool {
    DRAW_DM.is_hooked()
 }
 
-pub fn install_member(image: &Image<'static>, row: &PersonRow) {
-   const WHAT: &str = "desktop members: member name hook failed";
+pub fn hook_member(image: &Image<'static>, row: &RowOfPerson) {
+   const WHAT: &str = "member list: can't follow names";
 
    let NameSpot::Closure { closure, env } = row.name else {
       return;
    };
    NAME_USER.get_or_init(|| env);
    if unsafe { DRAW_NAME.at_builder(image, closure, draw_name, WHAT) } {
-      log::info!("desktop members: hooked member name closure @ {closure:#x} (env +{env:#x})");
+      log::info!("member list: following names at {closure:#x} (env +{env:#x})");
    }
 }
 
@@ -70,7 +70,7 @@ unsafe extern "C" fn draw_name(
       return row;
    }
    if let Some(&user) = NAME_USER.get() {
-      let user = unsafe { word_at(captured.cast(), user) };
+      let user = unsafe { nth_word(captured.cast(), user) };
       let user = ptr::with_exposed_provenance::<u64>(user);
       if !user.is_null() {
          append_to_row(row, unsafe { user.read_unaligned() }, SideList::Members);
@@ -89,17 +89,17 @@ type DrawDm = unsafe extern "C" fn(
 
 static DRAW_DM: Original<DrawDm> = Original::new();
 static ADD_CHILD: Original<AddChild> = Original::new();
-static DM: OnceLock<DmRow> = OnceLock::new();
+static DM: OnceLock<RowOfDirect> = OnceLock::new();
 
 thread_local! {
-   static DM_WITH: Cell<Option<u64>> = const { Cell::new(None) };
-   static BUILT_FOR: Cell<u64> = const { Cell::new(0) };
+   static DM_PARTNER: Cell<Option<u64>> = const { Cell::new(None) };
+   static MADE_FOR: Cell<u64> = const { Cell::new(0) };
 }
 
-pub fn install_dm(image: &Image<'static>, row: &DmRow) {
+pub fn hook_direct(image: &Image<'static>, row: &RowOfDirect) {
    const RETURN: u32 = 3;
-   const ROW: &str = "desktop members: DM row hook failed";
-   const CHILD: &str = "desktop members: DM child hook failed";
+   const ROW: &str = "member list: can't follow DM rows";
+   const CHILD: &str = "member list: can't follow what's inside DM rows";
 
    let Recipient::Props { child: inner } = row.user.held else {
       return;
@@ -111,7 +111,7 @@ pub fn install_dm(image: &Image<'static>, row: &DmRow) {
    };
    if is_hooked {
       log::info!(
-         "desktop members: hooked DM row @ {:#x} (name @ {:#x}, child {inner:#x})",
+         "member list: following DM rows at {:#x} (name {:#x}, inside {inner:#x})",
          row.draw,
          row.call
       );
@@ -128,17 +128,17 @@ unsafe extern "C" fn draw_dm(
    #[cfg(target_os = "macos")]
    if !context.is_null() && crate::redraw::available() {
       unsafe {
-         crate::redraw::observe_app(context.cast::<*mut c_void>().read());
+         crate::redraw::watch_app(context.cast::<*mut c_void>().read());
          crate::redraw::capture(crate::redraw::Target::Dms, window);
       }
    }
    let place = DM.get().filter(|_| !props.is_null());
    let with = place.and_then(|place| unsafe {
-      (word_at(props, place.user.known) != 0).then(|| word_at(props, place.user.id) as u64)
+      (nth_word(props, place.user.known) != 0).then(|| nth_word(props, place.user.id) as u64)
    });
-   let outer = DM_WITH.replace(with);
+   let outer = DM_PARTNER.replace(with);
    let row = unsafe { DRAW_DM.function()(out, view, props, window, context) };
-   DM_WITH.set(outer);
+   DM_PARTNER.set(outer);
    row
 }
 
@@ -150,7 +150,7 @@ unsafe extern "C" fn add_child(
 ) -> *mut c_void {
    let row = unsafe { ADD_CHILD.function()(out, div, inner) };
    let is_name = DM.get().is_some_and(|dm| dm.call + CALL_BYTES == from);
-   if is_name && let Some(user) = DM_WITH.get() {
+   if is_name && let Some(user) = DM_PARTNER.get() {
       append_to_row(row, user, SideList::DirectMessages);
    }
    row
@@ -188,9 +188,9 @@ fn called_at(image: &Image<'_>, call: usize) -> Option<usize> {
    }
 }
 
-pub fn install_builder(image: &Image<'static>, row: &PersonRow) {
-   const WHAT: &str = "desktop members: member name builder hook failed";
-   const ADD: &str = "desktop members: member name add hook failed";
+pub fn hook_builder(image: &Image<'static>, row: &RowOfPerson) {
+   const WHAT: &str = "member list: can't follow how a name is built";
+   const ADD: &str = "member list: can't follow how a name is added";
 
    let NameSpot::Builder {
       stack_args, adds, ..
@@ -200,7 +200,7 @@ pub fn install_builder(image: &Image<'static>, row: &PersonRow) {
    };
    if *stack_args > 0 {
       log::warn!(
-         "desktop members: the member name builder reads {stack_args} stack arguments, skipping"
+         "member list: building a name takes {stack_args} stack arguments, names stay plain"
       );
       return;
    }
@@ -210,7 +210,7 @@ pub fn install_builder(image: &Image<'static>, row: &PersonRow) {
    added.dedup();
    if !(1..=ADDS).contains(&added.len()) {
       log::warn!(
-         "desktop members: {} member name add targets, skipping",
+         "member list: {} places add a name, names stay plain",
          added.len()
       );
       return;
@@ -219,7 +219,7 @@ pub fn install_builder(image: &Image<'static>, row: &PersonRow) {
       return;
    }
    log::info!(
-      "desktop members: hooked the member name builder @ {:#x}",
+      "member list: following how a name is built at {:#x}",
       row.func
    );
    let detours: [AddNode; ADDS] = [
@@ -230,7 +230,7 @@ pub fn install_builder(image: &Image<'static>, row: &PersonRow) {
    ];
    for ((add, detour), original) in added.into_iter().zip(detours).zip(&ADD_BUILT) {
       if unsafe { original.at_entry(image, add, detour, ADD) } {
-         log::info!("desktop members: hooked the member name add @ {add:#x}");
+         log::info!("member list: following how a name is added at {add:#x}");
       }
    }
 }
@@ -253,7 +253,7 @@ unsafe extern "C" fn build_name(
    f6: f64,
    f7: f64,
 ) -> *mut c_void {
-   BUILT_FOR.set(user);
+   MADE_FOR.set(user);
    unsafe {
       BUILD_NAME.function()(
          user, a1, a2, a3, a4, a5, a6, a7, f0, f1, f2, f3, f4, f5, f6, f7,
@@ -266,5 +266,5 @@ unsafe extern "C" fn add_built<const ADD: usize>(
    parts: *mut c_void,
 ) -> *mut c_void {
    let row = unsafe { ADD_BUILT[ADD].function()(row, parts) };
-   append_to_node(row, BUILT_FOR.take())
+   attach_to_node(row, MADE_FOR.take())
 }

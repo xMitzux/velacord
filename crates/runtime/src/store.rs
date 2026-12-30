@@ -17,21 +17,21 @@ use serde::{
 use serde_json::value::RawValue;
 
 use crate::{
-   account::FrontAccount,
+   account::AccountInFront,
    shared::held,
 };
 
-pub const ROW_LIMIT: usize = 10_000;
+pub const ROWS_PER_ANSWER: usize = 10_000;
 
 const CACHE: &str = "cache.sqlite";
 
 #[derive(Debug, flub::Error)]
-pub enum StoreError {
+pub enum StoreTrouble {
    #[error(transparent)]
    Backend(Box<dyn std::error::Error + Send + Sync>),
-   #[error("no Phoenix store under {dir}")]
+   #[error("{dir} has no store of Discord")]
    Missing { dir: PathBuf },
-   #[error("phoenix has not started")]
+   #[error("Discord isn't up yet")]
    NotStarted,
    #[error("{message}")]
    Sql { message: String },
@@ -66,8 +66,8 @@ pub struct Rows {
 impl Rows {
    #[must_use]
    pub fn first(&self, column: &str) -> Option<&Cell> {
-      let at = self.columns.iter().position(|name| name == column)?;
-      self.rows.first()?.get(at)
+      let mut cells = self.columns.iter().zip(self.rows.first()?);
+      cells.find_map(|(name, cell)| (name == column).then_some(cell))
    }
 }
 
@@ -113,16 +113,16 @@ pub fn main_account(files: &Path) -> Option<String> {
    is_number.then_some(id)
 }
 
-pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
-   let front = crate::platform().map(|platform| platform.front_account());
+pub fn database(files: &Path) -> Result<PathBuf, StoreTrouble> {
+   let front = crate::platform().map(|platform| platform.account_in_front());
    let front = match front {
-      Some(FrontAccount::User(user)) => Some(user.to_string()),
+      Some(AccountInFront::User(user)) => Some(user.to_string()),
       _ => None,
    };
    database_of(files, front)
 }
 
-fn database_of(files: &Path, front: Option<String>) -> Result<PathBuf, StoreError> {
+fn database_of(files: &Path, front: Option<String>) -> Result<PathBuf, StoreTrouble> {
    let dir = files.join("store");
    let cache = |account: String| Some(dir.join(account).join(CACHE)).filter(|file| file.is_file());
    let known = front
@@ -135,7 +135,7 @@ fn database_of(files: &Path, front: Option<String>) -> Result<PathBuf, StoreErro
    };
    match known.or_else(latest) {
       Some(file) => Ok(file),
-      None => Err(StoreError::Missing { dir }),
+      None => Err(StoreTrouble::Missing { dir }),
    }
 }
 
@@ -169,22 +169,23 @@ pub fn microphone(files: &Path) -> Option<Microphone> {
    })
 }
 
-pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
-   let platform = crate::platform().ok_or(StoreError::NotStarted)?;
+pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreTrouble> {
+   let platform = crate::platform().ok_or(StoreTrouble::NotStarted)?;
    platform.query(database, sql, args)
 }
 
-pub fn meta(database: &Path, key: &str) -> Result<Option<String>, StoreError> {
-   let found = query(
-      database,
-      "SELECT v FROM meta WHERE k = ?",
-      &[key.to_owned()],
-   )?;
-   Ok(found.first("v").and_then(Cell::text).map(str::to_owned))
+pub fn meta(database: &Path, key: &str) -> Result<Option<String>, StoreTrouble> {
+   one_text(database, "SELECT v FROM meta WHERE k = ?", key.to_owned())
+}
+
+fn one_text(database: &Path, sql: &str, arg: String) -> Result<Option<String>, StoreTrouble> {
+   let rows = query(database, sql, &[arg])?.rows;
+   let cell = rows.first().and_then(|cells| cells.first()?.text());
+   Ok(cell.map(str::to_owned))
 }
 
 #[must_use]
-pub fn current_user(files: &Path) -> Option<u64> {
+pub fn person_signed_in(files: &Path) -> Option<u64> {
    #[derive(Deserialize)]
    struct Me {
       id: serde_json::Value,
@@ -209,13 +210,11 @@ pub fn current_user(files: &Path) -> Option<u64> {
 }
 
 fn ending_with(files: &Path, id: u64, sql: &str) -> Option<String> {
-   let found = query(&database(files).ok()?, sql, &[format!("%:{id:020}")]).ok()?;
-   let cell = found.rows.first()?.first()?;
-   cell.text().map(str::to_owned)
+   one_text(&database(files).ok()?, sql, format!("%:{id:020}")).ok()?
 }
 
 #[must_use]
-pub fn channel_guild(files: &Path, channel: u64) -> Option<u64> {
+pub fn server_of_channel(files: &Path, channel: u64) -> Option<u64> {
    let key = ending_with(
       files,
       channel,
@@ -226,7 +225,7 @@ pub fn channel_guild(files: &Path, channel: u64) -> Option<u64> {
 }
 
 #[must_use]
-pub fn channel_type(files: &Path, channel: u64) -> Option<u16> {
+pub fn type_of_channel(files: &Path, channel: u64) -> Option<u16> {
    #[derive(Deserialize)]
    struct Channel {
       r#type: u16,
@@ -266,14 +265,14 @@ mod on_disk {
 
    use super::{
       Cell,
-      ROW_LIMIT,
+      ROWS_PER_ANSWER,
       Rows,
-      StoreError,
+      StoreTrouble,
    };
 
    const PATIENCE: Duration = Duration::from_secs(3);
 
-   impl From<rusqlite::Error> for StoreError {
+   impl From<rusqlite::Error> for StoreTrouble {
       fn from(error: rusqlite::Error) -> Self {
          let message = error.to_string();
          Self::Sql { message }
@@ -313,7 +312,7 @@ mod on_disk {
       Ok(database)
    }
 
-   pub fn sqlite(file: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+   pub fn sqlite(file: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreTrouble> {
       let database = read_only(file)?;
       database.busy_timeout(PATIENCE)?;
       let mut question = database.prepare(sql)?;
@@ -324,7 +323,9 @@ mod on_disk {
          cells.collect::<rusqlite::Result<Vec<_>>>()
       };
       let found = question.query_map(params_from_iter(args), cells)?;
-      let rows = found.take(ROW_LIMIT).collect::<rusqlite::Result<_>>()?;
+      let rows = found
+         .take(ROWS_PER_ANSWER)
+         .collect::<rusqlite::Result<_>>()?;
       Ok(Rows { columns, rows })
    }
 }
@@ -373,7 +374,7 @@ mod tests {
    fn the_right_account_has_the_database() {
       let files = Files::new("accounts");
       let of = |front: Option<&str>| database_of(&files.0, front.map(str::to_owned));
-      assert!(matches!(of(Some("1")), Err(StoreError::Missing { .. })));
+      assert!(matches!(of(Some("1")), Err(StoreTrouble::Missing { .. })));
       let (old, new) = (files.cache("1", 60), files.cache("2", 0));
       assert_eq!(of(None).unwrap(), new);
       assert_eq!(of(Some("1")).unwrap(), old);

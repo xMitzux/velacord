@@ -1,5 +1,3 @@
-use std::cell::Cell as Counter;
-
 use velacord_sdk::{
    Trouble,
    app,
@@ -15,70 +13,44 @@ use velacord_sdk::{
 
 const ROTATE: u32 = 1;
 const KEEP_TIME: u32 = 2;
-const SETTLE_MS: u32 = 1500;
-const MINUTE_MS: u64 = 60_000;
+const CALM_DOWN: u32 = 1500;
+const ONE_MINUTE: u64 = 60_000;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Kind {
-   #[offer(value = "playing", label = "Playing")]
-   Playing,
-   #[offer(value = "listening", label = "Listening to")]
-   Listening,
-   #[offer(value = "watching", label = "Watching")]
-   Watching,
-   #[offer(value = "competing", label = "Competing in")]
-   Competing,
-}
+velacord_sdk::options! {
+   application = line,
+      "Application ID",
+      "From discord.com/developers/applications. Its name becomes the activity name. Only one activity of your own shows at a time";
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "application",
-      title = "Application ID",
-      about = "From discord.com/developers/applications. Its name becomes the activity name. Only one activity of your own shows at a time",
-      usual = ""
-   )]
-   application: String,
-   #[option(key = "kind", title = "Activity type", usual = Kind::Playing)]
-   kind:        Kind,
-   #[option(
-      key = "lines",
-      title = "Activities",
-      about = "One per line. Use | to add a second line, like: Building a bot | Day 3",
-      usual = "",
-      lines
-   )]
-   lines:       String,
-   #[option(
-      key = "minutes",
-      title = "Change every (minutes)",
-      about = "From 1 to 120",
-      usual = 5.0
-   )]
-   minutes:     f64,
-   #[option(key = "shuffle", title = "Random order", usual = false)]
-   shuffle:     bool,
-   #[option(
-      key = "largeImage",
-      title = "Big picture",
-      about = "An image link or an art asset name of the application",
-      usual = ""
-   )]
-   large_image: String,
-   #[option(
-      key = "elapsed",
-      title = "Show time elapsed",
-      about = "Keeps counting after a restart if Discord is back within 15 minutes",
-      usual = false
-   )]
-   elapsed:     bool,
-   #[option(
-      key = "front",
-      title = "Show it next to your games",
-      about = "Discord shows only one \"Playing\" at a time. While a game runs, yours says \"Competing in\", so people can see both",
-      usual = true
-   )]
-   front:       bool,
+   kind = one_of Kind {
+      *Playing "Playing",
+      Listening "Listening to",
+      Watching "Watching",
+      Competing "Competing in",
+   },
+      "Activity type";
+
+   lines = lines,
+      "Activities",
+      "One per line. Use | to add a second line, like: Building a bot | Day 3";
+
+   minutes = number(5.0),
+      "Minutes until the next one",
+      "From 1 to 120";
+
+   shuffle = switch(off),
+      "Random order";
+
+   large_image = line,
+      "Big picture",
+      "An image link or an art asset name of the application";
+
+   elapsed = switch(off),
+      "Show time elapsed",
+      "Keeps counting after a restart if Discord is back within 15 minutes";
+
+   front = switch(on),
+      "Show it next to your games",
+      "Discord shows only one \"Playing\" at a time. While a game runs, yours says \"Competing in\", so people can see both";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,9 +59,9 @@ struct Entry {
    state:   Option<String>,
 }
 
-thread_local! {
-   static ROUND: Counter<u64> = const { Counter::new(0) };
-   static STARTED: Counter<u64> = const { Counter::new(0) };
+velacord_sdk::memory! {
+   ROUND: Cell<u64>;
+   STARTED: Cell<u64>;
 }
 
 fn text(value: &str) -> Option<String> {
@@ -125,7 +97,7 @@ fn application(options: &Options) -> Option<u64> {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 1..=120 first"
+   reason = "it stays between 1 and 120"
 )]
 fn every_ms(options: &Options) -> u64 {
    let minutes = if options.minutes.is_finite() {
@@ -184,7 +156,7 @@ fn pick(count: usize, step: u64, shuffle: bool) -> usize {
 
 async fn rotate(round: u64, asked: bool) {
    if asked {
-      app::sleep(SETTLE_MS).await;
+      app::sleep(CALM_DOWN).await;
       if ROUND.get() != round {
          return;
       }
@@ -219,7 +191,7 @@ async fn rotate(round: u64, asked: bool) {
       match presence::show(application, activity(&options, &list[index])).await {
          Ok(()) => {
             if first && asked {
-               let minutes = every / MINUTE_MS;
+               let minutes = every / ONE_MINUTE;
                if list.len() == 1 {
                   screen::toast("Activity updated");
                } else if minutes == 1 {

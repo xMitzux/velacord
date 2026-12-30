@@ -14,14 +14,5 @@ pub fn row() -> Option<Node> {
 }
 
 pub fn button(tag: u32, label: &str, style: ButtonLook, disabled: bool) -> Option<Node> {
-   build::node(
-      tag,
-      &Part::Button(Button {
-         label: label.to_owned(),
-         icon: None,
-         look: style,
-         active: false,
-         disabled,
-      }),
-   )
+   build::node(tag, &Part::from(Button::new(label, style).locked(disabled)))
 }

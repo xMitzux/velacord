@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::menu::icon_names;
+use phoenix_sigs::locate::menu::names_of_icons;
 
 use crate::located;
 
@@ -24,21 +24,21 @@ const BUILT_IN: [(&[&str], u16); 4] = [
 static NAMES: OnceLock<Vec<String>> = OnceLock::new();
 
 pub(super) fn install(image: &Image<'static>) {
-   match located::get("menu::icon_names", || icon_names(image)) {
+   match located::get("menu::names_of_icons", || names_of_icons(image)) {
       Ok(names) => {
          NAMES.get_or_init(|| names);
       },
-      Err(err) => log::warn!("desktop context menu: {err}, menu icons from the built-in list"),
+      Err(err) => log::warn!("menus: {err}, only built-in icons"),
    }
 }
 
-pub fn mana_name(icon: &str) -> Option<&'static str> {
-   let number = map_icon(Some(icon))?;
+pub fn discords_name_for(icon: &str) -> Option<&'static str> {
+   let number = match_icon(Some(icon))?;
    let name = NAMES.get()?.get(usize::from(number))?;
    Some(name)
 }
 
-pub fn map_icon(icon: Option<&str>) -> Option<u16> {
+pub fn match_icon(icon: Option<&str>) -> Option<u16> {
    match NAMES.get() {
       Some(names) => {
          icon

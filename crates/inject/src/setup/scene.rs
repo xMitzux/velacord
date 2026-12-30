@@ -302,7 +302,7 @@ impl View {
          || (format!("{:.1}", megabytes(self.got)), "MB", String::new()),
          |whole| {
             let whole = megabytes(whole);
-            let text = format!("{:.1} of {whole:.1} MB", whole * f64::from(self.part));
+            let text = format!("{:.1} / {whole:.1} MB", whole * f64::from(self.part));
             (self.percent().to_string(), "%", text)
          },
       );

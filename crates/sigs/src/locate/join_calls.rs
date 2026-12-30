@@ -7,11 +7,11 @@ use crate::{
       Func,
       FuncList,
    },
-   locate::stack_arity,
+   locate::arguments_on_stack,
    pick::Pick,
 };
 
-const RUN_JOIN: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_join_op_then<discord_desktop_voice::voice::joins::join_voice_channel_with";
+const JOIN_ALL: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_join_op_then<discord_desktop_voice::voice::joins::join_voice_channel_with";
 const AWAIT_JOIN: [&[u8]; 2] = [
    b"discord_desktop_voice::voice::op_runner::account_op_async<discord_desktop_voice::voice::joins::join_voice_channel",
    b"discord_desktop_voice::voice::op_runner::account_op_async<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::joins::join_voice_channel",
@@ -24,22 +24,22 @@ pub struct JoinCalls {
 }
 
 pub fn join_calls(ix: &CodeMap<'_>) -> Found<JoinCalls> {
-   const MOST_ARGS: usize = 6;
+   const ARGUMENT_LIMIT: usize = 6;
    let labelled = ix.literal(b"join voice");
    if labelled.is_empty() {
       return Err("nothing is labelled \"join voice\"".to_owned());
    }
-   let (mut joins, mut channel_arg) = (run_joins(ix, &labelled), 1);
+   let (mut joins, mut channel_arg) = (joins_that_run(ix, &labelled), 1);
    if joins.is_empty() {
       (joins, channel_arg) = (awaited_joins(ix, &labelled)?, 4);
    }
    if joins.is_empty() {
-      return Err("no \"join voice\" function reaches a join_voice_channel op".to_owned());
+      return Err("nobody who says \"join voice\" gets to a join_voice_channel op".to_owned());
    }
    for join in &joins {
-      if let Some(args) = stack_arity(ix, join).filter(|&args| args > MOST_ARGS) {
+      if let Some(args) = arguments_on_stack(ix, join).filter(|&args| args > ARGUMENT_LIMIT) {
          return Err(format!(
-            "voice join {join:?} takes {args} of {MOST_ARGS} arguments"
+            "voice join {join:?} takes {args} of {ARGUMENT_LIMIT} arguments"
          ));
       }
    }
@@ -47,10 +47,10 @@ pub fn join_calls(ix: &CodeMap<'_>) -> Found<JoinCalls> {
    Ok(JoinCalls { joins, channel_arg })
 }
 
-fn run_joins<'ix>(ix: &'ix CodeMap<'ix>, labelled: &FuncList<'_>) -> Vec<Func<'ix>> {
+fn joins_that_run<'ix>(ix: &'ix CodeMap<'ix>, labelled: &FuncList<'_>) -> Vec<Func<'ix>> {
    const HOPS: usize = 4;
    let (mut joins, mut seen) = (Vec::new(), HashSet::new());
-   let mut ring = ix.literal(RUN_JOIN).into_iter().collect::<Vec<_>>();
+   let mut ring = ix.literal(JOIN_ALL).into_iter().collect::<Vec<_>>();
    for _ in 0..HOPS {
       let (labelled, unlabelled) = ring
          .iter()

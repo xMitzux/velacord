@@ -1,27 +1,16 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    app,
    data::file_mark,
-   events::{
-      self,
-      Event,
-   },
+   events,
+   events::Event,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
    screen,
 };
-
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-}
 
 fn spoiler_pairs(content: &str) -> usize {
    content.matches("||").count() / 2
@@ -72,17 +61,11 @@ struct RevealAllSpoilers;
 )]
 impl Plugin for RevealAllSpoilers {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Reveal all spoilers".to_owned(),
-            icon:   Some(Icon::Named("ImageSpoiler".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })?;
-      ACTION.set(Some(action));
+      menus::keep(
+         0u32,
+         Menu::Message,
+         Row::new("Reveal all spoilers", "ImageSpoiler").asking(),
+      )?;
       Ok(())
    }
 

@@ -1,46 +1,30 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
-   app,
    screen,
-   typing::{
-      self,
-      Moment,
-   },
+   typing,
+   typing::Moment,
 };
 
 const BLACK_FLAG: char = '\u{1F3F4}';
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "direction",
-      title = "Remove text direction tricks",
-      about = "Hidden direction marks can make text look different from what it says",
-      usual = true
-   )]
-   direction: bool,
-   #[option(
-      key = "trailing",
-      title = "Trim spaces at line ends",
-      about = "Also removes spaces and tabs left at the end of each line",
-      usual = false
-   )]
-   trailing:  bool,
-   #[option(
-      key = "quiet",
-      title = "Stay quiet",
-      about = "Clean pasted text without showing a message",
-      usual = false
-   )]
-   quiet:     bool,
+velacord_sdk::options! {
+   direction = switch(on),
+      "Remove text direction tricks",
+      "Hidden direction marks can make text look different from what it says";
+
+   trailing = switch(off),
+      "Trim spaces at line ends",
+      "Also removes spaces and tabs left at the end of each line";
+
+   quiet = switch(off),
+      "Stay quiet",
+      "Clean pasted text without showing a message";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
 }
 
 fn options() -> Options {
@@ -109,15 +93,7 @@ struct CleanPaste;
 )]
 impl Plugin for CleanPaste {
    async fn start() -> Result<(), String> {
-      match typing::follow(0u32, Moment::Paste) {
-         Ok(hook) => HOOK.set(Some(hook)),
-         Err(err) => {
-            app::note(&format!(
-               "clean-paste: no paste hook in this build: {}",
-               err.name()
-            ))
-         },
-      }
+      typing::follow(0u32, Moment::Paste).offer("pasting can't be followed here");
       Ok(())
    }
 

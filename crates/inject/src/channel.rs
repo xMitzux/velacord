@@ -22,7 +22,7 @@ pub fn moved_data_dir(root: &Path) -> Option<PathBuf> {
    Some(root.with_file_name(folder))
 }
 
-pub fn data_dir(build: &Path) -> Option<PathBuf> {
+pub fn folder_for_data(build: &Path) -> Option<PathBuf> {
    let root = root(build)?;
    match moved_data_dir(root) {
       Some(moved) if moved.is_dir() => Some(moved),

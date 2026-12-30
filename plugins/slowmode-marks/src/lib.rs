@@ -1,34 +1,22 @@
-use std::{
-   cell::{
-      Cell as Counter,
-      RefCell,
-   },
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
-   Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
 };
 
-const SETTLE_MS: u32 = 3_000;
+const CALM_DOWN: u32 = 3_000;
 const MOST_MARKS: usize = 5_000;
 const SNAIL_GREY: u32 = 0xFFB5_BAC1;
 
@@ -47,28 +35,11 @@ struct State {
    delays: BTreeMap<u64, u64>,
    rules:  Option<RuleSet>,
    shown:  Vec<(u64, String)>,
-   hooks:  Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static PENDING: Counter<u64> = const { Counter::new(0) };
-}
-
-fn cell_id(cell: Option<&Cell>) -> Option<u64> {
-   match cell? {
-      Cell::Text(text) => text.trim().parse().ok(),
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
-      _ => None,
-   }
-}
-
-fn id_of(value: &Tree) -> Option<u64> {
-   value
-      .as_text()
-      .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.as_id())
+velacord_sdk::memory! {
+   STATE: State;
+   PENDING: Cell<u64>;
 }
 
 fn snail(seconds: u64) -> String {
@@ -91,7 +62,7 @@ async fn slow_channels() -> Option<BTreeMap<u64, u64>> {
             rows
                .rows
                .iter()
-               .filter_map(|row| Some((cell_id(row.first())?, cell_id(row.get(1))?)))
+               .filter_map(|row| Some((row.id(0)?, row.id(1)?)))
                .filter(|(_, delay)| *delay > 0)
                .collect(),
          )
@@ -150,7 +121,7 @@ fn reload_soon() {
 
 fn channel_changed(payload: &Heard, deleted: bool) {
    let json = payload;
-   let Some(channel) = json.at("id").as_ref().and_then(id_of) else {
+   let Some(channel) = json.id("id") else {
       return;
    };
    let delay = json.id("rate_limit_per_user").unwrap_or(0);
@@ -181,24 +152,15 @@ impl Plugin for SlowmodeMarks {
          return Ok(());
       }
       let list_rules = lists::rules(Which::Channels).map_err(|err| err.name().to_owned())?;
-      let all = Only::ALL;
-      let hooks = [
+      events::watch([
          (Hook::Ready, Event::Ready),
          (Hook::ServerArrived, Event::GuildCreate),
          (Hook::ChannelCreated, Event::ChannelCreate),
          (Hook::ChannelChanged, Event::ChannelUpdate),
          (Hook::ChannelDeleted, Event::ChannelDelete),
-      ]
-      .into_iter()
-      .filter_map(|(hook, event)| {
-         events::listen(hook, event, all)
-            .inspect_err(|err| app::warn(&format!("no {} events: {err:?}", event.name())))
-            .ok()
-      })
-      .collect();
+      ]);
       STATE.with_borrow_mut(|state| {
          state.rules = Some(list_rules);
-         state.hooks = hooks;
          state.shown.clear();
       });
       reload().await;
@@ -209,7 +171,7 @@ impl Plugin for SlowmodeMarks {
       if tag != Hook::Reload {
          return;
       }
-      app::sleep(SETTLE_MS).await;
+      app::sleep(CALM_DOWN).await;
       if PENDING.get() == id {
          reload().await;
       }

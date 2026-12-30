@@ -1,40 +1,29 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
-   app::{
-      self,
-      Level,
-   },
+   app,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
+   screen,
    screen::{
-      self,
       Note,
       PictureShape,
    },
@@ -42,27 +31,18 @@ use velacord_sdk::{
 };
 
 const PICKED_KEY: &str = "picked";
-const COOLDOWN_MS: u64 = 120_000;
+const REST_BETWEEN: u64 = 120_000;
 const VOICE: i64 = 2;
 const STAGE: i64 = 13;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "only_empty",
-      title = "Only when the channel was empty",
-      about = "Only notify when someone joins a watched channel nobody else was in",
-      usual = false
-   )]
-   only_empty: bool,
-   #[option(
-      key = "channels",
-      title = "Watched voice channels",
-      about = "Voice channel IDs separated by commas. You can also right-click a voice channel and pick Watch this voice channel",
-      usual = "",
-      ids = "channels"
-   )]
-   channels:   String,
+velacord_sdk::options! {
+   only_empty as "only_empty" = switch(off),
+      "Only when the channel was empty",
+      "Only notify when someone joins a watched channel nobody else was in";
+
+   channels = channels,
+      "Watched voice channels",
+      "Voice channel IDs separated by commas. You can also right-click a voice channel and pick Watch this voice channel";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -87,8 +67,6 @@ struct Spot {
 
 #[derive(Default)]
 struct State {
-   hooks:          Vec<Listener>,
-   menus:          Vec<Entry>,
    picked:         BTreeSet<u64>,
    listed:         BTreeSet<u64>,
    only_empty:     bool,
@@ -98,8 +76,8 @@ struct State {
    last_alert:     HashMap<(u64, u64), u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 struct Joined {
@@ -108,14 +86,6 @@ struct Joined {
    channel: u64,
    avatar:  Option<String>,
    name:    Option<String>,
-}
-
-fn id(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
-}
-
-fn text(json: &Tree, key: &str) -> Option<String> {
-   json.field(key)?.as_text().filter(|text| !text.is_empty())
 }
 
 fn ids_in(text: &str) -> BTreeSet<u64> {
@@ -204,23 +174,25 @@ fn apply(
       if state
          .last_alert
          .get(&key)
-         .is_some_and(|last| at.saturating_sub(*last) < COOLDOWN_MS)
+         .is_some_and(|last| at.saturating_sub(*last) < REST_BETWEEN)
       {
          return None;
       }
       state.last_alert.insert(key, at);
       state
          .last_alert
-         .retain(|_, last| at.saturating_sub(*last) < COOLDOWN_MS);
+         .retain(|_, last| at.saturating_sub(*last) < REST_BETWEEN);
       let member_user = json.at("member").and_then(|member| member.at("user"));
       let avatar = member_user
          .as_ref()
-         .and_then(|person| text(person, "avatar"))
+         .and_then(|person| person.word("avatar"))
          .map(|hash| format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=128"));
       let name = json.at("member").and_then(|member| {
-         text(&member, "nick").or_else(|| {
+         member.word("nick").or_else(|| {
             member.at("user").and_then(|person| {
-               text(&person, "global_name").or_else(|| text(&person, "username"))
+               person
+                  .word("global_name")
+                  .or_else(|| person.word("username"))
             })
          })
       });
@@ -242,14 +214,14 @@ fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<(Tree, Option<u64>)>
          }
       },
       data::Kind::Object => {
-         let guild = id(json, "guild_id").or(guild);
+         let guild = json.guild().or(guild);
          if json.at("user_id").is_some() {
             if let Some(state) = json.at("") {
                found.push((state, guild));
             }
             return;
          }
-         let inner = id(json, "id").or(guild);
+         let inner = json.id("id").or(guild);
          for key in ["voice_states", "guilds"] {
             if let Some(list) = json.field(key) {
                collect(&list, if key == "guilds" { None } else { inner }, found);
@@ -264,7 +236,7 @@ fn learn_channels(json: &Tree) {
    let mut voice = Vec::new();
    let mut others = Vec::new();
    let mut look = |channel: &Tree| {
-      if let Some(channel_id) = id(channel, "id") {
+      if let Some(channel_id) = channel.id("id") {
          match channel.whole("type") {
             Some(VOICE | STAGE) => voice.push(channel_id),
             Some(_) => others.push(channel_id),
@@ -291,83 +263,42 @@ fn learn_channels(json: &Tree) {
 fn seed(json: &Tree) {
    let mut guilds = Vec::new();
    if let Some(list) = json.at("guilds") {
-      guilds.extend(list.items().iter().filter_map(|guild| id(guild, "id")));
-   } else if let Some(guild) = id(json, "id") {
+      guilds.extend(list.items().iter().filter_map(|guild| guild.id("id")));
+   } else if let Some(guild) = json.id("id") {
       guilds.push(guild);
    }
    let mut found = Vec::new();
    collect(json, None, &mut found);
    for (state, guild) in &found {
-      if let Some(user) = id(state, "user_id") {
-         let _ = apply(state, user, *guild, id(state, "channel_id"), true);
+      if let Some(user) = state.id("user_id") {
+         let _ = apply(state, user, *guild, state.channel(), true);
       }
    }
    STATE.with_borrow_mut(|state| state.seeded.extend(guilds));
    learn_channels(json);
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(found) => found.rows.into_iter().next().unwrap_or_default(),
-      Err(err) => {
-         app::log(Level::Debug, &format!("reading the cache: {err}"));
-         Vec::new()
-      },
-   }
-}
-
-async fn channel_name(channel: u64) -> Option<String> {
-   let row = first_row(
+async fn name_of_channel(channel: u64) -> Option<String> {
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1",
       vec![format!("%:{channel:020}")],
    )
    .await;
-   cell_text(row.first())
-}
-
-async fn guild_name(guild: u64) -> Option<String> {
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1",
-      vec![format!("{guild:020}")],
-   )
-   .await;
-   cell_text(row.first()).or_else(|| cell_text(row.get(1)))
+   row.text(0)
 }
 
 async fn announce(joined: Joined) {
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username'), json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k = ? LIMIT 1",
-      vec![format!("{:020}", joined.user)],
-   )
-   .await;
+   let known = names::profile(joined.user).await.unwrap_or_default();
    let name = joined
       .name
-      .or_else(|| cell_text(row.first()))
-      .or_else(|| cell_text(row.get(1)))
+      .or_else(|| known.name())
       .unwrap_or_else(|| "Someone".to_owned());
-   let avatar = joined.avatar.or_else(|| {
-      cell_text(row.get(2)).map(|hash| {
-         format!(
-            "https://cdn.discordapp.com/avatars/{}/{hash}.png?size=128",
-            joined.user
-         )
-      })
-   });
-   let place = channel_name(joined.channel)
+   let avatar = joined.avatar.or_else(|| known.picture());
+   let place = name_of_channel(joined.channel)
       .await
       .unwrap_or_else(|| "a voice channel you watch".to_owned());
    let title = format!("{name} joined {place}");
-   let body = guild_name(joined.guild)
+   let body = names::server(joined.guild)
       .await
       .map(|server| format!("In {server}"));
    match avatar {
@@ -382,10 +313,10 @@ async fn announce(joined: Joined) {
 }
 
 async fn handle(json: &Tree, guild: Option<u64>) {
-   let Some(user) = id(json, "user_id") else {
+   let Some(user) = json.id("user_id") else {
       return;
    };
-   if let Some(joined) = apply(json, user, guild, id(json, "channel_id"), false) {
+   if let Some(joined) = apply(json, user, guild, json.channel(), false) {
       announce(joined).await;
    }
 }
@@ -406,28 +337,13 @@ async fn load_voice_channels() {
    let found = rows
       .rows
       .iter()
-      .filter_map(|row| {
-         cell_text(row.first())?
-            .rsplit(':')
-            .next()?
-            .parse::<u64>()
-            .ok()
-      })
+      .filter_map(|row| row.text(0)?.rsplit(':').next()?.parse::<u64>().ok())
       .collect::<Vec<_>>();
    STATE.with_borrow_mut(|state| state.voice_channels.extend(found));
 }
 
-fn menu_row(label: &str, icon: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+fn row_for_menu(label: &str, icon: &str) -> Row {
+   Row::new(label, icon).asking()
 }
 
 struct VoiceChannelWatch;
@@ -443,12 +359,9 @@ struct VoiceChannelWatch;
 impl Plugin for VoiceChannelWatch {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![
-         events::listen(Hook::Voice, Event::VoiceStateUpdate, all).map_err(|_| {
-            "This Discord version doesn't share voice updates with plugins".to_owned()
-         })?,
-      ];
-      for (hook, event) in [
+      events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
+         .needed("This Discord version doesn't share voice updates with plugins")?;
+      events::watch([
          (Hook::Batch, Event::VoiceStateUpdateBatch.name()),
          (Hook::Passive, Event::PassiveUpdateV2.name()),
          (Hook::Ready, Event::Ready.name()),
@@ -458,30 +371,22 @@ impl Plugin for VoiceChannelWatch {
          (Hook::Channel, Event::ChannelCreate.name()),
          (Hook::Channel, Event::ChannelUpdate.name()),
          (Hook::ChannelGone, Event::ChannelDelete.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      let mut menus = Vec::new();
+      ]);
       for (hook, row) in [
-         (Hook::Watch, menu_row("Watch this voice channel", "Bell")),
+         (
+            Hook::Watch,
+            row_for_menu("Watch this voice channel", "Bell"),
+         ),
          (
             Hook::Unwatch,
-            menu_row("Stop watching this voice channel", "BellSlash"),
+            row_for_menu("Stop watching this voice channel", "BellSlash"),
          ),
       ] {
-         match menus::add(hook, On::Channel, &row) {
-            Ok(action) => menus.push(action),
-            Err(err) => app::note(&format!("no channel menu row: {}", err.name())),
-         }
+         menus::add(hook, On::Channel, &row).offer("the menu of channels stays without its row");
       }
       let picked = load_picked();
       use_options(&Options::load());
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.menus = menus;
          state.picked = picked;
       });
       load_voice_channels().await;
@@ -492,7 +397,7 @@ impl Plugin for VoiceChannelWatch {
       let json = payload;
       match tag {
          Hook::Voice => {
-            let guild = id(&json, "guild_id");
+            let guild = json.guild();
             handle(&json, guild).await;
          },
          Hook::Batch => {
@@ -503,7 +408,7 @@ impl Plugin for VoiceChannelWatch {
             }
          },
          Hook::Passive => {
-            let guild = id(&json, "guild_id");
+            let guild = json.guild();
             for state in json.list("updated_voice_states") {
                handle(&state, guild).await;
             }
@@ -534,7 +439,7 @@ impl Plugin for VoiceChannelWatch {
          Hook::Seed => seed(&json),
          Hook::GuildGone => {
             let gone = json.truth("unavailable") != Some(true);
-            if let Some(guild) = id(&json, "id").filter(|_| gone) {
+            if let Some(guild) = json.id("id").filter(|_| gone) {
                STATE.with_borrow_mut(|state| {
                   state.live.retain(|_, spot| spot.guild != guild);
                   state.seeded.remove(&guild);
@@ -543,7 +448,7 @@ impl Plugin for VoiceChannelWatch {
          },
          Hook::Channel => learn_channels(&json),
          Hook::ChannelGone => {
-            if let Some(channel) = id(&json, "id") {
+            if let Some(channel) = json.id("id") {
                STATE.with_borrow_mut(|state| state.voice_channels.remove(&channel));
             }
          },
@@ -568,7 +473,7 @@ impl Plugin for VoiceChannelWatch {
    }
 
    async fn row_chosen(tag: Hook, _child: Option<u32>, _target: On, id: u64) {
-      let name = channel_name(id)
+      let name = name_of_channel(id)
          .await
          .unwrap_or_else(|| "this channel".to_owned());
       match tag {

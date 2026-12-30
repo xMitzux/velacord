@@ -1,13 +1,10 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Tree,
    app,
@@ -15,28 +12,26 @@ use velacord_sdk::{
       Kind,
       MEDIA_HIDDEN,
    },
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
    screen,
+   stay,
    store,
 };
 
@@ -55,23 +50,12 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   hidden:       BTreeSet<u64>,
-   originals:    HashMap<u64, String>,
-   hooks:        Vec<Listener>,
-   interceptors: Vec<rest::Watch>,
-   actions:      Vec<Entry>,
+   hidden:    BTreeSet<u64>,
+   originals: HashMap<u64, String>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value
-      .as_text()
-      .and_then(|text| text.parse().ok())
-      .or_else(|| value.as_id())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_hidden() -> BTreeSet<u64> {
@@ -80,7 +64,7 @@ fn load_hidden() -> BTreeSet<u64> {
          list
             .items()
             .into_iter()
-            .filter_map(|item| id_of(Some(item)))
+            .filter_map(|item| Some(item).and_then(|value| value.id("")))
             .collect()
       })
       .unwrap_or_default()
@@ -123,7 +107,7 @@ fn strip(message: &Tree) -> bool {
 }
 
 fn strip_if_hidden(message: &Tree) -> bool {
-   id_of(message.at("id")).is_some_and(is_hidden) && strip(message)
+   message.id("id").is_some_and(is_hidden) && strip(message)
 }
 
 fn has_media(message: &Message) -> bool {
@@ -172,7 +156,7 @@ async fn fetch_original(channel: u64, id: u64) -> Option<String> {
       .tree()?
       .items()
       .into_iter()
-      .find(|message| id_of(message.at("id")) == Some(id))
+      .find(|message| message.id("id") == Some(id))
       .map(|message| message.json(false))
 }
 
@@ -204,16 +188,7 @@ async fn show(message: &Message) -> &'static str {
 }
 
 fn row(label: &str, icon: &str) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+   Row::new(label, icon).asking()
 }
 
 struct HideMedia;
@@ -228,28 +203,21 @@ struct HideMedia;
 impl Plugin for HideMedia {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let hooks = vec![
-         events::listen_first(Hook::Created, Event::MessageCreate, all)
-            .map_err(|_| "This Discord version doesn't let plugins change messages".to_owned())?,
-         events::listen_first(Hook::Updated, Event::MessageUpdate, all)
-            .map_err(|_| "This Discord version doesn't let plugins change messages".to_owned())?,
-      ];
-      let interceptors = vec![rest::hold_answers(
+      events::listen_first(Hook::Created, Event::MessageCreate, all)
+         .needed("This Discord version doesn't let plugins change messages")?;
+      events::listen_first(Hook::Updated, Event::MessageUpdate, all)
+         .needed("This Discord version doesn't let plugins change messages")?;
+      stay(rest::hold_answers(
          Hook::History,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      )];
-      let actions = vec![
-         menus::add(Hook::Hide, Menu::Message, &row("Hide media", "EyeSlash"))
-            .map_err(|_| "Couldn't add the Hide media row")?,
-         menus::add(Hook::Show, Menu::Message, &row("Show media", "Eye"))
-            .map_err(|_| "Couldn't add the Show media row")?,
-      ];
+      ));
+      menus::add(Hook::Hide, Menu::Message, &row("Hide media", "EyeSlash"))
+         .needed("Couldn't add the Hide media row")?;
+      menus::add(Hook::Show, Menu::Message, &row("Show media", "Eye"))
+         .needed("Couldn't add the Show media row")?;
       let hidden = load_hidden();
       STATE.with_borrow_mut(|state| {
          state.hidden = hidden;
-         state.hooks = hooks;
-         state.interceptors = interceptors;
-         state.actions = actions;
       });
       Ok(())
    }

@@ -10,7 +10,7 @@ fn post(app: &App, text: &str) -> (String, String) {
       "flags": 0,
       "attachments": [{ "filename": "cat.png" }],
    }));
-   let sent = sent.expect("the message is sent");
+   let sent = sent.expect("the message goes out");
    let read = |field: &str| sent.at(field).as_str().unwrap_or_default().to_owned();
    assert_eq!(sent.each("/attachments", "filename").len(), 1);
    (read("/content"), read("/attachments/0/filename"))

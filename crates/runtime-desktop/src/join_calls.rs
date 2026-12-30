@@ -15,24 +15,25 @@ use crate::{
    located::{
       self,
       LazyMap,
+      OrWarn,
    },
    switches::Flag,
 };
 
-type JoinFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize);
+type JoinEntry = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize);
 
 const MOST: usize = 4;
-const GUARDS: [JoinFn; MOST] = [guard::<0>, guard::<1>, guard::<2>, guard::<3>];
+const GUARDS: [JoinEntry; MOST] = [guard::<0>, guard::<1>, guard::<2>, guard::<3>];
 
-static JOINS: [Original<JoinFn>; MOST] = [const { Original::new() }; MOST];
+static JOINS: [Original<JoinEntry>; MOST] = [const { Original::new() }; MOST];
 static CHANNEL_AT: OnceLock<usize> = OnceLock::new();
 static ALL_GUARDED: Flag = Flag::off();
 static PLUGINS_ASK: Flag = Flag::off();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
-   let found = match located::get("voice_join::voice_join", || join_calls::join_calls(ix)) {
-      Ok(found) => found,
-      Err(err) => return log::warn!("voice join: {err}"),
+   let found = located::get("voice_join::voice_join", || join_calls::join_calls(ix));
+   let Some(found) = found.or_warn("voice join", "") else {
+      return;
    };
    let count = found.joins.len();
    if count > MOST || found.channel_arg >= 8 {
@@ -52,7 +53,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
       .count();
    if guarded == count {
       ALL_GUARDED.turn(true);
-      log::info!("voice join: hooked {guarded} joins");
+      log::info!("voice join: {guarded} places are guarded");
    } else {
       log::warn!("voice join: only {guarded} of {count} joins hooked, plugins are not asked");
    }
@@ -62,7 +63,7 @@ pub fn ready() -> bool {
    ALL_GUARDED.is_on()
 }
 
-pub fn set_wasm_active(active: bool) {
+pub fn let_plugins_listen(active: bool) {
    PLUGINS_ASK.turn(active);
 }
 

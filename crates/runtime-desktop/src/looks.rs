@@ -18,12 +18,12 @@ use crate::{
    arrange,
    camera,
    emoji_style,
-   gpui_font,
-   gpui_theme,
    layout,
    mana_theme,
    settings,
    switches::locked,
+   window_font,
+   window_theme,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -87,7 +87,7 @@ static SERVER_BAR: Look = Look::new(|| {
    arrange::set_server_bar(&ServerBar::default());
 });
 static ARRANGED: Look = Look::new(|| arrange::apply(&Arrangement::default()));
-static FONTS: Look = Look::new(gpui_font::clear);
+static FONTS: Look = Look::new(window_font::clear);
 static EMOJI: Look = Look::new(emoji_style::clear);
 
 pub fn set_camera(owner: Owner, file: &Path) -> Result<(), String> {
@@ -121,9 +121,9 @@ pub fn arrange(owner: Owner, arrangement: &Arrangement) {
    });
 }
 
-pub fn set_fonts(owner: Owner, main: &str, mono: &str) {
+pub fn wear_fonts(owner: Owner, main: &str, mono: &str) {
    FONTS.set(owner, || {
-      gpui_font::set(main, mono);
+      window_font::set(main, mono);
       true
    });
 }
@@ -140,7 +140,7 @@ pub fn release(owner: &Owner) {
    let has_theme = theme.as_ref().is_some_and(|theme| theme.is_from(owner));
    drop(theme);
    if has_theme {
-      clear_theme();
+      forget_theme();
    }
    FONTS.release(owner);
    EMOJI.release(owner);
@@ -159,43 +159,46 @@ impl Theme {
 
 static THEME: Mutex<Option<Theme>> = Mutex::new(None);
 
-pub fn themes_dir() -> PathBuf {
+pub fn theme_folder() -> PathBuf {
    const FOLDER: &str = "themes";
    let Some(state) = phoenix_runtime::state() else {
       return FOLDER.into();
    };
-   state.plugins_dir().with_file_name(FOLDER)
+   state.folder_for_plugins().with_file_name(FOLDER)
 }
 
-pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
-   if !mana_theme::is_supported() {
-      return Err("themes are not supported on this build".into());
-   }
-   mana_theme::apply_file(&themes_dir(), file)?;
-   let file = Some(file.to_owned());
+fn wear(owner: Owner, file: Option<&str>) {
+   let file = file.map(str::to_owned);
    *locked(&THEME) = Some(Theme { owner, file });
-   Ok(())
 }
 
-pub fn set_css(owner: Owner, css: &str) -> bool {
-   *locked(&THEME) = Some(Theme { owner, file: None });
-   mana_theme::forget_saved();
-   gpui_theme::set_css(css)
+pub fn use_file(owner: Owner, file: &str) -> Result<(), String> {
+   if mana_theme::is_supported() {
+      mana_theme::use_file(&theme_folder(), file).map(|_| wear(owner, Some(file)))
+   } else {
+      Err("this Discord can't take themes".into())
+   }
 }
 
-pub fn clear_theme() {
+pub fn use_css(owner: Owner, css: &str) -> bool {
+   wear(owner, None);
+   mana_theme::drop_saved();
+   window_theme::use_css(css)
+}
+
+pub fn forget_theme() {
    *locked(&THEME) = None;
-   gpui_theme::clear();
+   window_theme::clear();
 }
 
-pub fn active_file() -> Option<String> {
+pub fn file_in_use() -> Option<String> {
    locked(&THEME)
       .as_ref()
-      .map_or_else(mana_theme::active_file, |theme| theme.file.clone())
+      .map_or_else(mana_theme::file_in_use, |theme| theme.file.clone())
 }
 
-pub fn themes_shown() -> bool {
-   mana_theme::saved_shown()
+pub fn lists_themes() -> bool {
+   mana_theme::shows_saved()
 }
 
 fn shows_themes(plugin: &str) -> bool {
@@ -206,7 +209,7 @@ const fn hides_saved(theme: &Theme) -> bool {
    matches!(theme.owner, Owner::Wasm(_))
 }
 
-pub fn follow_theme_plugins() {
+pub fn watch_theme_plugins() {
    let plugins = phoenix_runtime::plugins();
    let mut on = plugins.iter().filter(|plugin| plugin.state.is_on());
    let is_themed = on.any(|plugin| shows_themes(&plugin.name));
@@ -214,7 +217,7 @@ pub fn follow_theme_plugins() {
       return;
    }
    let what = if is_themed { "a" } else { "no" };
-   log::info!("themes: {what} theme plugin is on");
+   log::info!("themes: a {what} theme plugin is running");
    let mut theme = locked(&THEME);
    let is_hidden = theme.as_ref().is_some_and(hides_saved);
    if !is_hidden {
@@ -252,7 +255,7 @@ mod tests {
    }
 
    #[test]
-   fn a_plugin_look_stays_over_the_saved_theme() {
+   fn a_saved_theme_waits_behind_a_plugin_look() {
       let hides = |owner| hides_saved(&Theme { owner, file: None });
       assert!(hides(Owner::Wasm(3)));
       assert!(!hides(Owner::Settings));

@@ -4,10 +4,6 @@ mod traces;
 
 use std::{
    any::Any,
-   cell::{
-      Cell,
-      RefCell,
-   },
    collections::{
       BTreeMap,
       BTreeSet,
@@ -15,60 +11,55 @@ use std::{
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
+   ToJson,
    Tree,
    Trouble,
    Verdict,
    app,
-   data::{
-      self,
-      mark,
-   },
+   coding,
+   data,
+   data::mark,
+   desktop,
    desktop::{
-      self,
       Cover,
       CoverFace,
       Shade,
       Waiting,
    },
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   lists,
    lists::{
-      self,
       RuleSet,
       Which,
    },
+   menus,
    menus::{
-      self,
-      Entry,
       On,
       Row,
    },
+   options,
    options::{
-      self,
-      Choice,
       Control,
       OptionRow,
-      Switch,
       Value,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
       Target,
    },
-   screen::{
-      self,
-      Keys,
-   },
+   screen,
+   screen::Keys,
+   stay,
    store,
    travel,
    view::Touch,
@@ -76,11 +67,9 @@ use velacord_sdk::{
 
 use crate::{
    crypto::{
-      from_b64,
       pin_hash,
       same,
       tag_of,
-      to_b64,
    },
    dialog::{
       Done,
@@ -129,7 +118,7 @@ const DEFAULT_WATCHED: &[&str] = &[
    "Bandicam.exe",
 ];
 
-const STATE_KEY: &str = "state";
+const KEY_OF_STATE: &str = "state";
 const KEY_KEY: &str = "key";
 const TICK_MS: u32 = 1000;
 
@@ -185,51 +174,21 @@ struct State {
    removed_channels: BTreeMap<u64, String>,
    removed_friends:  BTreeMap<u64, String>,
    rules:            Option<RuleSet>,
-   hooks:            Vec<Listener>,
-   interceptors:     Vec<rest::Watch>,
-   menus:            Vec<Entry>,
-   shortcuts:        Vec<Box<dyn Any>>,
    shield:           Option<Shade>,
    cover:            Option<Cover>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static LOCKED: Cell<bool> = const { Cell::new(true) };
-   static LAST_ACTIVITY: Cell<u64> = const { Cell::new(0) };
-   static WAS_MINIMIZED: Cell<bool> = const { Cell::new(false) };
+velacord_sdk::memory! {
+   UNLOCK_KEYS: Option<Box<dyn Any>>;
+   PANIC_KEYS: Option<Box<dyn Any>>;
+   STATE: State;
+   LOCKED: Cell<bool> = true;
+   LAST_ACTIVITY: Cell<u64>;
+   WAS_MINIMIZED: Cell<bool>;
 }
 
 fn locked() -> bool {
    LOCKED.get()
-}
-
-fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Switch(Switch {
-         on:    default,
-         holds: None,
-      }),
-   }
-}
-
-fn text(key: &str, title: &str, description: &str, default: &str) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Line(default.to_owned()),
-   }
-}
-
-fn option(value: &str, label: &str) -> options::Offer {
-   options::Offer {
-      value: value.to_owned(),
-      label: label.to_owned(),
-   }
 }
 
 fn about_specs() -> Vec<OptionRow> {
@@ -246,119 +205,43 @@ fn about_specs() -> Vec<OptionRow> {
    };
    let muted = format!(
       "Right-click a chat, group, server or person → \"Hide with Hidden Chats\". {} turns protection on (instantly) and off (with your PIN). Panic: {}. Nothing turns on by itself unless you enable it below. Only affects Discord on this PC; your phone and the people you chat with notice nothing.",
-      text_setting(UNLOCK_HOTKEY, DEFAULT_UNLOCK),
-      text_setting(PANIC_HOTKEY, DEFAULT_PANIC),
+      setting_with_text(UNLOCK_HOTKEY, DEFAULT_UNLOCK),
+      setting_with_text(PANIC_HOTKEY, DEFAULT_PANIC),
    );
-   let mut specs = vec![OptionRow {
-      key:     ABOUT_PROTECTION.to_owned(),
-      title:   if locked() {
+   let mut specs = vec![OptionRow::button([
+      ABOUT_PROTECTION,
+      if locked() {
          "Turn protection off"
       } else {
          "Turn protection on"
-      }
-      .to_owned(),
-      about:   Some(format!("{status}\n{muted}")),
-      control: Control::Button(None),
-   }];
+      },
+      &format!("{status}\n{muted}"),
+   ])];
    if !has_pin || !locked() {
-      specs.push(OptionRow {
-         key:     ABOUT_PIN.to_owned(),
-         title:   if has_pin { "Change PIN" } else { "Set PIN" }.to_owned(),
-         about:   None,
-         control: Control::Button(None),
-      });
+      specs.push(OptionRow::button([
+         ABOUT_PIN,
+         if has_pin { "Change PIN" } else { "Set PIN" },
+         "",
+      ]));
    }
    specs
 }
 
-fn define_settings() {
+fn set_up_settings() {
    let mut specs = about_specs();
    specs.extend([
-      text(
-         UNLOCK_HOTKEY,
-         "Protection hotkey",
-         "Press once to turn protection on (instantly, no PIN). Press again to enter your PIN and turn it off. On Windows it also works while Discord is in the background. Format like Control+Alt+G.",
-         DEFAULT_UNLOCK,
-      ),
-      text(
-         PANIC_HOTKEY,
-         "Panic hotkey",
-         "Turns protection on, leaves any protected chat and shows the decoy (the decoy needs Windows).",
-         DEFAULT_PANIC,
-      ),
-      switch(
-         AUTO_PROTECT_PROGRAMS,
-         "Protect when programs run",
-         "Turn protection on as soon as one of the programs below is running. Off by default (hotkey only).",
-         false,
-      ),
-      text(
-         WATCH_PROGRAMS,
-         "Programs to watch",
-         "Programs for the option above, separated by commas.",
-         &DEFAULT_WATCHED.join(", "),
-      ),
-      OptionRow {
-         key:         AUTO_LOCK_MINUTES.to_owned(),
-         title:       "Auto lock after minutes".to_owned(),
-         about: Some(
-            "Turn protection on after this many minutes without mouse or keyboard input in Discord (0 = never, the default)."
-               .to_owned(),
-         ),
-         control:        Control::Number(0.0),
-      },
-      switch(
-         LOCK_WHEN_HIDDEN,
-         "Lock when minimized",
-         "Windows only. Turn protection on as soon as Discord is minimized. Off by default.",
-         false,
-      ),
-      switch(
-         CAPTURE_PROTECTION,
-         "Capture protection",
-         "Windows only. While protection is off, Discord shows up black in screenshots, recordings, screen shares and remote desktop tools. Off by default.",
-         false,
-      ),
-      OptionRow {
-         key:         DECOY.to_owned(),
-         title:       "Decoy".to_owned(),
-         about: Some(
-            "Windows only. What the panic hotkey shows. On other systems it only turns protection on. To close it, type your PIN (nothing is shown) and press Enter."
-               .to_owned(),
-         ),
-         control:        Control::Choice(Choice {
-            offers: vec![
-               option("loading", "Fake loading screen (\"Discord is updating…\")"),
-               option("text", "Harmless text"),
-               option("none", "None, just turn protection on"),
-            ],
-            usual: "loading".to_owned(),
-         }),
-      },
-      text(
-         DECOY_TEXT,
-         "Decoy text",
-         "Text for the \"Harmless text\" decoy.",
-         DEFAULT_DECOY_TEXT,
-      ),
-      text(
-         SAFE_PATH,
-         "Safe place",
-         "Where Discord switches to if a protected chat is open when protection turns on.",
-         DEFAULT_SAFE_PATH,
-      ),
-      switch(
-         PC_CHECK_MODE,
-         "PC check mode",
-         "For PC checks where Discord has to stay open: while protection is on, messages, mentions and typing of protected chats are kept out of Discord's lists, the image cache is cleared and their IDs are removed from Discord's log files. This lowers what is left on this PC, but it can't promise that nothing is left. New messages there are not lost, they load when you open the chat after turning protection off.",
-         true,
-      ),
-      switch(
-         CLEAR_CACHE_ON_LOCK,
-         "Clear image cache on lock",
-         "Clear Discord's image cache when protection turns on (images load once more afterwards).",
-         false,
-      ),
+      OptionRow::line([UNLOCK_HOTKEY, "Protection hotkey", "Press once to turn protection on (instantly, no PIN). Press again to enter your PIN and turn it off. On Windows it also works while Discord is in the background. Format like Control+Alt+G."], DEFAULT_UNLOCK),
+      OptionRow::line([PANIC_HOTKEY, "Panic hotkey", "Turns protection on, leaves any protected chat and shows the decoy (the decoy needs Windows)."], DEFAULT_PANIC),
+      OptionRow::switch([AUTO_PROTECT_PROGRAMS, "Protect when programs run", "Turn protection on as soon as one of the programs below is running. Off by default (hotkey only)."], false),
+      OptionRow::line([WATCH_PROGRAMS, "Programs to watch", "Programs for the option above, separated by commas."], &DEFAULT_WATCHED.join(", ")),
+      OptionRow::of([AUTO_LOCK_MINUTES, "Auto lock after minutes", "Turn protection on after this many minutes without mouse or keyboard input in Discord (0 = never, the default)."], Control::Number(0.0)),
+      OptionRow::switch([LOCK_WHEN_HIDDEN, "Lock when minimized", "Windows only. Turn protection on as soon as Discord is minimized. Off by default."], false),
+      OptionRow::switch([CAPTURE_PROTECTION, "Capture protection", "Windows only. While protection is off, Discord shows up black in screenshots, recordings, screen shares and remote desktop tools. Off by default."], false),
+      OptionRow::one_of([DECOY, "Decoy", "Windows only. What the panic hotkey shows. On other systems it only turns protection on. To close it, type your PIN (nothing is shown) and press Enter."], "loading", &[["loading", "Fake loading screen (\"Discord is updating…\")"], ["text", "Harmless text"], ["none", "None, just turn protection on"]]),
+      OptionRow::line([DECOY_TEXT, "Decoy text", "Text for the \"Harmless text\" decoy."], DEFAULT_DECOY_TEXT),
+      OptionRow::line([SAFE_PATH, "Safe place", "Where Discord switches to if a protected chat is open when protection turns on."], DEFAULT_SAFE_PATH),
+      OptionRow::switch([PC_CHECK_MODE, "PC check mode", "For PC checks where Discord has to stay open: while protection is on, messages, mentions and typing of protected chats are kept out of Discord's lists, the image cache is cleared and their IDs are removed from Discord's log files. This lowers what is left on this PC, but it can't promise that nothing is left. New messages there are not lost, they load when you open the chat after turning protection off."], true),
+      OptionRow::switch([CLEAR_CACHE_ON_LOCK, "Clear image cache on lock", "Clear Discord's image cache when protection turns on (images load once more afterwards)."], false),
    ]);
    options::show(&specs);
 }
@@ -370,7 +253,7 @@ fn flag(key: &str, default: bool) -> bool {
    }
 }
 
-fn text_setting(key: &str, default: &str) -> String {
+fn setting_with_text(key: &str, default: &str) -> String {
    match options::read(key) {
       Value::Text(text) => text,
       _ => default.to_owned(),
@@ -388,24 +271,8 @@ fn pc_check_on() -> bool {
    locked() && flag(PC_CHECK_MODE, true)
 }
 
-fn json_text(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
 fn optional_text(text: Option<&String>) -> String {
-   text.map_or_else(|| "null".to_owned(), |text| json_text(text))
+   text.map_or_else(|| "null".to_owned(), |text| text.to_json())
 }
 
 fn save() {
@@ -413,7 +280,7 @@ fn save() {
    let tags = stored
       .tags
       .iter()
-      .map(|tag| json_text(tag))
+      .map(|tag| tag.to_json())
       .collect::<Vec<_>>()
       .join(",");
    let json = format!(
@@ -422,15 +289,15 @@ fn save() {
       optional_text(stored.pin_hash.as_ref()),
       stored.active,
    );
-   if let Err(err) = store::write(STATE_KEY, &json) {
+   if let Err(err) = store::write(KEY_OF_STATE, &json) {
       app::warn(&format!("saving: {}", err.name()));
       screen::toast("Hidden Chats couldn't save your changes");
    }
-   define_settings();
+   set_up_settings();
 }
 
 fn load_stored() -> Stored {
-   let Some(json) = store::load::<Tree>(STATE_KEY) else {
+   let Some(json) = store::load::<Tree>(KEY_OF_STATE) else {
       return Stored::default();
    };
    Stored {
@@ -447,7 +314,7 @@ fn load_stored() -> Stored {
 fn load_key() -> Option<Vec<u8>> {
    if let Some(key) = store::load::<Tree>(KEY_KEY)
       .and_then(|value| value.as_text())
-      .and_then(|text| from_b64(&text))
+      .and_then(|text| coding::from_base64(&text))
       .filter(|key| key.len() == 32)
    {
       return Some(key);
@@ -456,7 +323,7 @@ fn load_key() -> Option<Vec<u8>> {
    if key.len() != 32 {
       return None;
    }
-   store::write(KEY_KEY, &json_text(&to_b64(&key))).ok()?;
+   store::write(KEY_KEY, &(coding::base64(&key)).to_json()).ok()?;
    Some(key)
 }
 
@@ -468,7 +335,7 @@ pub async fn set_pin(pin: &str) {
    let salt = desktop::random(16);
    let hash = pin_hash(pin, &salt).await;
    STATE.with_borrow_mut(|state| {
-      state.stored.salt = Some(to_b64(&salt));
+      state.stored.salt = Some(coding::base64(&salt));
       state.stored.pin_hash = Some(hash);
    });
    save();
@@ -477,7 +344,7 @@ pub async fn set_pin(pin: &str) {
 pub async fn check_pin(pin: &str) -> bool {
    let Some((salt, stored)) = STATE.with_borrow(|state| {
       Some((
-         from_b64(state.stored.salt.as_ref()?)?,
+         coding::from_base64(state.stored.salt.as_ref()?)?,
          state.stored.pin_hash.clone()?,
       ))
    }) else {
@@ -599,11 +466,11 @@ async fn apply_state() {
    } else {
       traces::restore_private();
    }
-   define_settings();
+   set_up_settings();
 }
 
 fn safe_link() -> String {
-   let path = text_setting(SAFE_PATH, DEFAULT_SAFE_PATH);
+   let path = setting_with_text(SAFE_PATH, DEFAULT_SAFE_PATH);
    let path = path.trim();
    let path = if path.is_empty() {
       DEFAULT_SAFE_PATH
@@ -697,7 +564,7 @@ async fn toggle_protection() {
 }
 
 fn decoy_choice() -> String {
-   text_setting(DECOY, "loading")
+   setting_with_text(DECOY, "loading")
 }
 
 fn show_decoy() {
@@ -706,7 +573,7 @@ fn show_decoy() {
       return;
    }
    let look = if choice == "text" {
-      CoverFace::Text(text_setting(DECOY_TEXT, DEFAULT_DECOY_TEXT))
+      CoverFace::Text(setting_with_text(DECOY_TEXT, DEFAULT_DECOY_TEXT))
    } else {
       CoverFace::Waiting(Waiting {
          title:  "Discord is updating…".to_owned(),
@@ -729,62 +596,27 @@ async fn panic() {
    show_decoy();
 }
 
-fn parse_hotkey(text: &str) -> Option<Keys> {
-   let mut shortcut = Keys {
-      key:   String::new(),
-      ctrl:  false,
-      shift: false,
-      alt:   false,
-   };
-   for part in text.split('+').map(str::trim) {
-      if part.is_empty() {
-         return None;
-      }
-      match part.to_ascii_lowercase().as_str() {
-         "ctrl" | "control" | "commandorcontrol" | "cmdorctrl" => shortcut.ctrl = true,
-         "shift" => shortcut.shift = true,
-         "alt" | "option" => shortcut.alt = true,
-         key if shortcut.key.is_empty() => shortcut.key = key.to_owned(),
-         _ => return None,
-      }
-   }
-   (!shortcut.key.is_empty()).then_some(shortcut)
-}
-
-fn add_hotkey(tag: u32, shortcut: &Keys) -> Result<Box<dyn Any>, String> {
-   match desktop::add_hotkey(tag, shortcut) {
+fn add_hotkey(tag: Hook, keys: &Keys) -> Result<Box<dyn Any>, Trouble> {
+   match desktop::add_hotkey(tag, keys) {
       Ok(hotkey) => Ok(Box::new(hotkey)),
-      Err(Trouble::OtherSystem) => {
-         screen::shortcut(tag, shortcut)
-            .map(|hotkey| Box::new(hotkey) as Box<dyn Any>)
-            .map_err(|err| err.name().to_owned())
-      },
-      Err(err) => Err(err.name().to_owned()),
+      Err(Trouble::OtherSystem) => Ok(Box::new(screen::shortcut(tag, keys)?)),
+      Err(why) => Err(why),
    }
 }
 
 fn bind_hotkeys() {
-   STATE.with_borrow_mut(|state| state.shortcuts.clear());
-   let mut failed = Vec::new();
-   let mut held = Vec::new();
-   for (hook, key, default) in [
-      (Hook::Unlock, UNLOCK_HOTKEY, DEFAULT_UNLOCK),
-      (Hook::Panic, PANIC_HOTKEY, DEFAULT_PANIC),
-   ] {
-      let accelerator = text_setting(key, default).trim().to_owned();
-      if accelerator.is_empty() {
-         continue;
-      }
-      match parse_hotkey(&accelerator).map(|shortcut| add_hotkey(hook.into(), &shortcut)) {
-         Some(Ok(shortcut)) => held.push(shortcut),
-         Some(Err(err)) => {
-            app::note(&format!("hotkey {accelerator}: {err}"));
-            failed.push(accelerator);
-         },
-         None => failed.push(accelerator),
-      }
-   }
-   STATE.with_borrow_mut(|state| state.shortcuts = held);
+   let failed = [
+      (&UNLOCK_KEYS, Hook::Unlock, UNLOCK_HOTKEY, DEFAULT_UNLOCK),
+      (&PANIC_KEYS, Hook::Panic, PANIC_HOTKEY, DEFAULT_PANIC),
+   ]
+   .into_iter()
+   .filter_map(|(place, hook, key, default)| {
+      let typed = setting_with_text(key, default);
+      screen::bind(place, &typed, |_| true, |keys| add_hotkey(hook, keys))
+         .failed()
+         .then(|| typed.trim().to_owned())
+   })
+   .collect::<Vec<_>>();
    if !failed.is_empty() {
       screen::toast(&format!(
          "Hidden Chats: the hotkey {} is not available",
@@ -797,7 +629,7 @@ async fn watch_programs() {
    if locked() || !flag(AUTO_PROTECT_PROGRAMS, false) {
       return;
    }
-   let names = text_setting(WATCH_PROGRAMS, &DEFAULT_WATCHED.join(", "))
+   let names = setting_with_text(WATCH_PROGRAMS, &DEFAULT_WATCHED.join(", "))
       .split(',')
       .map(|name| name.trim().to_owned())
       .filter(|name| !name.is_empty())
@@ -877,7 +709,7 @@ async fn change(id: u64, hide: bool) {
    } else {
       format!(
          "Protected. It disappears when you turn protection on with {}.",
-         text_setting(UNLOCK_HOTKEY, DEFAULT_UNLOCK)
+         setting_with_text(UNLOCK_HOTKEY, DEFAULT_UNLOCK)
       )
    });
 }
@@ -890,43 +722,28 @@ pub async fn finish(done: Done) {
    }
 }
 
-fn menu_row(label: &str, icon: &str) -> Row {
-   Row {
-      face:       menus::Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+fn row_for_menu(label: &str, icon: &str) -> Row {
+   Row::new(label, icon).asking()
 }
 
 const HIDE: (&str, &str) = ("Hide with Hidden Chats", "Lock");
 const SHOW: (&str, &str) = ("Stop hiding (Hidden Chats)", "LockUnlocked");
 
-fn add_menus() -> Vec<Entry> {
-   [
+fn add_menus() {
+   for (hook, target, (label, icon)) in [
       (Hook::AddPerson, On::Person, HIDE),
       (Hook::RemovePerson, On::Person, SHOW),
       (Hook::AddGroup, On::Channel, HIDE),
       (Hook::RemoveGroup, On::Channel, SHOW),
       (Hook::AddServer, On::Guild, HIDE),
       (Hook::RemoveServer, On::Guild, SHOW),
-   ]
-   .into_iter()
-   .filter_map(|(hook, target, (label, icon))| {
-      menus::add(hook, target, &menu_row(label, icon))
-         .inspect_err(|err| app::note(&format!("no menu row: {}", err.name())))
-         .ok()
-   })
-   .collect()
+   ] {
+      menus::add(hook, target, &row_for_menu(label, icon)).offer("the menu stays without its row");
+   }
 }
 
-fn add_hooks() -> Vec<Listener> {
+fn add_hooks() {
    let all = Only::ALL;
-   let mut hooks = Vec::new();
    for (hook, event) in [
       (Hook::Created, events::Event::MessageCreate.name()),
       (Hook::Updated, events::Event::MessageUpdate.name()),
@@ -937,20 +754,13 @@ fn add_hooks() -> Vec<Listener> {
       (Hook::FriendAdded, events::Event::RelationshipAdd.name()),
       (Hook::GuildCreated, events::Event::GuildCreate.name()),
    ] {
-      match events::listen_first(hook, event, all) {
-         Ok(subscription) => hooks.push(subscription),
-         Err(err) => app::note(&format!("no {event}: {err:?}")),
-      }
+      events::listen_first(hook, event, all).offer(&format!("no {event}"));
    }
-   match events::listen(Hook::Ready, events::Event::Ready, all) {
-      Ok(subscription) => hooks.push(subscription),
-      Err(err) => app::note(&format!("no READY: {err:?}")),
-   }
-   hooks
+   events::listen(Hook::Ready, events::Event::Ready, all).offer("no READY");
 }
 
-fn add_interceptors() -> Vec<rest::Watch> {
-   vec![
+fn add_interceptors() {
+   stay([
       rest::hold_answers(
          Hook::MessagesGet,
          &Route::to(Endpoint::Messages).only(Method::Get),
@@ -963,10 +773,10 @@ fn add_interceptors() -> Vec<rest::Watch> {
          Hook::Science,
          &Route::to(Target::Path("/science".to_owned())).only(Method::Post),
       ),
-   ]
+   ]);
 }
 
-fn message_place(payload: &Heard, json: &Tree) -> (Option<u64>, Option<u64>) {
+fn spot_of_message(payload: &Heard, json: &Tree) -> (Option<u64>, Option<u64>) {
    let channel = payload.channel().or_else(|| json.id("message/channel_id"));
    (channel, payload.guild())
 }
@@ -981,7 +791,7 @@ fn new_dm_from_hidden(json: &Tree, channel: Option<u64>) -> bool {
    {
       return false;
    }
-   let author = json.id("author/id");
+   let author = json.author();
    if !hidden_id(author) || author == app::me() {
       return false;
    }
@@ -998,7 +808,7 @@ fn new_dm_from_hidden(json: &Tree, channel: Option<u64>) -> bool {
 
 fn on_message(payload: &Heard) -> bool {
    let json = payload;
-   let (channel, guild) = message_place(payload, &json);
+   let (channel, guild) = spot_of_message(payload, &json);
    let hidden = hidden_channel(channel, guild) || new_dm_from_hidden(&json, channel);
    if !hidden {
       return true;
@@ -1020,7 +830,7 @@ fn on_carrier(payload: &Heard) -> bool {
       return true;
    }
    let json = payload;
-   let (channel, guild) = message_place(payload, &json);
+   let (channel, guild) = spot_of_message(payload, &json);
    if hidden_channel(channel, guild) && (private_hidden(channel) || flag(PC_CHECK_MODE, true)) {
       false
    } else {
@@ -1028,7 +838,7 @@ fn on_carrier(payload: &Heard) -> bool {
    }
 }
 
-fn on_channel(payload: &Heard) -> bool {
+fn handle_channel(payload: &Heard) -> bool {
    let json = payload;
    let Some(id) = payload.id("id") else {
       return true;
@@ -1042,7 +852,7 @@ fn on_channel(payload: &Heard) -> bool {
       .map(|ids| {
          ids.items()
             .iter()
-            .filter_map(traces::id_of)
+            .filter_map(Tree::as_id)
             .collect::<Vec<_>>()
       })
       .filter(|ids| !ids.is_empty())
@@ -1051,7 +861,7 @@ fn on_channel(payload: &Heard) -> bool {
             users
                .items()
                .iter()
-               .filter_map(|user| user.at("id").as_ref().and_then(traces::id_of))
+               .filter_map(|user| user.id("id"))
                .collect()
          })
       })
@@ -1072,10 +882,7 @@ fn on_channel(payload: &Heard) -> bool {
 
 fn on_friend(payload: &Heard) -> bool {
    let json = payload;
-   let Some(user) = payload
-      .id("id")
-      .or_else(|| json.at("user_id").as_ref().and_then(traces::id_of))
-   else {
+   let Some(user) = payload.id("id").or_else(|| json.id("user_id")) else {
       return true;
    };
    if json.id("type") == Some(traces::FRIEND) {
@@ -1130,8 +937,8 @@ fn filtered_mentions(body: &Tree) -> Option<String> {
    let kept = all
       .iter()
       .filter(|message| {
-         let channel = message.at("channel_id").as_ref().and_then(traces::id_of);
-         let guild = message.at("guild_id").as_ref().and_then(traces::id_of);
+         let channel = message.channel();
+         let guild = message.guild();
          !hidden_channel(channel, guild)
       })
       .map(|it| it.json(false))
@@ -1159,18 +966,15 @@ impl Plugin for HiddenChats {
          state.stored = load_stored();
          state.key = Some(key);
       });
-      define_settings();
+      set_up_settings();
       let rules = lists::rules(Which::Servers)
          .inspect_err(|err| app::warn(&format!("server list: {}", err.name())))
          .ok();
-      let hooks = add_hooks();
-      let interceptors = add_interceptors();
-      let menus = add_menus();
+      add_hooks();
+      add_interceptors();
+      add_menus();
       STATE.with_borrow_mut(|state| {
          state.rules = rules;
-         state.hooks = hooks;
-         state.interceptors = interceptors;
-         state.menus = menus;
       });
       load_candidates().await;
       LOCKED.set(STATE.with_borrow(|state| state.stored.active));
@@ -1223,7 +1027,7 @@ impl Plugin for HiddenChats {
 
    async fn changed(key: String, _value: Value) {
       if matches!(key.as_str(), UNLOCK_HOTKEY | PANIC_HOTKEY) {
-         define_settings();
+         set_up_settings();
          bind_hotkeys();
       }
    }
@@ -1256,7 +1060,7 @@ impl Plugin for HiddenChats {
       match tag {
          Hook::Created => on_message(payload),
          Hook::Updated | Hook::Typing | Hook::Reaction | Hook::Reactions => on_carrier(payload),
-         Hook::ChannelCreated => on_channel(payload),
+         Hook::ChannelCreated => handle_channel(payload),
          Hook::FriendAdded => on_friend(payload),
          Hook::GuildCreated => on_guild(payload),
          _ => true,

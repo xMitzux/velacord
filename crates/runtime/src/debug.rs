@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use crate::{
-   PluginInfo,
+   PluginFacts,
    console::{
       self,
       Line,
@@ -10,7 +10,7 @@ use crate::{
 };
 
 pub const COMMAND: &str = "debug";
-pub const DESCRIPTION: &str = "Send Velacord's recent log and this device's details here";
+pub const DESCRIPTION: &str = "Post details about this device and what Velacord logged lately";
 
 const FILE: &str = "velacord-debug.txt";
 const EDGE: &str = "velacord-debug-report-boundary";
@@ -18,8 +18,8 @@ const EDGE: &str = "velacord-debug-report-boundary";
 pub fn send(channel: &str) {
    let sent = post(channel).inspect_err(|error| log::error!("/debug: {error}"));
    crate::toast(match sent {
-      Ok(()) => "Sent the debug report",
-      Err(_) => "Could not send the debug report",
+      Ok(()) => "Posted your debug report",
+      Err(_) => "Posting the debug report didn't work",
    });
 }
 
@@ -37,20 +37,20 @@ fn post(channel: &str) -> Result<(), String> {
    let body = form(&report.message(), &report.file()).into_bytes();
    match platform.discord("POST", &path, headers, body) {
       Ok(answer) if answer.is_success() => Ok(()),
-      Ok(answer) => Err(format!("Discord answered {}", answer.status)),
+      Ok(answer) => Err(format!("Discord's answer was {}", answer.status)),
       Err(error) => Err(error.to_string()),
    }
 }
 
 struct Report {
    about:    Vec<(&'static str, String)>,
-   plugins:  Vec<PluginInfo>,
+   plugins:  Vec<PluginFacts>,
    problems: u32,
    lines:    Vec<Line>,
 }
 
 impl Report {
-   fn named(&self, chosen: impl Fn(&PluginInfo) -> bool) -> Vec<&str> {
+   fn named(&self, chosen: impl Fn(&PluginFacts) -> bool) -> Vec<&str> {
       let chosen = self.plugins.iter().filter(|plugin| chosen(plugin));
       chosen.map(|plugin| plugin.name.as_str()).collect()
    }
@@ -71,16 +71,16 @@ impl Report {
       } else {
          on.join(", ")
       };
-      let mut lines = vec!["**Velacord debug report**".to_owned()];
+      let mut lines = vec!["**Report from Velacord**".to_owned()];
       lines.extend(self.device());
       lines.push(format!(
-         "Plugins on ({} of {}): {names}",
+         "Plugins that run: {} of {} ({names})",
          on.len(),
          self.plugins.len()
       ));
       lines.push(format!("Errors logged: {}", self.problems));
       if !failed.is_empty() {
-         lines.push(format!("Failed to load: {}", failed.join(", ")));
+         lines.push(format!("These didn't load: {}", failed.join(", ")));
       }
       lines.join("\n")
    }
@@ -100,7 +100,11 @@ impl Report {
       let heading = |name: &str| [String::new(), name.to_owned()];
       let mut lines = self.device().collect::<Vec<_>>();
       lines.extend(heading("Plugins").into_iter().chain(plugins));
-      lines.extend(heading("Log, oldest first").into_iter().chain(logged));
+      lines.extend(
+         heading("What was logged, newest at the end")
+            .into_iter()
+            .chain(logged),
+      );
       lines.push(String::new());
       lines.join("\n")
    }
@@ -135,7 +139,7 @@ mod tests {
    #[test]
    fn a_report_names_the_device_the_plugins_and_the_log() {
       let plugin = |name: &str, state| {
-         PluginInfo {
+         PluginFacts {
             permissions: Vec::new(),
             settings: Vec::new(),
             header: Header::default(),
@@ -163,20 +167,20 @@ mod tests {
       };
       report.plugins[0].header.version = Some("1.2".to_owned());
       let message = format!(
-         "**Velacord debug report**\nVelacord {VERSION}\nSystem: Windows\nPlugins on (2 of 3): a, \
-          c\nErrors logged: 2\nFailed to load: c"
+         "**Report from Velacord**\nVelacord {VERSION}\nSystem: Windows\nPlugins that run: 2 of 3 \
+          (a, c)\nErrors logged: 2\nThese didn't load: c"
       );
       assert_eq!(report.message(), message);
       let file = format!(
          "Velacord {VERSION}\nSystem: Windows\n\nPlugins\na 1.2 (on)\nb ? (off)\nc ? (failed: \
-          no)\n\nLog, oldest first\n01:02:03 WARN  old\n01:02:03 WARN  new\n"
+          no)\n\nWhat was logged, newest at the end\n01:02:03 WARN  old\n01:02:03 WARN  new\n"
       );
       assert_eq!(report.file(), file);
       report.plugins.clear();
       assert!(
          report
             .message()
-            .ends_with("(0 of 0): none\nErrors logged: 2")
+            .ends_with("Plugins that run: 0 of 0 (none)\nErrors logged: 2")
       );
    }
 

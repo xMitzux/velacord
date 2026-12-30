@@ -12,7 +12,10 @@ use crate::{
       Permission,
       Permissions,
    },
-   shared::held,
+   shared::{
+      held,
+      until,
+   },
 };
 
 #[derive(Clone, Default)]
@@ -26,7 +29,7 @@ pub struct CallFilter {
 impl CallFilter {
    #[must_use]
    pub fn matches(&self, method: &str, path: &str) -> bool {
-      let place = path.split(['?', '#']).next().unwrap_or(path);
+      let place = until(path, &['?', '#']);
       let fits = |wanted: &Option<String>, test: fn(&str, &str) -> bool, found: &str| {
          wanted.as_deref().is_none_or(|wanted| test(found, wanted))
       };
@@ -82,7 +85,7 @@ impl Hooks {
    }
 }
 
-pub fn add_request_hook(id: u64, filter: CallFilter, permissions: Arc<Permissions>) {
+pub fn watch_requests(id: u64, filter: CallFilter, permissions: Arc<Permissions>) {
    let hook = Hook {
       id,
       filter,
@@ -92,7 +95,7 @@ pub fn add_request_hook(id: u64, filter: CallFilter, permissions: Arc<Permission
    REQUESTS.change(|list| list.push(hook));
 }
 
-pub fn add_response_hook(
+pub fn watch_responses(
    id: u64,
    filter: CallFilter,
    permissions: Arc<Permissions>,
@@ -107,11 +110,11 @@ pub fn add_response_hook(
    RESPONSES.change(|list| list.push(hook));
 }
 
-pub fn remove_request_hook(id: u64) {
+pub fn unwatch_requests(id: u64) {
    REQUESTS.change(|list| list.retain(|hook| hook.id != id));
 }
 
-pub fn remove_response_hook(id: u64) {
+pub fn unwatch_responses(id: u64) {
    RESPONSES.change(|list| list.retain(|hook| hook.id != id));
 }
 

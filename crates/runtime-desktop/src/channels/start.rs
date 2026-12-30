@@ -4,7 +4,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::channel::StartSlot;
+use phoenix_sigs::locate::channel::SlotAtStart;
 
 use super::{
    SetPart,
@@ -18,18 +18,18 @@ thread_local! {
    static FADED: Cell<Option<(*mut c_void, usize)>> = const { Cell::new(None) };
 }
 
-pub fn install(image: &Image<'static>, start: Option<StartSlot>) {
-   let Some(StartSlot { call: site, .. }) = start else {
+pub fn install(image: &Image<'static>, start: Option<SlotAtStart>) {
+   let Some(SlotAtStart { call: site, .. }) = start else {
       log::info!("desktop channels: no start slot, a faded channel keeps its icon bright");
       return;
    };
-   let what = "desktop channels: start slot hook failed";
+   let what = "channel list: can't follow the space before a name";
    if unsafe { SET_START.at_call(image, site, set_start, what) } {
-      log::info!("desktop channels: hooked the start slot @ {site:#x}");
+      log::info!("channel list: following the space before a name at {site:#x}");
    }
 }
 
-pub fn fade_after(label: Option<(*mut c_void, Option<StartSlot>)>) {
+pub fn fade_after(label: Option<(*mut c_void, Option<SlotAtStart>)>) {
    let start = label.and_then(|(item, start)| Some((item, start?.slot)));
    FADED.set(start);
 }

@@ -30,6 +30,7 @@ pub use crate::shortcuts::linux::window_focused;
 mod windows {
    use std::{
       ffi::c_void,
+      ptr,
       sync::{
          Mutex,
          PoisonError,
@@ -45,10 +46,12 @@ mod windows {
       MemoryUse,
    };
 
+   use crate::os;
+
    const WDA_NONE: u32 = 0;
    const WDA_MONITOR: u32 = 1;
    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
-   const SNAPSHOT_PROCESSES: u32 = 2;
+   const LIST_PROCESSES: u32 = 2;
    const QUERY_LIMITED: u32 = 0x1000;
    const INVALID_HANDLE: isize = -1;
    const MB: u64 = 1024 * 1024;
@@ -98,9 +101,7 @@ mod windows {
 
    #[link(name = "user32")]
    unsafe extern "system" {
-      fn EnumWindows(cb: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
       fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
-      fn GetClassNameW(hwnd: isize, buf: *mut u16, max_count: i32) -> i32;
       fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
       fn GetForegroundWindow() -> isize;
       fn IsWindowVisible(hwnd: isize) -> i32;
@@ -191,17 +192,13 @@ mod windows {
       fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
    }
 
-   unsafe extern "system" fn collect_window(hwnd: isize, lparam: isize) -> i32 {
-      let found = unsafe { &mut *(lparam as *mut Vec<isize>) };
-      if ours(hwnd) {
-         found.push(hwnd);
-      }
-      1
-   }
-
    fn windows() -> Vec<isize> {
       let mut found = Vec::new();
-      unsafe { EnumWindows(collect_window, (&raw mut found).addr().cast_signed()) };
+      os::each_window(|window| {
+         if os::belongs_to_discord(window) {
+            found.push(window.expose_provenance().cast_signed());
+         }
+      });
       found
    }
 
@@ -233,7 +230,7 @@ mod windows {
       i64::from(rect[2] - rect[0]) * i64::from(rect[3] - rect[1])
    }
 
-   pub fn main_window() -> Option<isize> {
+   pub fn biggest_window() -> Option<isize> {
       let all = windows();
       let front = unsafe { GetForegroundWindow() };
       if all.contains(&front) {
@@ -250,7 +247,7 @@ mod windows {
       clippy::cast_precision_loss,
       reason = "window sizes stay far below 2^24"
    )]
-   pub fn client_size() -> Option<[f32; 2]> {
+   pub fn size_inside() -> Option<[f32; 2]> {
       use std::sync::atomic::{
          AtomicIsize,
          Ordering,
@@ -289,7 +286,7 @@ mod windows {
       const VK_ESCAPE: usize = 0x1B;
       const DOWN: isize = 0x0001_0001;
       const UP: isize = 0xC001_0001;
-      let Some(hwnd) = main_window() else {
+      let Some(hwnd) = biggest_window() else {
          return false;
       };
       let down = unsafe { PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, DOWN) };
@@ -300,7 +297,7 @@ mod windows {
    pub fn bring_to_front() {
       const SW_SHOW: i32 = 5;
       const SW_RESTORE: i32 = 9;
-      let Some(hwnd) = main_window() else {
+      let Some(hwnd) = biggest_window() else {
          return;
       };
       unsafe {
@@ -335,7 +332,7 @@ mod windows {
    }
 
    pub fn running_programs(names: &[String]) -> Vec<String> {
-      let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0) };
+      let snapshot = unsafe { CreateToolhelp32Snapshot(LIST_PROCESSES, 0) };
       if snapshot == INVALID_HANDLE || snapshot == 0 {
          return Vec::new();
       }
@@ -396,7 +393,7 @@ mod windows {
    }
 
    fn descendants() -> Vec<u32> {
-      let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0) };
+      let snapshot = unsafe { CreateToolhelp32Snapshot(LIST_PROCESSES, 0) };
       if snapshot == INVALID_HANDLE || snapshot == 0 {
          return Vec::new();
       }
@@ -423,11 +420,11 @@ mod windows {
    }
 
    fn helpers() -> Vec<(u32, u64)> {
-      const LOOK_AGAIN: Duration = Duration::from_secs(30);
+      const TRY_AGAIN_AFTER: Duration = Duration::from_secs(30);
       static KNOWN: Mutex<Option<(Instant, Vec<(u32, u64)>)>> = Mutex::new(None);
       let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
       if let Some((at, helpers)) = &*known
-         && at.elapsed() < LOOK_AGAIN
+         && at.elapsed() < TRY_AGAIN_AFTER
       {
          return helpers.clone();
       }
@@ -516,17 +513,8 @@ mod windows {
    }
 
    fn ours(hwnd: isize) -> bool {
-      let mut pid = 0u32;
-      let mut class = [0u16; 32];
-      let length = unsafe {
-         GetWindowThreadProcessId(hwnd, &raw mut pid);
-         GetClassNameW(hwnd, class.as_mut_ptr(), 32)
-      };
-      let length = usize::try_from(length).unwrap_or(0);
-      pid == std::process::id()
-         && class
-            .get(..length)
-            .is_some_and(|name| name.iter().copied().eq("Zed::Window".encode_utf16()))
+      let window = ptr::with_exposed_provenance_mut(hwnd.cast_unsigned());
+      os::is_own(window) && os::belongs_to_discord(window)
    }
 
    const WM_SYSCOMMAND: u32 = 0x0112;
@@ -648,17 +636,17 @@ mod windows {
 
 #[cfg(windows)]
 pub use windows::{
+   biggest_window,
    bring_to_front,
-   client_size,
    hide_from_capture,
    idle_ms,
    keep_restore_clicks,
-   main_window,
    memory_load,
    memory_use,
    own_memory_mb,
    press_escape,
    running_programs,
+   size_inside,
    trim_memory,
    window_focused,
    window_minimized,
@@ -735,14 +723,11 @@ pub fn open_in_client(exe: &Path, link: &str) -> io::Result<()> {
 #[cfg(not(windows))]
 fn reaped(command: &mut Command) -> io::Result<()> {
    let mut child = command.spawn()?;
-   std::thread::Builder::new()
-      .name("velacord-child".to_owned())
-      .spawn(move || {
-         if let Err(err) = child.wait() {
-            log::warn!("waiting for a helper: {err}");
-         }
-      })
-      .map(drop)
+   crate::threads::spawn("velacord-child", move || {
+      if let Err(err) = child.wait() {
+         log::warn!("waiting for a helper: {err}");
+      }
+   })
 }
 
 #[cfg(windows)]

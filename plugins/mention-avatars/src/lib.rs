@@ -1,53 +1,39 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   marks,
    marks::{
-      self,
-      Art,
       Drawing,
       Marker,
       Piece,
       Place,
       Symbol,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
 };
 
 const WATCH_MS: u32 = 500;
 const CACHE_LIMIT: usize = 20_000;
 const PICTURE_SIZE: u32 = 32;
-const SETTLE_MS: u32 = 3000;
+const CALM_DOWN: u32 = 3000;
 const MISSING_RETRY_MS: u64 = 10_000;
 const BLANK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>"#;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "serverAvatars",
-      title = "Server avatars",
-      about = "Use the avatar someone set for this server, if they have one",
-      usual = true
-   )]
-   server_avatars: bool,
+velacord_sdk::options! {
+   server_avatars = switch(on),
+      "Server avatars",
+      "Use the avatar someone set for this server, if they have one";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -73,12 +59,11 @@ struct State {
    guild:     Option<u64>,
    watching:  bool,
    decorator: Option<Marker>,
-   hooks:     Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static SERVER_AVATARS: RefCell<Option<bool>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: State;
+   SERVER_AVATARS: Option<bool>;
 }
 
 fn server_avatars() -> bool {
@@ -93,21 +78,12 @@ fn invalidate(user: Option<u64>) {
    });
 }
 
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
 async fn field(table: &str, keys: Vec<String>, path: &str) -> Option<String> {
    let query = format!(
       "SELECT json_extract(CAST(v AS TEXT), '{path}') FROM {table} WHERE k IN (?, ?) LIMIT 1"
    );
    let rows = past::ask(query, keys).await.ok()?;
-   text_of(rows.rows.first()?.first()).filter(|text| !text.is_empty())
+   rows.rows.first()?.text(0)
 }
 
 fn user_picture(user: u64, hash: Option<&str>) -> String {
@@ -132,7 +108,7 @@ async fn saved_avatar(user: u64) -> Option<Option<String>> {
       .await
       .ok()?;
    let row = rows.rows.first()?;
-   Some(text_of(row.first()).filter(|hash| !hash.is_empty()))
+   Some(row.text(0))
 }
 
 async fn load(guild: u64, user: u64) -> Option<String> {
@@ -148,12 +124,8 @@ async fn load(guild: u64, user: u64) -> Option<String> {
    Some(user_picture(user, hash.as_deref()))
 }
 
-fn id_of(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
-}
-
-fn role_icon(role: &Tree) -> Option<(u64, Option<String>)> {
-   let id = role.at("id").as_ref().and_then(id_of)?;
+fn picture_of_role(role: &Tree) -> Option<(u64, Option<String>)> {
+   let id = role.id("id")?;
    let icon = role
       .text("icon")
       .filter(|icon| !icon.is_empty())
@@ -170,11 +142,11 @@ async fn all_roles() -> HashMap<u64, Option<String>> {
       return found;
    };
    for row in &rows.rows {
-      let Some(server) = text_of(row.first()).as_deref().and_then(Tree::parse) else {
+      let Some(server) = row.tree(0) else {
          continue;
       };
       if let Some(roles) = server.at("roles") {
-         found.extend(roles.items().iter().filter_map(role_icon));
+         found.extend(roles.items().iter().filter_map(picture_of_role));
       }
    }
    found
@@ -193,18 +165,7 @@ async fn ensure_roles() {
 }
 
 fn picture(url: String) -> Drawing {
-   Drawing {
-      pieces: vec![Piece {
-         text:    String::new(),
-         color:   None,
-         symbols: vec![Symbol {
-            art:   Art::Still(BLANK.to_owned()),
-            color: None,
-            link:  Some(url),
-         }],
-      }],
-      wash:   None,
-   }
+   Drawing::row([Piece::icons([Symbol::svg(BLANK, None).linked(url)])])
 }
 
 struct MentionAvatars;
@@ -219,25 +180,17 @@ struct MentionAvatars;
 )]
 impl Plugin for MentionAvatars {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::UserUpdate, "USER_UPDATE"),
          (Hook::MemberUpdate, Event::GuildMemberUpdate.name()),
          (Hook::RoleUpdate, "GUILD_ROLE_UPDATE"),
          (Hook::RoleUpdate, "GUILD_ROLE_CREATE"),
          (Hook::Server, Event::GuildCreate.name()),
          (Hook::Server, Event::Ready.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("mention-avatars: {event} is not tracked: {err:?}")),
-         }
-      }
+      ]);
       let decorator =
          marks::add(Hook::Mention, Place::MentionName, 0).map_err(|err| err.name().to_owned())?;
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.decorator = Some(decorator);
       });
       app::later(Hook::Roles, 0);
@@ -302,7 +255,7 @@ impl Plugin for MentionAvatars {
          },
          Hook::Roles => {
             if wait > 0 {
-               app::sleep(SETTLE_MS).await;
+               app::sleep(CALM_DOWN).await;
                STATE.with_borrow_mut(|state| state.loaded = false);
             }
             ensure_roles().await;
@@ -336,20 +289,20 @@ impl Plugin for MentionAvatars {
       }
       let json = payload;
       if tag == Hook::RoleUpdate {
-         if let Some((id, icon)) = json.at("role").as_ref().and_then(role_icon) {
+         if let Some((id, icon)) = json.at("role").as_ref().and_then(picture_of_role) {
             STATE.with_borrow_mut(|state| state.roles.insert(id, icon));
             invalidate(Some(id));
          }
          return;
       }
       let user = match tag {
-         Hook::UserUpdate => json.at("id").as_ref().and_then(id_of),
+         Hook::UserUpdate => json.id("id"),
          Hook::MemberUpdate => {
             json
                .at("user")
                .and_then(|user| user.at("id"))
                .as_ref()
-               .and_then(id_of)
+               .and_then(Tree::as_id)
          },
          _ => None,
       };

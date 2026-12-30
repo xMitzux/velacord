@@ -1,7 +1,4 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
    app,
@@ -11,40 +8,26 @@ use velacord_sdk::{
    },
 };
 
-thread_local! {
-   static GONE: RefCell<BTreeMap<&'static str, Kept>> = const { RefCell::new(BTreeMap::new()) };
+velacord_sdk::memory! {
+   GONE: BTreeMap<&'static str, Kept>;
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "nitro",
-      title = "Hide the Nitro row",
-      about = "The Nitro row above your DMs",
-      usual = true
-   )]
-   nitro:  bool,
-   #[option(
-      key = "shop",
-      title = "Hide the Shop row",
-      about = "The Shop row above your DMs",
-      usual = true
-   )]
-   shop:   bool,
-   #[option(
-      key = "quests",
-      title = "Hide the Quests row",
-      about = "The Quests row above your DMs",
-      usual = true
-   )]
-   quests: bool,
-   #[option(
-      key = "gift",
-      title = "Hide the Gift button",
-      about = "The Gift button next to the message box",
-      usual = true
-   )]
-   gift:   bool,
+velacord_sdk::options! {
+   nitro = switch(on),
+      "No Nitro in the list",
+      "The Nitro row above your DMs";
+
+   shop = switch(on),
+      "No Shop in the list",
+      "The Shop row above your DMs";
+
+   quests = switch(on),
+      "No Quests in the list",
+      "The Quests row above your DMs";
+
+   gift = switch(on),
+      "No gift button",
+      "The Gift button next to the message box";
 }
 
 impl Options {

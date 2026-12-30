@@ -47,9 +47,9 @@ fn sketch(text: &str) -> String {
          out += "> ";
       }
       match line.kind {
-         LineKind::Text => out += &"- ".repeat(line.bullet.into()),
-         LineKind::Subtext => out += "small ",
-         LineKind::Heading(size) => out += &format!("h{size} "),
+         KindOfLine::Text => out += &"- ".repeat(line.bullet.into()),
+         KindOfLine::Subtext => out += "small ",
+         KindOfLine::Heading(size) => out += &format!("h{size} "),
       }
       for span in line.spans {
          let used = letters.iter().filter(|(style, _)| span.style.has(*style));
@@ -164,7 +164,7 @@ fn tags() {
 }
 
 #[test]
-fn unicode_emojis() {
+fn plain_emojis() {
    check(&[
       ("hi 👋🏽!", "[hi ][emoji 👋🏽][!]"),
       ("👨‍👩‍👧🇫🇷❤️1️⃣", "[emoji 👨‍👩‍👧][emoji 🇫🇷][emoji ❤️][emoji 1️⃣]"),
@@ -263,29 +263,29 @@ fn plain_text() {
 
 #[test]
 fn times() {
-   for (style, half_days, whole_days) in [
-      ("t", "5:46 AM", "05:46"),
-      ("T", "5:46:40 AM", "05:46:40"),
-      ("d", "12/06/2025", "12/06/2025"),
-      ("D", "December 6, 2025", "December 6, 2025"),
-      (
-         "f",
-         "December 6, 2025 at 5:46 AM",
-         "December 6, 2025 at 05:46",
-      ),
-      (
-         "F",
-         "Saturday, December 6, 2025 at 5:46 AM",
-         "Saturday, December 6, 2025 at 05:46",
-      ),
-      ("R", "in a few seconds", "in a few seconds"),
+   const EVENING: i64 = 1_798_395_069;
+   let day = "December 27, 2026";
+   for (half_day, short, long) in [
+      (true, "6:11 PM", "6:11:09 PM"),
+      (false, "18:11", "18:11:09"),
    ] {
-      let markup = parse(&format!("<t:{NOW}:{style}>"));
-      let shown = |half_day| plain(&markup, &names(), &Clock::utc(half_day), NOW);
-      assert_eq!((&*shown(true), &*shown(false)), (half_days, whole_days));
+      let shown = ["t", "T", "d", "D", "f", "F", "R"].map(|style| {
+         let markup = parse(&format!("<t:{EVENING}:{style}>"));
+         plain(&markup, &names(), &Clock::utc(half_day), EVENING)
+      });
+      let expected = [
+         short,
+         long,
+         "12/27/2026",
+         day,
+         &format!("{day} at {short}"),
+         &format!("Sunday, {day} at {short}"),
+         "in a few seconds",
+      ];
+      assert_eq!(shown, expected);
    }
-   let at = |hour: i64| Clock::utc(true).format(hour * 3600, ClockStyle::ShortTime, 0);
-   assert_eq!([at(0), at(11), at(12), at(23)], [
+   let hour = |hour: i64| Clock::utc(true).format(hour * 3600, ClockStyle::ShortTime, 0);
+   assert_eq!([0, 11, 12, 23].map(hour), [
       "12:00 AM", "11:00 AM", "12:00 PM", "11:00 PM"
    ]);
    let east = Clock {

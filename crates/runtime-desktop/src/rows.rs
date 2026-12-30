@@ -7,7 +7,7 @@ use std::sync::{
 
 use crate::{
    accessories,
-   cache::BoundedCache,
+   cache::SmallStore,
    headers,
    members,
    message,
@@ -18,12 +18,12 @@ struct Row {
    json:    Option<Arc<str>>,
 }
 
-static ROWS: LazyLock<RwLock<BoundedCache<Row>>> =
-   LazyLock::new(|| RwLock::new(BoundedCache::new(512)));
+static ROWS: LazyLock<RwLock<SmallStore<Row>>> =
+   LazyLock::new(|| RwLock::new(SmallStore::new(512)));
 
 fn wanted() -> bool {
    #[cfg(x86_desktop)]
-   let by_replies = crate::reply_ping::wants_rows();
+   let by_replies = crate::reply_mention::wants_rows();
    #[cfg(not(x86_desktop))]
    let by_replies = false;
    by_replies || accessories::active() || members::HEADERS.active()

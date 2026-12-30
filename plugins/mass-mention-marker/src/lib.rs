@@ -1,60 +1,39 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    marks::{
-      self,
       Drawing,
-      Marker,
-      Piece,
+      Notes,
       Place,
    },
    past,
    screen,
 };
 
-const KEPT: usize = 4096;
 const ORANGE: u32 = 0xFFF0_B232;
 const RED: u32 = 0xFFF2_3F43;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "threshold",
-      title = "Mark from how many mentions",
-      about = "A message is marked once it pings at least this many people and roles together",
-      usual = 5.0
-   )]
-   threshold: f64,
-   #[option(
-      key = "everyone",
-      title = "Also mark @everyone and @here",
-      about = "Mark messages that really pinged everyone, even with few other mentions",
-      usual = true
-   )]
-   everyone:  bool,
-   #[option(
-      key = "own",
-      title = "Mark my own messages",
-      about = "Also mark messages you sent",
-      usual = false
-   )]
-   own:       bool,
+velacord_sdk::options! {
+   threshold = number(5.0),
+      "Mark from how many mentions",
+      "A message is marked once it pings at least this many people and roles together";
+
+   everyone = switch(on),
+      "Also mark @everyone and @here",
+      "Mark messages that really pinged everyone, even with few other mentions";
+
+   own = switch(off),
+      "Mark my own messages",
+      "Mark what you sent too";
 }
 
 #[derive(Clone, Copy)]
@@ -79,7 +58,7 @@ impl Rules {
    }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Mark {
    text:  String,
    color: u32,
@@ -87,16 +66,12 @@ struct Mark {
 
 #[derive(Default)]
 struct State {
-   marks:     HashMap<u64, Option<Mark>>,
-   order:     VecDeque<u64>,
-   pending:   HashSet<u64>,
-   decorator: Option<Marker>,
-   updates:   Option<Listener>,
-   rules:     Option<Rules>,
+   marks: Notes<Mark>,
+   rules: Option<Rules>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn rules() -> Rules {
@@ -197,21 +172,8 @@ fn judge(content: &str, json: &Tree, author: Option<u64>, rules: Rules) -> Optio
    }
 }
 
-fn remember(id: u64, mark: Option<Mark>) {
-   STATE.with_borrow_mut(|state| {
-      state.pending.remove(&id);
-      if state.marks.insert(id, mark).is_none() {
-         state.order.push_back(id);
-      }
-      while state.order.len() > KEPT {
-         if let Some(old) = state.order.pop_front() {
-            state.marks.remove(&old);
-         }
-      }
-      if let Some(decorator) = state.decorator.as_ref() {
-         decorator.refresh(Some(id));
-      }
-   });
+fn note(id: u64, mark: Option<Mark>) {
+   STATE.with_borrow_mut(|state| state.marks.set(id, mark));
 }
 
 struct MassMentionMarker;
@@ -225,67 +187,42 @@ struct MassMentionMarker;
 )]
 impl Plugin for MassMentionMarker {
    async fn start() -> Result<(), String> {
-      let decorator = marks::add(0u32, Place::MessageHeader, 0)
-         .or_else(|_| marks::add(0u32, Place::MessageContent, 0))
-         .map_err(|_| "This Discord version has no room on messages for plugins".to_owned())?;
-      let updates = events::listen(0u32, Event::MessageUpdate, Only::ALL)
-         .inspect_err(|err| app::note(&format!("mass-mention-marker: no edit updates: {err:?}")))
-         .ok();
+      events::listen(0u32, Event::MessageUpdate, Only::ALL).offer("no edit updates");
       STATE.with_borrow_mut(|state| {
-         state.decorator = Some(decorator);
-         state.updates = updates;
          state.rules = Some(Rules::from(&Options::load()));
-      });
-      Ok(())
+         [Place::MessageHeader, Place::MessageContent]
+            .into_iter()
+            .any(|place| state.marks.draws_at(0u32, place, 0).is_ok())
+            .then_some(())
+            .ok_or_else(|| "This Discord version has no room on messages for plugins".to_owned())
+      })
    }
 
-   async fn heard(_tag: u32, payload: &Heard) {
-      let (Some(id), Some(content)) = (payload.id("id"), payload.content()) else {
-         return;
-      };
-      let json = payload;
-      remember(id, judge(&content, &json, payload.author(), rules()));
+   async fn heard(_tag: u32, message: &Heard) {
+      if let (Some(id), Some(content)) = (message.id("id"), message.content()) {
+         note(id, judge(&content, message, message.author(), rules()));
+      }
    }
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
-      let known = STATE.with_borrow(|state| state.marks.get(&id).cloned());
-      let Some(mark) = known else {
-         if STATE.with_borrow_mut(|state| state.pending.insert(id)) {
-            app::later(0u32, id);
-         }
-         return None;
-      };
-      let mark = mark?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    mark.text,
-            color:   Some(mark.color),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
+      STATE.with_borrow_mut(|state| {
+         let mark = state.marks.of(id, 0u32)?;
+         Some(Drawing::words(&mark.text, mark.color))
       })
    }
 
    async fn later(_tag: u32, id: u64) {
-      let Some(message) = past::message(id).await else {
-         remember(id, None);
-         return;
-      };
-      let author = message.author();
-      let content = message.content().unwrap_or_default();
-      let json = message;
-      remember(id, judge(&content, &json, author, rules()));
+      let mark = past::message(id).await.and_then(|message| {
+         let content = message.content().unwrap_or_default();
+         judge(&content, &message, message.author(), rules())
+      });
+      note(id, mark);
    }
 
    async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| {
          state.rules = Some(Rules::from(&options));
-         state.marks.clear();
-         state.order.clear();
-         state.pending.clear();
-         if let Some(decorator) = state.decorator.as_ref() {
-            decorator.refresh(None);
-         }
+         state.marks.start_over();
       });
       screen::toast("Saved");
    }

@@ -57,29 +57,18 @@ pub struct Entry {
    pub palette: Option<String>,
 }
 
-fn word(value: &Tree, key: &str) -> Option<String> {
-   value.field(key)?.as_text().filter(|text| !text.is_empty())
-}
-
-fn listed(value: &Tree, key: &str) -> Vec<Tree> {
-   value
-      .field(key)
-      .map(|list| list.items())
-      .unwrap_or_default()
-}
-
 fn picture_of(kind: Kind, item: &Tree) -> Option<String> {
    match kind {
       Kind::Decoration => {
-         word(item, "asset").map(|asset| {
+         item.word("asset").map(|asset| {
             format!("https://cdn.discordapp.com/avatar-decoration-presets/{asset}.png?size=96&passthrough=false")
          })
       },
       Kind::Nameplate => {
-         word(item, "asset")
+         item.word("asset")
             .map(|asset| format!("https://cdn.discordapp.com/assets/collectibles/{asset}static.png"))
       },
-      Kind::Effect => word(item, "thumbnailPreviewSrc"),
+      Kind::Effect => item.word("thumbnailPreviewSrc"),
       Kind::Frame => None,
    }
 }
@@ -91,7 +80,7 @@ fn add(entries: &mut Vec<Entry>, name: &str, items: Vec<Tree>) {
       let (Some(kind), Some(sku)) = (kind, sku) else {
          continue;
       };
-      let palette = word(&item, "palette");
+      let palette = item.word("palette");
       if kind == Kind::Nameplate && palette.is_none() {
          continue;
       }
@@ -116,19 +105,19 @@ pub async fn load() -> Option<Vec<Entry>> {
    let everything = response.body.tree()?;
    let mut single = Vec::new();
    let mut bundled = Vec::new();
-   for category in listed(&everything, "categories") {
-      for product in listed(&category, "products") {
-         let name = word(&product, "name").unwrap_or_default();
-         let items = listed(&product, "items");
+   for category in everything.list("categories") {
+      for product in category.list("products") {
+         let name = product.word("name").unwrap_or_default();
+         let items = product.list("items");
          let into = if items.len() > 1 {
             &mut bundled
          } else {
             &mut single
          };
          add(into, &name, items);
-         for variant in listed(&product, "variants") {
-            let name = word(&variant, "name").unwrap_or_else(|| name.clone());
-            add(&mut single, &name, listed(&variant, "items"));
+         for variant in product.list("variants") {
+            let name = variant.word("name").unwrap_or_else(|| name.clone());
+            add(&mut single, &name, variant.list("items"));
          }
       }
    }

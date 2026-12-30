@@ -1,8 +1,6 @@
 mod icons;
 mod voices;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    app,
@@ -23,11 +21,7 @@ use velacord_sdk::{
 
 use crate::{
    icons::Drawings,
-   voices::{
-      Voices,
-      list,
-      number,
-   },
+   voices::Voices,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -54,22 +48,14 @@ const EVENTS: [(Hook, Event); 8] = [
    (Hook::CallGone, Event::CallDelete),
 ];
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "memberList",
-      title = "Show in the member list",
-      about = "The icon after a name in the member list and in your list of direct messages",
-      usual = true
-   )]
-   member_list:     bool,
-   #[option(
-      key = "messageHeaders",
-      title = "Show in message headers",
-      about = "The icon after the name above a message",
-      usual = true
-   )]
-   message_headers: bool,
+velacord_sdk::options! {
+   member_list = switch(on),
+      "Tags in the member list",
+      "The icon after a name in the member list and in your list of direct messages";
+
+   message_headers = switch(on),
+      "Next to names in the chat",
+      "The icon after the name above a message";
 }
 
 struct State {
@@ -97,8 +83,8 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: Option<State>;
 }
 
 fn beside_names(spot: Hook, decoration: Place) -> Option<Marker> {
@@ -123,13 +109,14 @@ fn follow(voices: &mut Voices, tag: Hook, event: &Tree) {
    match tag {
       Hook::One => voices.read(event, None),
       Hook::Several => {
-         let server = number(event, "guild_id");
+         let server = event.guild();
          for key in ["voice_states", "updated_voice_states"] {
-            for voice in list(event, key) {
+            for voice in event.list(key) {
                voices.read(&voice, server);
             }
          }
-         for user in list(event, "removed_voice_states")
+         for user in event
+            .list("removed_voice_states")
             .iter()
             .filter_map(Tree::as_id)
          {
@@ -138,23 +125,23 @@ fn follow(voices: &mut Voices, tag: Hook, event: &Tree) {
       },
       Hook::SignIn => {
          voices.forget_servers();
-         for guild in list(event, "guilds") {
+         for guild in event.list("guilds") {
             voices.read_server(&guild);
          }
       },
       Hook::Server => voices.read_server(event),
       Hook::Call => {
-         for voice in list(event, "voice_states") {
+         for voice in event.list("voice_states") {
             voices.read(&voice, None);
          }
       },
       Hook::ServerGone if !still_there(event) => {
-         if let Some(server) = number(event, "id") {
+         if let Some(server) = event.id("id") {
             voices.forget_server(server);
          }
       },
       Hook::CallGone if !still_there(event) => {
-         if let Some(channel) = number(event, "channel_id") {
+         if let Some(channel) = event.channel() {
             voices.forget_call(channel);
          }
       },
@@ -225,10 +212,7 @@ impl Plugin for VoiceIndicator {
       STATE.with_borrow(|state| {
          let state = state.as_ref().filter(|state| state.wanted(tag))?;
          let sound = state.voices.sound(user)?;
-         Some(Drawing {
-            pieces: vec![state.drawings.piece(sound)],
-            wash:   None,
-         })
+         Some(Drawing::row([state.drawings.piece(sound)]))
       })
    }
 

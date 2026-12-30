@@ -18,17 +18,17 @@ use phoenix_sigs::{
 use crate::{
    detour::{
       function_at,
-      sret_wrap,
+      with_result_place,
    },
    gpui::{
       self,
-      RawDiv,
+      BareBox,
       RawElement,
       Scratch,
       TextRef,
+      append_any,
       intern_str,
-      push_any,
-      write_any,
+      store_any,
    },
    located::{
       self,
@@ -36,8 +36,8 @@ use crate::{
    },
 };
 
-type NewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut TextRef) -> *mut u8;
-type IntoAnyFn = unsafe extern "C" fn(*mut RawElement, *mut u8) -> *mut RawElement;
+type NewCall = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut TextRef) -> *mut u8;
+type IntoAnyCall = unsafe extern "C" fn(*mut RawElement, *mut u8) -> *mut RawElement;
 
 const ROOM: usize = 0x400;
 const ABOVE: u8 = 0;
@@ -51,7 +51,7 @@ pub fn install(ix: &LazyMap<'_>) {
       Ok(found) => {
          CLICKABLE.get_or_init(|| found);
       },
-      Err(err) => log::warn!("composer buttons: {err}, buttons have no tooltips"),
+      Err(err) => log::warn!("message box: {err}, buttons show no hint"),
    }
 }
 
@@ -59,11 +59,13 @@ fn usable(found: Clickable) -> Found<Clickable> {
    let div = gpui::layout().map(|layout| layout.div.bytes);
    if !fits(&found, div) {
       return Err(format!(
-         "Clickable is {:#x} bytes with a {:#x}-byte Div and the tooltip at +{:#x}, not {div:x?}",
+         "expected a Clickable of {:#x} bytes around a Div of {:#x} with its hint at +{:#x}, got \
+          {div:x?}",
          found.element.bytes, found.inner.bytes, found.tooltip
       ));
    }
-   let callable = |func: usize| sret_wrap(func).map_err(|err| format!("{err} to {func:#x}"));
+   let callable =
+      |func: usize| with_result_place(func).map_err(|err| format!("{err} to {func:#x}"));
    let element = Element {
       make: callable(found.element.make)?,
       finish: callable(found.element.finish)?,
@@ -81,24 +83,24 @@ fn fits(found: &Clickable, div: Option<usize>) -> bool {
       && !inner.contains(&found.tooltip)
 }
 
-pub fn wrap(cell: RawDiv, id: &str, tip: &str) -> Result<RawElement, RawDiv> {
+pub fn wrap(cell: BareBox, id: &str, tip: &str) -> Result<RawElement, BareBox> {
    let Some(found) = CLICKABLE.get() else {
       return Err(cell);
    };
    let id = intern_str(id);
-   let new = function_at::<NewFn>(found.element.make);
-   let into_any = function_at::<IntoAnyFn>(found.element.finish);
+   let new = function_at::<NewCall>(found.element.make);
+   let into_any = function_at::<IntoAnyCall>(found.element.finish);
    let mut tip = TextRef::from_str(tip);
    let mut clickable = Scratch::<ROOM>::zeroed();
    let mut content = MaybeUninit::<RawElement>::uninit();
    let mut wrapped = MaybeUninit::<RawElement>::uninit();
-   write_any(cell, content.as_mut_ptr());
+   store_any(cell, content.as_mut_ptr());
    unsafe {
       new(clickable.as_mut_ptr(), id.as_ptr(), id.len(), &raw mut tip);
       let place = clickable.as_mut_ptr().add(found.inner.at);
-      let mut inner = RawDiv::zeroed();
+      let mut inner = BareBox::zeroed();
       ptr::copy_nonoverlapping(place, inner.as_mut_ptr(), found.inner.bytes);
-      push_any(&mut inner, &mut content.assume_init());
+      append_any(&mut inner, &mut content.assume_init());
       ptr::copy_nonoverlapping(inner.as_ptr(), place, found.inner.bytes);
       if clickable.bytes()[found.tooltip] == UNSET {
          clickable.put(found.tooltip, ABOVE);

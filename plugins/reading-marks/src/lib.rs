@@ -1,41 +1,33 @@
-mod clock;
-mod names;
-use std::{
-   cell::RefCell,
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
-   Icon,
+   FromJson,
+   Hold,
    Message,
    Spot,
-   Tree,
+   ToJson,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   names,
+   screen,
+   screen::Shown,
    store,
    travel,
    view::{
@@ -60,107 +52,37 @@ const REMOVE_BASE: u32 = 20_000;
 const MOST_MARKS: usize = 300;
 const VIOLET: u32 = 0xFFB1_8CFF;
 
-#[derive(Clone)]
+#[derive(Clone, FromJson, ToJson)]
 struct Mark {
    message: u64,
+   #[json(usual)]
    guild:   Option<u64>,
+   #[json(usual)]
    author:  String,
+   #[json(usual)]
    excerpt: String,
+   #[json(usual)]
    set:     u64,
 }
 
 #[derive(Default)]
 struct State {
    marks:     BTreeMap<u64, Mark>,
-   action:    Option<Entry>,
-   commands:  Vec<Command>,
    decorator: Option<Marker>,
    page:      Option<(Shown, Node)>,
    shown:     Vec<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         _ => " ".to_owned(),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load() -> BTreeMap<u64, Mark> {
-   let Some(saved) = store::load::<Tree>(KEY) else {
-      return BTreeMap::new();
-   };
-   saved
-      .entries()
-      .into_iter()
-      .filter_map(|(channel, mark)| {
-         let text = |key: &str| {
-            mark
-               .field(key)
-               .and_then(|value| value.as_text())
-               .unwrap_or_default()
-         };
-         Some((channel.parse().ok()?, Mark {
-            message: id_of(mark.at("message"))?,
-            guild:   id_of(mark.at("guild")).filter(|guild| *guild != 0),
-            author:  text("author"),
-            excerpt: text("excerpt"),
-            set:     id_of(mark.at("set")).unwrap_or(0),
-         }))
-      })
-      .collect()
-}
-
-fn save(marks: &BTreeMap<u64, Mark>) -> bool {
-   let body = marks
-      .iter()
-      .map(|(channel, mark)| {
-         format!(
-            "\"{channel}\":{{\"message\":\"{}\",\"guild\":\"{}\",\"author\":{},\"excerpt\":{},\"set\":{}}}",
-            mark.message,
-            mark.guild.unwrap_or(0),
-            quoted(&mark.author),
-            quoted(&mark.excerpt),
-            mark.set
-         )
-      })
-      .collect::<Vec<_>>()
-      .join(",");
-   match store::write(KEY, &format!("{{{body}}}")) {
-      Ok(()) => true,
-      Err(err) => {
-         app::warn(&format!("{PLUGIN}: saving: {err:?}"));
-         false
-      },
+   let mut marks: BTreeMap<u64, Mark> = store::load(KEY).unwrap_or_default();
+   for mark in marks.values_mut() {
+      mark.guild = mark.guild.filter(|guild| *guild != 0);
    }
-}
-
-fn author_of(message: &Message) -> String {
-   message
-      .at("author")
-      .and_then(|author| {
-         ["global_name", "username"]
-            .iter()
-            .find_map(|key| author.field(key)?.as_text().filter(|name| !name.is_empty()))
-      })
-      .unwrap_or_else(|| "Someone".to_owned())
+   marks
 }
 
 fn set_mark(message: &Message) {
@@ -171,7 +93,7 @@ fn set_mark(message: &Message) {
    let mark = Mark {
       message: id,
       guild:   message.guild(),
-      author:  author_of(message),
+      author:  names::author(message),
       excerpt: wording::clip(&message.content().unwrap_or_default(), 140),
       set:     app::clock(),
    };
@@ -186,7 +108,7 @@ fn set_mark(message: &Message) {
       {
          state.marks.remove(&oldest);
       }
-      let saved = save(&state.marks);
+      let saved = store::keep(KEY, &state.marks);
       if let Some(decorator) = &state.decorator {
          if let Some(old) = &replaced {
             decorator.refresh(Some(old.message));
@@ -227,7 +149,7 @@ async fn open_list() {
    for (channel, mark) in &sorted {
       places.push(match mark.guild {
          Some(_) => {
-            names::channel_name(PLUGIN, *channel)
+            names::hashed(*channel)
                .await
                .unwrap_or_else(|| "a channel".to_owned())
          },
@@ -261,7 +183,10 @@ async fn open_list() {
          );
          build::add(
             &words,
-            build::text(&format!("set {}", clock::short(mark.set)), Lettering::Quiet),
+            build::text(
+               &format!("set {}", clock::long_recent(mark.set)),
+               Lettering::Quiet,
+            ),
          );
          row.put(&words, None);
          build::add(
@@ -315,34 +240,23 @@ struct ReadingMarks;
 impl Plugin for ReadingMarks {
    async fn start() -> Result<(), String> {
       let marks = load();
-      let action = menus::add(ACTION, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Set reading mark here".to_owned(),
-            icon:   Some(Icon::Named("Flag".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name().to_owned())?;
-      let mut commands = Vec::new();
+      menus::add(
+         ACTION,
+         Menu::Message,
+         &Row::new("Set reading mark here", "Flag"),
+      )
+      .hold()?;
       for (tag, name, about) in [
          (RESUME, "resume", "Jump to your reading mark in this chat"),
          (LIST, "readingmarks", "List your reading marks in all chats"),
       ] {
-         match commands::add(tag, name, about, None, &Form::Words) {
-            Ok(command) => commands.push(command),
-            Err(err) => app::note(&format!("{PLUGIN}: no /{name}: {}", err.name())),
-         }
+         Slash::new(name, about).offer(tag);
       }
       let decorator = marks::add(HEADER, Place::MessageHeader, 6)
          .inspect_err(|err| app::note(&format!("{PLUGIN}: no header mark: {}", err.name())))
          .ok();
       STATE.with_borrow_mut(|state| {
          state.marks = marks;
-         state.action = Some(action);
-         state.commands = commands;
          state.decorator = decorator;
       });
       Ok(())
@@ -354,16 +268,7 @@ impl Plugin for ReadingMarks {
             .marks
             .values()
             .any(|mark| mark.message == id)
-            .then(|| {
-               Drawing {
-                  pieces: vec![Piece {
-                     text:    "your reading mark".to_owned(),
-                     color:   Some(VIOLET),
-                     symbols: Vec::new(),
-                  }],
-                  wash:   None,
-               }
-            })
+            .then(|| Drawing::words("your reading mark", VIOLET))
       })
    }
 
@@ -377,7 +282,7 @@ impl Plugin for ReadingMarks {
          return commands::Answer::Nothing;
       }
       let Some(channel) = place.channel else {
-         screen::toast("Open a channel or chat first");
+         screen::toast("Go to a channel or chat before you do this");
          return commands::Answer::Nothing;
       };
       match STATE.with_borrow(|state| state.marks.get(&channel).cloned()) {
@@ -399,8 +304,8 @@ impl Plugin for ReadingMarks {
                Some((channel, mark)) => {
                   let left = STATE.with_borrow_mut(|state| {
                      state.marks.remove(&channel);
-                     if !save(&state.marks) {
-                        screen::toast("Couldn't save the change");
+                     if !store::keep(KEY, &state.marks) {
+                        screen::toast("Your change wasn't saved");
                      }
                      if let Some(decorator) = &state.decorator {
                         decorator.refresh(Some(mark.message));

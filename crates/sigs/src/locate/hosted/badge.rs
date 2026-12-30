@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::{
    Found,
    index::{
@@ -7,13 +9,13 @@ use crate::{
       Line,
       Op,
       Reg,
-      RegSet,
       Step,
       Value,
       flow::{
          self,
          Val,
       },
+      passes,
    },
    locate::{
       hosted::inlines,
@@ -23,7 +25,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct TextBadge {
+pub struct BadgeWithText {
    pub element:    Element,
    pub background: usize,
 }
@@ -36,7 +38,7 @@ struct Use<'ix> {
 
 impl<'ix> Use<'ix> {
    fn all(ix: &'ix CodeMap<'ix>, func: usize) -> Found<Vec<Self>> {
-      let pages = ix.func(func)?.flat_callers();
+      let pages = ix.func(func)?.plain_callers();
       let uses = pages.iter().filter_map(|page| {
          let body = page.flat_body();
          let end = body
@@ -62,29 +64,6 @@ impl<'ix> Use<'ix> {
          Val::Stack(at) => Some(at),
          _ => None,
       }
-   }
-
-   fn news(&self, ix: &CodeMap<'_>) -> Vec<(usize, Layout)> {
-      const DEPTH: usize = 2;
-      let before = self.body.steps[..self.end].iter();
-      let mut callees = before
-         .filter_map(|step| step.op.callee())
-         .collect::<Vec<_>>();
-      let mut news = Vec::new();
-      for _ in 0..DEPTH {
-         let mut next = Vec::new();
-         for callee in callees {
-            let Ok(func) = ix.func(callee) else {
-               continue;
-            };
-            match Layout::built_by(ix, &func) {
-               Some(layout) => news.push((callee, layout)),
-               None => next.extend(func.calls()),
-            }
-         }
-         callees = next;
-      }
-      news
    }
 
    fn is_inlined(&self, badge: Reg) -> bool {
@@ -127,16 +106,16 @@ impl<'ix> Use<'ix> {
    }
 }
 
-pub fn text_badge(ix: &CodeMap<'_>) -> Found<Option<TextBadge>> {
+pub fn badge_with_text(ix: &CodeMap<'_>) -> Found<Option<BadgeWithText>> {
    let badge = ix.isa.takes_after_slot(0)?;
    let into_any = into_any(ix)?;
    let uses = Use::all(ix, into_any)?;
-   let mut news = uses
-      .iter()
-      .flat_map(|used| used.news(ix))
-      .collect::<Vec<_>>();
-   news.sort_unstable_by_key(|&(new, _)| new);
-   news.dedup_by_key(|&mut (new, _)| new);
+   let before = uses.iter().flat_map(|used| &used.body.steps[..used.end]);
+   let called = before.filter_map(|step| step.op.callee()).settled();
+   let mut news = BTreeMap::new();
+   for func in called.iter().filter_map(|&callee| ix.func(callee).ok()) {
+      find_news(ix, &func, 1, &mut news);
+   }
    if news.is_empty() && uses.iter().any(|used| used.is_inlined(badge)) {
       return Ok(None);
    }
@@ -146,11 +125,11 @@ pub fn text_badge(ix: &CodeMap<'_>) -> Found<Option<TextBadge>> {
       .filter_map(|used| used.colored(badge, layout.colors));
    let mut colors = colors.collect::<Vec<_>>();
    if colors.is_empty() {
+      let child = ix.isa.takes_after_slot(1)?;
       for used in uses
          .iter()
-         .filter(|used| hands_on(ix, &used.page, into_any))
+         .filter(|used| passes(ix.isa, &used.page.plain_steps(), child, into_any, badge))
       {
-         let child = ix.isa.takes_after_slot(1)?;
          let through = Use::all(ix, used.page.start)?;
          colors.extend(
             through
@@ -161,9 +140,9 @@ pub fn text_badge(ix: &CodeMap<'_>) -> Found<Option<TextBadge>> {
    }
    let background = colors.into_iter().agreed("TextBadge background")?;
    if layout.colors.iter().all(|&color| color == background) {
-      return Err("TextBadge colors overlap".to_owned());
+      return Err("the colors of a TextBadge share bytes".to_owned());
    }
-   Ok(Some(TextBadge {
+   Ok(Some(BadgeWithText {
       element: Element {
          make:   new,
          finish: into_any,
@@ -178,26 +157,23 @@ fn into_any(ix: &CodeMap<'_>) -> Found<usize> {
       b"leyline::badge::native::TextBadge",
       b"mana_html::badge::native::TextBadge",
    ];
-   let mut found = Vec::new();
-   for text in NAMES.iter().flat_map(|name| ix.text(name)) {
-      let users = ix.funcs(ix.uses(text));
-      found.extend(
-         users
-            .filter(|func| inlines(&func.flat_body(), text))
-            .starts(),
-      );
-   }
-   found.into_iter().agreed("TextBadge::into_any_element")
+   let texts = NAMES.map(|name| ix.text(name)).concat();
+   let users = ix.funcs(texts.iter().flat_map(|&text| ix.uses(text)));
+   let users = users.filter(|func| {
+      let body = func.flat_body();
+      texts.iter().any(|&text| inlines(&body, text))
+   });
+   Ok(users.one("TextBadge::into_any_element")?.start)
 }
 
-fn hands_on(ix: &CodeMap<'_>, page: &Func<'_>, into_any: usize) -> bool {
-   let (Some(badge), Some(child)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
-      return false;
-   };
-   let steps = page.flat_steps();
-   let held = RegSet::along(ix.isa, &steps, child);
-   let mut calls = steps.iter().zip(held);
-   calls.any(|(step, held)| step.op == Op::Call(into_any) && held.has(badge))
+fn find_news(ix: &CodeMap<'_>, func: &Func<'_>, depth: usize, news: &mut BTreeMap<usize, Layout>) {
+   if let Some(layout) = Layout::built_by(ix, func) {
+      news.insert(func.start, layout);
+   } else if depth > 0 {
+      for inner in func.callees() {
+         find_news(ix, &inner, depth - 1, news);
+      }
+   }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,8 +192,8 @@ struct Field {
 impl Layout {
    fn built_by(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Self> {
       const LEAF: usize = 24;
-      const SHARED_STRING: usize = 24;
-      let steps = func.flat_steps();
+      const TEXT_THAT_IS_SHARED: usize = 24;
+      let steps = func.plain_steps();
       let returns = steps.iter().any(|step| step.op == Op::Ret);
       if steps.len() > LEAF || steps.iter().any(flow::calls) || !returns {
          return None;
@@ -241,7 +217,7 @@ impl Layout {
       let corner = u8::try_from(corners.value?).ok();
       let copied = copied.map(|(field, from)| from + field.size).max()?;
       let end = fields.iter().map(|field| field.at + field.size).max()?;
-      let is_badge = copied <= SHARED_STRING && text.is_some() && corner.is_some();
+      let is_badge = copied <= TEXT_THAT_IS_SHARED && text.is_some() && corner.is_some();
       is_badge.then_some(Self {
          bytes:  end.next_multiple_of(8),
          colors: [first.min(second), first.max(second)],

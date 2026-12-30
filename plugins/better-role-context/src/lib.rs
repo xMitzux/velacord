@@ -1,33 +1,24 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       On,
       Row,
    },
    rest,
-   screen::{
-      self,
-      Shown,
-   },
+   screen,
+   screen::Shown,
    view::{
       Node,
       Part,
@@ -54,24 +45,18 @@ struct Role {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   actions: Vec<Entry>,
-   roles:   HashMap<u64, Role>,
-   page:    Option<Shown>,
+   roles: HashMap<u64, Role>,
+   page:  Option<Shown>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 const ICON_SIZE: u32 = 128;
 
-fn id(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
-}
-
 fn role_of(json: &Tree) -> Option<(u64, Role)> {
-   let role = id(json, "id")?;
+   let role = json.id("id")?;
    let color = json
       .id("colors/primary_color")
       .or_else(|| json.id("color"))
@@ -165,16 +150,7 @@ async fn show_icon(id: u64) {
 }
 
 fn row(label: &str, icon: &str, priority: i32) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      priority,
-      asks_first: true,
-      children:   Vec::new(),
-   }
+   Row::new(label, icon).at(priority).asking()
 }
 
 struct BetterRoleContext;
@@ -188,34 +164,19 @@ struct BetterRoleContext;
 )]
 impl Plugin for BetterRoleContext {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Ready, Event::Ready.name()),
          (Hook::Guild, Event::GuildCreate.name()),
          (Hook::RoleChanged, "GUILD_ROLE_CREATE"),
          (Hook::RoleChanged, "GUILD_ROLE_UPDATE"),
          (Hook::RoleGone, "GUILD_ROLE_DELETE"),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::warn(&format!("{event} is not tracked: {err:?}")),
-         }
-      }
-      let mut actions = Vec::new();
+      ]);
       for (hook, row) in [
-         (Hook::Color, row("Copy Role Color", "PaintPalette", 0)),
-         (Hook::Icon, row("View Role Icon", "Images", 1)),
+         (Hook::Color, row("Copy the Role's Color", "PaintPalette", 0)),
+         (Hook::Icon, row("Look at the Role's Icon", "Images", 1)),
       ] {
-         actions.push(
-            menus::add(hook, Menu::Role, &row)
-               .map_err(|err| format!("no menu rows on roles: {}", err.name()))?,
-         );
+         menus::add(hook, Menu::Role, &row).needed("no menu rows on roles")?;
       }
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.actions = actions;
-      });
       Ok(())
    }
 
@@ -235,7 +196,7 @@ impl Plugin for BetterRoleContext {
                }
             },
             Hook::RoleGone => {
-               if let Some(role) = id(&json, "role_id") {
+               if let Some(role) = json.id("role_id") {
                   state.roles.remove(&role);
                }
             },
@@ -258,10 +219,10 @@ impl Plugin for BetterRoleContext {
    }
 
    async fn row_chosen(tag: Hook, _child: Option<u32>, _target: On, id: u64) {
-      match tag {
-         Hook::Color => copy_color(id).await,
-         Hook::Icon => show_icon(id).await,
-         _ => {},
+      if tag == Hook::Color {
+         copy_color(id).await;
+      } else {
+         show_icon(id).await;
       }
    }
 }

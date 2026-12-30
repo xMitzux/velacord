@@ -9,7 +9,7 @@ fn checked(id: &str) -> Option<String> {
    fits.then(|| id.to_owned())
 }
 
-pub fn video_id(link: &str) -> Option<String> {
+pub fn id_of_video(link: &str) -> Option<String> {
    let address = link
       .strip_prefix("https://")
       .or_else(|| link.strip_prefix("http://"))?;
@@ -52,7 +52,7 @@ mod tests {
          "https://music.youtube.com/watch?v=dQw4w9WgXcQ#top",
          "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
       ] {
-         assert_eq!(video_id(link).as_deref(), Some("dQw4w9WgXcQ"), "{link}");
+         assert_eq!(id_of_video(link).as_deref(), Some("dQw4w9WgXcQ"), "{link}");
       }
    }
 
@@ -65,7 +65,7 @@ mod tests {
          "https://example.org/dQw4w9WgXcQ",
          "ftp://youtu.be/dQw4w9WgXcQ",
       ] {
-         assert_eq!(video_id(link), None, "{link}");
+         assert_eq!(id_of_video(link), None, "{link}");
       }
    }
 }

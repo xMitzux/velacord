@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Trouble,
    screen::{
@@ -33,29 +31,19 @@ struct Window {
    _nodes:   [Node; 2],
 }
 
-thread_local! {
-   static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
-   static DRAFT: RefCell<String> = RefCell::default();
+velacord_sdk::memory! {
+   WINDOW: Option<Window>;
+   DRAFT: String;
 }
 
 fn button(hook: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   let look = Button {
-      label:    label.to_owned(),
-      icon:     None,
-      look:     style,
-      active:   false,
-      disabled: false,
-   };
+   let look = Button::new(label, style);
    Node::new(hook.into(), &Part::Button(look))
 }
 
 pub fn open(message: u64) -> Result<(), Trouble> {
    let draft = notes::on(message).unwrap_or_default();
-   let stack = Stack {
-      gap:   Gap::Small,
-      align: Align::Stretch,
-      wraps: false,
-   };
+   let stack = Stack::new(Gap::Small, Align::Stretch);
    let field = Input {
       text:       draft.clone(),
       hint:       "What do you want to remember?".to_owned(),

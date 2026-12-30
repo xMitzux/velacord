@@ -1,36 +1,32 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Trouble,
    app,
+   coding,
+   marks,
    marks::{
-      self,
-      Art,
       Drawing,
       Marker,
       Piece,
       Place,
       Symbol,
    },
+   menus,
    menus::{
-      self,
       Choice,
       Menu,
       Row,
    },
    past,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
@@ -49,10 +45,8 @@ use velacord_sdk::{
       Touch,
       Words,
    },
-   web::{
-      self,
-      WebTrouble,
-   },
+   web,
+   web::WebTrouble,
 };
 
 const ROOT: u32 = 1;
@@ -62,7 +56,7 @@ const SUMMARY: u32 = 4;
 const WARNING: u32 = 5;
 const INLINE_DIRECTORY_BYTES: u64 = 1 << 20;
 const MAX_ACTIVE: usize = 2;
-const MAX_REMEMBERED: usize = 2000;
+const KEPT_AT_MOST: usize = 2000;
 const NAMES_SHOWN: usize = 3;
 const OPAQUE: u32 = 0xFF00_0000;
 const MUTED: u32 = 0xFF80_848E;
@@ -79,7 +73,7 @@ const DIRECTORY_ENTRY: u32 = 0x0201_4b50;
 const END_RECORD_SIZE: usize = 22;
 const TAIL_BYTES: u64 = 65_557;
 const MAX_DIRECTORY_BYTES: u64 = 16 << 20;
-const MAX_SHOWN: usize = 400;
+const SHOWN_AT_MOST: usize = 400;
 const WARNING_RED: u32 = 0xED4245;
 const VIOLET: u32 = 0x7C5CF6;
 const BLUE: u32 = 0x5B8DEF;
@@ -102,32 +96,12 @@ struct Shown {
    listing:  String,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<menus::Entry>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
 }
 
-fn is_zip(name: &str) -> bool {
+fn looks_like_zip(name: &str) -> bool {
    name.to_ascii_lowercase().ends_with(".zip")
-}
-
-fn read_u16(bytes: &[u8], at: usize) -> Option<u64> {
-   let slice = bytes.get(at..at + 2)?;
-   Some(u64::from(u16::from_le_bytes([slice[0], slice[1]])))
-}
-
-fn read_u32(bytes: &[u8], at: usize) -> Option<u64> {
-   let slice = bytes.get(at..at + 4)?;
-   Some(u64::from(u32::from_le_bytes([
-      slice[0], slice[1], slice[2], slice[3],
-   ])))
-}
-
-fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
-   let slice = bytes.get(at..at + 8)?;
-   let mut word = [0u8; 8];
-   word.copy_from_slice(slice);
-   Some(u64::from_le_bytes(word))
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -160,7 +134,7 @@ async fn get_range(url: &str, range: &str) -> Result<Chunk, String> {
    })
    .await
    .map_err(|err| {
-      app::warn(&format!("zip download failed: {err:?}"));
+      app::warn(&format!("the zip can't be downloaded: {err:?}"));
       fetch_problem(&err)
    })?;
    match response.status {
@@ -219,30 +193,30 @@ fn find_directory(tail: &Chunk) -> Result<Directory, String> {
    }
    let found = (0..=bytes.len() - END_RECORD_SIZE)
       .rev()
-      .find(|&at| read_u32(bytes, at) == Some(u64::from(END_RECORD)))
+      .find(|&at| coding::little(bytes, at, 4) == Some(u64::from(END_RECORD)))
       .ok_or_else(not_zip)?;
    let mut directory = Directory {
-      entries: read_u16(bytes, found + 10).ok_or_else(not_zip)?,
-      size:    read_u32(bytes, found + 12).ok_or_else(not_zip)?,
-      offset:  read_u32(bytes, found + 16).ok_or_else(not_zip)?,
+      entries: coding::little(bytes, found + 10, 2).ok_or_else(not_zip)?,
+      size:    coding::little(bytes, found + 12, 4).ok_or_else(not_zip)?,
+      offset:  coding::little(bytes, found + 16, 4).ok_or_else(not_zip)?,
    };
    let needs_zip64 = directory.entries == 0xffff
       || directory.size == 0xffff_ffff
       || directory.offset == 0xffff_ffff;
    let locator = found.checked_sub(20);
    if let Some(locator) = locator.filter(|_| needs_zip64)
-      && read_u32(bytes, locator) == Some(u64::from(ZIP64_LOCATOR))
+      && coding::little(bytes, locator, 4) == Some(u64::from(ZIP64_LOCATOR))
    {
-      let record_at = read_u64(bytes, locator + 8).ok_or_else(not_zip)?;
+      let record_at = coding::little(bytes, locator + 8, 8).ok_or_else(not_zip)?;
       let record = slice_of(tail, record_at, 56)
          .ok_or_else(|| "This ZIP file uses a layout that can't be previewed".to_owned())?;
-      if read_u32(record, 0) != Some(u64::from(ZIP64_END)) {
+      if coding::little(record, 0, 4) != Some(u64::from(ZIP64_END)) {
          return Err(not_zip());
       }
       directory = Directory {
-         entries: read_u64(record, 32).ok_or_else(not_zip)?,
-         size:    read_u64(record, 40).ok_or_else(not_zip)?,
-         offset:  read_u64(record, 48).ok_or_else(not_zip)?,
+         entries: coding::little(record, 32, 8).ok_or_else(not_zip)?,
+         size:    coding::little(record, 40, 8).ok_or_else(not_zip)?,
+         offset:  coding::little(record, 48, 8).ok_or_else(not_zip)?,
       };
    }
    Ok(directory)
@@ -251,7 +225,10 @@ fn find_directory(tail: &Chunk) -> Result<Directory, String> {
 fn zip64_sizes(extra: &[u8], size: &mut u64, packed: &mut u64) {
    let mut at = 0;
    while at + 4 <= extra.len() {
-      let (Some(kind), Some(length)) = (read_u16(extra, at), read_u16(extra, at + 2)) else {
+      let (Some(kind), Some(length)) = (
+         coding::little(extra, at, 2),
+         coding::little(extra, at + 2, 2),
+      ) else {
          return;
       };
       let length = usize::try_from(length).unwrap_or(usize::MAX);
@@ -262,13 +239,13 @@ fn zip64_sizes(extra: &[u8], size: &mut u64, packed: &mut u64) {
       if kind == 1 {
          let mut cursor = 0;
          if *size == 0xffff_ffff
-            && let Some(value) = read_u64(body, cursor)
+            && let Some(value) = coding::little(body, cursor, 8)
          {
             *size = value;
             cursor += 8;
          }
          if *packed == 0xffff_ffff
-            && let Some(value) = read_u64(body, cursor)
+            && let Some(value) = coding::little(body, cursor, 8)
          {
             *packed = value;
          }
@@ -281,14 +258,14 @@ fn zip64_sizes(extra: &[u8], size: &mut u64, packed: &mut u64) {
 fn parse_entries(bytes: &[u8]) -> Vec<Entry> {
    let mut entries = Vec::new();
    let mut at = 0;
-   while read_u32(bytes, at) == Some(u64::from(DIRECTORY_ENTRY)) {
+   while coding::little(bytes, at, 4) == Some(u64::from(DIRECTORY_ENTRY)) {
       let (Some(flags), Some(packed), Some(size), Some(name_len), Some(extra_len), Some(note_len)) = (
-         read_u16(bytes, at + 8),
-         read_u32(bytes, at + 20),
-         read_u32(bytes, at + 24),
-         read_u16(bytes, at + 28),
-         read_u16(bytes, at + 30),
-         read_u16(bytes, at + 32),
+         coding::little(bytes, at + 8, 2),
+         coding::little(bytes, at + 20, 4),
+         coding::little(bytes, at + 24, 4),
+         coding::little(bytes, at + 28, 2),
+         coding::little(bytes, at + 30, 2),
+         coding::little(bytes, at + 32, 2),
       ) else {
          break;
       };
@@ -384,36 +361,16 @@ fn line(entry: &Entry) -> String {
    format!("{}  ({}{lock})", entry.name, size_text(entry.size))
 }
 
-fn text_node(value: String, style: Lettering, color: Option<u32>) -> Result<Node, Trouble> {
-   Node::new(
-      ROOT,
-      &Part::Words(Words {
-         text: value,
-         lettering: style,
-         color,
-      }),
-   )
+fn node_with_text(value: String, style: Lettering, color: Option<u32>) -> Result<Node, Trouble> {
+   Node::new(ROOT, &Part::from(Words::new(value, style).tinted(color)))
 }
 
 fn stack(gap: Gap) -> Stack {
-   Stack {
-      gap,
-      align: Align::Stretch,
-      wraps: false,
-   }
+   Stack::new(gap, Align::Stretch)
 }
 
 fn button(tag: u32, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   Node::new(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   Node::new(tag, &Part::from(Button::new(label, style)))
 }
 
 fn card(title: &str, accent: u32) -> Result<Node, Trouble> {
@@ -426,7 +383,10 @@ fn card(title: &str, accent: u32) -> Result<Node, Trouble> {
    )
    .or_else(|_| {
       let fallback = Node::new(ROOT, &Part::Column(stack(Gap::Small)))?;
-      fallback.put(&text_node(title.to_owned(), Lettering::Title, None)?, None);
+      fallback.put(
+         &node_with_text(title.to_owned(), Lettering::Title, None)?,
+         None,
+      );
       Ok(fallback)
    })
 }
@@ -449,10 +409,16 @@ fn stat(
    )
    .or_else(|_| {
       let fallback = Node::new(ROOT, &Part::Column(stack(Gap::Tiny)))?;
-      fallback.put(&text_node(label.to_owned(), Lettering::Label, None)?, None);
-      fallback.put(&text_node(value, Lettering::Title, None)?, None);
+      fallback.put(
+         &node_with_text(label.to_owned(), Lettering::Label, None)?,
+         None,
+      );
+      fallback.put(&node_with_text(value, Lettering::Title, None)?, None);
       if let Some(hint) = hint {
-         fallback.put(&text_node(hint.to_owned(), Lettering::Quiet, None)?, None);
+         fallback.put(
+            &node_with_text(hint.to_owned(), Lettering::Quiet, None)?,
+            None,
+         );
       }
       Ok::<Node, Trouble>(fallback)
    })?;
@@ -463,11 +429,7 @@ fn stat(
 fn entry_row(entry: &Entry) -> Result<Node, Trouble> {
    let row = Node::new(
       ROOT,
-      &Part::Row(Stack {
-         gap:   Gap::Small,
-         align: Align::Middle,
-         wraps: true,
-      }),
+      &Part::Row(Stack::new(Gap::Small, Align::Middle).wrapping()),
    )?;
    let color = (!entry.folder && risky(&entry.name)).then_some(WARNING_RED);
    let style = if entry.folder {
@@ -475,7 +437,7 @@ fn entry_row(entry: &Entry) -> Result<Node, Trouble> {
    } else {
       Lettering::Normal
    };
-   row.put(&text_node(entry.name.clone(), style, color)?, None);
+   row.put(&node_with_text(entry.name.clone(), style, color)?, None);
    if !entry.folder {
       let lock = if entry.encrypted {
          " \u{b7} locked"
@@ -483,7 +445,7 @@ fn entry_row(entry: &Entry) -> Result<Node, Trouble> {
          ""
       };
       row.put(
-         &text_node(
+         &node_with_text(
             format!("{}{lock}", size_text(entry.size)),
             Lettering::Quiet,
             None,
@@ -505,11 +467,7 @@ fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), Trouble> {
    let risky_files = files.iter().filter(|entry| risky(&entry.name)).count();
    let tiles = Node::new(
       ROOT,
-      &Part::Row(Stack {
-         gap:   Gap::Small,
-         align: Align::Start,
-         wraps: true,
-      }),
+      &Part::Row(Stack::new(Gap::Small, Align::Start).wrapping()),
    )?;
    let folders = entries.len() - files.len();
    let folder_hint = match folders {
@@ -563,13 +521,13 @@ fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), Trouble> {
             )
          };
          notes.put(
-            &text_node(warning, Lettering::Label, Some(WARNING_RED))?,
+            &node_with_text(warning, Lettering::Label, Some(WARNING_RED))?,
             None,
          );
       }
       if locked {
          notes.put(
-            &text_node(
+            &node_with_text(
                "Some files are password protected.".to_owned(),
                Lettering::Quiet,
                None,
@@ -579,7 +537,7 @@ fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), Trouble> {
       }
       if bomb {
          notes.put(
-            &text_node(
+            &node_with_text(
                format!(
                   "Unpacking this would take {}, far more than the download. Be careful.",
                   size_text(unpacked)
@@ -603,17 +561,17 @@ fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), Trouble> {
    let list = Node::new(ROOT, &Part::Column(stack(Gap::Tiny)))?;
    if entries.is_empty() {
       list.put(
-         &text_node("This archive is empty.".to_owned(), Lettering::Quiet, None)?,
+         &node_with_text("This archive is empty.".to_owned(), Lettering::Quiet, None)?,
          None,
       );
    }
-   for entry in entries.iter().take(MAX_SHOWN) {
+   for entry in entries.iter().take(SHOWN_AT_MOST) {
       list.put(&entry_row(entry)?, None);
    }
-   if entries.len() > MAX_SHOWN {
+   if entries.len() > SHOWN_AT_MOST {
       list.put(
-         &text_node(
-            format!("and {} more", entries.len() - MAX_SHOWN),
+         &node_with_text(
+            format!("and {} more", entries.len() - SHOWN_AT_MOST),
             Lettering::Quiet,
             None,
          )?,
@@ -623,15 +581,11 @@ fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), Trouble> {
    scroll.put(&list, None);
    contents.put(&scroll, None);
    root.put(&contents, None);
-   let footer = Node::new(
-      ROOT,
-      &Part::Row(Stack {
-         gap:   Gap::Small,
-         align: Align::Middle,
-         wraps: false,
-      }),
-   )?;
-   footer.put(&button(COPY, "Copy file list", ButtonLook::Second)?, None);
+   let footer = Node::new(ROOT, &Part::Row(Stack::new(Gap::Small, Align::Middle)))?;
+   footer.put(
+      &button(COPY, "Copy the List of Files", ButtonLook::Second)?,
+      None,
+   );
    footer.put(&button(CLOSE, "Close", ButtonLook::Main)?, None);
    let count = match files.len() {
       1 => "1 file".to_owned(),
@@ -666,12 +620,12 @@ fn zips(message: &Message) -> Vec<(String, String)> {
       .filter_map(|attachment| {
          let name = attachment.text("filename")?;
          let url = attachment.text("url")?;
-         is_zip(&name).then_some((name, url))
+         looks_like_zip(&name).then_some((name, url))
       })
       .collect()
 }
 
-fn cache_key(url: &str) -> String {
+fn key_for_cache(url: &str) -> String {
    url.split(['?', '#']).next().unwrap_or(url).to_owned()
 }
 
@@ -721,11 +675,11 @@ struct Inline {
 }
 
 impl Inline {
-   fn remember_message(&mut self, id: u64, found: Vec<(String, String)>) {
+   fn keep_message(&mut self, id: u64, found: Vec<(String, String)>) {
       if self.messages.insert(id, found).is_none() {
          self.message_order.push_back(id);
       }
-      while self.message_order.len() > MAX_REMEMBERED {
+      while self.message_order.len() > KEPT_AT_MOST {
          if let Some(old) = self.message_order.pop_front() {
             self.messages.remove(&old);
             self.asked.remove(&old);
@@ -737,7 +691,7 @@ impl Inline {
       if self.peeks.insert(key.clone(), peek).is_none() {
          self.peek_order.push_back(key);
       }
-      while self.peek_order.len() > MAX_REMEMBERED {
+      while self.peek_order.len() > KEPT_AT_MOST {
          if let Some(old) = self.peek_order.pop_front() {
             self.peeks.remove(&old);
          }
@@ -745,9 +699,9 @@ impl Inline {
    }
 }
 
-thread_local! {
-   static INLINE: RefCell<Inline> = RefCell::new(Inline::default());
-   static DECORATORS: RefCell<Vec<Marker>> = const { RefCell::new(Vec::new()) };
+velacord_sdk::memory! {
+   INLINE: Inline;
+   DECORATORS: Vec<Marker>;
 }
 
 fn glance_of(listing: Listing) -> Glance {
@@ -844,32 +798,17 @@ fn warning_line(glance: &Glance) -> Option<String> {
 }
 
 fn glyph(svg: &str, color: u32) -> Symbol {
-   Symbol {
-      art:   Art::Still(svg.to_owned()),
-      color: Some(color),
-      link:  None,
-   }
+   Symbol::svg(svg, color)
 }
 
 fn rendered(lines: Vec<String>, icon: &str, color: Option<u32>) -> Option<Drawing> {
    if lines.is_empty() {
       return None;
    }
-   Some(Drawing {
-      pieces: vec![
-         Piece {
-            text:    String::new(),
-            color:   None,
-            symbols: vec![glyph(icon, color.unwrap_or(MUTED))],
-         },
-         Piece {
-            text: format!(" {}", lines.join("\n")),
-            color,
-            symbols: Vec::new(),
-         },
-      ],
-      wash:   None,
-   })
+   Some(Drawing::row([
+      Piece::icons([glyph(icon, color.unwrap_or(MUTED))]),
+      Piece::words(format!(" {}", lines.join("\n"))).tinted(color),
+   ]))
 }
 
 fn redraw(ids: &[u64]) {
@@ -908,7 +847,7 @@ async fn pump() {
    }
 }
 
-async fn look_up(id: u64) {
+async fn search_for(id: u64) {
    let found = past::message(id)
       .await
       .map(|message| zips(&message))
@@ -917,7 +856,7 @@ async fn look_up(id: u64) {
       let mut ready = false;
       let mut listed = Vec::with_capacity(found.len());
       for (name, url) in found {
-         let key = cache_key(&url);
+         let key = key_for_cache(&url);
          match state.peeks.get(&key) {
             Some(Peek::Ready(_)) => ready = true,
             Some(Peek::Failed) => {},
@@ -930,7 +869,7 @@ async fn look_up(id: u64) {
          }
          listed.push((name, key));
       }
-      state.remember_message(id, listed);
+      state.keep_message(id, listed);
       ready
    });
    if ready {
@@ -979,18 +918,11 @@ struct ZipPreview;
 )]
 impl Plugin for ZipPreview {
    async fn start() -> Result<(), String> {
-      let action = menus::add(ROOT, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Preview ZIP contents".to_owned(),
-            icon:   Some(Icon::Named("MagnifyingGlass".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         ROOT,
+         Menu::Message,
+         Row::new("Preview ZIP contents", "MagnifyingGlass").asking(),
+      )?;
       let content = Place::MessageContent.name();
       let decorators = [(SUMMARY, 2), (WARNING, 1)]
          .into_iter()
@@ -1005,14 +937,14 @@ impl Plugin for ZipPreview {
    }
 
    async fn later(_tag: u32, id: u64) {
-      look_up(id).await;
+      search_for(id).await;
    }
 
    fn message_fits(_tag: u32, message: &Message) -> bool {
       message.list("attachments").iter().any(|attachment| {
          attachment
             .text("filename")
-            .is_some_and(|name| is_zip(&name))
+            .is_some_and(|name| looks_like_zip(&name))
       })
    }
 
@@ -1027,13 +959,7 @@ impl Plugin for ZipPreview {
          _ => {
             let options = found
                .iter()
-               .map(|(name, _)| {
-                  Choice {
-                     label:  name.clone(),
-                     icon:   None,
-                     danger: false,
-                  }
-               })
+               .map(|(name, _)| Choice::new(name.clone()))
                .collect();
             let Some(index) = screen::ask(Some("Which ZIP file?".to_owned()), None, options).await
             else {
@@ -1061,17 +987,15 @@ impl Plugin for ZipPreview {
    }
 
    async fn touched(tag: u32, event: Touch, _place: Spot) {
-      match (tag, event) {
-         (ROOT, Touch::Closed) | (CLOSE, Touch::Pressed) => SHOWN.set(None),
-         (COPY, Touch::Pressed) => {
-            SHOWN.with_borrow(|shown| {
-               if let Some(shown) = shown {
-                  screen::copy(&shown.listing);
-                  screen::toast("Copied the file list");
-               }
-            });
-         },
-         _ => {},
+      let pressed = matches!(event, Touch::Pressed);
+      if pressed && tag == COPY {
+         let listing = SHOWN.with_borrow(|shown| Some(shown.as_ref()?.listing.clone()));
+         if let Some(listing) = listing {
+            screen::copy(&listing);
+            screen::toast("Copied the file list");
+         }
+      } else if (pressed && tag == CLOSE) || (matches!(event, Touch::Closed) && tag == ROOT) {
+         SHOWN.set(None);
       }
    }
 }

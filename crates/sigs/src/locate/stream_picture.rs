@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::stream::has_imms;
+use super::stream::uses_numbers;
 use crate::{
    Found,
    index::{
@@ -29,7 +29,7 @@ const UPSCALER: &[u8] = b"enable-go-live-lanczos";
 const MOST_MODE_BYTES: usize = 0x200;
 const MOST_PLATFORM_BYTES: usize = 0x20;
 const LEAST_PLATFORM_USERS: usize = 20;
-const HEAD_STEPS: usize = 24;
+const STEPS_IN_HEAD: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StreamShape {
@@ -65,18 +65,19 @@ pub fn shape(ix: &CodeMap<'_>) -> Found<StreamShape> {
    let bitrates = [LOW_BITRATE, HIGH_BITRATE];
    let builders = ix
       .image
-      .find_data(&PAIRS)
+      .search_data(&PAIRS)
       .into_iter()
-      .flat_map(|table| ix.loads_of(table..table + PAIRS_LEN))
+      .flat_map(|table| ix.reads_of(table..table + PAIRS_LEN))
       .filter_map(|(site, _)| Some(ix.function(site)?.start))
       .collect::<BTreeSet<_>>()
       .into_iter()
       .filter(|&at| {
-         ix.func(at)
-            .is_ok_and(|func| has_imms(func, &bitrates) && has_imms(func, &[FLOOR_AND_START]))
+         ix.func(at).is_ok_and(|func| {
+            uses_numbers(func, &bitrates) && uses_numbers(func, &[FLOOR_AND_START])
+         })
       })
       .collect::<Vec<_>>();
-   let builder = one("stream quality builder", &builders)?;
+   let builder = one("building the quality of a stream", &builders)?;
    let mut settles = Vec::new();
    for limiter in callers(ix, builder) {
       let users = callers(ix, limiter);
@@ -88,11 +89,9 @@ pub fn shape(ix: &CodeMap<'_>) -> Found<StreamShape> {
          .map(|&user| calls(ix, user))
          .reduce(|kept, next| kept.intersection(&next).copied().collect())
          .unwrap_or_default();
-      settles.extend(
-         shared
-            .into_iter()
-            .filter(|&at| at != builder && ix.func(at).is_ok_and(|func| has_imms(func, &bitrates))),
-      );
+      settles.extend(shared.into_iter().filter(|&at| {
+         at != builder && ix.func(at).is_ok_and(|func| uses_numbers(func, &bitrates))
+      }));
    }
    crate::distinct(&mut settles);
    let settle = one("stream quality for the encoder", &settles)?;
@@ -103,9 +102,12 @@ pub fn shape(ix: &CodeMap<'_>) -> Found<StreamShape> {
 }
 
 fn stream_flag(ix: &CodeMap<'_>, func: Func<'_>) -> Found<isize> {
-   let connection = ix.isa.arg(1).ok_or("no second argument register")?;
+   let connection = ix
+      .isa
+      .arg(1)
+      .ok_or("the second argument isn't in a register")?;
    let mut kept = vec![connection];
-   for step in func.head(HEAD_STEPS) {
+   for step in func.head(STEPS_IN_HEAD) {
       match step.op {
          Op::Move { dst, src } if kept.contains(&src) => kept.push(dst),
          Op::CmpMem {

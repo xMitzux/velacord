@@ -23,6 +23,7 @@ const LISTS: usize = 48;
 const LIST_BYTES: usize = 24 << 20;
 
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+static SIGNED_IN_LAST: Mutex<Option<u64>> = Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -67,10 +68,11 @@ pub fn keeps(name: &str, json: &str) -> bool {
 }
 
 struct Kept {
-   id:    u64,
-   event: EventNumber,
-   list:  Option<List>,
-   text:  Packed,
+   id:      u64,
+   event:   EventNumber,
+   account: Option<u64>,
+   list:    Option<List>,
+   text:    Packed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,9 +125,14 @@ impl Kept {
    fn replaces(&self, old: &Self) -> bool {
       match (&self.list, &old.list) {
          (Some(new), Some(old)) => new.key == old.key,
-         (None, _) => self.event == old.event,
+         (None, _) => self.event == old.event && !self.of_another_account(old),
          (Some(_), None) => false,
       }
+   }
+
+   fn of_another_account(&self, other: &Self) -> bool {
+      let both = self.account.zip(other.account);
+      both.is_some_and(|(one, other)| one != other)
    }
 
    fn suits(&self, event: EventNumber, only: &Only) -> bool {
@@ -147,10 +154,11 @@ fn drop_old_lists(kept: &mut Vec<Kept>) {
    kept.retain(|_| stays.pop().unwrap_or_default());
 }
 
-fn put(event: EventNumber, list: Option<List>, json: &str) {
+fn put(event: EventNumber, account: Option<u64>, list: Option<List>, json: &str) {
    let fresh = Kept {
       id: next_id(),
       event,
+      account,
       list,
       text: Packed::plain(json),
    };
@@ -174,24 +182,58 @@ fn put(event: EventNumber, list: Option<List>, json: &str) {
    }
 }
 
-fn sessions_in(login: &str, me: impl FnOnce() -> Option<u64>) -> Option<Json> {
-   #[derive(serde::Deserialize)]
-   struct User {
-      id: Json,
+struct SignIn {
+   account:  Option<u64>,
+   sessions: Json,
+}
+
+impl SignIn {
+   fn read(login: &str) -> Option<Self> {
+      #[derive(serde::Deserialize)]
+      struct User {
+         id: Json,
+      }
+
+      #[derive(serde::Deserialize)]
+      struct Login {
+         #[serde(default)]
+         sessions: Json,
+         user:     Option<User>,
+      }
+
+      let login: Login = serde_json::from_str(login).ok()?;
+      Some(Self {
+         account:  login.user.and_then(|user| snowflake(&user.id)),
+         sessions: login.sessions,
+      })
    }
 
-   #[derive(serde::Deserialize)]
-   struct Login {
-      sessions: Json,
-      user:     Option<User>,
+   fn own_sessions(self, me: impl FnOnce() -> Option<u64>) -> Option<Json> {
+      let somebody_else = self
+         .account
+         .zip(me())
+         .is_some_and(|(account, me)| account != me);
+      Some(self.sessions).filter(|sessions| sessions.is_array() && !somebody_else)
    }
+}
 
-   let login: Login = serde_json::from_str(login).ok()?;
-   let signed_in = login.user.and_then(|user| snowflake(&user.id));
-   let somebody_else = signed_in
-      .zip(me())
-      .is_some_and(|(signed_in, me)| signed_in != me);
-   Some(login.sessions).filter(|sessions| sessions.is_array() && !somebody_else)
+fn bring_others_up_to_date(event: EventNumber, account: Option<u64>) {
+   let others = lock(&KEPT)
+      .iter()
+      .filter(|kept| kept.event == event && kept.account != account)
+      .map(|kept| (kept.id, kept.text.clone()))
+      .collect::<Vec<_>>();
+   for (id, text) in others {
+      let Some(mut friends) = text.parse() else {
+         continue;
+      };
+      latest::update(&mut friends);
+      let text = Packed::plain(&friends.to_string());
+      let text = text.pack().unwrap_or(text);
+      if let Some(kept) = lock(&KEPT).iter_mut().find(|kept| kept.id == id) {
+         kept.text = text;
+      }
+   }
 }
 
 pub(super) fn store(
@@ -205,15 +247,18 @@ pub(super) fn store(
    }
    match kind {
       Kind::Login => {
+         let login = SignIn::read(json);
+         *lock(&SIGNED_IN_LAST) = login.as_ref().and_then(|login| login.account);
          if let Some(event) = crate::gateway::event(SESSIONS)
-            && let Some(sessions) = sessions_in(json, crate::account::current_user)
+            && let Some(sessions) =
+               login.and_then(|login| login.own_sessions(crate::account::person_signed_in))
          {
-            put(event, None, &sessions.to_string());
+            put(event, None, None, &sessions.to_string());
          }
          false
       },
       Kind::Sessions => {
-         put(event, None, json);
+         put(event, None, None, json);
          false
       },
       Kind::Presence => {
@@ -225,15 +270,17 @@ pub(super) fn store(
          false
       },
       Kind::Friends => {
+         let account = *lock(&SIGNED_IN_LAST);
+         bring_others_up_to_date(event, account);
          latest::start_over();
-         put(event, None, json);
+         put(event, account, None, json);
          true
       },
       Kind::MemberList => {
          let list = List::in_update(json);
          let found = list.is_some();
          if found {
-            put(event, list, json);
+            put(event, None, list, json);
          }
          found
       },
@@ -320,6 +367,7 @@ mod tests {
       Kept {
          id,
          event: event(),
+         account: None,
          list: list.map(|(key, bytes)| {
             List {
                key: key.to_owned(),
@@ -383,6 +431,20 @@ mod tests {
    }
 
    #[test]
+   fn every_account_keeps_its_own_friends() {
+      let of = |id, account| {
+         Kept {
+            account,
+            ..kept(id, None)
+         }
+      };
+      let first = of(1, Some(11));
+      assert!(!of(2, Some(22)).replaces(&first));
+      assert!(of(2, Some(11)).replaces(&first));
+      assert!(of(2, None).replaces(&first) && first.replaces(&of(2, None)));
+   }
+
+   #[test]
    fn a_list_of_another_server_does_not_suit() {
       let only = |guild| {
          Only {
@@ -400,17 +462,16 @@ mod tests {
    #[test]
    fn the_login_tells_the_own_sessions() {
       let login = r#"{"v":9,"sessions":[{"status":"dnd"}],"guilds":[]}"#;
-      let me = || Some(11);
-      assert_eq!(sessions_in(login, me).unwrap()[0]["status"], "dnd");
-      assert!(sessions_in(r#"{"v":9}"#, me).is_none());
-      assert!(sessions_in(r#"{"sessions":1}"#, me).is_none());
+      let own = |login| SignIn::read(login).unwrap().own_sessions(|| Some(11));
+      assert_eq!(own(login).unwrap()[0]["status"], "dnd");
+      assert!(own(r#"{"v":9}"#).is_none() && own(r#"{"sessions":1}"#).is_none());
    }
 
    #[test]
    fn the_login_of_another_account_tells_nothing_about_the_own_sessions() {
       let login = r#"{"user":{"id":"22"},"sessions":[{"status":"online"}]}"#;
-      assert!(sessions_in(login, || Some(11)).is_none());
-      assert!(sessions_in(login, || Some(22)).is_some());
-      assert!(sessions_in(login, || None).is_some());
+      let known_to = |me| SignIn::read(login).unwrap().own_sessions(|| me).is_some();
+      assert_eq!(SignIn::read(login).unwrap().account, Some(22));
+      assert!(!known_to(Some(11)) && known_to(Some(22)) && known_to(None));
    }
 }

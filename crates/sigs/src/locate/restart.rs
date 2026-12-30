@@ -58,24 +58,24 @@ fn print_of(text: &[u8]) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct RestartScript {
+pub struct ScriptForRestart {
    pub at:   usize,
    pub len:  usize,
    pub vars: RestartVars,
 }
 
-pub fn windows_restart_script(image: &Image<'_>) -> Found<RestartScript> {
+pub fn script_on_windows(image: &Image<'_>) -> Found<ScriptForRestart> {
    let found = [RestartVars::Zed, RestartVars::Gpui]
       .into_iter()
       .flat_map(|vars| {
          let len = vars.script_len();
          let first_line = [INDENT, &*vars.named(FIRST_LINE)].concat();
-         let places = image.find_data(first_line.as_bytes()).into_iter();
+         let places = image.search_data(first_line.as_bytes()).into_iter();
          places
             .filter(move |&at| image.read(at, len).is_some_and(|text| vars.is_script(text)))
-            .map(move |at| RestartScript { at, len, vars })
+            .map(move |at| ScriptForRestart { at, len, vars })
       });
-   found.single("Windows restart script")
+   found.single("the script Windows restarts with")
 }
 
 #[cfg(test)]

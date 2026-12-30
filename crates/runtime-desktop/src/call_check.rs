@@ -1,5 +1,5 @@
 #[cfg(windows)]
-pub fn in_call() -> bool {
+pub fn is_calling() -> bool {
    #[link(name = "iphlpapi")]
    unsafe extern "system" {
       fn GetExtendedUdpTable(
@@ -21,10 +21,14 @@ pub fn in_call() -> bool {
       }
       let mut table = vec![0_u8; size as usize + 1024];
       let mut size = u32::try_from(table.len()).unwrap_or(u32::MAX);
-      if unsafe { GetExtendedUdpTable(table.as_mut_ptr(), &raw mut size, 0, family, OWNER_PID, 0) } != 0 {
+      if unsafe { GetExtendedUdpTable(table.as_mut_ptr(), &raw mut size, 0, family, OWNER_PID, 0) }
+         != 0
+      {
          continue;
       }
-      let Some(count) = table.get(..4).map(|bytes| u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+      let Some(count) = table
+         .get(..4)
+         .map(|bytes| u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
       else {
          continue;
       };

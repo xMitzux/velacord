@@ -27,6 +27,21 @@ const TARGETS = {
 };
 const PINNED = ["linux-x86_64", "windows-x86_64"];
 const MOST = 2 ** 30;
+const NEEDED = [
+   "gateway: list of events",
+   "requests: way out",
+   "requests: way back",
+   "access: gate",
+   "gpui: sizes and fields",
+   "gpui: divs and texts",
+   "dialog: own window",
+   "mouse: kept from what's behind",
+   "page: text fields",
+   "settings: a section",
+   "settings: rows at the side",
+   "menu: messages",
+   "menu: people and places",
+];
 
 const options = {};
 const args = process.argv.slice(2);
@@ -90,8 +105,10 @@ function check(binary, optional) {
    const lines = run.stdout.split(/\r?\n/);
    const misses = lines.filter((line) => line.startsWith("MISS"));
    const found = lines.filter((line) => line.startsWith("ok ")).length;
-   const lost = misses.filter((line) => !optional.some((name) => line.slice(6).startsWith(`${name} `)));
-   return { found, total: found + misses.length, lost };
+   const about = (name) => (line) => line.slice(6).startsWith(`${name} `);
+   const lost = misses.filter((line) => !optional.some((name) => about(name)(line)));
+   const idle = optional.filter((name) => !misses.some(about(name)));
+   return { found, total: found + misses.length, lost, idle };
 }
 
 if (!options.sigscan || !existsSync(options.sigscan)) fail(usage);
@@ -109,6 +126,10 @@ if (options["if-new"] && last.locators === git("rev-parse", "HEAD:crates/sigs") 
 }
 
 const optional = JSON.parse(readFileSync(join(repo, "scripts", "optional-locators.json"), "utf8"));
+for (const [key, names] of Object.entries(optional)) {
+   const needed = names.filter((name) => NEEDED.includes(name));
+   if (needed.length) fail(`Velacord doesn't work without ${needed.join(", ")}, take it off the optional list of ${key}`);
+}
 const cache = options.cache ?? mkdtempSync(join(tmpdir(), "check-build-"));
 mkdirSync(cache, { recursive: true });
 let broken = 0;
@@ -120,11 +141,12 @@ for (const [key, target] of Object.entries(TARGETS)) {
    await download(build, file);
    sizes[key] = statSync(file).size;
    mkdirSync(dir, { recursive: true });
-   const { found, total, lost } = check(await unpack(file, dir, target.binary), optional[key]);
+   const { found, total, lost, idle } = check(await unpack(file, dir, target.binary), optional[key]);
    const few = total < 100;
    console.log(`${key} ${build.version}: ${found} of ${total} found, ${lost.length} lost${few ? ", too few ran" : ""}`);
    for (const line of lost) console.log(`   ${line}`);
-   if (lost.length || few) broken++;
+   for (const name of idle) console.log(`   ${name} is found again, take it off the optional list`);
+   if (lost.length || idle.length || few) broken++;
    if (!options.cache) rmSync(dir, { recursive: true, force: true });
 }
 if (!options.cache) rmSync(cache, { recursive: true, force: true });

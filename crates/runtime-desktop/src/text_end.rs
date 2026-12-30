@@ -1,8 +1,21 @@
 use std::sync::OnceLock;
 
 use phoenix_hook::image::Image;
+use phoenix_sigs::locate::text_end::TextEnd;
 
-type PositionFn = unsafe extern "C" fn(*mut Place, *const u8, usize, f32) -> *mut Place;
+use crate::{
+   detour::{
+      address_of,
+      function_at,
+   },
+   located::{
+      LazyMap,
+      OrWarn,
+      TEXT_END,
+   },
+};
+
+type PositionCall = unsafe extern "C" fn(*mut Place, *const u8, usize, f32) -> *mut Place;
 
 const SLACK: f32 = 1.0;
 
@@ -14,45 +27,32 @@ struct Place {
    y:     f32,
 }
 
-struct Text {
-   position: PositionFn,
-   layout:   usize,
-   width:    usize,
-}
+static TEXT: OnceLock<TextEnd> = OnceLock::new();
 
-static TEXT: OnceLock<Text> = OnceLock::new();
-
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::TEXT_END.get(ix) {
-      Ok(found) => found,
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   match TEXT_END.get(ix) {
+      Ok(found) => {
+         let own = address_of(end as PositionCall);
+         for &site in &TEXT.get_or_init(|| found).sites {
+            let hooked = unsafe { image.redirect_call(site, &[], own) };
+            hooked.or_warn(&format!("text end at {site:#x}"), "");
+         }
+      },
       Err(err) => {
          log::info!("text end: {err}, right-to-left names stay as Discord draws them");
-         return;
       },
-   };
-   let text = Text {
-      position: unsafe { std::mem::transmute::<usize, PositionFn>(found.position) },
-      layout:   found.layout,
-      width:    found.width,
-   };
-   if TEXT.set(text).is_err() {
-      return;
-   }
-   for &site in &found.sites {
-      if let Err(err) = unsafe { image.hook_call(site, &[], end_detour as *const () as usize) } {
-         log::warn!("text end at {site:#x}: {err}");
-      }
    }
 }
 
-unsafe extern "C" fn end_detour(
+unsafe extern "C" fn end(
    out: *mut Place,
    line: *const u8,
    index: usize,
-   line_height: f32,
+   height_of_line: f32,
 ) -> *mut Place {
    let text = TEXT.wait();
-   let kept = unsafe { (text.position)(out, line, index, line_height) };
+   let position = function_at::<PositionCall>(text.position);
+   let kept = unsafe { position(out, line, index, height_of_line) };
    let end = unsafe { &mut *out };
    if end.found & 1 == 1 {
       let width = unsafe {
@@ -61,7 +61,7 @@ unsafe extern "C" fn end_detour(
       };
       end.x = right_edge(end.x, index, width, |index| {
          let mut place = Place::default();
-         unsafe { (text.position)(&raw mut place, line, index, 1.0) };
+         unsafe { position(&raw mut place, line, index, 1.0) };
          (place.found & 1 == 1).then_some((place.x, place.y))
       });
    }

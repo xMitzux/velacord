@@ -1,30 +1,25 @@
 mod names;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
    screen,
+   wording,
 };
 
 use crate::names::{
@@ -41,18 +36,6 @@ const LIGHT: u32 = 0xFFDB_DEE1;
 const BLURPLE: u32 = 0xFF58_65F2;
 const OPAQUE: u32 = 0xFF00_0000;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Style {
-   #[offer(value = "plain", label = "username")]
-   Plain,
-   #[offer(value = "at", label = "@username")]
-   At,
-   #[offer(value = "parens", label = "(username)")]
-   Parens,
-   #[offer(value = "dot", label = "· username")]
-   Dot,
-}
-
 impl Style {
    fn write(self, username: &str) -> String {
       match self {
@@ -64,62 +47,40 @@ impl Style {
    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Color {
-   #[offer(value = "muted", label = "Muted gray")]
-   Muted,
-   #[offer(value = "light", label = "Light gray")]
-   Light,
-   #[offer(value = "blurple", label = "Blurple")]
-   Blurple,
-   #[offer(value = "custom", label = "Custom")]
-   Custom,
-}
+velacord_sdk::options! {
+   message_headers = switch(on),
+      "Next to names in the chat",
+      "Write the username after the name above a message. Works on Windows and Linux";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "messageHeaders",
-      title = "Show in message headers",
-      about = "Write the username after the name above a message. Works on Windows and Linux",
-      usual = true
-   )]
-   message_headers: bool,
-   #[option(
-      key = "memberList",
-      title = "Show in the member list",
-      about = "Write the username after the names in the member list and in your list of direct messages",
-      usual = true
-   )]
-   member_list:     bool,
-   #[option(
-      key = "style",
-      title = "Style",
-      about = "What the username looks like behind the name",
-      usual = Style::Plain
-   )]
-   style:           Style,
-   #[option(
-      key = "color",
-      title = "Color",
-      about = "Which color the username has",
-      usual = Color::Muted
-   )]
-   color:           Color,
-   #[option(
-      key = "customColor",
-      title = "Custom color",
-      about = "Your own color as a hex code like #f0b232. Pick Custom under Color to use it",
-      usual = "#f0b232"
-   )]
-   custom_color:    String,
-   #[option(
-      key = "always",
-      title = "Show matching usernames",
-      about = "Write the username even if the person is already shown with it",
-      usual = false
-   )]
-   always:          bool,
+   member_list = switch(on),
+      "Tags in the member list",
+      "Write the username after the names in the member list and in your list of direct messages";
+
+   style = one_of Style {
+      *Plain "username",
+      At "@username",
+      Parens "(username)",
+      Dot "· username",
+   },
+      "Style",
+      "What the username looks like behind the name";
+
+   color = one_of Color {
+      *Muted "Muted gray",
+      Light "Light gray",
+      Blurple "Blurple",
+      Custom "Custom",
+   },
+      "Color",
+      "Which color the username has";
+
+   custom_color = line("#f0b232"),
+      "Custom color",
+      "Your own color as a hex code like #f0b232. Pick Custom under Color to use it";
+
+   always = switch(off),
+      "Even if both names are the same",
+      "Write the username even if the person is already shown with it";
 }
 
 impl Options {
@@ -128,7 +89,9 @@ impl Options {
          Color::Muted => MUTED,
          Color::Light => LIGHT,
          Color::Blurple => BLURPLE,
-         Color::Custom => hex_color(&self.custom_color).unwrap_or(MUTED),
+         Color::Custom => {
+            wording::hex_color(&self.custom_color).map_or(MUTED, |color| OPAQUE | color)
+         },
       }
    }
 }
@@ -153,14 +116,12 @@ struct State {
    following: bool,
    headers:   Option<Marker>,
    members:   Option<Marker>,
-   listeners: Vec<Listener>,
 }
 
 impl State {
    fn redraw(&self, user: Option<u64>) {
-      for decorator in [&self.headers, &self.members].into_iter().flatten() {
-         decorator.refresh(user);
-      }
+      let marks = self.headers.iter().chain(&self.members);
+      marks.for_each(|mark| mark.refresh(user));
    }
 
    fn learn(&mut self, spot: Spot, user: u64, names: Names) {
@@ -192,24 +153,9 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-}
-
-fn hex_color(text: &str) -> Option<u32> {
-   let digits = text.trim().trim_start_matches('#');
-   if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-      return None;
-   }
-   let full = match digits.len() {
-      3 => digits.chars().flat_map(|digit| [digit, digit]).collect(),
-      6 => digits.to_owned(),
-      _ => return None,
-   };
-   u32::from_str_radix(&full, 16)
-      .ok()
-      .map(|color| OPAQUE | color)
+velacord_sdk::memory! {
+   STATE: State;
+   OPTIONS: Option<Options>;
 }
 
 fn spot() -> Spot {
@@ -285,7 +231,7 @@ async fn load_wanted() {
    }
 }
 
-async fn look_again(user: u64) {
+async fn try_once_more(user: u64) {
    let spot = spot();
    let tries = STATE.with_borrow(|state| state.tries.get(&(spot, user)).copied());
    let Some(pause) = tries.and_then(|tries| LOOK_AGAIN_AFTER_MS.get(tries.checked_sub(1)?)) else {
@@ -332,18 +278,10 @@ impl Plugin for ShowMeYourName {
       let options = Options::load();
       place_decorators(&options);
       OPTIONS.set(Some(options));
-      let everywhere = Only::ALL;
-      let mut listeners = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Written, Event::MessageCreate),
          (Hook::MemberChanged, Event::GuildMemberUpdate),
-      ] {
-         match events::listen(hook, event, everywhere) {
-            Ok(listener) => listeners.push(listener),
-            Err(err) => app::note(&format!("no {} here: {}", event.name(), err.name())),
-         }
-      }
-      STATE.with_borrow_mut(|state| state.listeners = listeners);
+      ]);
       app::later(Hook::FollowPlace, 0);
       Ok(())
    }
@@ -362,23 +300,20 @@ impl Plugin for ShowMeYourName {
          if names.same() && !options.always {
             return None;
          }
-         Some(Drawing {
-            pieces: vec![Piece {
-               text:    options.style.write(&names.username),
-               color:   Some(options.paint()),
-               symbols: Vec::new(),
-            }],
-            wash:   None,
-         })
+         Some(Drawing::words(
+            options.style.write(&names.username),
+            options.paint(),
+         ))
       })
    }
 
    async fn later(tag: Hook, user: u64) {
-      match tag {
-         Hook::Load => load_wanted().await,
-         Hook::Retry => look_again(user).await,
-         Hook::FollowPlace => follow_place().await,
-         Hook::Headers | Hook::Members | Hook::Written | Hook::MemberChanged => {},
+      if tag == Hook::Load {
+         load_wanted().await;
+      } else if tag == Hook::Retry {
+         try_once_more(user).await;
+      } else {
+         follow_place().await;
       }
    }
 

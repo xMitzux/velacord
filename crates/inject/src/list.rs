@@ -57,22 +57,22 @@ impl<'a> List<'a> {
       if let Some((version, crc, file)) = build.and_then(|build| self.older_loader(build)) {
          let sha = self
             .sha(&file)
-            .ok_or("version.json lists no SHA-256 for the older loader")?;
+            .ok_or("the older loader has no SHA-256 in version.json")?;
          return Ok(Loader {
             url: format!("{site}/{file}"),
             version,
             seal: Seal { crc, sha },
          });
       }
-      let version = self.newest().ok_or("version.json has no loader")?;
+      let version = self.newest().ok_or("there's no loader in version.json")?;
       let crc = self
          .0
          .at(&["loader_crcs", LOADER])
          .and_then(Json::number)
-         .ok_or("version.json lists no CRC-32 for the loader")?;
+         .ok_or("the loader has no CRC-32 in version.json")?;
       let sha = self
          .sha(LOADER)
-         .ok_or("version.json lists no SHA-256 for the loader")?;
+         .ok_or("the loader has no SHA-256 in version.json")?;
       Ok(Loader {
          url: format!("{channel}/plugins/{LOADER}"),
          version,
@@ -110,7 +110,7 @@ impl Seal<'_> {
       bytes.starts_with(b"MZ") && self.fits(bytes)
    }
 
-   pub fn is_loader(self, bytes: &[u8]) -> bool {
+   pub fn is_our_core(self, bytes: &[u8]) -> bool {
       const MARK: &[u8] = b"phoenix-version:";
       self.is_program(bytes) && bytes.windows(MARK.len()).any(|part| part == MARK)
    }
@@ -263,15 +263,15 @@ pub mod tests {
          self::sha(b"abc"),
          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
       );
-      assert!(seal(real, &sha).is_loader(real));
-      assert!(seal(real, &sha.to_uppercase()).is_loader(real));
+      assert!(seal(real, &sha).is_our_core(real));
+      assert!(seal(real, &sha.to_uppercase()).is_our_core(real));
       assert!(!seal(fake, &sha).is_program(fake));
       assert!(!seal(fake, &sha).is_program(real));
       let page = b"<html> phoenix-version:1";
       assert!(!seal(page, &self::sha(page)).is_program(page));
       let program = b"MZ something else";
       assert!(seal(program, &self::sha(program)).is_program(program));
-      assert!(!seal(program, &self::sha(program)).is_loader(program));
+      assert!(!seal(program, &self::sha(program)).is_our_core(program));
    }
 
    #[test]

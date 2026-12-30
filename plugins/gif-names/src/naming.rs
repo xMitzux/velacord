@@ -67,7 +67,7 @@ fn judge(typed: &str, old_name: Option<&str>, library: &Library) -> Verdict {
       Some(line) => Verdict { line, fits: false },
       None => {
          Verdict {
-            line: format!("Write :{name}: in a message to send this GIF"),
+            line: format!("To send this GIF, put :{name}: into a message"),
             fits: true,
          }
       },
@@ -75,11 +75,10 @@ fn judge(typed: &str, old_name: Option<&str>, library: &Library) -> Verdict {
 }
 
 fn hint(verdict: &Verdict) -> Part {
-   Part::Words(Words {
-      text:      verdict.line.clone(),
-      lettering: Lettering::Quiet,
-      color:     (!verdict.fits).then_some(WARNING_COLOR),
-   })
+   Part::from(
+      Words::new(verdict.line.clone(), Lettering::Quiet)
+         .tinted((!verdict.fits).then_some(WARNING_COLOR)),
+   )
 }
 
 fn save_button(verdict: &Verdict) -> Part {
@@ -114,7 +113,7 @@ impl Naming {
       root.put(&hint, None);
       let save = Node::new(SAVE, &save_button(&verdict))?;
       let title = old_name.as_ref().map_or_else(
-         || "Name this GIF".to_owned(),
+         || "Give This GIF a Name".to_owned(),
          |name| format!("Rename :{name}:"),
       );
       let mounted = screen::open_dialog(
@@ -138,7 +137,7 @@ impl Naming {
       })
    }
 
-   pub fn type_name(&mut self, typed: String, library: &Library) -> Result<(), Trouble> {
+   pub fn name_of_type(&mut self, typed: String, library: &Library) -> Result<(), Trouble> {
       let verdict = judge(&typed, self.old_name.as_deref(), library);
       self.typed = typed;
       self.hint.change(&hint(&verdict))?;

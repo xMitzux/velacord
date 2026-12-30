@@ -1,16 +1,12 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
       Hint,
-      Takes,
+      Slash,
    },
    screen,
 };
@@ -92,10 +88,6 @@ const FACES: [(&str, &str); 72] = [
    ("magic", "(ﾉ>ω<)ﾉ :｡･:*:･ﾟ’★,｡･:*:･ﾟ’☆"),
 ];
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
-
 fn face_of(invocation: &Call) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
@@ -148,23 +140,14 @@ struct Kaomoji;
 )]
 impl Plugin for Kaomoji {
    async fn start() -> Result<(), String> {
-      let shape = Form::Fields(vec![Field {
-         name: "face".to_owned(),
-         about: "Type a mood like happy, love, sad, cat or bear and pick a face".to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         hints: true,
-         ..Default::default()
-      }]);
-      let command = commands::add(
-         0u32,
-         "kaomoji",
-         "Put a text face into the message box",
-         None,
-         &shape,
-      )
-      .map_err(|err| format!("no /kaomoji: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("kaomoji", "Put a text face into the message box")
+         .asks([Field::text(
+            "face",
+            "Type a mood like happy, love, sad, cat or bear and pick a face",
+         )
+         .needed()
+         .hinted()])
+         .needed(0u32)?;
       Ok(())
    }
 

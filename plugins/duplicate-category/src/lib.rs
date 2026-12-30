@@ -1,34 +1,23 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
-   rest::{
-      self,
-      Method,
-   },
+   past,
+   rest,
+   rest::Method,
    screen,
 };
 
@@ -54,57 +43,33 @@ struct State {
    categories: HashMap<u64, u64>,
    learned:    bool,
    busy:       bool,
-   _action:    Option<Entry>,
-   _hooks:     Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
-fn id_of(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 async fn learn_categories() -> Result<(), String> {
-   let rows = past::ask(
-      "SELECT k FROM channels WHERE json_extract(CAST(v AS TEXT), '$.type') = 4".to_owned(),
-      Vec::new(),
-   )
-   .await?;
-   let categories = rows
-      .rows
-      .iter()
-      .filter_map(|row| {
-         let key = text_of(row.first())?;
-         let (guild, channel) = key.split_once(':')?;
-         Some((channel.parse().ok()?, guild.parse().ok()?))
-      })
-      .collect();
-   STATE.with_borrow_mut(|state| state.categories = categories);
+   let query = "SELECT k FROM channels WHERE json_extract(CAST(v AS TEXT), '$.type') = 4";
+   let found = past::ask(query, Vec::new()).await?.rows;
+   let categories = found.iter().filter_map(|row| {
+      let (guild, category) = row
+         .any_text(0)?
+         .split_once(':')
+         .map(|(guild, id)| (guild.parse(), id.parse()))?;
+      Some((category.ok()?, guild.ok()?))
+   });
+   STATE.with_borrow_mut(|state| state.categories = categories.collect());
    Ok(())
 }
 
 fn learn_channel(payload: &Heard, removed: bool) {
    let json = payload;
-   let Some(channel) = json.at("id").as_ref().and_then(id_of) else {
+   let Some(channel) = json.id("id") else {
       return;
    };
    let kind = json.id("type");
-   let guild = json
-      .at("guild_id")
-      .as_ref()
-      .and_then(id_of)
-      .or_else(|| payload.guild());
+   let guild = json.guild().or_else(|| payload.guild());
    STATE.with_borrow_mut(|state| {
       if removed || kind != Some(CATEGORY) {
          state.categories.remove(&channel);
@@ -139,7 +104,7 @@ async fn create(guild: u64, body: String) -> Result<u64, u16> {
          response
             .body
             .tree()
-            .and_then(|created| created.at("id").as_ref().and_then(id_of))
+            .and_then(|created| created.id("id"))
             .ok_or(0)
       },
       Ok(response) => Err(response.status),
@@ -164,11 +129,11 @@ async fn duplicate(guild: u64, category: u64) -> Result<String, String> {
       .ok_or("Couldn't read the channels of this server")?;
    let source = channels
       .iter()
-      .find(|channel| channel.at("id").as_ref().and_then(id_of) == Some(category))
+      .find(|channel| channel.id("id") == Some(category))
       .ok_or("This category no longer exists")?;
    let mut children = channels
       .iter()
-      .filter(|channel| channel.at("parent_id").as_ref().and_then(id_of) == Some(category))
+      .filter(|channel| channel.id("parent_id") == Some(category))
       .collect::<Vec<_>>();
    children.sort_by_key(|channel| channel.whole("position").unwrap_or(0));
    let body = copy_of(source, None).ok_or("Couldn't copy this category")?;
@@ -207,38 +172,17 @@ struct DuplicateCategory;
 )]
 impl Plugin for DuplicateCategory {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, On::Channel, &Row {
-         face:       Choice {
-            label:  "Duplicate category".to_owned(),
-            icon:   Some(Icon::Named("Copy".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name())?;
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (tag, event) in [
+      menus::add(
+         0u32,
+         On::Channel,
+         &Row::new("Duplicate category", "Copy").asking(),
+      )
+      .hold()?;
+      events::watch([
          (1u32, Event::ChannelCreate),
          (1, Event::ChannelUpdate),
          (2, Event::ChannelDelete),
-      ] {
-         match events::listen(tag, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => {
-               app::note(&format!(
-                  "duplicate-category: {} is not tracked: {err:?}",
-                  event.name()
-               ))
-            },
-         }
-      }
-      STATE.with_borrow_mut(|state| {
-         state._action = Some(action);
-         state._hooks = hooks;
-      });
+      ]);
       match learn_categories().await {
          Ok(()) => STATE.with_borrow_mut(|state| state.learned = true),
          Err(err) => app::note(&format!("duplicate-category: {err}")),
@@ -277,16 +221,8 @@ impl Plugin for DuplicateCategory {
          Some("Duplicate this category?".to_owned()),
          Some("A copy with the same channels and permissions is added at the bottom of the channel list.".to_owned()),
          vec![
-            Choice {
-               label:  "Duplicate".to_owned(),
-               icon:   None,
-               danger: false,
-            },
-            Choice {
-               label:  "Cancel".to_owned(),
-               icon:   None,
-               danger: false,
-            },
+            Choice::new("Duplicate"),
+            Choice::new("Cancel"),
          ],
       )
       .await;

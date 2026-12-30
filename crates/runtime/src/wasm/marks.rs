@@ -39,7 +39,7 @@ const PLACES: [(&str, Decoration); 13] = [
    ("message-content", Decoration::MessageContent),
    ("message-content-above", Decoration::MessageContentAbove),
    ("message-content-markup", Decoration::MessageContentMarkup),
-   ("message-header", Decoration::MessageHeader),
+   ("message-header", Decoration::HeaderOfMessage),
    ("message-text", Decoration::MessageText),
    ("reaction-faces", Decoration::ReactionFaces),
    ("server-tooltip", Decoration::ServerTooltip),
@@ -52,21 +52,21 @@ const fn bit(decoration: Decoration) -> u32 {
    1 << decoration as u32
 }
 
-fn note_places(entries: &[Entry<WasmMark>]) {
+fn change(edit: impl FnOnce(&mut Vec<Entry<WasmMark>>)) {
+   let mut entries = DECORATORS.entries();
+   edit(&mut entries);
    let places = entries
       .iter()
       .fold(0, |places, entry| places | bit(entry.what.decoration));
    DECORATED.store(places, Ordering::Release);
+   drop(entries);
 }
 
 pub struct Marker(WasmMark);
 
 impl Drop for Marker {
    fn drop(&mut self) {
-      let mut entries = DECORATORS.entries();
-      entries.retain(|entry| entry.id != self.0.id);
-      note_places(&entries);
-      drop(entries);
+      change(|entries| entries.retain(|entry| entry.id != self.0.id));
       if let Some(platform) = crate::platform() {
          platform.mark_removed(&self.0);
       }
@@ -89,14 +89,13 @@ impl Guest {
          title,
       };
       let marker = self.keep(Marker(decorator.clone()))?;
-      let mut entries = DECORATORS.entries();
-      entries.push(Entry {
-         id:     decorator.id,
-         target: self.target(tag),
-         what:   decorator.clone(),
+      change(|entries| {
+         entries.push(Entry {
+            id:     decorator.id,
+            target: self.target(tag),
+            what:   decorator.clone(),
+         });
       });
-      note_places(&entries);
-      drop(entries);
       if let Some(platform) = crate::platform() {
          platform.mark_added(&decorator);
       }
@@ -130,8 +129,7 @@ impl HostMarker for Guest {
    }
 
    fn drop(&mut self, marker: Resource<Marker>) -> wasmtime::Result<()> {
-      self.table.delete(marker)?;
-      Ok(())
+      self.release(marker)
    }
 }
 
@@ -169,7 +167,7 @@ pub fn render_tried(decoration: Decoration, id: u64) -> (Vec<Rendered>, bool) {
 }
 
 #[must_use]
-pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
+pub fn draw_single(decorator: u64, id: u64) -> Option<Rendered> {
    draw(decorator, id).ok().flatten()
 }
 

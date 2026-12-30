@@ -105,7 +105,7 @@ pub fn text(units: &[u16]) -> OsString {
    OsString::from_wide(&units[..length])
 }
 
-pub fn same_path(one: &Path, other: &Path) -> bool {
+pub fn is_same_place(one: &Path, other: &Path) -> bool {
    one.as_os_str().eq_ignore_ascii_case(other.as_os_str())
 }
 
@@ -220,10 +220,10 @@ pub fn running(program: &Path) -> Vec<Process> {
 
 fn same_discord(one: &Path, other: &Path) -> bool {
    let root = |program: &Path| program.parent().and_then(channel::root).map(Path::to_owned);
-   same_path(one, other)
+   is_same_place(one, other)
       || root(one)
          .zip(root(other))
-         .is_some_and(|(one, other)| same_path(&one, &other))
+         .is_some_and(|(one, other)| is_same_place(&one, &other))
 }
 
 struct Search<'a> {
@@ -271,14 +271,12 @@ pub fn start(
    loader: &Path,
    arguments: &[OsString],
 ) -> io::Result<()> {
-   let mut line = Vec::new();
-   quote(&mut line, program.as_os_str());
+   let mut line = quoted(program.as_os_str());
    for argument in arguments {
-      line.push(u16::from(b' '));
-      quote(&mut line, argument);
+      line.push(" ");
+      line.push(quoted(argument));
    }
-   line.push(0);
-
+   let mut line = wide(line);
    let look = STARTUPINFOW {
       cb: size_of::<STARTUPINFOW>() as u32,
       ..STARTUPINFOW::default()
@@ -344,32 +342,32 @@ fn load_first(discord: &PROCESS_INFORMATION, loader: &Path) -> io::Result<()> {
 }
 
 pub fn restart_line(loader: Option<&Path>, without_plugins: bool) -> OsString {
-   let mut line = Vec::new();
+   let mut line = OsString::new();
    if without_plugins {
-      line.extend("--no-runtime ".encode_utf16());
+      line.push("--no-runtime ");
    }
    if let Some(loader) = loader {
-      quote(&mut line, loader.as_os_str());
-      line.push(u16::from(b' '));
+      line.push(quoted(loader.as_os_str()));
+      line.push(" ");
    }
-   line.extend("--".encode_utf16());
-   OsString::from_wide(&line)
+   line.push("--");
+   line
 }
 
-fn quote(line: &mut Vec<u16>, argument: &OsStr) {
+fn quoted(argument: &OsStr) -> OsString {
    const MARK: u16 = b'"' as u16;
    const SLASH: u16 = b'\\' as u16;
-   line.push(MARK);
-   let mut slashes = 0;
-   for unit in argument.encode_wide() {
-      if unit == MARK {
-         line.extend((0..=slashes).map(|_| SLASH));
+   let units = argument.encode_wide().collect::<Vec<_>>();
+   let mut line = vec![MARK];
+   for (at, piece) in units.split(|unit| *unit == MARK).enumerate() {
+      if at > 0 {
+         line.extend([SLASH, MARK]);
       }
-      slashes = if unit == SLASH { slashes + 1 } else { 0 };
-      line.push(unit);
+      let slashes = piece.iter().rev().take_while(|unit| **unit == SLASH);
+      line.extend(piece.iter().chain(slashes));
    }
-   line.extend((0..slashes).map(|_| SLASH));
    line.push(MARK);
+   OsString::from_wide(&line)
 }
 
 pub fn is_this_program(file: &Path) -> io::Result<bool> {
@@ -397,9 +395,7 @@ mod tests {
          (r#"""#, r#""\"""#),
          (r#"a\\"#, r#""a\\\\""#),
       ] {
-         let mut line = Vec::new();
-         quote(&mut line, argument.as_ref());
-         assert_eq!(String::from_utf16(&line).unwrap(), quoted);
+         assert_eq!(super::quoted(argument.as_ref()), quoted);
       }
       assert_eq!(restart_line(None, false), "--");
       assert_eq!(

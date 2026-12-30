@@ -9,10 +9,10 @@ use serde::{
 use crate::host::{
    Parts,
    WORD,
+   glance_at_text,
+   nth_word,
    peek,
-   peek_text,
-   text_at,
-   word_at,
+   words_at,
 };
 
 const NULL: usize = 1 << 63;
@@ -71,7 +71,7 @@ impl Value {
       first.is_some_and(|entries| {
          let value = entries.ptr + entry.value;
          let text_is =
-            |at, wanted: &str| peek_text(at, wanted.len()).is_some_and(|text| text == wanted);
+            |at, wanted: &str| glance_at_text(at, wanted.len()).is_some_and(|text| text == wanted);
          text_is(entries.ptr + entry.name, "id")
             && peek(value) == Some([TEXT])
             && text_is(value + WORD, id)
@@ -109,7 +109,7 @@ impl Items {
       if held.len == 0 {
          return Some("");
       }
-      unsafe { text_at(held.start, held.len) }
+      unsafe { words_at(held.start, held.len) }
    }
 
    fn each(self, bytes: usize) -> impl Iterator<Item = *const u8> {
@@ -133,7 +133,7 @@ impl Shown<'_> {
 
    fn number<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
       let kind = unsafe { self.value.inside().read() };
-      let bits = unsafe { word_at(self.value.inside(), WORD) as u64 };
+      let bits = unsafe { nth_word(self.value.inside(), WORD) as u64 };
       match kind {
          0 => to.serialize_u64(bits),
          1 => to.serialize_i64(bits.cast_signed()),
@@ -145,7 +145,7 @@ impl Shown<'_> {
    fn inner<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
       let wrong = || S::Error::custom("no such value");
       let inside = self.value.inside();
-      match unsafe { word_at(self.value.0, 0) } {
+      match unsafe { nth_word(self.value.0, 0) } {
          NULL => to.serialize_unit(),
          BOOL => to.serialize_bool(unsafe { inside.read() } != 0),
          NUMBER => self.number(to),

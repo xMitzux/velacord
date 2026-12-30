@@ -117,8 +117,8 @@ impl Host for Guest {}
 
 impl HostMatcher for Guest {
    fn new(&mut self, pattern: String, mode: Mode) -> Result<Resource<Matcher>, String> {
-      let pattern = Matcher::new(&pattern, mode)?;
-      self.table.push(pattern).map_err(|err| err.to_string())
+      let matcher = Matcher::new(&pattern, mode);
+      matcher.and_then(|matcher| self.table.push(matcher).map_err(|err| err.to_string()))
    }
 
    fn swap(&mut self, pattern: Resource<Matcher>, text: String, by: String) -> String {
@@ -127,31 +127,26 @@ impl HostMatcher for Guest {
       };
       pattern.replaced(&text, &by, MOST_TEXT).unwrap_or_else(|| {
          let name = &self.plugin.name;
-         log::warn!("[{name}] a regex replacement passed {MOST_TEXT} bytes, text left as it was");
+         log::warn!("[{name}] replacing text went past {MOST_TEXT} bytes, so nothing was replaced");
          text
       })
    }
 
    fn hits(&mut self, pattern: Resource<Matcher>, text: String) -> Vec<Hit> {
-      let Ok(pattern) = self.table.get(&pattern) else {
-         return Vec::new();
-      };
-      let found = pattern.matches(&text).map(|found| {
-         Hit {
-            whole:  span(found.range()),
-            groups: found
-               .captures
-               .into_iter()
-               .map(|group| group.map(span))
-               .collect(),
-         }
-      });
-      found.collect()
+      let matcher = self.table.get(&pattern).into_iter();
+      let hits = matcher
+         .flat_map(|matcher| matcher.matches(&text))
+         .map(|found| {
+            let whole = span(found.range());
+            let groups = found.captures.into_iter().map(|group| group.map(span));
+            let groups = groups.collect();
+            Hit { whole, groups }
+         });
+      hits.collect()
    }
 
    fn drop(&mut self, pattern: Resource<Matcher>) -> wasmtime::Result<()> {
-      self.table.delete(pattern)?;
-      Ok(())
+      self.release(pattern)
    }
 }
 

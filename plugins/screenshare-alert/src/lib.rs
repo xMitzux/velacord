@@ -1,46 +1,30 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   screen,
    screen::{
-      self,
       Note,
       PictureShape,
    },
 };
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "camera",
-      title = "Also for cameras",
-      about = "Alert when someone in your call turns on their camera",
-      usual = true
-   )]
-   camera: bool,
-   #[option(
-      key = "stops",
-      title = "Also when they stop",
-      about = "Alert when a stream or camera in your call ends",
-      usual = false
-   )]
-   stops:  bool,
+velacord_sdk::options! {
+   camera = switch(on),
+      "Also for cameras",
+      "Alert when someone in your call turns on their camera";
+
+   stops = switch(off),
+      "Also when they stop",
+      "Alert when a stream or camera in your call ends";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -54,23 +38,14 @@ struct Voice {
 struct State {
    voices: HashMap<u64, Voice>,
    mine:   Option<u64>,
-   hooks:  Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value
-      .as_text()
-      .and_then(|id| id.parse().ok())
-      .or_else(|| value.as_id())
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn voice_of(state: &Tree) -> Option<(u64, Voice)> {
-   let user = id_of(state.at("user_id"))?;
+   let user = state.id("user_id")?;
    let flag = |key: &str| {
       state
          .field(key)
@@ -78,7 +53,7 @@ fn voice_of(state: &Tree) -> Option<(u64, Voice)> {
          .unwrap_or(false)
    };
    Some((user, Voice {
-      channel: id_of(state.at("channel_id")),
+      channel: state.channel(),
       stream:  flag("self_stream"),
       video:   flag("self_video"),
    }))
@@ -136,56 +111,28 @@ fn forget(users: Option<Tree>) {
    };
    STATE.with_borrow_mut(|state| {
       for user in users.items() {
-         if let Some(user) = id_of(Some(user)) {
+         if let Some(user) = Some(user).and_then(|value| value.id("")) {
             state.voices.remove(&user);
          }
       }
    });
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()).filter(|text| !text.is_empty()),
-      Cell::Bytes(bytes) => {
-         String::from_utf8(bytes.clone())
-            .ok()
-            .filter(|text| !text.is_empty())
-      },
-      _ => None,
-   }
-}
-
-fn text_in(value: Option<&Tree>, key: &str) -> Option<String> {
-   value?.field(key)?.as_text().filter(|text| !text.is_empty())
-}
-
 async fn who(user: u64, state: &Tree) -> (String, Option<String>) {
-   let member = state.at("member");
-   let profile = member.as_ref().and_then(|member| member.at("user"));
-   let mut name = text_in(member.as_ref(), "nick")
-      .or_else(|| text_in(profile.as_ref(), "global_name"))
-      .or_else(|| text_in(profile.as_ref(), "username"));
-   let mut avatar = text_in(profile.as_ref(), "avatar");
-   if name.is_none() || avatar.is_none() {
-      let rows = past::ask(
-         "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), \
-          '$.username'), json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k = ? LIMIT 1"
-            .to_owned(),
-         vec![format!("{user:020}")],
-      )
-      .await
-      .ok();
-      if let Some(row) = rows.as_ref().and_then(|rows| rows.rows.first()) {
-         name = name
-            .or_else(|| cell_text(row.first()))
-            .or_else(|| cell_text(row.get(1)));
-         avatar = avatar.or_else(|| cell_text(row.get(2)));
-      }
+   let seen = state.at("member/user").and_then(|person| person.read());
+   let mut person: names::Person = seen.unwrap_or_default();
+   if person.name().is_none() || person.avatar.is_none() {
+      let kept = names::profile(user).await.unwrap_or_default();
+      person = names::Person {
+         id:          Some(user),
+         global_name: person.name().or_else(|| kept.name()),
+         username:    None,
+         avatar:      person.avatar.or(kept.avatar),
+      };
    }
-   (
-      name.unwrap_or_else(|| "Someone".to_owned()),
-      avatar.map(|hash| format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=128")),
-   )
+   let name = state.word("member/nick").or_else(|| person.name());
+   let name = name.unwrap_or_else(|| "Someone".to_owned());
+   (name, person.picture())
 }
 
 fn changes(before: Voice, after: Voice, options: &Options) -> Vec<&'static str> {
@@ -240,26 +187,18 @@ struct ScreenshareAlert;
 )]
 impl Plugin for ScreenshareAlert {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let hooks = [
-         Event::VoiceStateUpdate,
-         Event::ReadySupplemental,
-         Event::GuildCreate,
-         Event::CallCreate,
-         Event::PassiveUpdateV2,
-      ]
-      .into_iter()
-      .map(|event| event.name())
-      .filter_map(|event| {
-         events::listen(0u32, event, all)
-            .inspect_err(|err| app::note(&format!("screenshare-alert: no {event}: {err:?}")))
-            .ok()
-      })
-      .collect::<Vec<_>>();
-      if hooks.is_empty() {
-         return Err("no voice events in this build".to_owned());
+      if !events::watch(
+         [
+            Event::VoiceStateUpdate,
+            Event::ReadySupplemental,
+            Event::GuildCreate,
+            Event::CallCreate,
+            Event::PassiveUpdateV2,
+         ]
+         .map(|event| (0u32, event)),
+      ) {
+         return Err("who is in a call can't be followed here".to_owned());
       }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
       Ok(())
    }
 

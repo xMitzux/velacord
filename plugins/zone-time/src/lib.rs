@@ -1,50 +1,28 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
+   clock,
+   clock::{
+      Date,
+      Moment,
+      WEEKDAYS,
+   },
+   commands,
    commands::{
-      self,
       Branch,
       Call,
-      Command,
       Field,
-      Form,
       Given,
       Hint,
-      Step,
-      Takes,
+      Slash,
+      step,
    },
    screen,
 };
 
-const DAY_MS: i64 = 86_400_000;
+const ONE_DAY: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
-const MINUTE_MS: i64 = 60_000;
+const ONE_MINUTE: i64 = 60_000;
 const MOST_SUGGESTIONS: usize = 25;
-const MONTHS: [&str; 12] = [
-   "January",
-   "February",
-   "March",
-   "April",
-   "May",
-   "June",
-   "July",
-   "August",
-   "September",
-   "October",
-   "November",
-   "December",
-];
-const WEEKDAYS: [&str; 7] = [
-   "Sunday",
-   "Monday",
-   "Tuesday",
-   "Wednesday",
-   "Thursday",
-   "Friday",
-   "Saturday",
-];
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rule {
    Fixed,
@@ -149,73 +127,30 @@ const MORE_ZONES: [Zone; 8] = [
    zone("Darwin", 570, Rule::Fixed),
 ];
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
-
 fn all_zones() -> impl Iterator<Item = &'static Zone> {
    ZONES.iter().chain(MORE_ZONES.iter())
 }
 
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let before = usize::try_from(month - 1).unwrap_or(0);
-   new_year(year) + month_lengths(year).iter().take(before).sum::<i64>() + day - 1
-}
-
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 1;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
-}
-
-fn weekday(days: i64) -> i64 {
-   (days + 4).rem_euclid(7)
-}
-
-fn days_in_month(year: i64, month: i64) -> i64 {
-   let next = if month == 12 {
-      days_from_civil(year + 1, 1, 1)
-   } else {
-      days_from_civil(year, month + 1, 1)
-   };
-   next - days_from_civil(year, month, 1)
-}
-
 fn last_sunday(year: i64, month: i64) -> i64 {
-   let last = days_from_civil(year, month, days_in_month(year, month));
-   last - weekday(last)
+   let last = Date::new(year, month, clock::days_in(year, month)).number();
+   last - since_sunday(last)
 }
 
 fn nth_sunday(year: i64, month: i64, nth: i64) -> i64 {
-   let first = days_from_civil(year, month, 1);
-   first + (7 - weekday(first)) % 7 + 7 * (nth - 1)
+   let before = Date::new(year, month, 1).number() - 1;
+   before - since_sunday(before) + 7 * nth
+}
+
+const fn since_sunday(day: i64) -> i64 {
+   (day + 4).rem_euclid(7)
 }
 
 fn moment(day: i64, hour: i64, offset_minutes: i64) -> i64 {
-   day * DAY_MS + hour * HOUR_MS - offset_minutes * MINUTE_MS
+   day * ONE_DAY + hour * HOUR_MS - offset_minutes * ONE_MINUTE
 }
 
 fn summer_time(rule: Rule, standard: i32, at: i64) -> bool {
-   let year = civil_from_days(at.div_euclid(DAY_MS)).0;
+   let year = Moment::wall(at).date().year;
    let standard = i64::from(standard);
    let summer = standard + 60;
    match rule {
@@ -399,16 +334,14 @@ fn parse_time(text: &str) -> Option<(i64, i64, bool)> {
 }
 
 fn clock(wall: i64) -> String {
-   let ms = wall.rem_euclid(DAY_MS);
-   format!("{:02}:{:02}", ms / HOUR_MS, ms / MINUTE_MS % 60)
+   Moment::wall(wall).time()
 }
 
 fn day_text(wall: i64) -> String {
-   let days = wall.div_euclid(DAY_MS);
-   let (_, month, day) = civil_from_days(days);
-   let weekday = WEEKDAYS[usize::try_from(weekday(days)).unwrap_or(0)];
-   let month = MONTHS[usize::try_from(month - 1).unwrap_or(0)];
-   format!("{weekday} {day} {month}")
+   let moment = Moment::wall(wall);
+   let date = moment.date();
+   let weekday = WEEKDAYS[moment.weekday()];
+   format!("{weekday} {} {}", date.day, date.month_name())
 }
 
 fn difference(minutes: i32) -> String {
@@ -429,8 +362,8 @@ fn difference(minutes: i32) -> String {
 }
 
 fn day_shift(from_wall: i64, to_wall: i64) -> &'static str {
-   match to_wall.div_euclid(DAY_MS) - from_wall.div_euclid(DAY_MS) {
-      0 => "the same day",
+   match to_wall.div_euclid(ONE_DAY) - from_wall.div_euclid(ONE_DAY) {
+      0 => "on that day",
       1 => "the next day",
       -1 => "the day before",
       shift if shift > 0 => "days later",
@@ -438,14 +371,14 @@ fn day_shift(from_wall: i64, to_wall: i64) -> &'static str {
    }
 }
 
-fn now_ms() -> i64 {
+fn time_now() -> i64 {
    i64::try_from(app::clock()).unwrap_or(0)
 }
 
 fn show_now(zone: &Spot) -> String {
-   let at = now_ms();
+   let at = time_now();
    let offset = zone.offset_at(at);
-   let wall = at + i64::from(offset) * MINUTE_MS;
+   let wall = at + i64::from(offset) * ONE_MINUTE;
    let mine = Spot::Mine.offset_at(at);
    format!(
       "In **{}** it is **{}**, {} ({}). That is {}.",
@@ -460,13 +393,13 @@ fn show_now(zone: &Spot) -> String {
 fn convert(time: &str, from: &Spot, to: &Spot) -> Result<String, &'static str> {
    let (hours, minutes, tomorrow) =
       parse_time(time).ok_or("Write the time like 18:30, 6pm or tomorrow 9:00")?;
-   let at = now_ms();
+   let at = time_now();
    let from_today =
-      (at + i64::from(from.offset_at(at)) * MINUTE_MS).div_euclid(DAY_MS) + i64::from(tomorrow);
-   let wall = from_today * DAY_MS + hours * HOUR_MS + minutes * MINUTE_MS;
-   let guess = wall - i64::from(from.offset_at(wall)) * MINUTE_MS;
-   let moment = wall - i64::from(from.offset_at(guess)) * MINUTE_MS;
-   let to_wall = moment + i64::from(to.offset_at(moment)) * MINUTE_MS;
+      (at + i64::from(from.offset_at(at)) * ONE_MINUTE).div_euclid(ONE_DAY) + i64::from(tomorrow);
+   let wall = from_today * ONE_DAY + hours * HOUR_MS + minutes * ONE_MINUTE;
+   let guess = wall - i64::from(from.offset_at(wall)) * ONE_MINUTE;
+   let moment = wall - i64::from(from.offset_at(guess)) * ONE_MINUTE;
+   let to_wall = moment + i64::from(to.offset_at(moment)) * ONE_MINUTE;
    let seconds = moment.div_euclid(1000);
    Ok(format!(
       "**{} {}** ({}) is **{} {}** ({}), {}.\nTimestamp that shows in everyone's own time: `<t:{seconds}:F>`",
@@ -488,7 +421,7 @@ fn convert(time: &str, from: &Spot, to: &Spot) -> Result<String, &'static str> {
    ))
 }
 
-fn text_of(invocation: &Call, name: &str) -> Option<String> {
+fn its_text(invocation: &Call, name: &str) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
          Given::Text(text) if argument.0 == name => Some(text.trim().to_owned()),
@@ -498,44 +431,26 @@ fn text_of(invocation: &Call, name: &str) -> Option<String> {
 }
 
 fn zone_option(name: &str, description: &str, required: bool) -> Field {
-   Field {
-      name: name.to_owned(),
-      about: description.to_owned(),
-      takes: Takes::Text,
-      needed: required,
-      hints: true,
-      ..Default::default()
-   }
+   Field::text(name, description).needed_if(required).hinted()
 }
 
-fn shape() -> Form {
-   Form::Branches(vec![
-      Branch::Step(Step {
-         name:   "now".to_owned(),
-         about:  "Shows what time it is somewhere else".to_owned(),
-         fields: vec![zone_option("zone", "A city or an offset like UTC+2", true)],
-      }),
-      Branch::Step(Step {
-         name:   "convert".to_owned(),
-         about:  "Converts a time from one place to another".to_owned(),
-         fields: vec![
-            Field {
-               name: "time".to_owned(),
-               about: "Like 18:30, 6pm or tomorrow 9:00".to_owned(),
-               takes: Takes::Text,
-               needed: true,
-               longest: Some(40),
-               ..Default::default()
-            },
-            zone_option("to", "The city or offset to convert to", true),
-            zone_option(
-               "from",
-               "Where the time is from, your own time if left out",
-               false,
-            ),
-         ],
-      }),
-   ])
+fn shape() -> Vec<Branch> {
+   vec![
+      step("now", "Shows what time it is somewhere else", [
+         zone_option("zone", "A city or an offset like UTC+2", true),
+      ]),
+      step("convert", "Converts a time from one place to another", [
+         Field::text("time", "Like 18:30, 6pm or tomorrow 9:00")
+            .needed()
+            .up_to(40),
+         zone_option("to", "The city or offset to convert to", true),
+         zone_option(
+            "from",
+            "Where the time is from, your own time if left out",
+            false,
+         ),
+      ]),
+   ]
 }
 
 struct ZoneTime;
@@ -547,22 +462,16 @@ struct ZoneTime;
 )]
 impl Plugin for ZoneTime {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
-         "zonetime",
-         "Time in other cities and time zone conversion",
-         None,
-         &shape(),
-      )
-      .map_err(|err| format!("no /zonetime: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("zonetime", "Time in other cities and time zone conversion")
+         .splits(shape())
+         .needed(0u32)?;
       Ok(())
    }
 
    async fn run(_tag: u32, invocation: Call) -> commands::Answer {
       match invocation.path.last().map(String::as_str) {
          Some("now") => {
-            let typed = text_of(&invocation, "zone").unwrap_or_default();
+            let typed = its_text(&invocation, "zone").unwrap_or_default();
             match find_zone(&typed) {
                Some(zone) => commands::Answer::Reply(show_now(&zone)),
                None => {
@@ -574,9 +483,9 @@ impl Plugin for ZoneTime {
             }
          },
          Some("convert") => {
-            let time = text_of(&invocation, "time").unwrap_or_default();
-            let to = find_zone(&text_of(&invocation, "to").unwrap_or_default());
-            let from = match text_of(&invocation, "from") {
+            let time = its_text(&invocation, "time").unwrap_or_default();
+            let to = find_zone(&its_text(&invocation, "to").unwrap_or_default());
+            let from = match its_text(&invocation, "from") {
                Some(typed) => find_zone(&typed),
                None => Some(Spot::Mine),
             };
@@ -603,7 +512,7 @@ impl Plugin for ZoneTime {
 
    async fn hints(_tag: u32, _call: Call, _field: String, typed: String) -> Vec<Hint> {
       let wanted = squash(&typed);
-      let at = now_ms();
+      let at = time_now();
       let mut found = Vec::new();
       if wanted.is_empty() || "yourtime".starts_with(&wanted) {
          found.push(Hint {

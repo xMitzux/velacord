@@ -6,7 +6,7 @@ use std::collections::{
 const LEAVE_GRACE_MS: u64 = 5_000;
 const JOIN_GAP_MS: u64 = 5_000;
 const HOP_WINDOW_MS: u64 = 60_000;
-const MOST_HOPS: usize = 6;
+const HOPS_AT_MOST: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spot {
@@ -178,7 +178,7 @@ impl Chase {
       self
          .joins
          .retain(|join| at.saturating_sub(*join) < HOP_WINDOW_MS);
-      if self.joins.len() >= MOST_HOPS {
+      if self.joins.len() >= HOPS_AT_MOST {
          return Pace::TooMany;
       }
       let since = self

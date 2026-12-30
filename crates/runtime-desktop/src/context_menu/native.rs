@@ -8,9 +8,10 @@ use std::{
 use phoenix_sigs::{
    layout,
    locate::menu::{
-      MenuLayout,
-      MessageMenu,
-      SubmenuLayout,
+      AddRow,
+      MenuOnMessage,
+      MenuShape,
+      SubmenuShape,
    },
 };
 
@@ -21,27 +22,27 @@ use super::{
       Look,
       Target,
       Tokens,
+      entries_for,
       inline_rows,
-      shown_on,
-      submenu_rows,
+      rows_below,
    },
-   icons::map_icon,
+   icons::match_icon,
 };
 use crate::{
-   X86_CODE,
+   X86_STUB,
    detour::{
       function_at,
       guarded,
-      sret_wrap,
+      with_result_place,
    },
    gpui::{
       ClosureTable,
-      RcInner,
+      RcParts,
       Scratch,
       TextRef,
-      alloc_rc_u64,
       intern_str,
-      pinned_rc_u64,
+      lasting_rc_number,
+      new_rc_number,
    },
    host::{
       Parts,
@@ -55,25 +56,61 @@ use crate::{
 
 pub(super) type Item = Scratch<{ layout::SCRATCH_BYTES }>;
 
-type PropsFn = unsafe extern "C" fn(*mut u8, *const TextRef, u8, u8) -> *mut u8;
-type IdFn = unsafe extern "C" fn(*mut Item, *mut Item, *const u8, usize) -> *mut Item;
-type IconFn = unsafe extern "C" fn(*mut Item, *mut Item, u16) -> *mut Item;
-type ColorFn = unsafe extern "C" fn(*mut Item, *mut Item, u8) -> *mut Item;
-pub(super) type PushFn = unsafe extern "C" fn(*mut Parts, *mut Item);
+type PropsCall = unsafe extern "C" fn(*mut u8, *const TextRef, u8, u8) -> *mut u8;
+type IdCall = unsafe extern "C" fn(*mut Item, *mut Item, *const u8, usize) -> *mut Item;
+type IconCall = unsafe extern "C" fn(*mut Item, *mut Item, u16) -> *mut Item;
+type ColorCall = unsafe extern "C" fn(*mut Item, *mut Item, u8) -> *mut Item;
+type PushCall = unsafe extern "C" fn(*mut Parts, *mut Item);
+type GrowCall = unsafe extern "C" fn(*mut Parts);
 
 const RED: u8 = 2;
 const RC_HEAD: usize = 2 * WORD;
 
+#[derive(Clone, Copy)]
+pub(super) enum Rows {
+   Push(PushCall),
+   Grow { grow: GrowCall, bytes: usize },
+}
+
+impl Rows {
+   pub(super) fn new(add: AddRow, bytes: usize) -> Self {
+      match add {
+         AddRow::Push(push) => Self::Push(function_at(push)),
+         AddRow::Grow(grow) => {
+            Self::Grow {
+               grow: function_at(grow),
+               bytes,
+            }
+         },
+      }
+   }
+
+   pub(super) unsafe fn add(self, list: *mut Parts, item: &mut Item) {
+      match self {
+         Self::Push(push) => unsafe { push(list, item) },
+         Self::Grow { grow, bytes } => unsafe {
+            if (*list).len == (*list).cap {
+               grow(list);
+            }
+            let Parts { ptr, len, .. } = *list;
+            let end = ptr::with_exposed_provenance_mut::<u8>(ptr + len * bytes);
+            end.copy_from_nonoverlapping(item.as_ptr(), bytes);
+            (*list).len = len + 1;
+         },
+      }
+   }
+}
+
 pub(super) struct Menu {
-   props:     PropsFn,
-   id:        IdFn,
-   icon:      IconFn,
-   color:     Option<ColorFn>,
-   push:      PushFn,
+   props:     PropsCall,
+   id:        IdCall,
+   icon:      IconCall,
+   color:     Option<ColorCall>,
+   rows:      Rows,
    separator: Option<u64>,
-   submenu:   Option<SubmenuLayout>,
+   submenu:   Option<SubmenuShape>,
    id_at:     Option<usize>,
-   pub at:    MenuLayout,
+   pub at:    MenuShape,
 }
 
 static MENU: OnceLock<Menu> = OnceLock::new();
@@ -88,19 +125,19 @@ pub(super) fn menu() -> Option<&'static Menu> {
    MENU.get()
 }
 
-pub(super) fn found(ix: &LazyMap<'_>, menu: &MessageMenu) -> Result<(), &'static str> {
+pub(super) fn found(ix: &LazyMap<'_>, menu: &MenuOnMessage) -> Result<(), &'static str> {
    let mut menu = Menu {
-      props:     function_at(sret_wrap(menu.calls.make)?),
-      id:        function_at(sret_wrap(menu.calls.id)?),
-      icon:      function_at(sret_wrap(menu.calls.icon)?),
+      props:     function_at(with_result_place(menu.calls.make)?),
+      id:        function_at(with_result_place(menu.calls.id)?),
+      icon:      function_at(with_result_place(menu.calls.icon)?),
       color:     menu
          .calls
          .color
-         .and_then(|color| sret_wrap(color).ok())
+         .and_then(|color| with_result_place(color).ok())
          .map(function_at),
-      push:      function_at(menu.calls.add),
-      separator: if X86_CODE {
-         Some(layout::SEPARATOR_TAG)
+      rows:      Rows::Push(function_at(menu.calls.add)),
+      separator: if X86_STUB {
+         Some(layout::SEPARATOR_KIND)
       } else {
          menu.divider
       },
@@ -113,15 +150,15 @@ pub(super) fn found(ix: &LazyMap<'_>, menu: &MessageMenu) -> Result<(), &'static
    Ok(())
 }
 
-fn submenu(ix: &LazyMap<'_>) -> Option<SubmenuLayout> {
+fn submenu(ix: &LazyMap<'_>) -> Option<SubmenuShape> {
    let found = SUBMENU.get(ix);
    let found = found
-      .inspect_err(|err| log::warn!("desktop context menu: {err}, submenus show inline"))
+      .inspect_err(|err| log::warn!("menus: {err}, submenus open in place"))
       .ok()?;
    let mut opened = submenu_opened as *const () as usize;
-   if !X86_CODE {
-      let Some(callee) = phoenix_hook::image::sret_callee(opened) else {
-         log::warn!("desktop context menu: no memory for the submenu thunk, submenus show inline");
+   if !X86_STUB {
+      let Some(callee) = phoenix_hook::image::answers_by_place(opened) else {
+         log::warn!("menus: out of memory for submenus, they open in place");
          return None;
       };
       opened = callee;
@@ -152,9 +189,9 @@ impl Mark {
    }
 }
 
-fn held_token(token: u64) -> Option<*mut RcInner> {
-   let pinned = || (!X86_CODE).then(|| pinned_rc_u64(token));
-   alloc_rc_u64(token).or_else(pinned)
+pub(super) fn held_token(token: u64) -> Option<*mut RcParts> {
+   let pinned = || (!X86_STUB).then(|| lasting_rc_number(token));
+   new_rc_number(token).or_else(pinned)
 }
 
 fn tagged(tag: u64) -> Item {
@@ -163,10 +200,9 @@ fn tagged(tag: u64) -> Item {
    item
 }
 
-pub(super) unsafe fn push_separator(push: PushFn, list: *mut Parts, tag: Option<u64>) {
+pub(super) unsafe fn push_separator(rows: Rows, list: *mut Parts, tag: Option<u64>) {
    if let Some(tag) = tag.filter(|_| unsafe { (*list).len } > 0) {
-      let mut separator = tagged(tag);
-      unsafe { push(list, &raw mut separator) };
+      unsafe { rows.add(list, &mut tagged(tag)) };
    }
 }
 
@@ -197,7 +233,7 @@ impl Menu {
       let id = intern_str(&format!("velacord-msg-action-{}", entry.id));
       let mut item = self.with_id(item, id);
       let has_icon = mark.is_none() && (look.icon.is_some() || entry.parent.is_none());
-      let icon = has_icon.then(|| map_icon(look.icon.as_deref())).flatten();
+      let icon = has_icon.then(|| match_icon(look.icon.as_deref())).flatten();
       if let Some(icon) = icon {
          item = Item::built(|out| unsafe { (self.icon)(out, &raw mut item, icon) });
       }
@@ -231,16 +267,16 @@ impl Menu {
 
    unsafe fn push(&self, list: *mut Parts, item: Option<Item>) {
       if let Some(mut item) = item {
-         unsafe { (self.push)(list, &raw mut item) };
+         unsafe { self.rows.add(list, &mut item) };
       }
    }
 
    unsafe fn add(&self, list: *mut Parts, target: Target) {
-      let shown = shown_on(target);
+      let shown = entries_for(target);
       if shown.is_empty() {
          return;
       }
-      unsafe { push_separator(self.push, list, self.separator) };
+      unsafe { push_separator(self.rows, list, self.separator) };
       for shown in shown {
          let row = if shown.children.is_empty() {
             self.row(&shown.entry, target)
@@ -263,7 +299,7 @@ impl Menu {
       window: *mut c_void,
       mut app: *mut c_void,
    ) -> bool {
-      type PressFn = unsafe extern "C" fn(*const u8, *const u8, *mut c_void, *mut c_void);
+      type PressCall = unsafe extern "C" fn(*const u8, *const u8, *mut c_void, *mut c_void);
       let (Some(id_at), Ok(len)) = (self.id_at, u8::try_from(id.len())) else {
          return false;
       };
@@ -272,7 +308,7 @@ impl Menu {
          held.is_some_and(|(held, text)| *held == len && text.starts_with(id.as_bytes()))
       };
       let Some(item) = unsafe { items(list, self.at.bytes) }.find(is_wanted) else {
-         log::warn!("double click: the menu has no {id:?}");
+         log::warn!("double click: no {id:?} in the menu");
          return false;
       };
       let is_direct = word(item, self.at.click.kind) == 0;
@@ -286,7 +322,7 @@ impl Menu {
          .rc
          .wrapping_add(RC_HEAD.next_multiple_of((*align).max(1)));
       unsafe {
-         function_at::<PressFn>(call.expose_provenance())(
+         function_at::<PressCall>(call.expose_provenance())(
             value,
             ptr::null(),
             window,
@@ -335,7 +371,7 @@ pub(super) unsafe fn items<'a>(list: *const Parts, size: usize) -> impl Iterator
    bytes.unwrap_or_default().chunks_exact(size.max(1))
 }
 
-pub(super) unsafe fn add_rows(list: *mut Parts, target: Target) {
+pub(super) unsafe fn append_rows(list: *mut Parts, target: Target) {
    if let Some(menu) = menu().filter(|_| !list.is_null()) {
       guarded(|| unsafe { menu.add(list, target) });
    }
@@ -369,7 +405,7 @@ unsafe extern "C" fn submenu_opened(out: *mut Parts, token: *const u64) -> *mut 
       let Some((parent, target)) = SUBMENUS.get(unsafe { token.read_unaligned() }) else {
          return;
       };
-      for entry in submenu_rows(parent, target) {
+      for entry in rows_below(parent, target) {
          unsafe { menu.push(out, menu.row(&entry, target)) };
       }
    });

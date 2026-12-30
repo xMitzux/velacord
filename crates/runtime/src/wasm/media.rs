@@ -24,8 +24,9 @@ use wasmtime::component::{
 };
 
 use crate::{
-   SoundSource,
+   WhereSoundIs,
    permissions::Permission,
+   shared::until,
    wasm::{
       Guest,
       Shared,
@@ -163,7 +164,7 @@ fn download(plugin: &Arc<Shared>, url: String) -> Result<Vec<u8>, Trouble> {
          log::warn!("[{}] sound download: HTTP {}", plugin.name, response.status);
          Err(Trouble::Invalid)
       },
-      Err(crate::fetch::FetchError::TooLarge { .. }) => Err(Trouble::TooBig),
+      Err(crate::fetch::FetchTrouble::TooLarge { .. }) => Err(Trouble::TooBig),
       Err(err) => {
          log::warn!("[{}] sound download: {err}", plugin.name);
          Err(Trouble::Failed)
@@ -194,9 +195,9 @@ impl<T: Send> sound::HostWithStore<T> for HasSelf<Guest> {
       let worker = Arc::clone(&plugin);
       aside(&plugin, move || {
          let source = match clip {
-            Clip::Bytes(bytes) => SoundSource::Bytes(checked_bytes(bytes)?),
-            Clip::File(path) => SoundSource::File(playable_file(&path)?),
-            Clip::Linked(url) => SoundSource::Bytes(checked_bytes(download(&worker, url)?)?),
+            Clip::Bytes(bytes) => WhereSoundIs::Bytes(checked_bytes(bytes)?),
+            Clip::File(path) => WhereSoundIs::File(playable_file(&path)?),
+            Clip::Linked(url) => WhereSoundIs::Bytes(checked_bytes(download(&worker, url)?)?),
          };
          Ok(platform.play_sound(&worker.name, source, volume)?)
       })
@@ -278,8 +279,8 @@ pub fn channel_link(link: &str) -> Option<ChannelLink> {
       }
       path.strip_prefix("channels/")?
    };
-   let rest = rest.split(['?', '#']).next().unwrap_or_default();
-   let parts = rest.trim_end_matches('/').split('/').collect::<Vec<_>>();
+   let rest = until(rest, &['?', '#']).trim_end_matches('/');
+   let parts = rest.split('/').collect::<Vec<_>>();
    let (guild, channel, message) = match parts.as_slice() {
       [guild, channel] => (*guild, *channel, None),
       [guild, channel, message] => (*guild, *channel, Some(*message)),
@@ -519,7 +520,7 @@ pub(crate) fn plugin_stopped(plugin: &str) {
    let plugin = plugin.to_owned();
    detach(move || {
       platform.stop_audio(&plugin);
-      platform.stop_recording(&plugin);
+      platform.end_recording(&plugin);
       platform.clear_activity(&plugin);
       platform.plugin_stopped(&plugin);
    });

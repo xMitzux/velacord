@@ -49,7 +49,7 @@ const MIXED: usize = 24;
 
 const FIXED: [&str; 5] = [
    "",
-   "pushed by the harness",
+   "sent out by the harness",
    "**bold** ||spoiler|| `code` <@1> @everyone <#1> <:name:1>",
    "https://example.com/a.gif\nhttps://example.com/b.png",
    "\u{202E}\u{1F600} \u{627}\u{644}\u{639}\u{631}\u{628}\u{64A}\u{629}",
@@ -94,7 +94,7 @@ fn wait_for<T>(what: &str, limit: Duration, mut look: impl FnMut() -> Option<T>)
          return Ok(found);
       }
       if started.elapsed() > limit {
-         bail!("{what} did not happen in {} seconds", limit.as_secs());
+         bail!("{what} takes longer than {} seconds", limit.as_secs());
       }
       thread::sleep(LOOKS_AGAIN);
    }
@@ -114,12 +114,12 @@ fn mixed(seed: u64) -> String {
 
 impl Live<'_> {
    pub fn run(&self) -> Result<Report> {
-      let (home, token) = wait_for("the debug shell's token", SIGNS_IN, || self.token())?;
+      let (home, token) = wait_for("the token for the debug shell", SIGNS_IN, || self.token())?;
       let shell = Shell {
          address: self.address,
          token:   &token,
       };
-      wait_for("the account signing in", SIGNS_IN, || {
+      wait_for("an account that signs in", SIGNS_IN, || {
          let guilds = shell.command(&json!({ "type": "list_guilds" })).ok()?;
          commands::guild_ids(&guilds)?.into_iter().next()
       })?;
@@ -136,12 +136,12 @@ impl Live<'_> {
       for text in FIXED.into_iter().chain([longest.as_str()]) {
          self.arrives(shell, "say", text)?;
       }
-      self.arrives(shell, "edit", "edited by the harness")?;
+      self.arrives(shell, "edit", "the harness changed this")?;
       self.arrives(shell, "delete", "")?;
       for at in 0..MIXED as u64 {
          self.arrives(shell, "say", &mixed(self.seed.wrapping_add(at)))?;
       }
-      report.note(format!("{MIXED} random messages taken"));
+      report.note(format!("{MIXED} mixed messages went in"));
 
       self.clear_urls(&mut report)?;
       self.block_keywords(shell, &mut report)?;
@@ -223,11 +223,14 @@ impl Live<'_> {
       message["content"].as_str().map(str::to_owned)
    }
 
+   fn stored_soon(&self, message: u64) -> Result<String> {
+      wait_for("a message Discord keeps", ARRIVES, || self.stored(message))
+   }
+
    fn clear_urls(&self, report: &mut Report) -> Result<()> {
-      let id = self.push("say", "https://example.com/post?utm_source=mail&id=3")?;
-      let stored = wait_for("Discord storing a message", ARRIVES, || self.stored(id))?;
-      if stored != "https://example.com/post?id=3" {
-         report.fail("clear-urls left the tracker on a link Discord stored");
+      let link = self.push("say", "https://example.com/post?utm_source=mail&id=3")?;
+      if self.stored_soon(link)? != "https://example.com/post?id=3" {
+         report.fail("Discord keeps a link clear-urls should have cleaned");
       }
       Ok(())
    }
@@ -237,9 +240,9 @@ impl Live<'_> {
       shell.post("/plugins/block-keywords/setting", &words)?;
       let blocked = self.push("say", "a huge SPOILER")?;
       let fine = self.push("say", "nothing to see")?;
-      wait_for("Discord storing a message", ARRIVES, || self.stored(fine))?;
+      self.stored_soon(fine)?;
       if self.stored(blocked).is_some() {
-         report.fail("block-keywords let a message with a blocked word into Discord");
+         report.fail("Discord got a message block-keywords should have stopped");
       }
       Ok(())
    }
@@ -262,7 +265,7 @@ fn started(shell: Shell<'_>, folder: &Path) -> Result<Report> {
    ));
    if plugins.len() < files {
       report.fail(format!(
-         "the client lists {} plugins of the {files} in its folder",
+         "{} plugins are listed, the folder has {files}",
          plugins.len()
       ));
    }

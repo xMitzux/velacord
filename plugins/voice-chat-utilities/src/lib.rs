@@ -1,52 +1,37 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    FromJson as _,
-   Icon,
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   rest::{
-      self,
-      Method,
-   },
+   rest,
+   rest::Method,
    screen,
 };
 
 const MAX_RETRIES: u32 = 3;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "batch",
-      title = "People per batch",
-      about = "How many people to change before taking a short break, from 1 to 20",
-      usual = 5.0
-   )]
-   batch: f64,
-   #[option(
-      key = "pause",
-      title = "Break length (seconds)",
-      about = "How long each break lasts, from 1 to 10",
-      usual = 2.0
-   )]
-   pause: f64,
+velacord_sdk::options! {
+   batch = number(5.0),
+      "People per batch",
+      "How many people to change before taking a short break, from 1 to 20";
+
+   pause = number(2.0),
+      "Break length (seconds)",
+      "How long each break lasts, from 1 to 10";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -82,7 +67,7 @@ const TOOLS: [Tool; 7] = [
 impl Tool {
    const fn label(self) -> &'static str {
       match self {
-         Self::Mention => "Mention everyone here",
+         Self::Mention => "Ping Everyone in Here",
          Self::MoveHere => "Move everyone to my channel",
          Self::Disconnect => "Disconnect everyone",
          Self::Mute => "Server mute everyone",
@@ -140,34 +125,21 @@ struct Voice {
 
 #[derive(Default)]
 struct State {
-   hooks: Vec<Listener>,
-   menu:  Option<Entry>,
    voice: HashMap<u64, Voice>,
    busy:  bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn id(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
-}
-
-fn list(json: &Tree, key: &str) -> Vec<Tree> {
-   json
-      .field(key)
-      .map(|entries| entries.items())
-      .unwrap_or_default()
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 impl State {
    fn place(&mut self, person: &Tree, server: Option<u64>) {
-      let Some(user) = id(person, "user_id") else {
+      let Some(user) = person.id("user_id") else {
          return;
       };
-      let guild = id(person, "guild_id").or(server);
-      let joined = id(person, "channel_id").map(|channel| Voice { guild, channel });
+      let guild = person.guild().or(server);
+      let joined = person.channel().map(|channel| Voice { guild, channel });
       if let Some(voice) = joined {
          self.voice.insert(user, voice);
       } else {
@@ -176,14 +148,15 @@ impl State {
    }
 
    fn read_server(&mut self, server: &Tree) {
-      let guild = id(server, "guild_id").or_else(|| id(server, "id"));
-      for person in list(server, "voice_states")
+      let guild = server.guild().or_else(|| server.id("id"));
+      for person in server
+         .list("voice_states")
          .iter()
-         .chain(&list(server, "updated_voice_states"))
+         .chain(&server.list("updated_voice_states"))
       {
          self.place(person, guild);
       }
-      for user in list(server, "removed_voice_states") {
+      for user in server.list("removed_voice_states") {
          if let Some(user) = user.as_id() {
             self.voice.remove(&user);
          }
@@ -194,7 +167,7 @@ impl State {
       for part in event.items().iter().chain([event]) {
          self.place(part, None);
          self.read_server(part);
-         for server in list(part, "guilds") {
+         for server in part.list("guilds") {
             self.read_server(&server);
          }
       }
@@ -211,7 +184,7 @@ impl State {
       people
    }
 
-   fn guild_of(&self, channel: u64) -> Option<u64> {
+   fn server_it_is_on(&self, channel: u64) -> Option<u64> {
       self
          .voice
          .values()
@@ -245,7 +218,7 @@ fn pacing() -> (usize, u32) {
 }
 
 #[derive(velacord_sdk::FromJson)]
-struct RateLimit {
+struct AskedTooOften {
    retry_after: f64,
 }
 
@@ -254,8 +227,8 @@ struct RateLimit {
    clippy::cast_sign_loss,
    reason = "clamped to at most a minute"
 )]
-fn retry_ms(body: &str) -> u32 {
-   let seconds = RateLimit::parse(body)
+fn next_try(body: &str) -> u32 {
+   let seconds = AskedTooOften::parse(body)
       .map(|limit| limit.retry_after)
       .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
       .unwrap_or(1.0);
@@ -279,7 +252,7 @@ async fn patch(guild: u64, user: u64, body: &str) -> Outcome {
       match sent {
          Ok(response) if (200..300).contains(&response.status) => return Outcome::Done,
          Ok(response) if response.status == 429 => {
-            app::sleep(retry_ms(&response.body.text())).await
+            app::sleep(next_try(&response.body.text())).await
          },
          Ok(response) if response.status == 403 => return Outcome::NotAllowed,
          Ok(response) => {
@@ -312,16 +285,8 @@ async fn confirmed(tool: Tool, count: usize) -> bool {
       _ => format!("Move {} to your voice channel?", people(count)),
    };
    let options = vec![
-      Choice {
-         label:  format!("Yes, {}", tool.label().to_lowercase()),
-         icon:   None,
-         danger: true,
-      },
-      Choice {
-         label:  "Cancel".to_owned(),
-         icon:   None,
-         danger: false,
-      },
+      Choice::new(format!("Yes, {}", tool.label().to_lowercase())).risky(),
+      Choice::new("Cancel"),
    ];
    screen::ask(Some(question), None, options).await == Some(0)
 }
@@ -334,7 +299,7 @@ async fn run(tool: Tool, channel: u64) {
          .into_iter()
          .filter(|user| Some(*user) != me)
          .collect::<Vec<_>>();
-      (targets, state.guild_of(channel), state.mine())
+      (targets, state.server_it_is_on(channel), state.mine())
    });
    if targets.is_empty() {
       screen::toast("No one else is in this voice channel");
@@ -359,7 +324,7 @@ async fn run(tool: Tool, channel: u64) {
    let body = match tool {
       Tool::MoveHere => {
          let Some(mine) = mine.filter(|mine| mine.guild == Some(guild)) else {
-            screen::toast("Join a voice channel in this server first");
+            screen::toast("You need to be in a voice channel of this server");
             return;
          };
          if mine.channel == channel {
@@ -423,44 +388,26 @@ struct VoiceChatUtilities;
 impl Plugin for VoiceChatUtilities {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(Hook::Voice, Event::VoiceStateUpdate, all)?];
-      for (hook, event) in [
+      events::listen(Hook::Voice, Event::VoiceStateUpdate, all).hold()?;
+      events::watch([
          (Hook::Seed, Event::ReadySupplemental.name()),
          (Hook::Seed, Event::GuildCreate.name()),
          (Hook::Seed, Event::VoiceStateUpdateBatch.name()),
          (Hook::Passive, Event::PassiveUpdateV2.name()),
          (Hook::GuildGone, Event::GuildDelete.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::warn(&format!("{event} is not tracked: {err:?}")),
-         }
-      }
+      ]);
       let children = TOOLS
          .iter()
-         .map(|tool| {
-            Choice {
-               label:  tool.label().to_owned(),
-               icon:   None,
-               danger: tool.danger(),
-            }
-         })
+         .map(|tool| Choice::new(tool.label().to_owned()).risky_if(tool.danger()))
          .collect();
-      let menu = menus::add(Hook::Menu, On::Channel, &Row {
-         face: Choice {
-            label:  "Voice tools".to_owned(),
-            icon:   Some(Icon::Named("Headphones".to_owned())),
-            danger: false,
-         },
-         order: 0,
-         asks_first: true,
-         children,
-      })
-      .map_err(|err| err.name())?;
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.menu = Some(menu);
-      });
+      menus::add(
+         Hook::Menu,
+         On::Channel,
+         &Row::new("Voice tools", "Headphones")
+            .asking()
+            .with(children),
+      )
+      .hold()?;
       Ok(())
    }
 
@@ -471,7 +418,7 @@ impl Plugin for VoiceChatUtilities {
             Hook::Voice | Hook::Seed | Hook::Passive => state.read_event(&json),
             Hook::GuildGone => {
                let gone = json.truth("unavailable") != Some(true);
-               if let Some(guild) = id(&json, "id").filter(|_| gone) {
+               if let Some(guild) = json.id("id").filter(|_| gone) {
                   state.voice.retain(|_, voice| voice.guild != Some(guild));
                }
             },
@@ -498,13 +445,7 @@ impl Plugin for VoiceChatUtilities {
       });
       TOOLS
          .iter()
-         .map(|tool| {
-            Choice {
-               label:  format!("{} ({count})", tool.label()),
-               icon:   None,
-               danger: tool.danger(),
-            }
-         })
+         .map(|tool| Choice::new(format!("{} ({count})", tool.label())).risky_if(tool.danger()))
          .collect()
    }
 

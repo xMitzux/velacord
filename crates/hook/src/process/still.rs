@@ -177,7 +177,7 @@ impl Signal {
       Err(io::Error::last_os_error())
    }
 
-   fn give_back(&self) {
+   fn return_it(&self) {
       unsafe { libc::sigaction(self.number, &raw const self.before, ptr::null_mut()) };
    }
 }
@@ -212,7 +212,7 @@ fn ask_others(signal: &mut Signal, tasks: &mut Tasks) -> io::Result<usize> {
             Ok(()) => asked += 1,
             Err(gone) if gone.raw_os_error() == Some(libc::ESRCH) => {},
             Err(_) if asked == 0 && signal.number > libc::SIGRTMIN() => {
-               signal.give_back();
+               signal.return_it();
                match Signal::unused(signal.number - 1) {
                   Ok(next) => *signal = next,
                   Err(none) => problem = Some(none),
@@ -246,7 +246,7 @@ pub fn with_others_still(steps: &[(usize, usize)], write: impl FnOnce()) -> io::
 
    let all_gone = wait_for(&GONE, HELD.load(Ordering::SeqCst));
    if all_held && all_gone {
-      signal.give_back();
+      signal.return_it();
       drop(ManuallyDrop::into_inner(steps));
    }
    asked.map(drop)

@@ -1,9 +1,6 @@
 mod scan;
 
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use scan::{
    Report,
@@ -11,49 +8,44 @@ use scan::{
    suspicious,
 };
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Spot,
    Tree,
    Trouble,
    app,
-   data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
    past,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
    },
+   stay,
+   view,
    view::{
-      self,
       Align,
       Button,
       ButtonLook,
@@ -96,9 +88,6 @@ struct State {
    flagged:   HashSet<u64>,
    checked:   HashSet<u64>,
    decorator: Option<Marker>,
-   action:    Option<Entry>,
-   hooks:     Vec<Listener>,
-   observer:  Option<rest::Watch>,
 }
 
 struct Shown {
@@ -108,17 +97,9 @@ struct Shown {
    _mounted: screen::Shown,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-}
-
-fn snowflake(value: &Tree) -> Option<u64> {
-   match value.sort() {
-      Kind::Text => value.as_text()?.trim().parse().ok(),
-      _ => value.as_id(),
-   }
-   .filter(|id| *id != 0)
+velacord_sdk::memory! {
+   STATE: State;
+   SHOWN: Option<Shown>;
 }
 
 fn remember(id: u64, content: &str) {
@@ -147,7 +128,7 @@ fn remember(id: u64, content: &str) {
 }
 
 fn learn(message: &Tree) {
-   let Some(id) = message.at("id").as_ref().and_then(snowflake) else {
+   let Some(id) = message.id("id") else {
       return;
    };
    if let Some(content) = message.text("content") {
@@ -211,25 +192,12 @@ fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
 fn text(value: &str, style: Lettering, color: Option<u32>) -> Result<Node, Trouble> {
    node(
       Hook::Part,
-      &Part::Words(Words {
-         text: value.to_owned(),
-         lettering: style,
-         color,
-      }),
+      &Part::from(Words::new(value, style).tinted(color)),
    )
 }
 
 fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, style)))
 }
 
 fn card(title: &str, accent: Option<u32>) -> Result<Node, Trouble> {
@@ -243,11 +211,7 @@ fn card(title: &str, accent: Option<u32>) -> Result<Node, Trouble> {
    .or_else(|_| {
       let fallback = node(
          Hook::Part,
-         &Part::Column(Stack {
-            gap:   Gap::Small,
-            align: Align::Stretch,
-            wraps: false,
-         }),
+         &Part::Column(Stack::new(Gap::Small, Align::Stretch)),
       )?;
       fallback.put(&text(title, Lettering::Title, None)?, None);
       Ok(fallback)
@@ -291,29 +255,15 @@ fn section(
 }
 
 fn show(report: &Report) -> Result<(), Trouble> {
-   let stack = |align| {
-      Stack {
-         gap: Gap::Small,
-         align,
-         wraps: false,
-      }
-   };
+   let stack = |align| Stack::new(Gap::Small, align);
    let root = node(
       Hook::Part,
-      &Part::Column(Stack {
-         gap:   Gap::Medium,
-         align: Align::Stretch,
-         wraps: false,
-      }),
+      &Part::Column(Stack::new(Gap::Medium, Align::Stretch)),
    )?;
    let mut nodes = Vec::new();
    let tiles = node(
       Hook::Part,
-      &Part::Row(Stack {
-         gap:   Gap::Small,
-         align: Align::Middle,
-         wraps: true,
-      }),
+      &Part::Row(Stack::new(Gap::Small, Align::Middle).wrapping()),
    )?;
    let mut counts = Vec::new();
    for (label, count, hint) in findings(report) {
@@ -372,11 +322,11 @@ fn show(report: &Report) -> Result<(), Trouble> {
    let copy_hidden = if hidden.is_empty() {
       None
    } else {
-      let made = button(Hook::CopyHidden, "Copy hidden text", ButtonLook::Second)?;
+      let made = button(Hook::CopyHidden, "Copy What's Hidden", ButtonLook::Second)?;
       footer.put(&made, None);
       Some(made)
    };
-   let copy_cleaned = button(Hook::Copy, "Copy cleaned text", ButtonLook::Main)?;
+   let copy_cleaned = button(Hook::Copy, "Copy the Text Without It", ButtonLook::Main)?;
    footer.put(&copy_cleaned, None);
    let mounted = screen::open_dialog(
       &Dialog {
@@ -415,21 +365,14 @@ struct HiddenTextDetector;
 )]
 impl Plugin for HiddenTextDetector {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::Created, Event::MessageCreate),
          (Hook::Updated, Event::MessageUpdate),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{} is not tracked: {}", event.name(), err.name())),
-         }
-      }
-      let observer = rest::follow(
+      ]);
+      stay(rest::follow(
          Hook::MessagesGet,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      );
+      ));
       let decorator = match marks::add(Hook::Header, Place::MessageHeader, 0) {
          Ok(decorator) => Some(decorator),
          Err(err) => {
@@ -437,22 +380,14 @@ impl Plugin for HiddenTextDetector {
             None
          },
       };
-      let action = menus::add(Hook::Action, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Show hidden text".to_owned(),
-            icon:   Some(Icon::Named("EyeSlash".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .map_err(|err| err.name())?;
+      menus::add(
+         Hook::Action,
+         Menu::Message,
+         &Row::new("Show hidden text", "EyeSlash").asking(),
+      )
+      .hold()?;
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.observer = Some(observer);
          state.decorator = decorator;
-         state.action = Some(action);
       });
       Ok(())
    }
@@ -473,16 +408,7 @@ impl Plugin for HiddenTextDetector {
          }
          false
       });
-      flagged.then(|| {
-         Drawing {
-            pieces: vec![Piece {
-               text:    TAG_TEXT.to_owned(),
-               color:   Some(TAG_COLOR),
-               symbols: Vec::new(),
-            }],
-            wash:   None,
-         }
-      })
+      flagged.then(|| Drawing::words(TAG_TEXT, TAG_COLOR))
    }
 
    async fn later(tag: Hook, id: u64) {

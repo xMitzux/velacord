@@ -1,62 +1,42 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
+   FromJson,
+   ToJson,
    Tree,
    app,
+   clock::Moment,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
    store,
 };
 
 const MOST_PEOPLE: usize = 20_000;
 const MOST_NAMES: usize = 12;
-const DAY_MS: u64 = 86_400_000;
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, FromJson, ToJson)]
 enum NameKind {
+   #[json(name = "u")]
    Username,
+   #[json(name = "d")]
    DisplayName,
 }
 
-impl NameKind {
-   const fn key(self) -> &'static str {
-      match self {
-         Self::Username => "u",
-         Self::DisplayName => "d",
-      }
-   }
-
-   fn from_key(key: &str) -> Option<Self> {
-      match key {
-         "u" => Some(Self::Username),
-         "d" => Some(Self::DisplayName),
-         _ => None,
-      }
-   }
-}
-
-#[derive(Clone)]
+#[derive(Clone, FromJson, ToJson)]
 struct Seen {
+   #[json(name = "k")]
    kind:  NameKind,
+   #[json(name = "n")]
    name:  String,
+   #[json(name = "t", usual)]
    since: u64,
 }
 
@@ -64,67 +44,19 @@ struct Seen {
 struct State {
    known:   HashMap<u64, Vec<Seen>>,
    people:  usize,
-   hooks:   Vec<Listener>,
    section: Option<Marker>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn storage_key(user: u64) -> String {
    format!("u{user}")
 }
 
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
-}
-
 fn load(user: u64) -> Option<Vec<Seen>> {
-   let list = Tree::parse(&store::read(&storage_key(user))?)?;
-   Some(
-      list
-         .items()
-         .iter()
-         .filter_map(|item| {
-            Some(Seen {
-               kind:  NameKind::from_key(&item.text("k")?)?,
-               name:  item.text("n")?,
-               since: item.id("t").unwrap_or(0),
-            })
-         })
-         .collect(),
-   )
-}
-
-fn save(user: u64, names: &[Seen]) {
-   let list = names
-      .iter()
-      .map(|seen| {
-         format!(
-            "{{\"k\":\"{}\",\"n\":{},\"t\":{}}}",
-            seen.kind.key(),
-            quoted(&seen.name),
-            seen.since
-         )
-      })
-      .collect::<Vec<_>>()
-      .join(",");
-   if let Err(err) = store::write(&storage_key(user), &format!("[{list}]")) {
-      app::warn(&format!("name-history: saving failed: {err:?}"));
-   }
+   store::load(&storage_key(user))
 }
 
 fn latest(names: &[Seen], kind: NameKind) -> Option<&str> {
@@ -178,7 +110,7 @@ fn note(user: u64, username: Option<String>, display: Option<String>) {
    while names.len() > MOST_NAMES {
       names.remove(0);
    }
-   save(user, &names);
+   store::keep(&storage_key(user), &names);
    STATE.with_borrow_mut(|state| {
       if is_new {
          state.people += 1;
@@ -190,7 +122,7 @@ fn note(user: u64, username: Option<String>, display: Option<String>) {
    });
 }
 
-fn text_field(object: &Tree, key: &str) -> Option<String> {
+fn field_with_text(object: &Tree, key: &str) -> Option<String> {
    object
       .field(key)
       .filter(|value| value.sort() == Kind::Text)
@@ -208,41 +140,15 @@ fn read_user(user: &Tree) {
    if user.truth("bot") == Some(true) {
       return;
    }
-   let username = text_field(user, "username");
+   let username = field_with_text(user, "username");
    if username.is_none() {
       return;
    }
-   note(id, username, text_field(user, "global_name"));
+   note(id, username, field_with_text(user, "global_name"));
 }
 
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn civil_from_days(days: i64) -> (i64, usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
-}
-
-fn date(ms: u64) -> String {
-   let (year, month, day) = civil_from_days(i64::try_from(ms / DAY_MS).unwrap_or(0));
-   format!("{day} {} {year}", MONTHS[month])
+fn date(at: u64) -> String {
+   Moment::utc(at).date().short()
 }
 
 fn past_line(names: &[Seen], kind: NameKind, label: &str) -> Option<String> {
@@ -272,22 +178,16 @@ struct NameHistory;
 )]
 impl Plugin for NameHistory {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let hooks = [
-         Event::MessageCreate.name(),
-         Event::GuildMemberUpdate.name(),
-         Event::RelationshipAdd.name(),
-         Event::RelationshipUpdate.name(),
-         "PRESENCE_UPDATE",
-      ]
-      .into_iter()
-      .filter_map(|event| {
-         events::listen(0u32, event, all)
-            .inspect_err(|err| app::note(&format!("name-history: no {event}: {err:?}")))
-            .ok()
-      })
-      .collect::<Vec<_>>();
-      if hooks.is_empty() {
+      if !events::watch(
+         [
+            Event::MessageCreate.name(),
+            Event::GuildMemberUpdate.name(),
+            Event::RelationshipAdd.name(),
+            Event::RelationshipUpdate.name(),
+            "PRESENCE_UPDATE",
+         ]
+         .map(|event| (0u32, event)),
+      ) {
          return Err("no events to learn names from".to_owned());
       }
       let section =
@@ -297,7 +197,6 @@ impl Plugin for NameHistory {
          .filter(|key| key.starts_with('u'))
          .count();
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.section = Some(section);
          state.people = people;
       });
@@ -325,13 +224,6 @@ impl Plugin for NameHistory {
       if lines.is_empty() {
          return None;
       }
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    lines.join("\n"),
-            color:   None,
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(lines.join("\n"), None))
    }
 }

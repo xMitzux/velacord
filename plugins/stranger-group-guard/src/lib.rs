@@ -1,33 +1,24 @@
-mod cache;
 mod friends;
 
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
-   data::{
-      self,
-      mark,
-   },
+   data,
+   data::mark,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   rest::{
-      self,
-      Method,
-   },
-   screen::{
-      self,
-      Note,
-   },
+   names,
+   rest,
+   rest::Method,
+   screen,
+   screen::Note,
    store,
 };
 
@@ -42,40 +33,26 @@ enum Hook {
    Added,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Action {
-   #[offer(value = "quiet", label = "Keep it quiet until I write there")]
-   Quiet,
-   #[offer(value = "leave", label = "Leave the group right away")]
-   Leave,
-}
+velacord_sdk::options! {
+   action = one_of Action {
+      *Quiet "Keep it quiet until I write there",
+      Leave "Leave the group right away",
+   },
+      "When a stranger adds you to a group",
+      "Quiet keeps its messages from notifying you until you write there yourself. Leave takes you out of the group without a message to the others";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "action",
-      title = "When a stranger adds you to a group",
-      about = "Quiet keeps its messages from notifying you until you write there yourself. Leave takes you out of the group without a message to the others",
-      usual = Action::Quiet
-   )]
-   action: Action,
-   #[option(
-      key = "notify",
-      title = "Tell me",
-      about = "Send a notification about the group, with who added you and how many people are in it",
-      usual = true
-   )]
-   notify: bool,
+   notify = switch(on),
+      "Tell me",
+      "Send a notification about the group, with who added you and how many people are in it";
 }
 
 #[derive(Default)]
 struct State {
    quiet: BTreeSet<u64>,
-   hooks: Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_quiet() -> BTreeSet<u64> {
@@ -109,7 +86,7 @@ fn people(json: &Tree) -> Vec<(u64, String)> {
                let id = person.id("id")?;
                let name = ["global_name", "username"]
                   .into_iter()
-                  .find_map(|key| person.field(key)?.as_text().filter(|name| !name.is_empty()))
+                  .find_map(|key| person.text(key).filter(|name| !name.is_empty()))
                   .unwrap_or_else(|| "Someone".to_owned());
                Some((id, name))
             })
@@ -119,7 +96,7 @@ fn people(json: &Tree) -> Vec<(u64, String)> {
 }
 
 fn strange_group(json: &Tree) -> Option<(u64, Option<u64>, Vec<(u64, String)>)> {
-   if json.whole("type") != Some(cache::GROUP_DM) {
+   if json.whole("type") != Some(names::GROUP_CHAT) {
       return None;
    }
    if !friends::loaded() {
@@ -229,34 +206,11 @@ struct StrangerGroupGuard;
 impl Plugin for StrangerGroupGuard {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![events::listen_first(
-         Hook::Messages,
-         Event::MessageCreate,
-         all,
-      )?];
-      match events::listen(Hook::Groups, Event::ChannelCreate, all) {
-         Ok(held) => hooks.push(held),
-         Err(err) => {
-            app::note(&format!(
-               "stranger-group-guard: no channel events: {}",
-               err.name()
-            ))
-         },
-      }
-      for event in friends::EVENTS {
-         match events::listen(Hook::Relations, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => {
-               app::note(&format!(
-                  "stranger-group-guard: no {event} events: {}",
-                  err.name()
-               ))
-            },
-         }
-      }
+      events::listen_first(Hook::Messages, Event::MessageCreate, all).hold()?;
+      events::listen(Hook::Groups, Event::ChannelCreate, all).offer("no channel events");
+      events::watch(friends::EVENTS.map(|event| (Hook::Relations, event)));
       STATE.with_borrow_mut(|state| {
          state.quiet = load_quiet();
-         state.hooks = hooks;
       });
       friends::load().await;
       Ok(())
@@ -264,7 +218,7 @@ impl Plugin for StrangerGroupGuard {
 
    fn passes(_tag: Hook, payload: &Heard) -> bool {
       let json = payload;
-      let Some(channel) = json.id("channel_id") else {
+      let Some(channel) = json.channel() else {
          return true;
       };
       if !STATE.with_borrow(|state| state.quiet.contains(&channel)) {
@@ -276,7 +230,7 @@ impl Plugin for StrangerGroupGuard {
       {
          return true;
       }
-      let author = json.id("author/id");
+      let author = json.author();
       if author.is_some() && author == app::me() {
          app::later(Hook::Added, channel);
          return true;
@@ -294,7 +248,7 @@ impl Plugin for StrangerGroupGuard {
    async fn heard(tag: Hook, payload: &Heard) {
       let json = payload;
       match tag {
-         Hook::Relations => friends::handle(&payload.name.clone(), &json),
+         Hook::Relations => friends::handle(&payload.name, &json),
          Hook::Groups => handle_added(&json).await,
          _ => {},
       }

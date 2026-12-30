@@ -36,7 +36,7 @@ pub fn write(message: u64, text: &str) -> Result<(), String> {
          "You already have {MOST_NOTES} notes. Remove one first"
       ));
    } else {
-      store::save(&key, &text).map_err(|err| format!("Not saved: {}", err.name()))?;
+      store::save(&key, &text).map_err(|err| format!("Couldn't save it: {}", err.name()))?;
    }
    redraw(Some(message));
    Ok(())

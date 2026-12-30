@@ -40,7 +40,7 @@ pub(super) fn any_calls(body: &Body) -> Vec<Line<'_>> {
 }
 
 fn until_ret(func: &Func<'_>) -> Body {
-   let steps = func.until_ret().unwrap_or_else(|| func.flat_steps());
+   let steps = func.until_ret().unwrap_or_else(|| func.plain_steps());
    Body::new(func.index(), steps)
 }
 
@@ -59,20 +59,19 @@ fn grows_by(grow: &Func<'_>, item: usize) -> bool {
    const LONGEST: usize = 0x80;
    let item = item as u64;
    grow.size() <= LONGEST
-      && grow.flat_steps().iter().any(|step| {
+      && grow.plain_steps().iter().any(|step| {
          let stored = step.op.store().map(|(value, _)| value);
          stored == Some(Value::Imm(item))
             || step.op.constant().is_some_and(|(_, value)| value == item)
       })
 }
 
-pub(super) fn inlined_push(
+pub(super) fn inlined_growth(
    ix: &CodeMap<'_>,
    body: &Body,
    after: Option<usize>,
    least: usize,
-) -> Option<Push> {
-   const LONGEST: usize = 0x80;
+) -> Option<(usize, usize)> {
    let calls = any_calls(body);
    let grown = calls.windows(2).enumerate().filter_map(|(index, pair)| {
       let grow = pair[0].op().callee()?;
@@ -89,7 +88,17 @@ pub(super) fn inlined_push(
    });
    let grown = grown.collect::<Vec<_>>();
    let grow = grown.iter().map(|&(grow, _)| grow).commonest(least)?;
-   let item = grown.iter().find(|&&(func, _)| func == grow)?.1;
+   grown.into_iter().find(|&(func, _)| func == grow)
+}
+
+pub(super) fn inlined_push(
+   ix: &CodeMap<'_>,
+   body: &Body,
+   after: Option<usize>,
+   least: usize,
+) -> Option<Push> {
+   const LONGEST: usize = 0x80;
+   let (grow, item) = inlined_growth(ix, body, after, least)?;
    let only_grows = |func: &Func<'_>| {
       let body = until_ret(func);
       let Some(copy) = body.copies(ix).lone() else {
@@ -106,7 +115,7 @@ pub(super) fn inlined_push(
             .iter()
             .all(|line| makes_room(line) || line.at == copy.at)
    };
-   let callers = ix.func(grow).ok()?.flat_callers();
+   let callers = ix.func(grow).ok()?.plain_callers();
    let mut pushes = callers
       .filter(|func| func.size() <= LONGEST && only_grows(func))
       .starts();

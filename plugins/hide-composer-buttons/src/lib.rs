@@ -1,17 +1,7 @@
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "gift",
-      title = "Hide Gift button",
-      about = "Takes away the button for gifting Nitro next to the message box",
-      usual = true,
-      hide = "composer.gift"
-   )]
-   #[expect(
-      dead_code,
-      reason = "Velacord reads this switch itself and hides the button"
-   )]
-   gift: bool,
+velacord_sdk::options! {
+   gift = switch(on, hide "composer.gift"),
+      "No gift button",
+      "Takes away the button for gifting Nitro next to the message box";
 }
 
 struct HideComposerButtons;

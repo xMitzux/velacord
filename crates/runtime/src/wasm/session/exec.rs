@@ -125,7 +125,7 @@ pub(crate) fn exec() -> Option<&'static Exec> {
    RUNS.load(Ordering::Acquire).then_some(&EXEC)
 }
 
-pub(crate) fn start_exec() -> io::Result<()> {
+pub(crate) fn begin_login() -> io::Result<()> {
    if RUNS.swap(true, Ordering::AcqRel) {
       return Ok(());
    }
@@ -276,7 +276,7 @@ mod tests {
 
    #[test]
    fn sleepers_are_woken() {
-      start_exec().unwrap();
+      begin_login().unwrap();
       let began = Instant::now();
       block_on(exec().unwrap().sleep(Duration::from_millis(15))).unwrap();
       assert!(began.elapsed() >= Duration::from_millis(15));

@@ -56,7 +56,7 @@ pub fn run() -> Result<()> {
       .map_or(0, |time| time.as_millis());
    let local = set("LOCALAPPDATA")
       .map(PathBuf::from)
-      .ok_or("Windows didn't say where your AppData folder is (LOCALAPPDATA is unset).")?;
+      .ok_or("Windows has no AppData folder for you, LOCALAPPDATA is empty.")?;
    let home = Home::of(&local);
    let updated_itself = env::var_os(UPDATED_ITSELF).is_some();
    let channel = set("VELACORD_CHANNEL").and_then(|name| name.into_string().ok());
@@ -103,7 +103,7 @@ pub fn run() -> Result<()> {
       }
    };
    let loader = loader.canonicalize().explain(|| {
-      "Velacord couldn't find its phoenix.dll. Open Velacord again to download it.".to_owned()
+      "Velacord's phoenix.dll is missing. Open Velacord again, then it's downloaded.".to_owned()
    })?;
    if !is_free(&client, &app, &loader, &order)? {
       return Ok(());
@@ -125,8 +125,8 @@ pub fn run() -> Result<()> {
       tell("VELACORD_GATE_ONLY", "1");
    }
    process::start(&client, &app, &loader, &order.for_discord).explain(|| {
-      "Velacord couldn't start Discord. If an antivirus blocked it, allow Velacord and open it \
-       again."
+      "Discord didn't start. Maybe an antivirus stopped it. If so, allow Velacord there and open \
+       it again."
          .to_owned()
    })
 }
@@ -142,23 +142,21 @@ fn tell(name: &str, value: impl AsRef<OsStr>) {
 fn pick(local: &Path, home: &Home, asked: Option<PathBuf>, installing: bool) -> Option<PathBuf> {
    let picked = home.picked_discord().filter(|_| !installing);
    let app = if let Some(folder) = asked {
-      let app = discord::app_in(&folder);
+      let app = discord::discord_inside(&folder);
       if installing && let Some(app) = &app {
          note(home.pick_discord(app).map_err(Into::into));
       }
       app.unwrap_or(folder)
    } else if let Some(folder) = set(DISCORD).map(PathBuf::from) {
-      discord::app_in(&folder).unwrap_or(folder)
+      discord::discord_inside(&folder).unwrap_or(folder)
    } else if let Some(app) = picked {
       app
    } else {
-      let mut found = discord::installs(local);
-      let at = match found.len() {
-         0 => return Some(discord::default_app(local)),
-         1 => 0,
-         _ => pick_one(&found, &discord::default_app(local))?,
-      };
-      let app = found.swap_remove(at);
+      let (found, usual) = (discord::installs(local), discord::usual_discord(local));
+      if found.is_empty() {
+         return Some(usual);
+      }
+      let app = pick_one(found, &usual)?;
       note(home.pick_discord(&app).map_err(Into::into));
       app
    };
@@ -166,45 +164,45 @@ fn pick(local: &Path, home: &Home, asked: Option<PathBuf>, installing: bool) -> 
    Some(app)
 }
 
-fn pick_one(apps: &[PathBuf], usual: &Path) -> Option<usize> {
-   let choices = apps
-      .iter()
-      .map(|app| format!("{}\n{}", discord::title(app), app.display()))
-      .collect::<Vec<_>>();
-   let answer = dialogs::choose(
-      "Which Discord should Velacord start?",
-      "Velacord found more than one Discord Phoenix install and starts the one you pick from now \
-       on. Run the Velacord installer again to switch.",
-      &choices,
-   );
-   match answer {
-      Answer::Picked(at) => Some(at),
-      Answer::Closed => None,
-      Answer::NotShown => {
-         let at = apps.iter().position(|app| app == usual).unwrap_or(0);
-         dialogs::alert(&format!(
-            "Velacord found {} Discord Phoenix installs and starts the one in {}.\n\nRun the \
-             Velacord installer with --discord <folder> to start another.",
-            apps.len(),
-            apps[at].display()
-         ));
-         Some(at)
-      },
+fn pick_one(mut apps: Vec<PathBuf>, usual: &Path) -> Option<PathBuf> {
+   const QUESTION: &str = "Which Discord do you want to use with Velacord?";
+   const ABOUT: &str = "There's more than one Discord Phoenix on this PC. Velacord always starts \
+                        the one you pick here. To change it later, run the Velacord installer \
+                        again.";
+
+   let mut at = 0;
+   if apps.len() > 1 {
+      let choice = |app: &PathBuf| format!("{}\n{}", discord::title(app), app.display());
+      let choices: Vec<String> = apps.iter().map(choice).collect();
+      match dialogs::choose(QUESTION, ABOUT, &choices) {
+         Answer::Picked(picked) => at = picked,
+         Answer::Closed => return None,
+         Answer::NotShown => {
+            at = apps.iter().position(|app| app == usual).unwrap_or(0);
+            dialogs::alert(&format!(
+               "There are {} Discord Phoenix on this PC, and Velacord starts the one in {}.\n\nTo \
+                use another one, run the Velacord installer with --discord <folder>.",
+               apps.len(),
+               apps[at].display()
+            ));
+         },
+      }
    }
+   Some(apps.swap_remove(at))
 }
 
 fn client_in(app: &Path) -> Result<PathBuf> {
    discord::phoenix(app).ok_or_else(|| {
       let folder = app.display();
       if discord::client(app).is_some() {
-         format!("{folder} holds the Electron Discord app. Velacord runs on Discord Phoenix only.")
-            .into()
-      } else {
          format!(
-            "Discord Phoenix is not installed in {folder}. Install it first, then open Velacord \
-             again."
+            "The Discord in {folder} is the old Electron app. Velacord only works with Discord \
+             Phoenix."
          )
          .into()
+      } else {
+         format!("{folder} has no Discord Phoenix. Please get it there, then open Velacord again.")
+            .into()
       }
    })
 }
@@ -219,14 +217,14 @@ fn is_free(client: &Path, app: &Path, loader: &Path, order: &Order) -> Result<bo
    let question = match (order.without_plugins, with_velacord) {
       (true, _) => {
          Some(
-            "Discord is already running.\n\nRestart it without the Velacord plugin runtime? A \
-             call you are in will end.",
+            "Discord is open right now.\n\nClose it and start it again without Velacord's \
+             plugins? If you're in a call, you'll leave it.",
          )
       },
       (false, false) => {
          Some(
-            "Discord is already running without Velacord.\n\nRestart it with Velacord? A call you \
-             are in will end.",
+            "Discord is open, but without Velacord.\n\nClose it and start it again with Velacord? \
+             If you're in a call, you'll leave it.",
          )
       },
       (false, true) => None,
@@ -258,14 +256,11 @@ mod tests {
       let folder = Folder::new();
       let app = folder.at("app");
       let told = client_in(&app).unwrap_err().for_people();
-      assert!(
-         told.starts_with("Discord Phoenix is not installed in "),
-         "{told}"
-      );
+      assert!(told.contains(" has no Discord Phoenix. "), "{told}");
       let client = folder.put(r"app\Discord.exe", "");
       let told = client_in(&app).unwrap_err().for_people();
       assert!(
-         told.ends_with("holds the Electron Discord app. Velacord runs on Discord Phoenix only."),
+         told.ends_with("is the old Electron app. Velacord only works with Discord Phoenix."),
          "{told}"
       );
       folder.put(r"app\discord_media.exe", "");

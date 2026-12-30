@@ -28,7 +28,7 @@ use crate::{
 };
 
 const NEEDED: [&str; 3] = ["--action", "--print-id", "--replace-id"];
-const SHOW_PROGRESS: [&str; 3] = ["Plasma", "dunst", "swaync"];
+const PROGRESS_SHOWN: [&str; 3] = ["Plasma", "dunst", "swaync"];
 
 #[derive(Clone, Default)]
 struct Waiting(Arc<Mutex<Option<Child>>>);
@@ -58,28 +58,27 @@ impl Waiting {
    }
 }
 
-fn sender(args: impl IntoIterator<Item = String>, title: &str, body: &str) -> Command {
-   let mut send = tools::command("notify-send", ["--app-name=Velacord"]);
-   send.args(args).args(["--", title, body]);
-   send
-}
-
-fn numbered(tag: &str, mut args: Vec<String>, title: &str, body: &str) -> Command {
-   args.push("--print-id".to_owned());
+fn numbered(tag: &str) -> Command {
+   let mut send = tools::command("notify-send", ["--app-name=Velacord", "--print-id"]);
    let before = locked(&SHOWN).remove(tag);
    if let Some(before) = before {
       before.waiting.end(true);
-      args.push(format!("--replace-id={}", before.number));
+      send.arg(format!("--replace-id={}", before.number));
    }
-   sender(args, title, body)
+   send
 }
 
-fn remember(tag: &str, number: u32, waiting: Waiting) {
-   locked(&SHOWN).insert(tag.to_owned(), Shown { number, waiting });
+fn remember(tag: &str, printed: &str, waiting: Waiting) -> bool {
+   let number = printed.trim().parse();
+   if let Ok(number) = number {
+      locked(&SHOWN).insert(tag.to_owned(), Shown { number, waiting });
+   }
+   number.is_ok()
 }
 
 pub fn notify(title: &str, body: &str) {
-   if let Err(err) = tools::leave_running(sender([], title, body)) {
+   let send = tools::command("notify-send", ["--app-name=Velacord", "--", title, body]);
+   if let Err(err) = tools::leave_running(send) {
       log::debug!("notify: {err}");
    }
 }
@@ -93,7 +92,9 @@ fn find_caps() -> NoticePowers {
    let text = |mut command: Command| tools::answer(&mut command).flatten().unwrap_or_default();
    let help = text(tools::command("notify-send", ["--help"]));
    if !NEEDED.iter().all(|flag| help.contains(flag)) {
-      log::info!("notifications: notify-send has no buttons or ids, Velacord's pages show them");
+      log::info!(
+         "notices: notify-send knows no buttons and no ids, so Velacord shows those itself"
+      );
       return NoticePowers::default();
    }
    let ask_server = |question: &str| {
@@ -111,22 +112,19 @@ fn find_caps() -> NoticePowers {
    let name = server.split('\'').nth(1).unwrap_or_default();
    let caps = NoticePowers {
       actions:  ask_server("GetCapabilities").contains("'actions'"),
-      progress: SHOW_PROGRESS.contains(&name),
+      progress: PROGRESS_SHOWN.contains(&name),
    };
-   log::info!("notifications: {name:?} server, {caps:?}");
+   log::info!("notifications: {name:?} shows them, it can {caps:?}");
    caps
 }
 
 pub fn ask(ask: &Ask<'_>) -> bool {
-   let buttons = ask
-      .buttons
-      .iter()
-      .map(|(id, label)| format!("--action={id}={label}"));
-   let args = buttons.chain(["--expire-time=0".to_owned()]).collect();
-   let started = numbered(ask.tag, args, ask.title, ask.body)
-      .stdout(Stdio::piped())
-      .spawn();
-   let Ok(mut child) = started else {
+   let mut send = numbered(ask.tag);
+   for (id, label) in ask.buttons {
+      send.arg(format!("--action={id}={label}"));
+   }
+   send.args(["--expire-time=0", "--", ask.title, ask.body]);
+   let Ok(mut child) = send.stdout(Stdio::piped()).spawn() else {
       return false;
    };
    let answers = child.stdout.take();
@@ -138,8 +136,8 @@ pub fn ask(ask: &Ask<'_>) -> bool {
    let tag = ask.tag.to_owned();
    crate::spawn("velacord-ask", move || {
       let mut lines = BufReader::new(answers).lines().map_while(Result::ok);
-      if let Some(number) = lines.next().and_then(|line| line.trim().parse().ok()) {
-         remember(&tag, number, waiting.clone());
+      if let Some(number) = lines.next() {
+         remember(&tag, &number, waiting.clone());
       }
       for line in lines {
          let button = line.trim();
@@ -154,16 +152,15 @@ pub fn ask(ask: &Ask<'_>) -> bool {
 
 pub fn progress(progress: &Progress<'_>) -> bool {
    let percent = (progress.share_done.clamp(0.0, 1.0) * 100.0).round() as u8;
-   let args = vec![
-      format!("--hint=int:value:{percent}"),
-      "--hint=boolean:transient:true".to_owned(),
-   ];
-   let mut send = numbered(progress.tag, args, progress.title, progress.status);
-   let number = tools::answer(&mut send)
+   let mut send = numbered(progress.tag);
+   send.args([
+      &format!("--hint=int:value:{percent}"),
+      "--hint=boolean:transient:true",
+      "--",
+      progress.title,
+      progress.status,
+   ]);
+   tools::answer(&mut send)
       .flatten()
-      .and_then(|text| text.trim().parse().ok());
-   if let Some(number) = number {
-      remember(progress.tag, number, Waiting::default());
-   }
-   number.is_some()
+      .is_some_and(|number| remember(progress.tag, &number, Waiting::default()))
 }

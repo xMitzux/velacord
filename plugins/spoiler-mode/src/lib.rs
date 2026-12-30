@@ -1,31 +1,29 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Spot,
    ToJson as _,
    Tree,
    Verdict,
    app,
    options,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
       Target,
    },
+   screen,
    screen::{
-      self,
-      Shown,
+      Fixed,
+      Fixture,
       Slot,
    },
+   stay,
    store,
    view::{
       Button,
       ButtonLook,
-      Node,
       Part,
       Touch,
    },
@@ -40,58 +38,27 @@ const LONGEST_MESSAGE: usize = 2000;
 const OPEN_EYE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><path d="M2 12Q12 -1 22 12Q12 25 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>"##;
 const COVERED_EYE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"><path d="M2 10Q12 21 22 10"/><path d="M4.5 13L2.5 16M9 15.5L8 19M15 15.5L16 19M19.5 13L21.5 16"/></svg>"##;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "enabled",
-      title = "Spoiler mode",
-      about = "Everything you write or upload is covered until someone clicks it",
-      usual = false
-   )]
-   enabled: bool,
+velacord_sdk::options! {
+   enabled = switch(off),
+      "Spoiler mode",
+      "Everything you write or upload is covered until someone clicks it";
 }
 
-struct ChatBar {
-   _mounted: Shown,
-   eye:      Node,
-}
-
-#[derive(Default)]
-struct State {
-   interceptors: Vec<rest::Watch>,
-   chat_bar:     Option<ChatBar>,
-}
-
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   static CHAT_BAR: Fixture = Fixture::new(Slot::ComposerActions, EYE);
 }
 
 fn eye(covering: bool) -> Part {
    let (label, svg) = if covering {
-      ("Spoiler mode (on)", COVERED_EYE)
+      ("Your messages go out as spoilers", COVERED_EYE)
    } else {
-      ("Spoiler mode (off)", OPEN_EYE)
+      ("Your messages go out normally", OPEN_EYE)
    };
-   Part::Button(Button {
-      label:    label.to_owned(),
-      icon:     Some(Icon::Drawn(svg.to_owned())),
-      look:     ButtonLook::Symbol,
-      active:   covering,
-      disabled: false,
-   })
-}
-
-fn redraw(covering: bool) {
-   STATE.with_borrow(|state| {
-      if let Some(chat_bar) = &state.chat_bar
-         && let Err(err) = chat_bar.eye.change(&eye(covering))
-      {
-         app::warn(&format!(
-            "spoiler-mode: the eye button did not change: {}",
-            err.name()
-         ));
-      }
-   });
+   Part::from(
+      Button::new(label, ButtonLook::Symbol)
+         .drawn(svg)
+         .lit(covering),
+   )
 }
 
 fn switch_to(covering: bool) -> bool {
@@ -120,7 +87,7 @@ fn cover_text(post: &Tree) -> bool {
    }
    let covered = format!("{MARKS}{text}{MARKS}");
    if covered.chars().count() > LONGEST_MESSAGE {
-      screen::toast("Message too long to wrap in spoilers");
+      screen::toast("There's no room left for the spoiler marks");
       return true;
    }
    post.change("content", &covered.to_json())
@@ -151,27 +118,13 @@ impl Plugin for SpoilerMode {
    async fn start() -> Result<(), String> {
       take_over_old_switch();
       let forum_posts = Target::Around(("/channels/".to_owned(), "/threads".to_owned()));
-      let interceptors = [Endpoint::Messages.into(), forum_posts]
-         .into_iter()
-         .map(|endpoint| rest::hold_requests(SENDING, &Route::to(endpoint).only(Method::Post)))
-         .collect();
-      let button = Node::new(EYE, &eye(Options::load().enabled))?;
-      let mounted = screen::place(Slot::ComposerActions, &button);
-      if let Err(err) = &mounted {
-         app::warn(&format!(
-            "spoiler-mode: no eye button here, the switch is in the settings: {}",
-            err.name()
+      for endpoint in [Endpoint::Messages.into(), forum_posts] {
+         stay(rest::hold_requests(
+            SENDING,
+            &Route::to(endpoint).only(Method::Post),
          ));
       }
-      STATE.with_borrow_mut(|state| {
-         state.interceptors = interceptors;
-         state.chat_bar = mounted.ok().map(|mounted| {
-            ChatBar {
-               _mounted: mounted,
-               eye:      button,
-            }
-         });
-      });
+      CHAT_BAR.show(true, || eye(Options::load().enabled));
       Ok(())
    }
 
@@ -199,13 +152,13 @@ impl Plugin for SpoilerMode {
          return;
       }
       if switch_to(!Options::load().enabled) {
-         redraw(Options::load().enabled);
+         CHAT_BAR.draw(|| eye(Options::load().enabled));
       } else {
          screen::toast("Couldn't switch Spoiler mode");
       }
    }
 
    async fn changed(_key: OptionsKey, options: Options) {
-      redraw(options.enabled);
+      CHAT_BAR.draw(|| eye(options.enabled));
    }
 }

@@ -1,33 +1,23 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
+   Hold,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    marks::{
-      self,
       Drawing,
-      Marker,
-      Piece,
+      Notes,
       Place,
    },
    past,
    screen,
 };
 
-const KEPT: usize = 4096;
 const MOST_SHOWN: usize = 6;
 const LONGEST_CODE: usize = 8;
 const MUTED: u32 = 0xFF94_9BA4;
@@ -80,29 +70,18 @@ const KNOWN: &[(&str, &str)] = &[
    ("nx", "no sexual meaning"),
 ];
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "prefix",
-      title = "Tag start",
-      about = "What comes before a tone tag, usually /",
-      usual = "/"
-   )]
-   prefix: String,
-   #[option(
-      key = "custom",
-      title = "Your own tags",
-      about = "Extra tags and their meaning, like jk=joking; nf=not forced",
-      usual = ""
-   )]
-   custom: String,
-   #[option(
-      key = "own",
-      title = "Show on my own messages",
-      about = "Also explain the tags in messages you send",
-      usual = false
-   )]
-   own:    bool,
+velacord_sdk::options! {
+   prefix = line("/"),
+      "Tag start",
+      "What comes before a tone tag, usually /";
+
+   custom = line,
+      "Your own tags",
+      "Extra tags and their meaning, like jk=joking; nf=not forced";
+
+   own = switch(off),
+      "In your own messages too",
+      "Also explain the tags in messages you send";
 }
 
 struct Rules {
@@ -145,16 +124,12 @@ impl Rules {
 
 #[derive(Default)]
 struct State {
-   found:     HashMap<u64, Vec<(String, String)>>,
-   order:     VecDeque<u64>,
-   pending:   HashSet<u64>,
-   decorator: Option<Marker>,
-   updates:   Option<Listener>,
-   rules:     Option<Rules>,
+   found: Notes<Vec<(String, String)>>,
+   rules: Option<Rules>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn with_rules<T>(read: impl FnOnce(&Rules) -> T) -> T {
@@ -224,21 +199,8 @@ fn tags_in(content: &str, rules: &Rules) -> Vec<(String, String)> {
    found
 }
 
-fn remember(id: u64, tags: Vec<(String, String)>) {
-   STATE.with_borrow_mut(|state| {
-      state.pending.remove(&id);
-      if state.found.insert(id, tags).is_none() {
-         state.order.push_back(id);
-      }
-      while state.order.len() > KEPT {
-         if let Some(old) = state.order.pop_front() {
-            state.found.remove(&old);
-         }
-      }
-      if let Some(decorator) = state.decorator.as_ref() {
-         decorator.refresh(Some(id));
-      }
-   });
+fn note(id: u64, tags: Vec<(String, String)>) {
+   STATE.with_borrow_mut(|state| state.found.set(id, (!tags.is_empty()).then_some(tags)));
 }
 
 fn read(content: &str, author: Option<u64>) -> Vec<(String, String)> {
@@ -261,69 +223,43 @@ struct ToneIndicators;
 )]
 impl Plugin for ToneIndicators {
    async fn start() -> Result<(), String> {
-      let decorator = marks::add(0u32, Place::MessageContent, 0)
+      STATE
+         .with_borrow_mut(|state| state.found.draws_at(0u32, Place::MessageContent, 0))
          .map_err(|_| "This Discord version has no room under messages for plugins".to_owned())?;
-      let updates = events::listen(0u32, Event::MessageUpdate, Only::ALL).ok();
-      STATE.with_borrow_mut(|state| {
-         state.decorator = Some(decorator);
-         state.updates = updates;
-      });
+      events::listen(0u32, Event::MessageUpdate, Only::ALL).offer("updates can't be followed here");
       Ok(())
    }
 
-   async fn heard(_tag: u32, payload: &Heard) {
-      let (Some(id), Some(content)) = (payload.id("id"), payload.content()) else {
-         return;
-      };
-      remember(id, read(&content, payload.author()));
+   async fn heard(_tag: u32, message: &Heard) {
+      if let (Some(id), Some(content)) = (message.id("id"), message.content()) {
+         note(id, read(&content, message.author()));
+      }
    }
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
-      let known = STATE.with_borrow(|state| state.found.get(&id).cloned());
-      let Some(tags) = known else {
-         if STATE.with_borrow_mut(|state| state.pending.insert(id)) {
-            app::later(0u32, id);
-         }
-         return None;
-      };
-      if tags.is_empty() {
-         return None;
-      }
-      let text = tags
-         .iter()
-         .map(|(code, meaning)| format!("{code} {meaning}"))
-         .collect::<Vec<_>>()
-         .join(" · ");
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: Some(MUTED),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
+      STATE.with_borrow_mut(|state| {
+         let lines = state
+            .found
+            .of(id, 0u32)?
+            .iter()
+            .map(|(code, meaning)| format!("{code} {meaning}"))
+            .collect::<Vec<_>>();
+         Some(Drawing::words(lines.join(" · "), MUTED))
       })
    }
 
    async fn later(_tag: u32, id: u64) {
-      let message = past::message(id).await;
-      let author = message
-         .as_ref()
-         .and_then(|message| message.at("author"))
-         .and_then(|author| author.id("id"));
-      let content = message
-         .and_then(|message| message.content())
-         .unwrap_or_default();
-      remember(id, read(&content, author));
+      let tags = past::message(id).await.map(|message| {
+         let content = message.content().unwrap_or_default();
+         read(&content, message.author())
+      });
+      note(id, tags.unwrap_or_default());
    }
 
    async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| {
          state.rules = Some(Rules::from(&options));
-         state.found.clear();
-         state.order.clear();
-         if let Some(decorator) = state.decorator.as_ref() {
-            decorator.refresh(None);
-         }
+         state.found.start_over();
       });
       screen::toast("Saved");
    }

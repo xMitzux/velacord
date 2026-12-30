@@ -8,8 +8,8 @@ use phoenix_runtime::markup::{
    Block,
    Emoji,
    Item,
+   KindOfLine,
    Line,
-   LineKind,
    Span,
    Style as Marks,
 };
@@ -20,17 +20,17 @@ use super::{
       Ui,
       faded,
    },
-   pictures::image_sized,
+   pictures::picture_in_size,
    raw::{
+      BareBox,
       ClosureTable,
-      RawDiv,
       TextRef,
-      argb_to_hsla,
+      argb_as_hsla,
       gpui_px,
    },
    style::{
-      ALIGN_CENTER,
-      DISPLAY_FLEX,
+      CENTERED_ITEMS,
+      FLEX_DISPLAY,
       ITALIC,
       NO_WRAP_TEXT,
       Style,
@@ -43,7 +43,7 @@ use crate::{
    markup::{
       self,
       Palette,
-      ReadyText,
+      ReadyWords,
    },
    modal,
 };
@@ -74,11 +74,11 @@ impl Look {
       }
    }
 
-   fn of_line(kind: LineKind, color: Hsla, quiet: Hsla) -> Self {
+   fn of_line(kind: KindOfLine, color: Hsla, quiet: Hsla) -> Self {
       match kind {
-         LineKind::Text => Self::new(16.0, 22.0, color),
-         LineKind::Subtext => Self::new(13.0, 18.0, quiet),
-         LineKind::Heading(level) => {
+         KindOfLine::Text => Self::new(16.0, 22.0, color),
+         KindOfLine::Subtext => Self::new(13.0, 18.0, quiet),
+         KindOfLine::Heading(level) => {
             let font = match level {
                1 => 24.0,
                2 => 20.0,
@@ -117,7 +117,7 @@ impl Look {
 
    fn wear(&self, s: &Style, scaled: impl Fn(f32) -> u64) {
       s.length(s.at.text.size, scaled(self.font));
-      s.length(s.at.text.line_height, scaled(self.tall));
+      s.length(s.at.text.height_of_line, scaled(self.tall));
       s.hsla(s.at.text.color, self.color);
       s.weight(self.weight);
       let marked = |mark| self.marks.has(mark);
@@ -130,11 +130,11 @@ impl Look {
       ];
       for (mark, line) in lines {
          if let Some(line) = line.filter(|_| marked(mark)) {
-            s.text_line(line, 1.0);
+            s.line_of_text(line);
          }
       }
       if marked(Marks::CODE) {
-         s.shared_string(s.at.text.family, TextRef::from_static(MONOSPACE));
+         s.text_that_is_shared(s.at.text.family, TextRef::from_static(MONOSPACE));
       }
    }
 }
@@ -147,39 +147,44 @@ struct Spoiler {
 
 struct Painter<'a> {
    ui:       &'a Ui,
-   prepared: &'a ReadyText,
+   prepared: &'a ReadyWords,
    palette:  Palette,
    message:  u64,
    color:    Hsla,
 }
 
-pub(super) fn draw(ui: &Ui, prepared: &ReadyText, message: u64, color: Option<u32>) -> RawDiv {
+pub(super) fn draw(ui: &Ui, prepared: &ReadyWords, message: u64, color: Option<u32>) -> BareBox {
    let palette = markup::palette();
    let painter = Painter {
       ui,
       prepared,
       palette,
       message,
-      color: color.map_or(palette.muted, argb_to_hsla),
+      color: color.map_or(palette.muted, argb_as_hsla),
    };
+   let blocks = prepared.markup.blocks.iter().enumerate();
+   let mut parts = blocks
+      .filter_map(|(number, block)| {
+         Some(match block {
+            Block::Line(line) => (line.quote, painter.line(line, number)?),
+            Block::Code { text, quote } => (*quote, painter.code(text)?),
+         })
+      })
+      .peekable();
    let mut column = ui.stack(2.0);
-   let mut quote = None;
-   for (number, block) in prepared.markup.blocks.iter().enumerate() {
-      let (drawn, is_quote) = match block {
-         Block::Line(line) => (painter.line(line, number), line.quote),
-         Block::Code { text, quote } => (painter.code(text), *quote),
-      };
-      let Some(drawn) = drawn else {
-         continue;
-      };
-      if is_quote {
-         let before = quote.take().unwrap_or_else(|| painter.quote());
-         quote = Some(before.with(drawn));
+   while let Some((is_quote, first)) = parts.next() {
+      let part = if is_quote {
+         let quoted = iter::from_fn(|| parts.next_if(|(is_quote, _)| *is_quote));
+         painter
+            .quote()
+            .with(first)
+            .with_all(quoted.map(|(_, part)| part))
       } else {
-         column = column.with_all(quote.take()).with(drawn);
-      }
+         first
+      };
+      column = column.with(part);
    }
-   column.with_all(quote)
+   column
 }
 
 impl Painter<'_> {
@@ -187,7 +192,7 @@ impl Painter<'_> {
       self.ui.scaled(pixels * SMALLER)
    }
 
-   fn text(&self, text: &str, look: &Look, wraps: bool) -> Option<RawDiv> {
+   fn text(&self, text: &str, look: &Look, wraps: bool) -> Option<BareBox> {
       let element = self.ui.kit.text(text)?;
       let div = self.ui.kit.div().styled(|s| {
          look.wear(s, |pixels| self.scaled(pixels));
@@ -199,7 +204,7 @@ impl Painter<'_> {
       div.holding(element)
    }
 
-   fn quote(&self) -> RawDiv {
+   fn quote(&self) -> BareBox {
       self.ui.stack(2.0).styled(|s| {
          s.length(s.at.border.widths[3], gpui_px(4.0));
          s.hsla(s.at.border.color, self.palette.quote);
@@ -207,13 +212,13 @@ impl Painter<'_> {
       })
    }
 
-   fn code(&self, text: &str) -> Option<RawDiv> {
+   fn code(&self, text: &str) -> Option<BareBox> {
       let look = Look {
          marks: Marks::CODE,
          ..Look::new(14.0, 18.0, self.palette.text)
       };
       let mut block = self.ui.stack(0.0).styled(|s| {
-         s.solid_background(self.palette.code_bg);
+         s.plain_ground(self.palette.code_bg);
          s.outline(self.palette.border);
          s.round(4.0);
          s.pad(8.0);
@@ -225,7 +230,7 @@ impl Painter<'_> {
       Some(block)
    }
 
-   fn line(&self, line: &Line, number: usize) -> Option<RawDiv> {
+   fn line(&self, line: &Line, number: usize) -> Option<BareBox> {
       const INDENT: f32 = 20.0;
       let look = Look::of_line(line.kind, self.color, self.palette.muted);
       match line.spans.as_slice() {
@@ -239,9 +244,9 @@ impl Painter<'_> {
          _ => {},
       }
       let row = self.ui.kit.div().styled(|s| {
-         s.set(s.at.display, DISPLAY_FLEX);
+         s.set(s.at.display, FLEX_DISPLAY);
          s.set(s.at.flex.wrap, WRAP);
-         s.set(s.at.flex.align, ALIGN_CENTER);
+         s.set(s.at.flex.align, CENTERED_ITEMS);
       });
       let bullet = line.bullet.checked_sub(1).and_then(|level| {
          let indent = f32::from(level).mul_add(INDENT, 4.0);
@@ -253,7 +258,7 @@ impl Painter<'_> {
       Some(row.with_all(bullet).with_all(pieces))
    }
 
-   fn span(&self, span: &Span, look: &Look, (line, at): (usize, usize)) -> Vec<RawDiv> {
+   fn span(&self, span: &Span, look: &Look, (line, at): (usize, usize)) -> Vec<BareBox> {
       let spoiler = span.style.has(Marks::SPOILER).then(|| {
          let key = markup::spoiler_key(self.message, line, at);
          let open = markup::revealed(key);
@@ -262,13 +267,13 @@ impl Painter<'_> {
       let hidden = spoiler.is_some_and(|spoiler| !spoiler.open);
       let look = look.marked(span.style, &self.palette);
       let look = if hidden { look.colored(CLEAR) } else { look };
-      let pieces: Vec<RawDiv> = match &span.item {
+      let pieces: Vec<BareBox> = match &span.item {
          Item::Text(text) if span.style.has(Marks::CODE) => {
             let code = self.text(text, &look, false).map(|code| {
                code.styled(|s| {
-                  s.solid_background(self.palette.code_bg);
+                  s.plain_ground(self.palette.code_bg);
                   s.round(4.0);
-                  s.pad_xy(3.0, 0.0);
+                  s.inset_both(3.0, 0.0);
                })
             });
             code.into_iter().collect()
@@ -293,7 +298,7 @@ impl Painter<'_> {
       }
    }
 
-   fn emoji(&self, emoji: &Emoji, look: &Look, hidden: bool) -> Option<RawDiv> {
+   fn emoji(&self, emoji: &Emoji, look: &Look, hidden: bool) -> Option<BareBox> {
       let (pixels, source) = if self.prepared.markup.jumbo {
          (48.0, 96)
       } else {
@@ -312,23 +317,23 @@ impl Painter<'_> {
       };
       let side = [self.scaled(pixels); 2];
       let url = emoji.url(source).filter(|_| !hidden);
-      let Some(image) = url.and_then(|url| image_sized(&url, side, 0)) else {
+      let Some(image) = url.and_then(|url| picture_in_size(&url, side, 0)) else {
          return self.text(&format!(":{name}:"), look, false);
       };
       let holder = self.ui.kit.div().styled(|s| {
          s.shrink(0.0);
-         s.pad_xy(1.0, 0.0);
+         s.inset_both(1.0, 0.0);
       });
       holder.holding(image)
    }
 
-   fn pill(&self, item: &Item, look: &Look, hidden: bool) -> Option<RawDiv> {
+   fn pill(&self, item: &Item, look: &Look, hidden: bool) -> Option<BareBox> {
       let mention = (self.palette.mention_fg, self.palette.mention_bg);
       let (label, (color, background)) = match item {
          Item::Mention(who) => {
             let names = &self.prepared.names;
             let own = names.color(*who).map(|rgb| {
-               let color = argb_to_hsla(0xFF00_0000 | rgb);
+               let color = argb_as_hsla(0xFF00_0000 | rgb);
                (color, faded(color, 0.1))
             });
             (names.label(*who), own.unwrap_or(mention))
@@ -351,16 +356,16 @@ impl Painter<'_> {
          return Some(pill);
       }
       Some(pill.styled(|s| {
-         s.solid_background(background);
+         s.plain_ground(background);
          s.round(3.0);
-         s.pad_xy(2.0, 0.0);
+         s.inset_both(2.0, 0.0);
       }))
    }
 
-   fn spoiler(&self, piece: RawDiv, Spoiler { key, open }: Spoiler) -> RawDiv {
+   fn spoiler(&self, piece: BareBox, Spoiler { key, open }: Spoiler) -> BareBox {
       static PRESS: ClosureTable = ClosureTable::zst(reveal as *const c_void);
       let mut piece = piece.styled(|s| {
-         s.solid_background(if open {
+         s.plain_ground(if open {
             self.palette.spoiler_revealed
          } else {
             self.palette.spoiler_hidden
@@ -370,7 +375,7 @@ impl Painter<'_> {
       if !open {
          super::pointing(&mut piece);
          let key = ptr::without_provenance_mut(usize::try_from(key).unwrap_or(1));
-         modal::listen_mouse_down(&mut piece, key, &PRESS);
+         modal::on_mouse_press(&mut piece, key, &PRESS);
       }
       piece
    }
@@ -401,7 +406,7 @@ unsafe fn reveal(
    _app: *mut u8,
 ) {
    guarded(|| {
-      if phase == modal::PHASE_BUBBLE && modal::hovered(hit_area, window) {
+      if phase == modal::BUBBLING && modal::hovered(hit_area, window) {
          markup::reveal(key.addr() as u64);
          accessories::redraw();
       }
@@ -424,7 +429,7 @@ mod tests {
 
    #[test]
    fn deep_headings_look_like_the_third() {
-      let font = |level| Look::of_line(LineKind::Heading(level), CLEAR, CLEAR).font;
+      let font = |level| Look::of_line(KindOfLine::Heading(level), CLEAR, CLEAR).font;
       let fonts = [1, 2, 3, 6].map(font);
       assert!(
          fonts

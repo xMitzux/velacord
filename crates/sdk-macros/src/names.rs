@@ -24,7 +24,7 @@ pub fn plain_variants<'a>(derived: &'a DeriveInput, what: &str) -> syn::Result<V
       return Err(wrong(&derived.ident));
    };
    let check = |variant: &'a Variant| {
-      matches!(variant.fields, Fields::Unit)
+      (matches!(variant.fields, Fields::Unit) && variant.discriminant.is_none())
          .then_some(variant)
          .ok_or_else(|| wrong(variant))
    };
@@ -45,7 +45,7 @@ pub fn pascal(snake: &str) -> String {
    snake.split('_').map(word).collect()
 }
 
-fn apart(pascal: &str, gap: char) -> String {
+pub fn apart(pascal: &str, gap: char) -> String {
    let mut name = String::new();
    for letter in pascal.chars() {
       if letter.is_ascii_uppercase() && !name.is_empty() {
@@ -58,12 +58,10 @@ fn apart(pascal: &str, gap: char) -> String {
 
 pub fn tag(derived: &DeriveInput) -> syn::Result<TokenStream> {
    let (ident, variants) = (&derived.ident, idents(derived, "Tag")?);
-   let numbers = 0..variants.len() as u32;
-   let again = numbers.clone();
    Ok(quote! {
       impl From<#ident> for u32 {
          fn from(tag: #ident) -> Self {
-            match tag { #(#ident::#variants => #numbers,)* }
+            tag as Self
          }
       }
 
@@ -71,10 +69,8 @@ pub fn tag(derived: &DeriveInput) -> syn::Result<TokenStream> {
          type Error = u32;
 
          fn try_from(number: u32) -> Result<Self, u32> {
-            match number {
-               #(#again => Ok(Self::#variants),)*
-               _ => Err(number),
-            }
+            let place = usize::try_from(number).map_err(|_| number)?;
+            [#(Self::#variants),*].into_iter().nth(place).ok_or(number)
          }
       }
    })
@@ -82,7 +78,7 @@ pub fn tag(derived: &DeriveInput) -> syn::Result<TokenStream> {
 
 pub fn named(derived: &DeriveInput) -> syn::Result<TokenStream> {
    let ident = &derived.ident;
-   let upper = Given::read("named", &["upper"], &derived.attrs, ident.span())?.has("upper");
+   let upper = Given::read("named", &["upper"], &derived.attrs)?.has("upper");
    let variants = idents(derived, "Named")?;
    let names = variants.iter().map(|variant| {
       let name = variant.to_string();
@@ -105,7 +101,9 @@ pub fn with_names(
       impl #ident {
          #[must_use]
          #visible const fn name(self) -> &'static str {
-            match self { #(Self::#variants => #names,)* }
+            match self {
+               #(Self::#variants => #names,)*
+            }
          }
       }
 
@@ -119,10 +117,8 @@ pub fn with_names(
          type Err = ();
 
          fn from_str(name: &str) -> Result<Self, ()> {
-            match name {
-               #(#names => Ok(Self::#variants),)*
-               _ => Err(()),
-            }
+            let mut all = [#(Self::#variants),*].into_iter();
+            all.find(|known| known.name() == name).ok_or(())
          }
       }
    }

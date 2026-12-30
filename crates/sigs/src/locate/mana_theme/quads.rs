@@ -88,18 +88,14 @@ fn word_from(insn: &Instruction) -> Option<(Register, u64)> {
    is_plain.then(|| (base, insn.memory_displacement64()))
 }
 
-fn adds(insn: &Instruction, first: Register, second: Register) -> bool {
-   let added = match insn.mnemonic() {
-      Mnemonic::Lea if insn.memory_index_scale() == 1 && insn.memory_displacement64() == 0 => {
-         [insn.memory_base(), insn.memory_index()]
-      },
-      Mnemonic::Add if insn.op1_kind() == OpKind::Register => {
-         [insn.op0_register(), insn.op1_register()]
-      },
-      _ => return false,
+fn summed(insn: &Instruction) -> Option<[Register; 2]> {
+   let is_plain = insn.memory_index_scale() == 1 && insn.memory_displacement64() == 0;
+   let terms = match (insn.mnemonic(), insn.op1_kind()) {
+      (Mnemonic::Lea, _) if is_plain => [insn.memory_base(), insn.memory_index()],
+      (Mnemonic::Add, OpKind::Register) => [insn.op0_register(), insn.op1_register()],
+      _ => return None,
    };
-   let added = added.map(Register::full_register);
-   added == [first, second] || added == [second, first]
+   Some(terms.map(Register::full_register))
 }
 
 fn x86_offset(insns: &[Instruction]) -> Option<usize> {
@@ -120,7 +116,10 @@ fn x86_offset(insns: &[Instruction]) -> Option<usize> {
       let items = load.op0_register().full_register();
       let (mut held, mut bytes) = (None, None);
       let ends = insns[at + 1..].iter().take(AFTER).any(|insn| {
-         let ends = bytes.is_some_and(|bytes| adds(insn, items, bytes));
+         let ends = bytes.is_some_and(|bytes| {
+            let sum = summed(insn);
+            sum == Some([items, bytes]) || sum == Some([bytes, items])
+         });
          held = times(held, insn);
          bytes = held
             .filter(|held| held.by == QUAD)

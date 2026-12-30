@@ -1,22 +1,15 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
    Trouble,
    app,
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       Menu,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   screen,
+   screen::Shown,
    view::{
       Align,
       Button,
@@ -71,45 +64,29 @@ struct Viewer {
    source:   Source,
 }
 
-thread_local! {
-   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static VIEWER: RefCell<Option<Viewer>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   VIEWER: Option<Viewer>;
 }
 
 fn column(tag: Hook) -> Result<Node, Trouble> {
    Node::new(
       tag.into(),
-      &Part::Column(Stack {
-         gap:   Gap::Medium,
-         align: Align::Stretch,
-         wraps: false,
-      }),
+      &Part::Column(Stack::new(Gap::Medium, Align::Stretch)),
    )
 }
 
 fn text(value: &str, style: Lettering) -> Result<Node, Trouble> {
-   Node::new(
-      Hook::Part.into(),
-      &Part::Words(Words {
-         text:      value.to_owned(),
-         lettering: style,
-         color:     None,
-      }),
-   )
+   Node::new(Hook::Part.into(), &Part::from(Words::new(value, style)))
 }
 
 fn copy_buttons(source: &Source) -> Result<Node, Trouble> {
    let row = Node::new(
       Hook::Part.into(),
-      &Part::Row(Stack {
-         gap:   Gap::Small,
-         align: Align::Middle,
-         wraps: true,
-      }),
+      &Part::Row(Stack::new(Gap::Small, Align::Middle).wrapping()),
    )?;
    let buttons = [
-      (Hook::CopyText, "Copy raw message", &source.text),
-      (Hook::CopyJson, "Copy raw JSON", &source.json),
+      (Hook::CopyText, "Copy the text as written", &source.text),
+      (Hook::CopyJson, "Copy the JSON", &source.json),
       (Hook::CopyId, "Copy message ID", &source.id),
    ];
    for (tag, label, copied) in buttons {
@@ -118,13 +95,7 @@ fn copy_buttons(source: &Source) -> Result<Node, Trouble> {
       }
       let button = Node::new(
          tag.into(),
-         &Part::Button(Button {
-            label:    label.to_owned(),
-            icon:     None,
-            look:     ButtonLook::Second,
-            active:   false,
-            disabled: false,
-         }),
+         &Part::from(Button::new(label, ButtonLook::Second)),
       )?;
       row.put(&button, None);
    }
@@ -158,7 +129,7 @@ fn open(source: Source) -> Result<Viewer, Trouble> {
    let root = column(Hook::Page)?;
    root.put(&copy_buttons(&source)?, None);
    root.put(&contents(&source)?, None);
-   let mounted = screen::open_page(&format!("View Raw \u{b7} {}", source.author), &root)?;
+   let mounted = screen::open_page(&format!("Raw message from {}", source.author), &root)?;
    Ok(Viewer {
       _mounted: mounted,
       _root: root,
@@ -185,17 +156,11 @@ struct ViewRaw;
 )]
 impl Plugin for ViewRaw {
    async fn start() -> Result<(), String> {
-      let row = menus::add(Hook::Row, Menu::Message, &Row {
-         face:       Choice {
-            label:  "View raw".to_owned(),
-            icon:   Some(Icon::Named("AngleBrackets".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      })?;
-      ROW.set(Some(row));
+      menus::keep(
+         Hook::Row,
+         Menu::Message,
+         Row::new("View raw", "AngleBrackets"),
+      )?;
       Ok(())
    }
 
@@ -213,13 +178,13 @@ impl Plugin for ViewRaw {
    async fn touched(tag: Hook, event: Touch, _place: Spot) {
       match (tag, event) {
          (Hook::CopyText, Touch::Pressed) => {
-            copy_from_viewer(|source| &source.text, "Copied raw message")
+            copy_from_viewer(|source| &source.text, "The raw message is copied")
          },
          (Hook::CopyJson, Touch::Pressed) => {
-            copy_from_viewer(|source| &source.json, "Copied raw JSON")
+            copy_from_viewer(|source| &source.json, "The raw JSON is copied")
          },
          (Hook::CopyId, Touch::Pressed) => {
-            copy_from_viewer(|source| &source.id, "Copied message ID")
+            copy_from_viewer(|source| &source.id, "The message ID is copied")
          },
          (Hook::Page, Touch::Closed) => VIEWER.set(None),
          _ => {},

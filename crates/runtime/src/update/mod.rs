@@ -1,4 +1,5 @@
 mod catalog;
+mod changes;
 mod channel;
 mod install;
 mod progress;
@@ -13,18 +14,23 @@ pub use self::{
    catalog::{
       Catalog,
       CatalogPlugin,
+      bring_catalog,
       catalog,
-      fetch_catalog,
-      install_item,
-      install_listed,
+      install_by_name,
+      install_from_catalog,
       refresh_catalog,
+   },
+   changes::{
+      ChangedPart,
+      Changes,
+      changes,
    },
    channel::{
       Channel,
-      LoaderUpdates,
+      CoreUpdates,
+      builds_listed_in,
       channel,
-      discord_builds_of,
-      select_channel,
+      choose_channel,
    },
    progress::{
       Slot,
@@ -35,23 +41,23 @@ pub use self::{
    search::{
       apply,
       check_and_update,
-      check_blocking,
-      check_now,
+      core_that_stays,
       found,
-      kept_loader,
       launcher_crcs,
+      look_and_wait,
+      look_right_now,
       test_build,
    },
    site::{
-      DiscordLoader,
+      CoreForDiscord,
       download_core,
-      download_released,
-      download_verified,
+      load_released,
+      load_verified,
    },
    staged::{
-      adopt_staged,
-      discard_staged,
-      stage_plugins,
+      drop_ready,
+      lay_plugins_ready,
+      take_ready,
    },
 };
 use crate::repos::Download;

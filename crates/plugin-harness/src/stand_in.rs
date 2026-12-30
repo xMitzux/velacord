@@ -99,20 +99,24 @@ mod system {
 
    use misstep::{
       Result,
-      bail,
+      ensure,
    };
 
    pub fn open(file: &Path) -> Result<*mut c_void> {
       let name = CString::new(file.as_os_str().as_encoded_bytes())?;
       let library = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-      if library.is_null() {
-         let reason = unsafe { libc::dlerror() };
-         if reason.is_null() {
-            bail!("no reason was given");
-         }
-         bail!("{}", unsafe { CStr::from_ptr(reason) }.to_string_lossy());
-      }
+      ensure!(!library.is_null(), "{}", refusal());
       Ok(library)
+   }
+
+   fn refusal() -> String {
+      let reason = unsafe {
+         libc::dlerror()
+            .as_ref()
+            .map(|reason| CStr::from_ptr(reason))
+      };
+      let reason = reason.unwrap_or(c"nobody said why");
+      reason.to_string_lossy().into_owned()
    }
 
    pub unsafe fn symbol(library: *mut c_void, name: &CStr) -> *mut c_void {

@@ -16,14 +16,14 @@ use serde_json::{
 
 const DISCORD: &str = "https://discord.com/api/v9/gateway";
 const STATUS: &str = "https://discordstatus.com/api/v2/summary.json";
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+const FIRST_DISCORD_MS: u64 = 1_420_070_400_000;
 
 fn sent_ago(ms: u64) -> Message {
    let now = SystemTime::now()
       .duration_since(UNIX_EPOCH)
-      .expect("the clock is after 1970");
+      .expect("the time is later than 1970");
    let now = u64::try_from(now.as_millis()).expect("the time fits");
-   Message::new((now - ms - DISCORD_EPOCH) << 22)
+   Message::new((now - ms - FIRST_DISCORD_MS) << 22)
 }
 
 fn check(app: &App, discord_works: bool, incidents: Value) {

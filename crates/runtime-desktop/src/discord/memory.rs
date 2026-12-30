@@ -4,16 +4,16 @@ use std::{
    slice,
 };
 
-use super::host_allocator;
+use super::allocator_of_discord;
 use crate::{
    detour::function_at,
    gpui,
 };
 
 pub fn block(bytes: usize, align: usize) -> Option<*mut u8> {
-   let block = match host_allocator() {
+   let block = match allocator_of_discord() {
       (Some(alloc), _) => unsafe { alloc(bytes, align) },
-      (None, _) => gpui::host_alloc(bytes, align)?,
+      (None, _) => gpui::discords_alloc(bytes, align)?,
    };
    (!block.is_null()).then_some(block)
 }
@@ -21,7 +21,7 @@ pub fn block(bytes: usize, align: usize) -> Option<*mut u8> {
 pub unsafe fn free(block: *mut u8, bytes: usize, align: usize) {
    if bytes > 0
       && !block.is_null()
-      && let (_, Some(dealloc)) = host_allocator()
+      && let (_, Some(dealloc)) = allocator_of_discord()
    {
       unsafe { dealloc(block, bytes, align) };
    }
@@ -66,7 +66,7 @@ impl VecParts {
          self.len = bytes.len();
          return true;
       }
-      if host_allocator().1.is_none() {
+      if allocator_of_discord().1.is_none() {
          return false;
       }
       let Some(fresh) = Self::copy(bytes) else {
@@ -79,10 +79,10 @@ impl VecParts {
 }
 
 pub const unsafe fn read<'a>(start: *const u8, len: usize) -> &'a [u8] {
-   if len == 0 || start.is_null() {
-      return &[];
+   match (start.is_null(), len) {
+      (true, _) | (_, 0) => &[],
+      _ => unsafe { slice::from_raw_parts(start, len) },
    }
-   unsafe { slice::from_raw_parts(start, len) }
 }
 
 #[derive(Default)]
@@ -90,8 +90,17 @@ pub struct Blocks(Vec<(*mut u8, usize, usize)>);
 
 impl Blocks {
    pub fn take(&mut self, bytes: usize, align: usize) -> Result<*mut u8, String> {
-      let block = block(bytes, align).ok_or("Discord's allocator gave nothing")?;
+      let block = block(bytes, align).ok_or("Discord had no memory left")?;
       self.0.push((block, bytes, align));
+      Ok(block)
+   }
+
+   fn filled(&mut self, head: &[u8], rest: &[u8], align: usize) -> Result<*mut u8, String> {
+      let block = self.take((head.len() + rest.len()).next_multiple_of(align), align)?;
+      unsafe {
+         ptr::copy_nonoverlapping(head.as_ptr(), block, head.len());
+         ptr::copy_nonoverlapping(rest.as_ptr(), block.add(head.len()), rest.len());
+      }
       Ok(block)
    }
 
@@ -99,23 +108,15 @@ impl Blocks {
       if bytes.is_empty() {
          return Ok(ptr::dangling_mut());
       }
-      let block = self.take(bytes.len(), 1)?;
-      unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), block, bytes.len()) };
-      Ok(block)
+      self.filled(&[], bytes, 1)
    }
 
    pub fn shared_text(&mut self, text: &str) -> Result<*mut u8, String> {
-      const COUNTS: usize = 2 * size_of::<usize>();
-      let align = align_of::<usize>();
-      let block = self.take((COUNTS + text.len()).next_multiple_of(align), align)?;
-      unsafe {
-         block.cast::<[usize; 2]>().write_unaligned([1, 1]);
-         ptr::copy_nonoverlapping(text.as_ptr(), block.add(COUNTS), text.len());
-      }
-      Ok(block)
+      let counts = [1_usize.to_ne_bytes(); 2];
+      self.filled(counts.as_flattened(), text.as_bytes(), align_of::<usize>())
    }
 
-   pub fn hand_over(mut self) {
+   pub fn pass_along(mut self) {
       self.0.clear();
    }
 }

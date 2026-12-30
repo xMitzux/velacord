@@ -1,10 +1,7 @@
 use velacord_sdk::{
    Tree,
    app,
-   past::{
-      self,
-      Cell,
-   },
+   past,
    rest,
 };
 
@@ -12,25 +9,6 @@ const SERVERS: &str = "SELECT k, coalesce(json_extract(CAST(v AS TEXT), '$.prope
                        json_extract(CAST(v AS TEXT), '$.name')) FROM guilds";
 const CHANNEL: &str =
    "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
-
-fn text_in(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) if !text.is_empty() => Some(text.clone()),
-      _ => None,
-   }
-}
-
-async fn rows(query: &str, parameters: Vec<String>) -> Vec<Vec<Cell>> {
-   match past::ask(query.to_owned(), parameters).await {
-      Ok(found) => found.rows,
-      Err(err) => {
-         app::note(&format!(
-            "keyword-notify: Discord's saved names could not be read: {err}"
-         ));
-         Vec::new()
-      },
-   }
-}
 
 pub fn name_of_server(server: &Tree) -> Option<String> {
    server
@@ -42,12 +20,12 @@ pub fn name_of_server(server: &Tree) -> Option<String> {
 }
 
 pub async fn saved_servers() -> Vec<(u64, String)> {
-   rows(SERVERS, Vec::new())
+   past::rows(SERVERS, Vec::new())
       .await
       .iter()
       .filter_map(|row| {
-         let id = text_in(row.first())?.parse().ok()?;
-         Some((id, text_in(row.get(1))?))
+         let id = row.number(0)?;
+         Some((id, row.text(1)?))
       })
       .collect()
 }
@@ -76,9 +54,9 @@ pub async fn server_name(guild: u64) -> Option<String> {
    name_of_server(&asked(format!("/guilds/{guild}")).await?)
 }
 
-pub async fn channel_name(channel: u64) -> Option<String> {
-   let saved = rows(CHANNEL, vec![format!("%:{channel:020}")]).await;
-   if let Some(name) = saved.first().and_then(|row| text_in(row.first())) {
+pub async fn name_of_channel(channel: u64) -> Option<String> {
+   let saved = past::rows(CHANNEL, vec![format!("%:{channel:020}")]).await;
+   if let Some(name) = saved.first().and_then(|row| row.text(0)) {
       return Some(name);
    }
    asked(format!("/channels/{channel}")).await?.text("name")

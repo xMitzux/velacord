@@ -10,9 +10,9 @@ use super::{
    Update,
    VERSION,
    begin,
-   catalog::fetch_catalog,
+   catalog::bring_catalog,
    channel::{
-      LoaderUpdates,
+      CoreUpdates,
       channel,
    },
    install::{
@@ -24,7 +24,7 @@ use super::{
    site::{
       self,
       Asset,
-      DiscordLoader,
+      CoreForDiscord,
       Site,
    },
 };
@@ -36,12 +36,12 @@ use crate::{
    wasm,
 };
 
-const CHECKING: &str = "Checking for updates...";
+const CHECKING: &str = "Looking for updates...";
 const UNREACHABLE: &str = "Couldn't reach the update server right now. Velacord tries again later.";
 
 struct Known {
    update:    Option<Update>,
-   kept:      Option<DiscordLoader>,
+   kept:      Option<CoreForDiscord>,
    launchers: BTreeMap<String, u32>,
    shown:     Option<(Option<String>, Vec<String>)>,
 }
@@ -59,7 +59,7 @@ pub fn found() -> Option<Update> {
 }
 
 #[must_use]
-pub fn kept_loader() -> Option<DiscordLoader> {
+pub fn core_that_stays() -> Option<CoreForDiscord> {
    held(&KNOWN).kept.clone()
 }
 
@@ -85,14 +85,14 @@ pub fn test_build() -> bool {
    env::var_os("VELACORD_DEVTOOLS").is_some()
 }
 
-pub fn check_blocking() -> Result<Option<Update>, String> {
+pub fn look_and_wait() -> Result<Option<Update>, String> {
    let site = Site::fetch()?;
-   let build = crate::platform().and_then(<dyn crate::Platform>::discord_build);
+   let build = crate::platform().and_then(<dyn crate::Platform>::build_of_discord);
    let kept = build.and_then(|build| site.discord_loaders.get(&build).cloned());
-   let updates = LoaderUpdates::here();
+   let updates = CoreUpdates::here();
    let is_newer = site::is_newer(&site.loader, channel());
    let offers_loader = is_newer && kept.is_none() && !updates.are_off();
-   let plugins_wait = kept.is_some() || (offers_loader && updates != LoaderUpdates::InApp);
+   let plugins_wait = kept.is_some() || (offers_loader && updates != CoreUpdates::InsideDiscord);
 
    let mut update = Update {
       loader: offers_loader.then(|| site.loader.clone()),
@@ -110,7 +110,7 @@ pub fn check_blocking() -> Result<Option<Update>, String> {
    known.kept = kept;
    known.launchers = site.launcher_crcs;
    drop(known);
-   crate::refresh_settings();
+   crate::redraw_settings();
    Ok(update)
 }
 
@@ -126,7 +126,7 @@ fn find_plugins(update: &mut Update, site: &Site, holds_back: bool) {
       let Some((asset, crc)) = newer_asset(site, &name) else {
          continue;
       };
-      if !(holds_back && needs_newer_loader(&name, &asset)) {
+      if !(holds_back && wants_newer_core(&name, &asset)) {
          update.add(name, crc);
       }
    }
@@ -143,30 +143,26 @@ fn newer_asset(site: &Site, name: &str) -> Option<(Asset, u32)> {
    runs_another.then_some((asset, crc))
 }
 
-fn needs_newer_loader(name: &str, asset: &Asset) -> bool {
-   let code = asset.download();
-   match code.map(|code| wasm::min_velacord(&seal::open(code))) {
-      Ok(min) => {
-         let is_newer = min.as_deref().is_some_and(outdated);
-         if is_newer {
-            log::info!(
-               "{name}'s update needs Velacord {min:?}, held back on this development build"
-            );
+fn wants_newer_core(name: &str, asset: &Asset) -> bool {
+   let why = match asset.download() {
+      Err(error) => format!(": {error}"),
+      Ok(code) => {
+         let min = wasm::min_velacord(&seal::open(code));
+         if !min.as_deref().is_some_and(outdated) {
+            return false;
          }
-         is_newer
+         format!(" needs Velacord {min:?}")
       },
-      Err(error) => {
-         log::info!("{name}'s update: {error}, held back on this development build");
-         true
-      },
-   }
+   };
+   log::info!("updates: {name}{why}, a development build doesn't take it");
+   true
 }
 
 fn check() -> Result<Option<Update>, String> {
-   let update = check_blocking();
+   let update = look_and_wait();
    match &update {
-      Ok(None) => log::info!("up to date ({VERSION})"),
-      Err(error) => log::info!("update check: {error}"),
+      Ok(None) => log::info!("nothing newer than {VERSION}"),
+      Err(error) => log::info!("trouble with looking for updates: {error}"),
       Ok(Some(_)) => {},
    }
    update
@@ -180,7 +176,7 @@ fn announce(update: &Update) {
       log::info!("update available, not shown on this test build: {loader:?}");
       return;
    }
-   log::info!("update available: loader {loader:?}, plugins {plugins:?}");
+   log::info!("updates: loader {loader:?} and plugins {plugins:?}");
    if let Some(platform) = crate::platform() {
       platform.notify(Notice::UpdateAvailable(update));
    }
@@ -199,46 +195,52 @@ fn end(slot: Slot, message: &str) {
    crate::toast(message);
 }
 
-pub fn check_now() {
-   fetch_catalog();
+fn start(what: &str, busy: &str, work: impl FnOnce(Slot) + Send + 'static) {
+   if let Some(slot) = begin(CHECKING) {
+      thread::spawn(|| work(slot));
+   } else {
+      log::info!("updates: {what} is busy already");
+      crate::toast(busy);
+   }
+}
+
+pub fn look_right_now() {
+   bring_catalog();
    if test_build() {
       crate::toast("This is a test build, so updates are off");
       return;
    }
-   let Some(slot) = begin(CHECKING) else {
-      log::info!("update check: already running");
-      crate::toast("Update check already in progress...");
-      return;
-   };
-   thread::spawn(move || {
-      match check() {
-         Ok(Some(update)) => {
+   start(
+      "check",
+      "Velacord is looking for updates already...",
+      |slot| {
+         let Ok(update) = check() else {
+            return end(slot, UNREACHABLE);
+         };
+         if let Some(update) = update {
             drop(slot);
-            announce(&update);
-         },
-         Ok(None) => {
-            let note = LoaderUpdates::here().development_note();
-            let (line, toast) = up_to_date(note.as_deref());
-            slot.finish(Some(line));
-            crate::toast(toast);
-         },
-         Err(_) => end(slot, UNREACHABLE),
-      }
-   });
+            return announce(&update);
+         }
+         let note = CoreUpdates::here().note_for_developers();
+         let (line, toast) = up_to_date(note.as_deref());
+         slot.finish(Some(line));
+         crate::toast(toast);
+      },
+   );
 }
 
 fn up_to_date(note: Option<&str>) -> (String, &'static str) {
    note.map_or_else(
       || {
          (
-            format!("Velacord {VERSION} is up to date."),
-            "Velacord is up to date",
+            format!("You have the newest Velacord, {VERSION}."),
+            "You have the newest Velacord",
          )
       },
       |note| {
          (
-            format!("{note}. Plugins are up to date."),
-            "Plugins are up to date",
+            format!("{note}. Your plugins are the newest ones."),
+            "Your plugins are the newest ones",
          )
       },
    )
@@ -251,34 +253,29 @@ pub fn apply() {
       );
       return;
    }
-   let Some(slot) = begin(CHECKING) else {
-      log::info!("update apply: already running");
-      crate::toast("Update already in progress...");
-      return;
-   };
-   thread::spawn(move || {
-      let update = check_blocking().unwrap_or_else(|error| {
-         log::info!("update apply: {error}, using the last check");
+   start("apply", "Velacord is updating already...", |slot| {
+      let update = look_and_wait().unwrap_or_else(|error| {
+         log::info!("updates: {error}, so what was found before is used");
          found()
       });
       match &update {
-         Some(update) => apply_found(slot, update),
+         Some(update) => install_found(slot, update),
          None => {
-            log::info!("update apply: up to date ({VERSION})");
+            log::info!("updates: nothing newer than {VERSION} to install");
             drop(slot);
-            crate::toast("Velacord is up to date");
+            crate::toast("You have the newest Velacord");
          },
       }
    });
 }
 
-fn apply_found(slot: Slot, update: &Update) {
+fn install_found(slot: Slot, update: &Update) {
    if let Some((version, platform)) = update.loader.as_ref().zip(crate::platform()) {
-      if platform.loader_updates() == LoaderUpdates::InApp {
-         platform.update_loader(slot, version, update);
+      if platform.core_updates() == CoreUpdates::InsideDiscord {
+         platform.renew_core(slot, version, update);
       } else {
-         let hint = platform.loader_update_hint();
-         end(slot, &format!("Velacord {version} is available, {hint}."));
+         let hint = platform.hint_on_core_update();
+         end(slot, &format!("There's a new Velacord, {version}: {hint}."));
       }
       return;
    }
@@ -301,7 +298,8 @@ fn in_words(report: &Report) -> (Option<String>, Option<String>) {
    let failed = names(&report.failed)
       .map(|names| format!("Couldn't update {names} right now. Velacord tries again later."));
    let declined = names(&report.declined);
-   let declined = declined.map(|names| format!("Kept the current {names}, Update asks again"));
+   let declined =
+      declined.map(|names| format!("{names} stayed as before, the next update asks you again"));
    (failed, declined)
 }
 
@@ -310,7 +308,7 @@ pub fn check_and_update() {
       return;
    }
    let Some(slot) = begin(CHECKING) else {
-      log::info!("update check: already running");
+      log::info!("updates: a check is busy already");
       return;
    };
    let Ok(Some(update)) = check() else {
@@ -372,7 +370,7 @@ mod tests {
       assert_eq!(failed.as_deref(), Some(expected));
       assert_eq!(
          declined.as_deref(),
-         Some("Kept the current c, Update asks again")
+         Some("c stayed as before, the next update asks you again")
       );
       assert_eq!(in_words(&Report::default()), (None, None));
       assert_eq!(plugins_in_words(1), "1 plugin");

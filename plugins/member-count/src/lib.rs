@@ -1,14 +1,10 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Tree,
    app,
+   marks,
    marks::{
-      self,
-      Art,
       Drawing,
       Marker,
       Piece,
@@ -82,8 +78,8 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::empty());
+velacord_sdk::memory! {
+   STATE: State = State::empty();
 }
 
 fn separator_for(locale: &str) -> char {
@@ -182,23 +178,13 @@ async fn load() {
 }
 
 fn icon(svg: &str, color: u32, fallback: &str) -> Piece {
-   Piece {
-      text:    fallback.to_owned(),
-      color:   Some(color),
-      symbols: vec![Symbol {
-         art:   Art::Still(svg.to_owned()),
-         color: Some(color),
-         link:  None,
-      }],
-   }
+   Piece::words(fallback)
+      .tinted(color)
+      .with([Symbol::svg(svg, color)])
 }
 
 fn number(count: u64, separator: char) -> Piece {
-   Piece {
-      text:    grouped(count, separator),
-      color:   Some(GREY),
-      symbols: Vec::new(),
-   }
+   Piece::words(grouped(count, separator)).tinted(GREY)
 }
 
 struct MemberCount;
@@ -226,15 +212,12 @@ impl Plugin for MemberCount {
          }
          let population = state.servers.get(&server)?;
          let separator = state.separator.unwrap_or(COMMA);
-         Some(Drawing {
-            pieces: vec![
-               icon(DOT, GREEN, ""),
-               number(population.online, separator),
-               icon(RING, GREY, "  "),
-               number(population.members, separator),
-            ],
-            wash:   None,
-         })
+         Some(Drawing::row([
+            icon(DOT, GREEN, ""),
+            number(population.online, separator),
+            icon(RING, GREY, "  "),
+            number(population.members, separator),
+         ]))
       })
    }
 

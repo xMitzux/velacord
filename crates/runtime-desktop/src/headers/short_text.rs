@@ -85,7 +85,7 @@ impl Kept {
 #[cfg(test)]
 mod tests {
    use super::*;
-   use crate::host::text_at;
+   use crate::host::words_at;
 
    fn read(text: &ShortText) -> &str {
       let word = |at: usize| usize::from_ne_bytes(text.0.as_chunks().0[at]);
@@ -93,7 +93,7 @@ mod tests {
          ShortText::BORROWED => {
             assert_eq!(word(0), usize::from(ShortText::BORROWED));
             let start = std::ptr::with_exposed_provenance(word(1));
-            unsafe { text_at(start, word(2)) }.unwrap()
+            unsafe { words_at(start, word(2)) }.unwrap()
          },
          len => str::from_utf8(&text.0[1..=usize::from(len)]).unwrap(),
       }

@@ -22,29 +22,29 @@ use crate::{
    pick::Pick,
 };
 
-pub const MARK_SIZE: usize = 32;
-pub const MARK_VALUE: usize = 24;
-pub const MARK_LABEL: usize = 0;
+pub const MARK_EDGE: usize = 32;
+pub const VALUE_OF_MARK: usize = 24;
+pub const LABEL_OF_MARK: usize = 0;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Slider {
    pub element:   Element,
-   pub state:     SliderState,
+   pub state:     SliderParts,
    pub marks:     usize,
    pub percent:   usize,
    pub no_bubble: usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct SliderState {
+pub struct SliderParts {
    pub make:   usize,
-   pub places: StateLayout,
+   pub places: ShapeOfState,
 }
 
 #[derive(
    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
-pub struct StateLayout {
+pub struct ShapeOfState {
    pub kind:  usize,
    pub value: usize,
    pub least: usize,
@@ -87,7 +87,7 @@ pub fn slider(ix: &CodeMap<'_>) -> Found<Option<Slider>> {
          finish,
          bytes,
       },
-      state:     state_new(ix)?,
+      state:     makes_state(ix)?,
       marks:     filled.marks,
       percent:   filled.percent,
       no_bubble: filled.no_bubble,
@@ -112,7 +112,7 @@ fn made_on(ix: &CodeMap<'_>, anchor: &[u8]) -> Found<Option<Vec<usize>>> {
    match news.is_empty() {
       false => Ok(Some(news)),
       true if inlined => Ok(None),
-      true if texts.is_empty() => Err("the text is gone".to_owned()),
+      true if texts.is_empty() => Err("there's no text any more".to_owned()),
       true => Err("no page makes a Slider".to_owned()),
    }
 }
@@ -125,17 +125,17 @@ struct Filled {
 
 impl Filled {
    fn by(ix: &CodeMap<'_>, new: usize, size: usize) -> Found<Self> {
-      const MARK_ALIGN: u64 = 8;
+      const ALIGN_OF_MARK: u64 = 8;
       const FLAGS: usize = 7;
       let built = Built::by(ix, new)?;
       let filled = built.extent(8)?;
       if filled > size {
          return Err(format!(
-            "Slider::new fills {filled:#x} of a {size:#x}-byte Slider"
+            "only {filled:#x} of {size:#x} bytes are filled by Slider::new"
          ));
       }
-      let marks = built.empty_vec(MARK_ALIGN);
-      let marks = marks.or_else(|_| built.dangling_vec(MARK_ALIGN).single("Vec of a Slider"))?;
+      let marks = built.vec_without_items(ALIGN_OF_MARK);
+      let marks = marks.or_else(|_| built.dangling_vec(ALIGN_OF_MARK).single("Vec of a Slider"))?;
       let percent = built.with(1, 1).single("true flag of a Slider")?;
       let no_bubble = percent
          .checked_sub(FLAGS)
@@ -152,7 +152,7 @@ impl Filled {
       let mut flags = no_bubble..percent;
       if !flags.all(|at| zeroes.iter().any(|zeroes| zeroes.contains(&at))) {
          return Err(format!(
-            "Slider::new doesn't clear the flags before {percent:#x}"
+            "the flags ahead of {percent:#x} aren't cleared in Slider::new"
          ));
       }
       Ok(Self {
@@ -163,26 +163,26 @@ impl Filled {
    }
 }
 
-fn state_new(ix: &CodeMap<'_>) -> Found<SliderState> {
+fn makes_state(ix: &CodeMap<'_>) -> Found<SliderParts> {
    const REACH: usize = 48;
    let texts = ix.text(b"::SliderState").into_iter();
-   let holders = texts.flat_map(|text| ix.flat_loaders(text.saturating_sub(REACH)..text + 1));
+   let holders = texts.flat_map(|text| ix.plain_loaders(text.saturating_sub(REACH)..text + 1));
    let holders = ix.funcs(holders.map(|func| func.start).collect::<Vec<_>>());
    let news = holders.iter().flat_map(Func::calls).settled();
    let news = news.into_iter().filter_map(|new| ix.func(new).ok());
    let found = news.filter_map(|new| Some((new.size(), new.start, creates_state(ix, &new)?)));
    let found = found.settled();
-   let &(_, make, places) = found.first().ok_or("cx.new(SliderState::new) not found")?;
+   let &(_, make, places) = found.first().ok_or("nothing makes a SliderState::new")?;
    let agree = found
       .iter()
       .all(|(.., other)| (other.least, other.step) == (places.least, places.step));
    if agree {
-      return Ok(SliderState { make, places });
+      return Ok(SliderParts { make, places });
    }
-   Err("the SliderState::new calls disagree on its layout".to_owned())
+   Err("SliderState::new is laid out in more than one way".to_owned())
 }
 
-fn creates_state(ix: &CodeMap<'_>, new: &Func<'_>) -> Option<StateLayout> {
+fn creates_state(ix: &CodeMap<'_>, new: &Func<'_>) -> Option<ShapeOfState> {
    const MOST: usize = 0x400;
    const HEAD: usize = 24;
    let [app, value, unused] = [
@@ -193,12 +193,12 @@ fn creates_state(ix: &CodeMap<'_>, new: &Func<'_>) -> Option<StateLayout> {
    if new.size() > MOST {
       return None;
    }
-   let steps = new.flat_steps();
+   let steps = new.plain_steps();
    let fits = fields::bumps(ix, &steps[..steps.len().min(HEAD)], app)
       && reads_once(ix, &steps, value)
       && ignores(ix, &steps, unused);
    let mut callees = new.calls().into_iter().filter(|_| fits);
-   callees.find_map(|callee| state_layout(ix, callee))
+   callees.find_map(|callee| shape_of_state(ix, callee))
 }
 
 fn ignores(ix: &CodeMap<'_>, steps: &[Step], reg: Reg) -> bool {
@@ -308,7 +308,7 @@ fn floats(ix: &CodeMap<'_>, step: &Step) -> Vec<Place> {
    }
 }
 
-fn state_layout(ix: &CodeMap<'_>, func: usize) -> Option<StateLayout> {
+fn shape_of_state(ix: &CodeMap<'_>, func: usize) -> Option<ShapeOfState> {
    const ONE: u64 = 1.0_f32.to_bits() as u64;
    let built = Built::by(ix, func).ok()?;
    let slot = ix.isa.slot()?;
@@ -325,7 +325,7 @@ fn state_layout(ix: &CodeMap<'_>, func: usize) -> Option<StateLayout> {
       .with(4, 0)
       .filter(|tag| tag + 12 <= min && word(tag + 4));
    let tag = tags.min().filter(|_| word(min) && word(max))?;
-   Some(StateLayout {
+   Some(ShapeOfState {
       kind: tag,
       value: tag + 4,
       least: min,

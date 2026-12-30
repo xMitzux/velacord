@@ -1,84 +1,43 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
-};
-
 use velacord_sdk::{
-   app,
+   Hold,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    marks::{
-      self,
-      Art,
       Drawing,
-      Marker,
+      Notes,
       Piece,
       Place,
       Symbol,
    },
    past,
+   wording,
 };
 
-const KEPT: usize = 4096;
 const MOST_SWATCHES: usize = 8;
 const SWATCH: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5"/></svg>"#;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "showCode",
-      title = "Show the code next to each swatch",
-      about = "When off, only the colored squares show",
-      usual = true
-   )]
-   show_code: bool,
-   #[option(
-      key = "shortHex",
-      title = "Short codes like #f0a",
-      about = "Also show three digit color codes. These sometimes match other things, like issue numbers",
-      usual = false
-   )]
-   short_hex: bool,
+velacord_sdk::options! {
+   show_code = switch(on),
+      "Show the code next to each swatch",
+      "When off, only the colored squares show";
+
+   short_hex = switch(off),
+      "Short codes like #f0a",
+      "Also show three digit color codes. These sometimes match other things, like issue numbers";
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Swatch {
    code: String,
    argb: u32,
 }
 
-#[derive(Default)]
-struct State {
-   found:     HashMap<u64, Vec<Swatch>>,
-   order:     VecDeque<u64>,
-   pending:   HashSet<u64>,
-   decorator: Option<Marker>,
-   updates:   Option<Listener>,
-}
-
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn hex_value(text: &str) -> Option<u32> {
-   let expanded = if text.len() == 3 {
-      text
-         .chars()
-         .flat_map(|letter| [letter, letter])
-         .collect::<String>()
-   } else {
-      text.to_owned()
-   };
-   u32::from_str_radix(&expanded, 16).ok()
+velacord_sdk::memory! {
+   SWATCHES: Notes<Vec<Swatch>>;
 }
 
 fn hsl_to_rgb(hue: f64, saturation: f64, lightness: f64) -> u32 {
@@ -160,7 +119,7 @@ fn swatches_in(content: &str, short_hex: bool) -> Vec<Swatch> {
             && digits.bytes().any(|byte| byte.is_ascii_alphabetic());
          if all_hex
             && (run == 6 || short_ok)
-            && let Some(rgb) = hex_value(digits)
+            && let Some(rgb) = wording::hex_color(digits)
          {
             push(format!("#{digits}"), rgb);
          }
@@ -194,31 +153,9 @@ fn swatches_in(content: &str, short_hex: bool) -> Vec<Swatch> {
    found
 }
 
-fn remember(id: u64, swatches: Vec<Swatch>) {
-   STATE.with_borrow_mut(|state| {
-      state.pending.remove(&id);
-      if state.found.insert(id, swatches).is_none() {
-         state.order.push_back(id);
-      }
-      while state.order.len() > KEPT {
-         if let Some(old) = state.order.pop_front() {
-            state.found.remove(&old);
-         }
-      }
-      if let Some(decorator) = state.decorator.as_ref() {
-         decorator.refresh(Some(id));
-      }
-   });
-}
-
-fn forget_all() {
-   STATE.with_borrow_mut(|state| {
-      state.found.clear();
-      state.order.clear();
-      if let Some(decorator) = state.decorator.as_ref() {
-         decorator.refresh(None);
-      }
-   });
+fn note(id: u64, content: &str) {
+   let swatches = swatches_in(content, Options::load().short_hex);
+   SWATCHES.with_borrow_mut(|notes| notes.set(id, (!swatches.is_empty()).then_some(swatches)));
 }
 
 struct MessageColors;
@@ -232,69 +169,40 @@ struct MessageColors;
 )]
 impl Plugin for MessageColors {
    async fn start() -> Result<(), String> {
-      let decorator =
-         marks::add(0u32, Place::MessageContent, 0).map_err(|err| err.name().to_owned())?;
-      let updates = events::listen(0u32, Event::MessageUpdate, Only::ALL)
-         .map_err(|err| format!("no message updates: {err:?}"))?;
-      STATE.with_borrow_mut(|state| {
-         state.decorator = Some(decorator);
-         state.updates = Some(updates);
-      });
+      SWATCHES.with_borrow_mut(|notes| notes.draws_at(0u32, Place::MessageContent, 0))?;
+      events::listen(0u32, Event::MessageUpdate, Only::ALL).needed("no message updates")?;
       Ok(())
    }
 
-   async fn heard(_tag: u32, payload: &Heard) {
-      let (Some(id), Some(content)) = (payload.id("id"), payload.content()) else {
-         return;
-      };
-      remember(id, swatches_in(&content, Options::load().short_hex));
+   async fn heard(_tag: u32, message: &Heard) {
+      if let (Some(id), Some(content)) = (message.id("id"), message.content()) {
+         note(id, &content);
+      }
    }
 
    fn draw(_tag: u32, id: u64) -> Option<Drawing> {
-      let known = STATE.with_borrow(|state| state.found.get(&id).cloned());
-      let Some(swatches) = known else {
-         if STATE.with_borrow_mut(|state| state.pending.insert(id)) {
-            app::later(0u32, id);
-         }
-         return None;
-      };
-      if swatches.is_empty() {
-         return None;
-      }
-      let show_code = Options::load().show_code;
-      let mut pieces = Vec::new();
-      for swatch in swatches {
-         pieces.push(Piece {
-            text:    String::new(),
-            color:   None,
-            symbols: vec![Symbol {
-               art:   Art::Still(SWATCH.to_owned()),
-               color: Some(swatch.argb),
-               link:  None,
-            }],
-         });
-         pieces.push(Piece {
-            text:    if show_code {
-               format!(" {}   ", swatch.code)
-            } else {
-               " ".to_owned()
-            },
-            color:   None,
-            symbols: Vec::new(),
-         });
-      }
-      Some(Drawing { pieces, wash: None })
+      let swatches = SWATCHES.with_borrow_mut(|notes| notes.of(id, 0u32).cloned())?;
+      let with_code = Options::load().show_code;
+      Some(Drawing::row(swatches.into_iter().flat_map(|swatch| {
+         let behind = if with_code {
+            format!(" {}   ", swatch.code)
+         } else {
+            " ".to_owned()
+         };
+         [
+            Piece::icons([Symbol::svg(SWATCH, swatch.argb)]),
+            Piece::words(behind),
+         ]
+      })))
    }
 
    async fn later(_tag: u32, id: u64) {
-      let content = past::message(id)
-         .await
-         .and_then(|message| message.content())
-         .unwrap_or_default();
-      remember(id, swatches_in(&content, Options::load().short_hex));
+      let message = past::message(id).await;
+      let content = message.and_then(|message| message.content());
+      note(id, &content.unwrap_or_default());
    }
 
    async fn changed(_key: OptionsKey, _options: Options) {
-      forget_all();
+      SWATCHES.with_borrow_mut(Notes::start_over);
    }
 }

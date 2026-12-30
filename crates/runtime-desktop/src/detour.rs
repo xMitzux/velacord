@@ -1,3 +1,11 @@
+#[cfg(any(windows, target_os = "linux"))]
+use std::{
+   ffi::c_void,
+   sync::atomic::{
+      AtomicPtr,
+      Ordering,
+   },
+};
 use std::{
    mem,
    panic::{
@@ -11,11 +19,11 @@ use phoenix_hook::{
    Error,
    image::{
       Image,
-      swap_words,
+      exchange_words,
    },
 };
 
-pub const X86_CODE: bool = cfg!(target_arch = "x86_64");
+pub const X86_STUB: bool = cfg!(target_arch = "x86_64");
 
 pub fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
    panic::catch_unwind(AssertUnwindSafe(work)).ok()
@@ -31,6 +39,11 @@ pub const fn address_of<F: Copy>(function: F) -> usize {
    unsafe { mem::transmute_copy(&function) }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub fn function_in<F: Copy>(place: &AtomicPtr<c_void>) -> F {
+   function_at(place.load(Ordering::Acquire).expose_provenance())
+}
+
 unsafe fn through_pointer(
    image: &Image<'static>,
    target: usize,
@@ -40,7 +53,7 @@ unsafe fn through_pointer(
    return unsafe { image.hook_wide_return(target, detour, None) };
    #[cfg(not(arm64_desktop))]
    unsafe {
-      image.hook_entry(target, detour)
+      image.redirect_entry(target, detour)
    }
 }
 
@@ -68,6 +81,10 @@ impl<F: Copy> Original<F> {
       *self.0.wait()
    }
 
+   pub fn point_at(&self, address: usize) {
+      self.0.get_or_init(|| function_at(address));
+   }
+
    pub unsafe fn at_entry(
       &self,
       image: &Image<'static>,
@@ -76,7 +93,7 @@ impl<F: Copy> Original<F> {
       what: &str,
    ) -> bool {
       self.keep(
-         unsafe { image.hook_entry(target, address_of(detour)) },
+         unsafe { image.redirect_entry(target, address_of(detour)) },
          what,
       )
    }
@@ -89,7 +106,7 @@ impl<F: Copy> Original<F> {
       what: &str,
    ) -> bool {
       self.keep(
-         unsafe { image.hook_call(site, &[], address_of(detour)) },
+         unsafe { image.redirect_call(site, &[], address_of(detour)) },
          what,
       )
    }
@@ -104,7 +121,7 @@ impl<F: Copy> Original<F> {
       what: &str,
    ) -> bool {
       self.keep(
-         unsafe { image.hook_call(site, island, address_of(detour)) },
+         unsafe { image.redirect_call(site, island, address_of(detour)) },
          what,
       )
    }
@@ -146,13 +163,13 @@ impl<F: Copy> Original<F> {
       what: &str,
    ) -> bool {
       self.keep(
-         unsafe { image.hook_sret_entry_full(target, address_of(detour)) },
+         unsafe { image.redirect_sret_entry(target, address_of(detour)) },
          what,
       )
    }
 
    pub unsafe fn at_slot(&self, slot: usize, detour: F, what: &str) -> bool {
-      let replaced = unsafe { swap_words(&[(slot, address_of(detour))]) };
+      let replaced = unsafe { exchange_words(&[(slot, address_of(detour))]) };
       self.keep(replaced.map(|before| before[0]), what)
    }
 
@@ -170,44 +187,11 @@ impl<F: Copy> Original<F> {
    }
 }
 
-pub fn reported<F: Copy>(hooked: Result<usize, Error>, what: &str) -> Option<F> {
-   let original = Original::new();
-   original.keep(hooked, what);
-   original.known()
-}
-
-pub unsafe fn hook<F: Copy>(
-   image: &Image<'static>,
-   entry: usize,
-   ours: usize,
-   what: &str,
-) -> Option<F> {
-   reported(unsafe { image.hook_entry(entry, ours) }, what)
-}
-
-pub unsafe fn hook_call<F: Copy>(
-   image: &Image<'static>,
-   site: usize,
-   detour: usize,
-   what: &str,
-) -> Option<F> {
-   reported(unsafe { image.hook_call(site, &[], detour) }, what)
-}
-
-pub unsafe fn hook_sret<F: Copy>(
-   image: &Image<'static>,
-   entry: usize,
-   ours: usize,
-   what: &str,
-) -> Option<F> {
-   reported(unsafe { through_pointer(image, entry, ours) }, what)
-}
-
-pub fn sret_wrap(address: usize) -> Result<usize, &'static str> {
-   if X86_CODE {
+pub fn with_result_place(address: usize) -> Result<usize, &'static str> {
+   if X86_STUB {
       return Ok(address);
    }
-   phoenix_hook::image::sret_caller(address).ok_or("no memory for sret caller thunk")
+   phoenix_hook::image::calls_by_place(address).ok_or("a return bridge got no memory")
 }
 
 #[cfg(test)]

@@ -1,19 +1,14 @@
 use std::{
    collections::HashSet,
-   panic,
    sync::{
       LazyLock,
       Mutex,
       OnceLock,
-      PoisonError,
-      atomic::{
-         AtomicBool,
-         AtomicU64,
-         Ordering,
-      },
    },
-   thread,
-   time::Instant,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -22,159 +17,130 @@ use phoenix_sigs::locate::hover_delete::{
    HoverDelete,
 };
 
-type BarFn = unsafe extern "C" fn(u64, *const *mut u8) -> *mut u8;
-type AskFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+use crate::{
+   detour::{
+      Original,
+      guarded,
+   },
+   located::{
+      self,
+      LazyMap,
+      OrWarn,
+   },
+   switches::{
+      Flag,
+      locked,
+   },
+   threads,
+};
 
-const MENU_FRESH_MS: u64 = 1000;
+type BarCall = unsafe extern "C" fn(u64, *const *mut u8) -> *mut u8;
+type AskCall = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+
+const MENU_FRESH: Duration = Duration::from_secs(1);
 const RECENT_KEPT: usize = 4;
 
 static FOUND: OnceLock<HoverDelete> = OnceLock::new();
-static BAR: OnceLock<BarFn> = OnceLock::new();
-static READY: AtomicBool = AtomicBool::new(false);
-static ON: AtomicBool = AtomicBool::new(false);
-static ASK: OnceLock<AskFn> = OnceLock::new();
-static SKIP_ASK: AtomicBool = AtomicBool::new(false);
-static RECENT: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-static MENU_ID: AtomicU64 = AtomicU64::new(0);
-static MENU_AT: AtomicU64 = AtomicU64::new(0);
-static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-static IN_FLIGHT: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static BAR: Original<BarCall> = Original::new();
+static ASK: Original<AskCall> = Original::new();
+static ON: Flag = Flag::off();
+static SEEN: Mutex<Seen> = Mutex::new(Seen {
+   trash: Vec::new(),
+   menu:  None,
+});
+static BEING_SENT: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::get("hover_delete::hover_delete", || {
+struct Seen {
+   trash: Vec<(u64, Instant)>,
+   menu:  Option<(u64, Instant)>,
+}
+
+impl Seen {
+   fn trash_shown(&mut self, message: u64) {
+      self.trash.retain(|&(seen, _)| seen != message);
+      if self.trash.len() == RECENT_KEPT {
+         self.trash.remove(0);
+      }
+      self.trash.push((message, Instant::now()));
+   }
+
+   fn came_from_trash(&self, message: u64) -> bool {
+      let shown = self.trash.iter().find(|&&(seen, _)| seen == message);
+      shown.is_some_and(|&(_, shown_at)| {
+         self.menu.is_none_or(|(menu, opened)| {
+            menu != message || (opened < shown_at && opened.elapsed() > MENU_FRESH)
+         })
+      })
+   }
+}
+
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::get("hover_delete::hover_delete", || {
       hover_delete::hover_delete(ix)
-   }) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("hover delete: {err}");
-         return;
-      },
-   };
-   let _ = FOUND.set(found);
-   let bar_detour = bar_detour as *const () as usize;
-   let Some(bar) = (unsafe {
-      crate::detour::hook_call::<BarFn>(image, found.bar_call, bar_detour, "hover bar")
-   }) else {
+   });
+   let Some(found) = found.or_warn("hover delete", "") else {
       return;
    };
-   let _ = BAR.set(bar);
-   READY.store(true, Ordering::Release);
-   install_ask(image, ix);
-   log::info!("hover delete: hooked the bar @ {:#x}", found.bar_call);
+   FOUND.get_or_init(|| found);
+   if unsafe { BAR.at_call(image, found.bar_call, bar, "hover bar") } {
+      install_ask(image, ix);
+      log::info!("hover delete: hooked the bar @ {:#x}", found.bar_call);
+   }
+}
+
+fn install_ask(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::get("hover_delete::delete_ask", || hover_delete::delete_ask(ix));
+   if let Some(found) = found.or_warn("hover delete", "the trash button asks first")
+      && unsafe { ASK.at_entry(image, found.ask, ask, "delete question") }
+   {
+      log::info!(
+         "hover delete: hooked the delete question @ {:#x}",
+         found.ask
+      );
+   }
 }
 
 pub fn enable(on: bool) {
-   ON.store(on, Ordering::Release);
+   ON.turn(on);
    if !on {
-      RECENT
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .clear();
+      locked(&SEEN).trash.clear();
    }
 }
 
 pub fn ready() -> bool {
-   READY.load(Ordering::Acquire)
-}
-
-unsafe extern "C" fn bar_detour(kind: u64, parts: *const *mut u8) -> *mut u8 {
-   let orig = *BAR.wait();
-   if let Some(found) = FOUND
-      .get()
-      .filter(|_| ON.load(Ordering::Acquire) && !parts.is_null())
-   {
-      let props = unsafe { parts.read() };
-      if !props.is_null() {
-         let shown = panic::catch_unwind(|| unsafe { show(found, props) }).unwrap_or(false);
-         if shown {
-            note_shown(unsafe { props.add(found.message).cast::<u64>().read_unaligned() });
-         }
-      }
-   }
-   unsafe { orig(kind, parts) }
-}
-
-unsafe fn show(found: &HoverDelete, props: *mut u8) -> bool {
-   if unsafe { props.add(found.can_delete).read() } == 0 {
-      return false;
-   }
-   if unsafe { props.add(found.delete).read() } != 0 {
-      return false;
-   }
-   unsafe { props.add(found.delete).write(1) };
-   true
-}
-
-fn note_shown(id: u64) {
-   let now = millis();
-   let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(at) = recent.iter().position(|&(seen, _)| seen == id) {
-      recent.remove(at);
-   } else if recent.len() >= RECENT_KEPT {
-      recent.remove(0);
-   }
-   recent.push((id, now));
-}
-
-fn millis() -> u64 {
-   u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-pub fn menu_opened(message: u64) {
-   if message == 0 || !ON.load(Ordering::Acquire) {
-      return;
-   }
-   MENU_ID.store(message, Ordering::Release);
-   MENU_AT.store(millis(), Ordering::Release);
+   BAR.is_hooked()
 }
 
 pub fn watching() -> bool {
-   ON.load(Ordering::Acquire) && SKIP_ASK.load(Ordering::Acquire)
+   ON.is_on() && ASK.is_hooked()
 }
 
-fn from_trash(message: u64) -> bool {
-   if !SKIP_ASK.load(Ordering::Acquire) || !ON.load(Ordering::Acquire) {
-      return false;
+pub fn menu_opened(message: u64) {
+   if message != 0 && ON.is_on() {
+      locked(&SEEN).menu = Some((message, Instant::now()));
    }
-   let shown_at = RECENT
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .iter()
-      .find(|&&(seen, _)| seen == message)
-      .map(|&(_, at)| at);
-   let Some(shown_at) = shown_at else {
-      return false;
-   };
-   if MENU_ID.load(Ordering::Acquire) != message {
-      return true;
+}
+
+unsafe extern "C" fn bar(kind: u64, parts: *const *mut u8) -> *mut u8 {
+   if let Some(found) = FOUND.get().filter(|_| ON.is_on() && !parts.is_null()) {
+      let props = unsafe { parts.read() };
+      if !props.is_null() {
+         guarded(|| unsafe { offer_trash(found, props) });
+      }
    }
-   let menu_at = MENU_AT.load(Ordering::Acquire);
-   millis().saturating_sub(menu_at) > MENU_FRESH_MS && menu_at < shown_at
+   unsafe { BAR.function()(kind, parts) }
 }
 
-fn install_ask(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
-   let found =
-      match crate::located::get("hover_delete::delete_ask", || hover_delete::delete_ask(ix)) {
-         Ok(found) => found,
-         Err(err) => {
-            log::warn!("hover delete: {err}, the trash button asks first");
-            return;
-         },
-      };
-   let detour = ask_detour as *const () as usize;
-   let Some(ask) = (unsafe { crate::hook::<AskFn>(image, found.ask, detour, "delete question") })
-   else {
-      return;
-   };
-   let _ = ASK.set(ask);
-   SKIP_ASK.store(true, Ordering::Release);
-   log::info!(
-      "hover delete: hooked the delete question @ {:#x}",
-      found.ask
-   );
+unsafe fn offer_trash(found: &HoverDelete, props: *mut u8) {
+   let delete = unsafe { props.add(found.delete) };
+   if unsafe { props.add(found.can_delete).read() != 0 && delete.read() == 0 } {
+      unsafe { delete.write(1) };
+      let message = unsafe { props.add(found.message).cast::<u64>().read_unaligned() };
+      locked(&SEEN).trash_shown(message);
+   }
 }
 
-unsafe extern "C" fn ask_detour(
+unsafe extern "C" fn ask(
    pane: u64,
    channel: u64,
    message: u64,
@@ -184,59 +150,85 @@ unsafe extern "C" fn ask_detour(
    seventh: u64,
    eighth: u64,
 ) -> u64 {
-   let orig = *ASK.wait();
-   let skip = panic::catch_unwind(|| from_trash(message)).unwrap_or(false);
-   if !skip {
-      return unsafe {
-         orig(
-            pane, channel, message, fourth, fifth, sixth, seventh, eighth,
-         )
-      };
+   if guarded(|| watching() && locked(&SEEN).came_from_trash(message)) == Some(true) {
+      delete_now(channel, message);
+      return 0;
    }
-   delete_now(channel, message);
-   0
+   let ask = ASK.function();
+   unsafe {
+      ask(
+         pane, channel, message, fourth, fifth, sixth, seventh, eighth,
+      )
+   }
 }
 
 fn delete_now(channel: u64, message: u64) {
-   if !IN_FLIGHT
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .insert(message)
-   {
+   if !locked(&BEING_SENT).insert(message) {
       return;
    }
-   let spawned = thread::Builder::new()
-      .name("velacord-quick-delete".to_owned())
-      .spawn(move || {
-         let result = send_delete(channel, message);
-         IN_FLIGHT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&message);
-         if let Err(reason) = result {
-            log::warn!("hover delete: {reason}");
-            phoenix_runtime::toast(&format!("Delete failed: {reason}"));
-         }
-      });
-   if let Err(err) = spawned {
-      IN_FLIGHT
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .remove(&message);
+   let started = threads::spawn("velacord-quick-delete", move || {
+      let deleted = send_delete(channel, message);
+      locked(&BEING_SENT).remove(&message);
+      if let Some(reason) = deleted.err() {
+         log::warn!("hover delete: {reason}");
+         phoenix_runtime::toast(&format!("The message is still there: {reason}"));
+      }
+   });
+   if let Err(err) = started {
+      locked(&BEING_SENT).remove(&message);
       log::warn!("hover delete: no thread: {err}");
-      phoenix_runtime::toast("Delete failed: Velacord could not start the request");
+      phoenix_runtime::toast("The message is still there: Velacord could not start the request");
    }
 }
 
 fn send_delete(channel: u64, message: u64) -> Result<(), String> {
-   let platform = phoenix_runtime::platform().ok_or("Velacord is not ready yet")?;
    let path = format!("/channels/{channel}/messages/{message}");
-   let response = platform
-      .discord("DELETE", &path, Vec::new(), Vec::new())
-      .map_err(|err| err.to_string())?;
-   if (200..300).contains(&response.status) {
-      Ok(())
-   } else {
-      Err(format!("Discord returned HTTP {}", response.status))
+   let answer = phoenix_runtime::platform()
+      .ok_or("Velacord is not ready yet")?
+      .discord("DELETE", &path, Vec::new(), Vec::new());
+   match answer.map_err(|err| err.to_string())?.status {
+      200..300 => Ok(()),
+      status => Err(format!("Discord answered with HTTP {status}")),
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn only_the_trash_button_skips_the_question() {
+      let now = Instant::now();
+      let ago = |millis| {
+         now.checked_sub(Duration::from_millis(millis))
+            .expect("a past")
+      };
+      for (shown, menu, skips) in [
+         (Some(5), None, true),
+         (None, None, false),
+         (Some(5), Some((8, 0)), true),
+         (Some(5), Some((7, 300)), false),
+         (Some(5), Some((7, 4000)), true),
+         (Some(6000), Some((7, 4000)), false),
+      ] {
+         let seen = Seen {
+            trash: shown.map(|at| (7, ago(at))).into_iter().collect(),
+            menu:  menu.map(|(message, at)| (message, ago(at))),
+         };
+         assert_eq!(seen.came_from_trash(7), skips, "{shown:?} {menu:?}");
+      }
+   }
+
+   #[test]
+   fn the_last_four_trash_buttons_are_remembered() {
+      let mut seen = Seen {
+         trash: Vec::new(),
+         menu:  None,
+      };
+      for message in [1, 2, 3, 4, 2, 5] {
+         seen.trash_shown(message);
+      }
+      let kept: Vec<_> = seen.trash.iter().map(|&(message, _)| message).collect();
+      assert_eq!(kept, [3, 4, 2, 5]);
    }
 }

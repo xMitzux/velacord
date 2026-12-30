@@ -6,7 +6,7 @@ use plugin_harness::{
 };
 
 fn tap(app: &App, author: u64) -> Option<Gesture> {
-   app.double_tap(&Message::new(900).author(author))
+   app.tap_twice(&Message::new(900).author(author))
 }
 
 #[test]

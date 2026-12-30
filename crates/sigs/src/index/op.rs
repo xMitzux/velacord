@@ -10,7 +10,7 @@ mod x86;
 
 pub type Reg = u8;
 
-pub const PAIR_REACH: usize = 12;
+pub const PAIR_SPAN: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isa {
@@ -42,6 +42,12 @@ impl Isa {
       } else {
          None
       }
+   }
+
+   #[must_use]
+   pub fn first_args<const N: usize>(self) -> [Reg; N] {
+      const { assert!(N <= 4, "every platform passes four arguments in registers") };
+      std::array::from_fn(|index| self.args()[index])
    }
 
    #[must_use]
@@ -78,28 +84,19 @@ impl Isa {
    }
 
    #[must_use]
-   pub const fn zero(self) -> Option<Reg> {
-      if matches!(self, Self::Aarch64) {
-         Some(31)
-      } else {
-         None
-      }
-   }
-
-   #[must_use]
-   pub fn is_zero(self, value: Value) -> bool {
+   pub const fn is_zero(self, value: Value) -> bool {
       match value {
          Value::Imm(number) => number == 0,
-         Value::Reg(reg) => self.zero() == Some(reg),
+         Value::Reg(reg) => reg == 31 && matches!(self, Self::Aarch64),
       }
    }
 
    #[must_use]
    pub const fn caller_saved(self) -> u32 {
+      const SYSTEM_V_ONLY: u32 = 0x00C0;
       match self {
-         Self::X86_64 { win64: true } => 0x0F07,
-         Self::X86_64 { win64: false } => 0x0FC7,
          Self::Aarch64 => 0x4007_FFFF,
+         Self::X86_64 { win64 } => 0x0F07 | if win64 { 0 } else { SYSTEM_V_ONLY },
       }
    }
 }
@@ -276,11 +273,11 @@ pub(crate) enum Detail {
 
 #[must_use]
 pub fn decode(image: &Image<'_>, isa: Isa, start: usize, end: usize) -> Vec<Step> {
-   decode_head(image, isa, start, end, usize::MAX)
+   read_first_op(image, isa, start, end, usize::MAX)
 }
 
 #[must_use]
-pub fn decode_head(
+pub fn read_first_op(
    image: &Image<'_>,
    isa: Isa,
    start: usize,

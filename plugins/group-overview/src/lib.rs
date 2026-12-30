@@ -1,23 +1,19 @@
 mod shared;
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
 
 use velacord_sdk::{
    Spot,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   names,
+   past,
+   screen,
+   screen::Shown,
    travel,
    view::{
       ButtonLook,
@@ -34,22 +30,16 @@ use crate::shared::{
    RED,
    VIOLET,
    YELLOW,
-   cell_text,
-   created_ms,
    created_on,
-   date,
    id_list,
    more_line,
    plural,
-   rows,
-   user_name,
 };
 
 const COMMAND: u32 = 1;
 const PAGE_ROOT: u32 = 10;
 const ROWS: u32 = 1000;
-const GROUP_DM: &str = "3";
-const FRIEND: &str = "1";
+const GROUP_CHAT: &str = "3";
 const NAMES_IN_TITLE: usize = 3;
 
 struct Group {
@@ -68,26 +58,8 @@ struct Page {
    targets:  Vec<(u64, String)>,
 }
 
-thread_local! {
-   static REGISTERED: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-}
-
-async fn friends() -> HashSet<u64> {
-   rows(
-      "SELECT json_extract(CAST(v AS TEXT), '$.user_id'), json_extract(CAST(v AS TEXT), '$.id'), k \
-       FROM relationships WHERE CAST(json_extract(CAST(v AS TEXT), '$.type') AS TEXT) = ?",
-      vec![FRIEND.to_owned()],
-   )
-   .await
-   .iter()
-   .filter_map(|row| {
-      [row.first(), row.get(1), row.get(2)]
-         .into_iter()
-         .filter_map(cell_text)
-         .find_map(|text| text.parse::<u64>().ok().filter(|id| *id != 0))
-   })
-   .collect()
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 async fn group_name(given: Option<String>, others: &[u64]) -> String {
@@ -97,7 +69,7 @@ async fn group_name(given: Option<String>, others: &[u64]) -> String {
    let mut names = Vec::new();
    for &person in others.iter().take(NAMES_IN_TITLE) {
       names.push(
-         user_name(person)
+         names::find_person(person)
             .await
             .unwrap_or_else(|| "someone".to_owned()),
       );
@@ -112,39 +84,36 @@ async fn group_name(given: Option<String>, others: &[u64]) -> String {
 }
 
 async fn my_groups(me: u64) -> Vec<Group> {
-   let friends = friends().await;
-   let found = rows(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.owner_id'), \
+   let friends = names::friends().await.unwrap_or_default();
+   let found = past::rows("SELECT k, json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.owner_id'), \
        json_extract(CAST(v AS TEXT), '$.last_message_id'), json_extract(CAST(v AS TEXT), '$.recipient_ids'), \
        json_extract(CAST(v AS TEXT), '$.recipients') FROM channels \
-       WHERE k LIKE ? AND CAST(json_extract(CAST(v AS TEXT), '$.type') AS TEXT) = ?",
-      vec![format!("{:020}:%", 0), GROUP_DM.to_owned()],
-   )
+       WHERE k LIKE ? AND CAST(json_extract(CAST(v AS TEXT), '$.type') AS TEXT) = ?", vec![format!("{:020}:%", 0), GROUP_CHAT.to_owned()])
    .await;
    let mut groups = Vec::new();
    for row in &found {
-      let Some(id) = cell_text(row.first()).and_then(|key| {
+      let Some(id) = row.text(0).and_then(|key| {
          key.split_once(':')
             .and_then(|(_, id)| id.parse::<u64>().ok())
       }) else {
          continue;
       };
-      let mut others = [row.get(4), row.get(5)]
+      let mut others = [4, 5]
          .into_iter()
-         .filter_map(cell_text)
+         .filter_map(|at| row.text(at))
          .map(|text| id_list(&text))
          .find(|ids| !ids.is_empty())
          .unwrap_or_default();
       others.retain(|&person| person != me);
       others.sort_unstable();
       others.dedup();
-      let owner = cell_text(row.get(2)).and_then(|text| text.parse::<u64>().ok());
-      let last = cell_text(row.get(3))
-         .and_then(|text| text.parse::<u64>().ok())
-         .map_or_else(|| created_ms(id), created_ms);
+      let owner = row.number::<u64>(2);
+      let last = row
+         .number::<u64>(3)
+         .map_or_else(|| clock::made(id), clock::made);
       groups.push(Group {
          id,
-         name: group_name(cell_text(row.get(1)), &others).await,
+         name: group_name(row.text(1), &others).await,
          members: others.len() + 1,
          owner,
          owned: owner == Some(me),
@@ -164,7 +133,7 @@ async fn group_node(group: &Group, index: u32) -> Option<Node> {
       (true, _) | (false, None) => None,
       (false, Some(owner)) => {
          Some(
-            user_name(owner)
+            names::find_person(owner)
                .await
                .unwrap_or_else(|| format!("User {owner}")),
          )
@@ -198,7 +167,7 @@ async fn group_node(group: &Group, index: u32) -> Option<Node> {
    build::add(
       &entry,
       build::text(
-         &format!("Last activity {}", date(group.last)),
+         &format!("Last activity {}", clock::long_date(group.last)),
          Lettering::Quiet,
       ),
    );
@@ -309,15 +278,7 @@ struct GroupOverview;
 )]
 impl Plugin for GroupOverview {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
-         "groups",
-         "Show an overview of your group chats",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /groups: {}", err.name()))?;
-      REGISTERED.set(Some(command));
+      Slash::new("groups", "Show an overview of your group chats").needed(COMMAND)?;
       Ok(())
    }
 

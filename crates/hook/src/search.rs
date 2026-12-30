@@ -94,13 +94,13 @@ impl Image<'_> {
       search(&self.segments.iter().collect::<Vec<_>>(), bytes, PIECE)
    }
 
-   pub fn find_bytes_iter<'a>(&'a self, bytes: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+   pub fn each_match<'a>(&'a self, bytes: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
       let segments = self.segments.iter().filter(|_| !bytes.is_empty());
       segments.flat_map(|segment| memmem::find_iter(&segment.bytes, bytes).map(|hit| segment.addr + hit))
    }
 
    #[must_use]
-   pub fn find_data(&self, bytes: &[u8]) -> Vec<usize> {
+   pub fn search_data(&self, bytes: &[u8]) -> Vec<usize> {
       let remembered = || self.remembered.0.lock().unwrap_or_else(PoisonError::into_inner);
       if let Some(hits) = remembered().get(bytes) {
          return hits.clone();
@@ -113,7 +113,7 @@ impl Image<'_> {
    }
 
    #[must_use]
-   pub fn pointers_to(&self, target: usize) -> Vec<usize> {
+   pub fn words_leading_to(&self, target: usize) -> Vec<usize> {
       let data: Vec<_> = self.segments.iter().filter(|segment| !segment.holds_code).collect();
       let mut slots = search(&data, &target.to_le_bytes(), PIECE);
       slots.retain(|slot| slot.is_multiple_of(WORD));
@@ -130,7 +130,7 @@ impl Image<'_> {
    }
 
    #[must_use]
-   pub fn rip_refs(&self, targets: Range<usize>) -> Vec<(usize, usize)> {
+   pub fn relative_references(&self, targets: Range<usize>) -> Vec<(usize, usize)> {
       const FIELD: usize = size_of::<i32>();
       let mut found = Vec::new();
       for segment in self.code() {
@@ -204,7 +204,7 @@ mod tests {
       image.segments.push(segment(0x1000, bytes));
       let expected = places.map(|at| 0x1000 + at);
       assert_eq!(image.find_bytes(b"here"), expected);
-      assert_eq!(image.find_bytes_iter(b"here").collect::<Vec<_>>(), expected);
+      assert_eq!(image.each_match(b"here").collect::<Vec<_>>(), expected);
       assert_eq!(image.find_bytes(b""), [0; 0]);
    }
 
@@ -214,9 +214,9 @@ mod tests {
          let mut image = Image::new("", format);
          image.segments.extend([segment(0x100, b".name".to_vec()), segment(0x200, b".name".to_vec())]);
          image.segments[0].holds_code = true;
-         assert_eq!(image.find_data(b"name"), expected);
+         assert_eq!(image.search_data(b"name"), expected);
          image.segments.clear();
-         assert_eq!(image.find_data(b"name"), expected);
+         assert_eq!(image.search_data(b"name"), expected);
       }
    }
 
@@ -230,7 +230,7 @@ mod tests {
       let mut image = Image::new("", Format::Pe);
       image.segments.extend([segment(0x100, bytes.clone()), segment(0x200, shifted), segment(0x300, bytes)]);
       image.segments[2].holds_code = true;
-      assert_eq!(image.pointers_to(word), [0x108]);
+      assert_eq!(image.words_leading_to(word), [0x108]);
    }
 
    #[test]
@@ -240,7 +240,7 @@ mod tests {
       bytes[4..8].copy_from_slice(&(-0x20_i32).to_le_bytes());
       image.segments.push(segment(0x1000, bytes));
       image.segments[0].holds_code = true;
-      assert_eq!(image.rip_refs(0xFE8..0xFE9), [(0x1004, 0xFE8)]);
+      assert_eq!(image.relative_references(0xFE8..0xFE9), [(0x1004, 0xFE8)]);
       assert_eq!(image.scan(Pattern::new("E0 FF FF FF")), [0x1004]);
    }
 }

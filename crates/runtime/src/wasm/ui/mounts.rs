@@ -1,3 +1,13 @@
+use serde::{
+   Deserialize as _,
+   de::{
+      IntoDeserializer as _,
+      value::{
+         Error,
+         StrDeserializer,
+      },
+   },
+};
 use wasmtime::component::Resource;
 
 use super::{
@@ -6,8 +16,8 @@ use super::{
 };
 use crate::{
    ButtonSpot,
-   ShortcutSpec,
-   permissions::web_url,
+   ShortcutPlan,
+   permissions::is_web_address,
    wasm::{
       Guest,
       bindings::velacord::api::{
@@ -64,9 +74,7 @@ impl Drop for Shown {
          Kind::Button | Kind::Shortcut | Kind::FolderIcon => {
             MOUNTS.remove(id);
             match crate::platform() {
-               Some(platform) if matches!(self.kind, Kind::Shortcut) => {
-                  platform.remove_shortcut(id)
-               },
+               Some(platform) if matches!(self.kind, Kind::Shortcut) => platform.free_shortcut(id),
                Some(platform) => platform.unmount(id),
                None => {},
             }
@@ -77,8 +85,7 @@ impl Drop for Shown {
 
 impl HostShown for Guest {
    fn drop(&mut self, shown: Resource<Shown>) -> wasmtime::Result<()> {
-      self.table.delete(shown)?;
-      Ok(())
+      self.release(shown)
    }
 }
 
@@ -86,20 +93,16 @@ pub(crate) fn hold(id: u64, target: Target) {
    MOUNTS.add(id, target, None);
 }
 
-pub(crate) fn let_go(id: u64) {
+pub(crate) fn release_hold(id: u64) {
    MOUNTS.remove(id);
 }
 
 fn slot_named(name: &str) -> Result<ButtonSpot, Trouble> {
-   Ok(match name {
-      "composer-actions" => ButtonSpot::ComposerActions,
-      "account-actions" => ButtonSpot::AccountActions,
-      "header-actions" => ButtonSpot::HeaderActions,
-      "gif-picker" => ButtonSpot::GifPicker,
-      "server-list" => ButtonSpot::ServerList,
-      "settings-page" => return Err(Trouble::OtherSystem),
-      _ => return Err(Trouble::OtherBuild),
-   })
+   if name == "settings-page" {
+      return Err(Trouble::OtherSystem);
+   }
+   let name: StrDeserializer<'_, Error> = name.into_deserializer();
+   ButtonSpot::deserialize(name).map_err(|_| Trouble::OtherBuild)
 }
 
 impl Guest {
@@ -124,24 +127,24 @@ impl Guest {
       self.keep(Shown::new(Kind::Button, id))
    }
 
-   pub(super) fn mount_shortcut(
+   pub(super) fn place_shortcut(
       &mut self,
       tag: u32,
       keys: Keys,
    ) -> Result<Resource<Shown>, Trouble> {
       let platform = platform()?;
       let held = keys.ctrl || keys.alt;
-      if keys.key.is_empty() || !(held || ShortcutSpec::is_function_key(&keys.key)) {
+      if keys.key.is_empty() || !(held || ShortcutPlan::is_function_key(&keys.key)) {
          return Err(Trouble::Invalid);
       }
-      let spec = ShortcutSpec {
+      let spec = ShortcutPlan {
          ctrl:  keys.ctrl,
          shift: keys.shift,
          alt:   keys.alt,
          key:   keys.key.into(),
       };
       let id = next_id();
-      platform.add_shortcut(id, spec)?;
+      platform.claim_shortcut(id, spec)?;
       hold(id, self.target(tag));
       self.keep(Shown::new(Kind::Shortcut, id))
    }
@@ -151,12 +154,12 @@ impl Guest {
       folder: u64,
       url: &str,
    ) -> Result<Resource<Shown>, Trouble> {
-      if !web_url(url) {
+      if !is_web_address(url) {
          return Err(Trouble::Invalid);
       }
       self.may_show([url])?;
       let id = next_id();
-      platform()?.set_folder_icon(id, folder, url)?;
+      platform()?.dress_folder(id, folder, url)?;
       self.keep(Shown::new(Kind::FolderIcon, id))
    }
 }
@@ -175,7 +178,7 @@ pub fn submitted(id: u64, text: String) {
    tell(id, None, Touch::Entered(text));
 }
 
-pub fn menu_toggled(id: u64, row: u32, on: bool) {
+pub fn switched_in_menu(id: u64, row: u32, on: bool) {
    tell(id, Some(row), Touch::Switched(on));
 }
 
@@ -190,7 +193,7 @@ pub fn slots(plugin: &str) -> Vec<ButtonSpot> {
 }
 
 #[must_use]
-pub fn press_slot(plugin: &str, slot: ButtonSpot) -> bool {
+pub fn press_place(plugin: &str, slot: ButtonSpot) -> bool {
    let id = {
       let mounts = MOUNTS.entries();
       let here = |place: &Place| place.plugin == plugin && place.slot == slot;
@@ -223,9 +226,9 @@ mod tests {
       place(3, "mounts-one", ButtonSpot::ServerList);
       hold(4, Target::new(Weak::new(), 0));
       assert!(slots("mounts-one") == [ButtonSpot::ComposerActions, ButtonSpot::ServerList]);
-      assert!(press_slot("mounts-two", ButtonSpot::GifPicker));
-      assert!(!press_slot("mounts-one", ButtonSpot::GifPicker));
-      (1..=4).for_each(let_go);
+      assert!(press_place("mounts-two", ButtonSpot::GifPicker));
+      assert!(!press_place("mounts-one", ButtonSpot::GifPicker));
+      (1..=4).for_each(release_hold);
       assert!(slots("mounts-one").is_empty());
    }
 

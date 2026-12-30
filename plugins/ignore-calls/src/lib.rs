@@ -1,39 +1,31 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
    store,
 };
 
 const ALWAYS_KEY: &str = "always";
-const CALL_UPDATE: &str = "CALL_UPDATE";
+const CALL_CHANGED: &str = "CALL_UPDATE";
 const FOR_NOW: u32 = 0;
 const ALWAYS: u32 = 1;
 
@@ -50,12 +42,10 @@ struct State {
    for_now: BTreeSet<u64>,
    dms:     HashMap<u64, u64>,
    ringing: HashMap<u64, String>,
-   hooks:   Vec<Listener>,
-   menu:    Option<Entry>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load_always() -> BTreeSet<u64> {
@@ -75,14 +65,6 @@ fn save_always(always: &BTreeSet<u64>) {
    }
 }
 
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
 async fn load_dms() {
    let Ok(rows) = past::ask(
       "SELECT CAST(v AS TEXT) FROM channels WHERE k LIKE '00000000000000000000:%' AND json_extract(CAST(v AS TEXT), '$.type') = 1"
@@ -97,7 +79,7 @@ async fn load_dms() {
       .rows
       .iter()
       .filter_map(|row| {
-         let channel = Tree::parse(&text_of(row.first())?)?;
+         let channel = row.tree(0)?;
          let id = channel.id("id")?;
          let user = channel.at("recipient_ids")?.items().first()?.as_id()?;
          Some((user, id))
@@ -144,7 +126,7 @@ fn stop_ringing_now(channel: u64) {
    let Some(call) = Tree::parse(&last) else {
       return;
    };
-   if silence(&call, me) && events::feed(CALL_UPDATE, &call.json(false)).is_err() {
+   if silence(&call, me) && events::feed(CALL_CHANGED, &call.json(false)).is_err() {
       app::note("the ringing call could not be quieted");
    }
 }
@@ -154,22 +136,14 @@ const fn label(slot: u32, on: bool) -> &'static str {
       (FOR_NOW, false) => "Ignore their calls until restart",
       (FOR_NOW, true) => "Stop ignoring their calls for now",
       (_, false) => "Always ignore their calls",
-      (_, true) => "Stop always ignoring their calls",
+      (_, true) => "Let Their Calls Through Again",
    }
 }
 
 fn choices(for_now: bool, always: bool) -> Vec<Choice> {
    vec![
-      Choice {
-         label:  label(FOR_NOW, for_now).to_owned(),
-         icon:   None,
-         danger: false,
-      },
-      Choice {
-         label:  label(ALWAYS, always).to_owned(),
-         icon:   None,
-         danger: false,
-      },
+      Choice::new(label(FOR_NOW, for_now).to_owned()),
+      Choice::new(label(ALWAYS, always).to_owned()),
    ]
 }
 
@@ -185,37 +159,27 @@ struct IgnoreCalls;
 impl Plugin for IgnoreCalls {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![
-         events::listen_first(Hook::CallCreate, Event::CallCreate, all)
-            .map_err(|err| format!("no call events: {err:?}"))?,
-      ];
-      match events::listen_first(Hook::CallUpdate, CALL_UPDATE, all) {
-         Ok(hook) => hooks.push(hook),
-         Err(err) => app::note(&format!("call updates are not filtered: {err:?}")),
-      }
-      let menu = menus::add(Hook::Menu, On::Person, &Row {
-         face:       Choice {
-            label:  "Ignore calls".to_owned(),
-            icon:   Some(Icon::Named("PhoneHangUp".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   choices(false, false),
-      })
-      .map_err(|err| format!("no menu row on people: {}", err.name()))?;
+      events::listen_first(Hook::CallCreate, Event::CallCreate, all).needed("no call events")?;
+      events::listen_first(Hook::CallUpdate, CALL_CHANGED, all)
+         .offer("call updates are not filtered");
+      menus::add(
+         Hook::Menu,
+         On::Person,
+         &Row::new("Ignore calls", "PhoneHangUp")
+            .asking()
+            .with(choices(false, false)),
+      )
+      .needed("the menu of people stays without its row")?;
       let always = load_always();
       STATE.with_borrow_mut(|state| {
          state.always = always;
-         state.hooks = hooks;
-         state.menu = Some(menu);
       });
       load_dms().await;
       Ok(())
    }
 
    fn passes(_tag: Hook, payload: &Heard) -> bool {
-      let Some(channel) = payload.channel().or_else(|| payload.id("channel_id")) else {
+      let Some(channel) = payload.channel().or_else(|| payload.channel()) else {
          return true;
       };
       STATE.with_borrow_mut(|state| state.ringing.insert(channel, payload.json(false)));

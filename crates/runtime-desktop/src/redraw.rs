@@ -23,7 +23,7 @@ use std::{
 use phoenix_hook::image::Image;
 
 pub use self::queue::{
-   EntityId,
+   EntityNumber,
    Target,
 };
 use self::{
@@ -77,7 +77,7 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
          #[cfg(target_os = "linux")]
          wake::install(image, ix);
       },
-      Err(err) => log::warn!("targeted GPUI redraw: {err}"),
+      Err(err) => log::warn!("redrawing single parts: {err}"),
    }
 }
 
@@ -85,7 +85,7 @@ pub fn available() -> bool {
    PLACES.get().is_some()
 }
 
-pub fn composer_window() -> Option<usize> {
+pub fn window_of_composer() -> Option<usize> {
    PLACES.get().map(|places| places.view.composer)
 }
 
@@ -103,11 +103,11 @@ pub unsafe fn entities_of(app: *mut c_void, kind: [u64; 2]) -> Vec<(u64, [u64; 2
 #[cfg(all(windows, x86_desktop))]
 pub unsafe fn entity_is_live(app: *mut c_void, id: u64) -> bool {
    PLACES.get().is_some_and(|places| unsafe {
-      app::is_live(app, &places.app.entities, EntityId::from_id(id))
+      app::is_still_up(app, &places.app.entities, EntityNumber::from_id(id))
    })
 }
 
-pub unsafe fn observe_app(app: *mut c_void) {
+pub unsafe fn watch_app(app: *mut c_void) {
    let Some(places) = PLACES.get().filter(|_| APP.get().is_none()) else {
       return;
    };
@@ -126,7 +126,7 @@ pub fn app_on_this_thread() -> Option<*mut c_void> {
    APP.get()?.pointer(&PLACES.get()?.app)
 }
 
-pub unsafe fn read_current_view(window: *mut c_void) -> Option<EntityId> {
+pub unsafe fn view_on_screen(window: *mut c_void) -> Option<EntityNumber> {
    let view = &PLACES.get()?.view;
    if window.is_null() {
       return None;
@@ -135,16 +135,16 @@ pub unsafe fn read_current_view(window: *mut c_void) -> Option<EntityId> {
       let first = window.byte_add(view.drawn.ptr);
       let len = window.byte_add(view.drawn.len);
       (
-         first.cast::<*const EntityId>().read(),
+         first.cast::<*const EntityNumber>().read(),
          len.cast::<usize>().read(),
       )
    };
-   let fits = isize::try_from(len.checked_mul(size_of::<EntityId>())?).is_ok();
+   let fits = isize::try_from(len.checked_mul(size_of::<EntityNumber>())?).is_ok();
    let last = len.checked_sub(1).filter(|_| fits && !first.is_null())?;
    Some(unsafe { first.add(last).read() })
 }
 
-fn looked_up(window: usize) -> Option<EntityId> {
+fn looked_up(window: usize) -> Option<EntityNumber> {
    const MOST_NESTED: usize = 1024;
 
    let view = &PLACES.get()?.view;
@@ -154,21 +154,21 @@ fn looked_up(window: usize) -> Option<EntityId> {
    if first == 0 || last >= MOST_NESTED {
       return None;
    }
-   let id = word(first.checked_add(last * size_of::<EntityId>()))?;
-   Some(EntityId::from_id(id as u64))
+   let id = word(first.checked_add(last * size_of::<EntityNumber>()))?;
+   Some(EntityNumber::from_id(id as u64))
 }
 
 pub fn watch(target: Target) {
    with_queue(|queue| queue.watch(target));
 }
 
-pub fn register(target: Target, entity: EntityId) {
+pub fn register(target: Target, entity: EntityNumber) {
    if APP.get().is_some() {
       with_queue(|queue| queue.register(target, entity));
    }
 }
 
-fn seen_at(target: Target, entity: Option<EntityId>) {
+fn seen_at(target: Target, entity: Option<EntityNumber>) {
    match entity {
       Some(entity) => register(target, entity),
       None => with_queue(|queue| queue.lose(target)),
@@ -176,7 +176,7 @@ fn seen_at(target: Target, entity: Option<EntityId>) {
 }
 
 pub unsafe fn capture(target: Target, window: *mut c_void) {
-   seen_at(target, unsafe { read_current_view(window) });
+   seen_at(target, unsafe { view_on_screen(window) });
 }
 
 static LISTS: AtomicUsize = AtomicUsize::new(0);
@@ -209,7 +209,7 @@ pub unsafe fn capture_known(target: Target, arguments: &[usize]) {
 fn post(wake: &Wake, queue: &mut Queue) -> bool {
    let posted = wake.post();
    if !posted {
-      queue.give_up();
+      queue.stop_trying();
    }
    posted
 }
@@ -231,15 +231,21 @@ pub fn invalidate(targets: &[Target]) -> bool {
    ask(|queue| queue.ask(targets))
 }
 
-pub fn invalidate_or_fallback(targets: &[Target]) {
+pub fn redraw_somehow(targets: &[Target]) {
    if !invalidate(targets) {
-      accessories::invalidate_discord_windows();
+      accessories::redraw_all_windows();
    }
+}
+
+#[cfg(x86_desktop)]
+pub fn now(target: Target) {
+   redraw_somehow(&[target]);
+   kick();
 }
 
 pub fn invalidate_composers_or_fallback() {
    if !ask(Queue::ask_composers) {
-      accessories::invalidate_discord_windows();
+      accessories::redraw_all_windows();
    }
 }
 
@@ -278,7 +284,7 @@ fn on_wake() {
       errands::run(places, app, wake);
    }
    if with_queue(Queue::is_waiting) && !draw(places, app, wake) {
-      accessories::invalidate_discord_windows();
+      accessories::redraw_all_windows();
    }
 }
 

@@ -13,14 +13,14 @@ use crate::detour::guarded;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-pub fn page_work(job: impl FnOnce() + Send + 'static) {
+pub fn do_for_page(job: impl FnOnce() + Send + 'static) {
    static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
    let worker = WORKER.get_or_init(|| {
       let (sender, jobs) = channel::<Job>();
       let work = move || {
          for job in jobs {
             if guarded(job).is_none() {
-               log::error!("desktop modal: a page job panicked");
+               log::error!("windows: something on a page crashed");
             }
          }
       };
@@ -28,7 +28,7 @@ pub fn page_work(job: impl FnOnce() + Send + 'static) {
          .name("velacord-page-work".to_owned())
          .spawn(work);
       if let Err(err) = started {
-         log::warn!("desktop modal: page worker: {err}");
+         log::warn!("windows: the page's thread: {err}");
       }
       sender
    });

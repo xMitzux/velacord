@@ -3,55 +3,16 @@ use std::ops::Range;
 use velacord_sdk::{
    Tree,
    app,
+   coding,
    store,
 };
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const APPEARANCE_FIELD: u32 = 13;
+const APPEARANCE_NUMBER: u32 = 13;
 const BASE_THEME_FIELD: u32 = 1;
-const CLIENT_THEME_FIELD: u32 = 3;
+const CLIENT_THEME_NUMBER: u32 = 3;
 const FRONTEND_SETTINGS: u64 = 1;
 const SAVED_THEME: &str = "clientThemeSettings:";
 const LONGEST_NUMBER: usize = 10;
-
-pub fn to_base64(bytes: &[u8]) -> String {
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let group = (0..3).fold(0, |group, at| {
-         (group << 8) | u32::from(chunk.get(at).copied().unwrap_or(0))
-      });
-      for at in 0..4 {
-         if at <= chunk.len() {
-            let sextet = (group >> (18 - 6 * at)) & 63;
-            out.push(char::from(ALPHABET[sextet as usize]));
-         } else {
-            out.push('=');
-         }
-      }
-   }
-   out
-}
-
-pub fn from_base64(text: &str) -> Option<Vec<u8>> {
-   let text = text.trim_end_matches('=');
-   let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
-   for chunk in text.as_bytes().chunks(4) {
-      let mut group = 0;
-      for letter in chunk {
-         let sextet = ALPHABET.iter().position(|known| known == letter)?;
-         group = (group << 6) | u32::try_from(sextet).ok()?;
-      }
-      group <<= 6 * (4 - chunk.len());
-      let whole = match chunk.len() {
-         4 => 3,
-         3 => 2,
-         2 => 1,
-         _ => return None,
-      };
-      out.extend_from_slice(&group.to_be_bytes()[1..=whole]);
-   }
-   Some(out)
-}
 
 pub struct Field {
    pub number: u32,
@@ -93,7 +54,7 @@ impl Reader<'_> {
    }
 }
 
-pub fn parse_proto(proto: &[u8]) -> Result<Vec<Field>, &'static str> {
+pub fn read_proto(proto: &[u8]) -> Result<Vec<Field>, &'static str> {
    let mut reader = Reader { proto, at: 0 };
    let mut fields = Vec::new();
    while reader.at < proto.len() {
@@ -138,41 +99,41 @@ fn push_number(out: &mut Vec<u8>, mut value: u64) {
    out.push(value as u8);
 }
 
-pub fn length_delimited(out: &mut Vec<u8>, number: u32, content: &[u8]) {
+pub fn field_with_length(out: &mut Vec<u8>, number: u32, content: &[u8]) {
    push_number(out, u64::from(number) << 3 | 2);
    push_number(out, content.len() as u64);
    out.extend_from_slice(content);
 }
 
 fn read(settings: &str) -> Result<Vec<u8>, &'static str> {
-   from_base64(settings).ok_or("settings are not base64")
+   coding::from_base64(settings).ok_or("these settings aren't base64")
 }
 
 pub fn without_theme(settings: &str) -> Result<Option<String>, &'static str> {
    let proto = read(settings)?;
    let mut out = Vec::with_capacity(proto.len());
    let mut stripped = false;
-   for field in parse_proto(&proto)? {
+   for field in read_proto(&proto)? {
       let appearance = field
          .data
          .clone()
-         .filter(|_| field.number == APPEARANCE_FIELD)
+         .filter(|_| field.number == APPEARANCE_NUMBER)
          .map(|range| &proto[range]);
       let Some(appearance) = appearance else {
          out.extend_from_slice(&proto[field.start..field.end]);
          continue;
       };
       let mut inner = Vec::with_capacity(appearance.len());
-      for part in parse_proto(appearance)? {
-         if part.number == CLIENT_THEME_FIELD {
+      for part in read_proto(appearance)? {
+         if part.number == CLIENT_THEME_NUMBER {
             stripped = true;
          } else {
             inner.extend_from_slice(&appearance[part.start..part.end]);
          }
       }
-      length_delimited(&mut out, APPEARANCE_FIELD, &inner);
+      field_with_length(&mut out, APPEARANCE_NUMBER, &inner);
    }
-   Ok(stripped.then(|| to_base64(&out)))
+   Ok(stripped.then(|| coding::base64(&out)))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,17 +146,17 @@ enum Choice {
 fn choice_in(settings: &str) -> Result<Choice, &'static str> {
    let proto = read(settings)?;
    let mut choice = Choice::Untouched;
-   for field in parse_proto(&proto)? {
-      let (APPEARANCE_FIELD, Some(range)) = (field.number, field.data) else {
+   for field in read_proto(&proto)? {
+      let (APPEARANCE_NUMBER, Some(range)) = (field.number, field.data) else {
          continue;
       };
       let appearance = &proto[range];
-      for part in parse_proto(appearance)? {
+      for part in read_proto(appearance)? {
          match (part.number, part.data) {
-            (CLIENT_THEME_FIELD, Some(theme)) if !theme.is_empty() => {
+            (CLIENT_THEME_NUMBER, Some(theme)) if !theme.is_empty() => {
                choice = Choice::Theme(appearance[theme].to_vec());
             },
-            (CLIENT_THEME_FIELD | BASE_THEME_FIELD, _) if !matches!(choice, Choice::Theme(_)) => {
+            (CLIENT_THEME_NUMBER | BASE_THEME_FIELD, _) if !matches!(choice, Choice::Theme(_)) => {
                choice = Choice::Plain;
             },
             _ => {},
@@ -208,8 +169,8 @@ fn choice_in(settings: &str) -> Result<Choice, &'static str> {
 fn themed_appearance(appearance: &[u8], theme: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
    let mut out = Vec::with_capacity(appearance.len() + theme.len() + 4);
    let mut placed = false;
-   for part in parse_proto(appearance)? {
-      if part.number != CLIENT_THEME_FIELD {
+   for part in read_proto(appearance)? {
+      if part.number != CLIENT_THEME_NUMBER {
          out.extend_from_slice(&appearance[part.start..part.end]);
          continue;
       }
@@ -217,12 +178,12 @@ fn themed_appearance(appearance: &[u8], theme: &[u8]) -> Result<Option<Vec<u8>>,
          return Ok(None);
       }
       if !placed {
-         length_delimited(&mut out, CLIENT_THEME_FIELD, theme);
+         field_with_length(&mut out, CLIENT_THEME_NUMBER, theme);
          placed = true;
       }
    }
    if !placed {
-      length_delimited(&mut out, CLIENT_THEME_FIELD, theme);
+      field_with_length(&mut out, CLIENT_THEME_NUMBER, theme);
    }
    Ok(Some(out))
 }
@@ -231,11 +192,11 @@ fn with_theme(settings: &str, theme: &[u8]) -> Result<Option<String>, &'static s
    let proto = read(settings)?;
    let mut out = Vec::with_capacity(proto.len() + theme.len() + 8);
    let mut placed = false;
-   for field in parse_proto(&proto)? {
+   for field in read_proto(&proto)? {
       let appearance = field
          .data
          .clone()
-         .filter(|_| field.number == APPEARANCE_FIELD);
+         .filter(|_| field.number == APPEARANCE_NUMBER);
       let Some(range) = appearance else {
          out.extend_from_slice(&proto[field.start..field.end]);
          continue;
@@ -246,28 +207,28 @@ fn with_theme(settings: &str, theme: &[u8]) -> Result<Option<String>, &'static s
       if placed {
          out.extend_from_slice(&proto[field.start..field.end]);
       } else {
-         length_delimited(&mut out, APPEARANCE_FIELD, &themed);
+         field_with_length(&mut out, APPEARANCE_NUMBER, &themed);
          placed = true;
       }
    }
    if !placed {
       let appearance = themed_appearance(&[], theme)?.unwrap_or_default();
-      length_delimited(&mut out, APPEARANCE_FIELD, &appearance);
+      field_with_length(&mut out, APPEARANCE_NUMBER, &appearance);
    }
-   Ok(Some(to_base64(&out)))
+   Ok(Some(coding::base64(&out)))
 }
 
-pub fn theme_key(user: Option<u64>) -> String {
+pub fn key_of_theme(user: Option<u64>) -> String {
    user.map_or_else(
       || SAVED_THEME.to_owned(),
       |user| format!("{SAVED_THEME}{user}"),
    )
 }
 
-pub fn remember_theme(settings: &str, key: &str) -> Result<(), String> {
+pub fn keep_theme(settings: &str, key: &str) -> Result<(), String> {
    match choice_in(settings)? {
       Choice::Theme(theme) => {
-         store::write(key, &format!("\"{}\"", to_base64(&theme)))
+         store::write(key, &format!("\"{}\"", coding::base64(&theme)))
             .map_err(|err| format!("saving it: {}", err.name()))
       },
       Choice::Plain => {
@@ -282,10 +243,10 @@ fn restore(place: &Tree, key: &str, user: Option<u64>) {
    let Some(settings) = place.field(key).and_then(|settings| settings.as_text()) else {
       return;
    };
-   let Some(saved) = store::read(&theme_key(user)) else {
+   let Some(saved) = store::read(&key_of_theme(user)) else {
       return;
    };
-   let theme = from_base64(saved.trim_matches('"')).filter(|theme| !theme.is_empty());
+   let theme = coding::from_base64(saved.trim_matches('"')).filter(|theme| !theme.is_empty());
    let themed = theme
       .ok_or("the saved theme is not base64")
       .and_then(|theme| with_theme(&settings, &theme));
@@ -330,10 +291,10 @@ mod tests {
    fn settings(appearance: Option<&[u8]>) -> String {
       let mut proto = BEFORE.to_vec();
       if let Some(appearance) = appearance {
-         length_delimited(&mut proto, APPEARANCE_FIELD, appearance);
+         field_with_length(&mut proto, APPEARANCE_NUMBER, appearance);
       }
       proto.extend(AFTER);
-      to_base64(&proto)
+      coding::base64(&proto)
    }
 
    #[test]
@@ -356,7 +317,7 @@ mod tests {
       expected.extend([106, 6, 26, 4, 10, 2, 8, 5]);
       assert_eq!(
          with_theme(&settings(None), &THEME),
-         Ok(Some(to_base64(&expected)))
+         Ok(Some(coding::base64(&expected)))
       );
    }
 
@@ -399,11 +360,11 @@ mod tests {
       for broken in [
          "***".to_owned(),
          "A".to_owned(),
-         to_base64(&[0xFF; 12]),
-         to_base64(&[106, 9, 8]),
-         to_base64(&[107, 0]),
-         to_base64(&[9, 1, 2]),
-         to_base64(&[106, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1]),
+         coding::base64(&[0xFF; 12]),
+         coding::base64(&[106, 9, 8]),
+         coding::base64(&[107, 0]),
+         coding::base64(&[9, 1, 2]),
+         coding::base64(&[106, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1]),
       ] {
          assert!(with_theme(&broken, &THEME).is_err(), "{broken}");
          assert!(choice_in(&broken).is_err(), "{broken}");
@@ -412,23 +373,26 @@ mod tests {
 
    #[test]
    fn base64_reads_like_everywhere_else() {
-      assert_eq!(to_base64(b"any carnal pleas"), "YW55IGNhcm5hbCBwbGVhcw==");
-      assert_eq!(to_base64(&[10, 2, 8, 5]), "CgIIBQ==");
-      assert_eq!(from_base64("CgIIBQ=="), Some(vec![10, 2, 8, 5]));
-      assert_eq!(from_base64("CgIIBQ"), Some(vec![10, 2, 8, 5]));
-      assert_eq!(from_base64(""), Some(Vec::new()));
+      assert_eq!(
+         coding::base64(b"any carnal pleas"),
+         "YW55IGNhcm5hbCBwbGVhcw=="
+      );
+      assert_eq!(coding::base64(&[10, 2, 8, 5]), "CgIIBQ==");
+      assert_eq!(coding::from_base64("CgIIBQ=="), Some(vec![10, 2, 8, 5]));
+      assert_eq!(coding::from_base64("CgIIBQ"), Some(vec![10, 2, 8, 5]));
+      assert_eq!(coding::from_base64(""), Some(Vec::new()));
    }
 
    #[test]
    fn big_numbers_are_written_like_they_are_read() {
       let mut out = Vec::new();
-      length_delimited(&mut out, 1000, &[7; 300]);
-      let fields = parse_proto(&out).unwrap();
+      field_with_length(&mut out, 1000, &[7; 300]);
+      let fields = read_proto(&out).unwrap();
       assert_eq!(
          (fields.len(), fields[0].number, fields[0].data.clone()),
          (1, 1000, Some(4..304))
       );
-      assert_eq!(theme_key(None), "clientThemeSettings:");
-      assert_eq!(theme_key(Some(5)), "clientThemeSettings:5");
+      assert_eq!(key_of_theme(None), "clientThemeSettings:");
+      assert_eq!(key_of_theme(Some(5)), "clientThemeSettings:5");
    }
 }

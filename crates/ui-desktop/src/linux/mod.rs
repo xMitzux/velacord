@@ -25,13 +25,15 @@ pub use notices::{
    notify,
    progress,
 };
-pub use tray::start as start_tray;
+pub use tray::start as put_in_tray;
 
 use crate::{
    Autostart,
    Error,
    Pick,
 };
+
+pub const SHORTCUT_FOR_DEVTOOLS: &str = "Ctrl+Shift+X";
 
 fn folder(variable: &str, in_home: &str) -> Option<PathBuf> {
    let set = env::var_os(variable).filter(|path| !path.is_empty());
@@ -53,9 +55,9 @@ pub fn launcher() -> Option<PathBuf> {
       .or_else(|| installed().filter(|path| path.is_file()))
 }
 
-pub fn set_autostart(mode: Autostart) -> Result<(), Error> {
+pub fn open_with_system(mode: Autostart) -> Result<(), Error> {
    let entry = folder("XDG_CONFIG_HOME", ".config")
-      .ok_or_else(|| Error::new("HOME is unset"))?
+      .ok_or_else(|| Error::new("HOME is empty"))?
       .join("autostart/velacord.desktop");
    if mode == Autostart::Disabled {
       return match fs::remove_file(&entry) {
@@ -63,7 +65,7 @@ pub fn set_autostart(mode: Autostart) -> Result<(), Error> {
          removed => removed.map_err(failed(&entry)),
       };
    }
-   let launcher = launcher().ok_or_else(|| Error::new("the Velacord launcher is not installed"))?;
+   let launcher = launcher().ok_or_else(|| Error::new("there's no Velacord launcher here"))?;
    if let Some(folder) = entry.parent() {
       fs::create_dir_all(folder).map_err(failed(folder))?;
    }
@@ -87,11 +89,11 @@ fn desktop_entry(launcher: &Path) -> String {
    entry
 }
 
-pub const fn claim_links() -> Result<(), Error> {
+pub const fn own_links() -> Result<(), Error> {
    Err(Error::Unsupported)
 }
 
-pub const fn claim_startup() -> Result<(), Error> {
+pub const fn own_startup() -> Result<(), Error> {
    Err(Error::Unsupported)
 }
 
@@ -100,16 +102,7 @@ pub fn open(target: &str) -> Result<(), Error> {
 }
 
 pub fn alert(title: &str, body: &str) {
-   let warned = tools::succeeds("zenity", [
-      "--warning",
-      "--no-markup",
-      "--title",
-      title,
-      "--text",
-      body,
-   ])
-   .or_else(|| tools::succeeds("kdialog", ["--title", title, "--sorry", body]))
-   .or_else(|| {
+   let warned = dialog("--warning", "--sorry", title, body).or_else(|| {
       tools::succeeds("notify-send", [
          "--app-name=Velacord",
          "--urgency=critical",
@@ -124,16 +117,13 @@ pub fn alert(title: &str, body: &str) {
 }
 
 pub fn confirm(title: &str, body: &str) -> bool {
-   tools::succeeds("zenity", [
-      "--question",
-      "--no-markup",
-      "--title",
-      title,
-      "--text",
-      body,
-   ])
-   .or_else(|| tools::succeeds("kdialog", ["--title", title, "--yesno", body]))
-   .unwrap_or(false)
+   dialog("--question", "--yesno", title, body) == Some(true)
+}
+
+fn dialog(zenity: &str, kdialog: &str, title: &str, body: &str) -> Option<bool> {
+   let args = [zenity, "--no-markup", "--title", title, "--text", body];
+   tools::succeeds("zenity", args)
+      .or_else(|| tools::succeeds("kdialog", ["--title", title, kdialog, body]))
 }
 
 pub fn pick(pick: &Pick, save_as: Option<&str>) -> Option<PathBuf> {

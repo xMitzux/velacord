@@ -1,6 +1,6 @@
 use phoenix_sigs::locate::gpui_layout::{
-   StyleOffsets,
-   TextLine,
+   LineOfText,
+   StylePlaces,
 };
 
 use super::{
@@ -11,12 +11,12 @@ use super::{
    toolkit::layout,
 };
 
-pub const ALIGN_START: u8 = 2;
-pub const ALIGN_CENTER: u8 = 4;
-pub const ALIGN_STRETCH: u8 = 6;
-pub const JUSTIFY_END: u8 = 3;
+pub const STARTING_ITEMS: u8 = 2;
+pub const CENTERED_ITEMS: u8 = 4;
+pub const STRETCHED_ITEMS: u8 = 6;
+pub const END_PACKED: u8 = 3;
 pub const JUSTIFY_BETWEEN: u8 = 6;
-pub const DISPLAY_FLEX: u8 = 1;
+pub const FLEX_DISPLAY: u8 = 1;
 pub const WRAP: u8 = 1;
 pub const NO_WRAP_TEXT: u8 = 1;
 pub const ITALIC: u8 = 1;
@@ -40,7 +40,7 @@ struct Fill {
 
 pub struct Style {
    start:  *mut u8,
-   pub at: &'static StyleOffsets,
+   pub at: &'static StylePlaces,
 }
 
 impl Style {
@@ -131,10 +131,31 @@ impl Style {
       self.lengths(&self.at.padding, gpui_px(pixels));
    }
 
-   pub fn pad_xy(&self, across: f32, down: f32) {
+   pub fn inset_both(&self, across: f32, down: f32) {
       let [top, right, bottom, left] = self.at.padding;
       self.lengths(&[right, left], gpui_px(across));
       self.lengths(&[top, bottom], gpui_px(down));
+   }
+
+   #[cfg(x86_desktop)]
+   pub fn pad_sides(&self, sides: [f32; 4]) {
+      for (field, pixels) in self.at.padding.into_iter().zip(sides) {
+         self.length(field, gpui_px(pixels));
+      }
+   }
+
+   pub fn square(&self, pixels: f32) {
+      self.size([gpui_px(pixels); 2]);
+   }
+
+   pub fn letters(&self, [size, line]: [f32; 2], color: [f32; 4]) {
+      self.length(self.at.text.size, gpui_px(size));
+      self.length(self.at.text.height_of_line, gpui_px(line));
+      self.hsla(self.at.text.color, color);
+   }
+
+   pub fn pointer(&self) {
+      self.set(self.at.cursor, POINTING_HAND);
    }
 
    pub fn shrink(&self, share: f32) {
@@ -155,24 +176,30 @@ impl Style {
    }
 
    pub fn weight(&self, weight: Option<f32>) {
-      if let (Some(field), Some(weight)) = (self.at.text.weight, weight) {
+      if let Some((field, weight)) = self.at.text.weight.zip(weight) {
          self.float(field, weight);
       }
    }
 
-   pub fn text_line(&self, line: TextLine, thickness: f32) {
-      self.put(line.start + line.color, [0_u32; 5]);
-      self.put(line.start + line.thickness, thickness);
-      if let Some(wavy) = line.wave {
-         self.set(line.start + wavy, NOTHING);
+   pub fn line_of_text(&self, line: LineOfText) {
+      let LineOfText {
+         start,
+         color,
+         thickness,
+         wave,
+      } = line;
+      self.put(start + color, [0_u32; 5]);
+      self.put(start + thickness, 1_f32);
+      if let Some(wave) = wave {
+         self.set(start + wave, NOTHING);
       }
    }
 
-   pub fn shared_string(&self, field: usize, text: TextRef) {
+   pub fn text_that_is_shared(&self, field: usize, text: TextRef) {
       self.put(field, text);
    }
 
-   pub fn solid_background(&self, color: [f32; 4]) {
+   pub fn plain_ground(&self, color: [f32; 4]) {
       self.put(self.at.background, Fill {
          kind: SOLID,
          color,

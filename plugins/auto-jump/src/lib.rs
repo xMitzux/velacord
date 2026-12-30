@@ -1,16 +1,11 @@
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
    screen,
@@ -22,30 +17,22 @@ enum Hook {
    Message,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(key = "dms", title = "Open new direct messages", usual = true)]
-   dms:      bool,
-   #[option(
-      key = "mentions",
-      title = "Open server messages that mention you",
-      usual = false
-   )]
-   mentions: bool,
-   #[option(
-      key = "wait",
-      title = "Wait between jumps (seconds)",
-      about = "Stops a busy chat from pulling you back and forth, from 2 to 120",
-      usual = 10.0
-   )]
-   wait:     f64,
+velacord_sdk::options! {
+   dms = switch(on),
+      "Open new direct messages";
+
+   mentions = switch(off),
+      "Open server messages that mention you";
+
+   wait = number(10.0),
+      "Wait between jumps (seconds)",
+      "Stops a busy chat from pulling you back and forth, from 2 to 120";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static LAST: Flag<u64> = const { Flag::new(0) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   LAST: Cell<u64>;
+   WARNED: Cell<bool>;
 }
 
 fn options() -> Options {
@@ -55,7 +42,7 @@ fn options() -> Options {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 2..=120 seconds first"
+   reason = "it stays between 2 and 120 seconds"
 )]
 fn wait_ms(options: &Options) -> u64 {
    let seconds = if options.wait.is_finite() {
@@ -90,11 +77,7 @@ struct AutoJump;
 impl Plugin for AutoJump {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      HOOKS.set(vec![events::listen(
-         Hook::Message,
-         Event::MessageCreate,
-         all,
-      )?]);
+      events::listen(Hook::Message, Event::MessageCreate, all).hold()?;
       Ok(())
    }
 

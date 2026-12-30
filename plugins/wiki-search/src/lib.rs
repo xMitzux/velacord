@@ -1,45 +1,28 @@
-mod web;
-
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Tree,
+   coding,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
+      Slash,
       Takes,
    },
    screen,
-};
-
-use crate::web::{
-   Failure,
-   encode,
-   field,
-   get_json,
+   web,
+   web::Missed,
 };
 
 const LONGEST_SUMMARY: usize = 900;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "language",
-      title = "Wikipedia language",
-      about = "The language code of the Wikipedia to search, like en, de, fr or es",
-      usual = "en"
-   )]
-   language: String,
+velacord_sdk::options! {
+   language = line("en"),
+      "Wikipedia language",
+      "The language code of the Wikipedia to search, like en, de, fr or es";
 }
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
-
-fn text_of(invocation: &Call, name: &str) -> Option<String> {
+fn its_text(invocation: &Call, name: &str) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
          Given::Text(text) if argument.0 == name => Some(text.trim().to_owned()),
@@ -78,12 +61,12 @@ fn clip(text: &str, most: usize) -> String {
    format!("{} …", sentence.trim_end())
 }
 
-async fn best_title(query: &str, code: &str) -> Result<Option<String>, Failure> {
+async fn best_title(query: &str, code: &str) -> Result<Option<String>, Missed> {
    let url = format!(
       "https://{code}.wikipedia.org/w/api.php?action=opensearch&limit=1&namespace=0&format=json&search={}",
-      encode(query)
+      coding::percent(query)
    );
-   let json = get_json(&url).await?;
+   let json = web::load::<Tree>(url).await?;
    Ok(json
       .items()
       .get(1)
@@ -91,30 +74,30 @@ async fn best_title(query: &str, code: &str) -> Result<Option<String>, Failure> 
       .and_then(|title| title.as_text()))
 }
 
-async fn summary(query: &str, code: &str) -> Result<Option<String>, Failure> {
+async fn summary(query: &str, code: &str) -> Result<Option<String>, Missed> {
    let Some(title) = best_title(query, code).await? else {
       return Ok(None);
    };
    let url = format!(
       "https://{code}.wikipedia.org/api/rest_v1/page/summary/{}",
-      encode(&title.replace(' ', "_"))
+      coding::percent(&title.replace(' ', "_"))
    );
-   let json = get_json(&url).await?;
-   let heading = field(&json, "title").unwrap_or(title);
-   let Some(extract) = field(&json, "extract") else {
+   let json = web::load::<Tree>(url).await?;
+   let heading = json.word("title").unwrap_or(title);
+   let Some(extract) = json.word("extract") else {
       return Ok(None);
    };
    let link = json
       .at("content_urls")
       .and_then(|urls| urls.at("desktop"))
-      .and_then(|desktop| field(&desktop, "page"))
+      .and_then(|desktop| desktop.word("page"))
       .unwrap_or_else(|| {
          format!(
             "https://{code}.wikipedia.org/wiki/{}",
-            encode(&heading.replace(' ', "_"))
+            coding::percent(&heading.replace(' ', "_"))
          )
       });
-   let kind = field(&json, "type").unwrap_or_default();
+   let kind = json.word("type").unwrap_or_default();
    let mut text = format!("📚 **{heading}**\n{}", clip(&extract, LONGEST_SUMMARY));
    if kind == "disambiguation" {
       text.push_str("\nThis word has several meanings, the page lists them all.");
@@ -134,43 +117,30 @@ struct WikiSearch;
 )]
 impl Plugin for WikiSearch {
    async fn start() -> Result<(), String> {
-      let shape = Form::Fields(vec![
-         Field {
-            name: "topic".to_owned(),
-            about: "What to look up".to_owned(),
-            takes: Takes::Text,
-            needed: true,
-            longest: Some(200),
-            ..Default::default()
-         },
-         Field {
-            name: "language".to_owned(),
-            about: "Language code like en, de or fr, if not the one from the settings".to_owned(),
-            takes: Takes::Text,
-            needed: false,
-            longest: Some(12),
-            ..Default::default()
-         },
-         Field {
-            name: "share".to_owned(),
-            about: "Send the summary in chat for everyone. Off shows it only to you".to_owned(),
-            takes: Takes::Truth,
-            needed: false,
-            ..Default::default()
-         },
-      ]);
-      let command = commands::add(0u32, "wiki", "Look up a topic on Wikipedia", None, &shape)
-         .map_err(|err| format!("no /wiki: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("wiki", "Look up a topic on Wikipedia")
+         .asks([
+            Field::text("topic", "What to look up").needed().up_to(200),
+            Field::text(
+               "language",
+               "Language code like en, de or fr, if not the one from the settings",
+            )
+            .up_to(12),
+            Field::new(
+               Takes::Truth,
+               "share",
+               "Send the summary in chat for everyone. Off shows it only to you",
+            ),
+         ])
+         .needed(0u32)?;
       Ok(())
    }
 
    async fn run(_tag: u32, invocation: Call) -> commands::Answer {
-      let Some(topic) = text_of(&invocation, "topic").filter(|topic| !topic.is_empty()) else {
+      let Some(topic) = its_text(&invocation, "topic").filter(|topic| !topic.is_empty()) else {
          screen::toast("Type a topic to look up");
          return commands::Answer::Nothing;
       };
-      let code = language(text_of(&invocation, "language"));
+      let code = language(its_text(&invocation, "language"));
       match summary(&topic, &code).await {
          Ok(Some(text)) => {
             if shared(&invocation) {
@@ -179,12 +149,12 @@ impl Plugin for WikiSearch {
                commands::Answer::Reply(text)
             }
          },
-         Ok(None) | Err(Failure::Missing) => {
+         Ok(None) | Err(Missed::Nothing) => {
             screen::toast("Wikipedia has no page for that");
             commands::Answer::Nothing
          },
          Err(failure) => {
-            screen::toast(failure.text());
+            screen::toast(failure.sentence());
             commands::Answer::Nothing
          },
       }

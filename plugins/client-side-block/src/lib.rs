@@ -1,96 +1,66 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
+   ToJson,
    Tree,
    app,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
    screen,
+   stay,
    store,
 };
 
 const HIDDEN_KEY: &str = "hidden";
 const BLOCKED: u64 = 2;
-const TOP_UP_PAGES: usize = 3;
-const TOP_UP_BUDGET_MS: u64 = 2500;
+const PAGES_FOR_MORE: usize = 3;
+const TIME_FOR_MORE: u64 = 2500;
 const PAGE: usize = 100;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum ReplyLook {
-   #[default]
-   #[offer(value = "note", label = "Show a short note")]
-   Note,
-   #[offer(value = "keep", label = "Leave the reply line as it is")]
-   Keep,
-}
+velacord_sdk::options! {
+   users as "usersToBlock" = people,
+      "Hidden people",
+      "You can also right-click someone and pick Hide messages";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "usersToBlock",
-      title = "Hidden people",
-      about = "You can also right-click someone and pick Hide messages",
-      usual = "",
-      ids = "people"
-   )]
-   users:        String,
-   #[option(
-      key = "hideBlockedUsers",
-      title = "Also hide blocked people",
-      about = "Hide people you blocked in Discord the same way",
-      usual = true
-   )]
-   hide_blocked: bool,
-   #[option(
-      key = "hideTyping",
-      title = "Hide their typing",
-      about = "Don't show when hidden people are typing",
-      usual = true
-   )]
-   hide_typing:  bool,
-   #[option(
-      key = "blockedReplyDisplay",
-      title = "Replies to hidden people",
-      about = "What the reply line above a message shows when it answers someone hidden",
-      usual = ReplyLook::Note
-   )]
-   reply_look:   ReplyLook,
-   #[option(
-      key = "guildBlackList",
-      title = "Servers to leave alone",
-      about = "Nobody is hidden in these servers",
-      usual = "",
-      ids = "servers"
-   )]
-   skip_guilds:  String,
+   hide_blocked as "hideBlockedUsers" = switch(on),
+      "Also hide blocked people",
+      "Hide people you blocked in Discord the same way";
+
+   hide_typing = switch(on),
+      "Hide their typing",
+      "Don't show when hidden people are typing";
+
+   reply_look as "blockedReplyDisplay" = one_of ReplyLook {
+      *Note "Show a short note",
+      Keep "Leave the reply line as it is",
+   },
+      "Replies to hidden people",
+      "What the reply line above a message shows when it answers someone hidden";
+
+   skip_guilds as "guildBlackList" = servers,
+      "Servers to leave alone",
+      "Nobody is hidden in these servers";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -107,15 +77,12 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   picked:       BTreeSet<u64>,
-   blocked:      BTreeSet<u64>,
-   hooks:        Vec<Listener>,
-   interceptors: Vec<rest::Watch>,
-   menu:         Option<Entry>,
+   picked:  BTreeSet<u64>,
+   blocked: BTreeSet<u64>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn ids_in(text: &str) -> BTreeSet<u64> {
@@ -167,12 +134,12 @@ fn hides(user: Option<u64>, guild: Option<u64>) -> bool {
    hidden_people().contains(&user)
 }
 
-fn author_of(message: &Tree) -> Option<u64> {
-   message.id("author/id")
+fn who_wrote(message: &Tree) -> Option<u64> {
+   message.author()
 }
 
-fn guild_of(message: &Tree) -> Option<u64> {
-   message.id("guild_id")
+fn server_it_is_on(message: &Tree) -> Option<u64> {
+   message.guild()
 }
 
 fn soften_reply(message: &Tree) {
@@ -182,7 +149,8 @@ fn soften_reply(message: &Tree) {
    let Some(referenced) = message.at("referenced_message") else {
       return;
    };
-   if referenced.sort() != Kind::Object || !hides(author_of(&referenced), guild_of(message)) {
+   if referenced.sort() != Kind::Object || !hides(who_wrote(&referenced), server_it_is_on(message))
+   {
       return;
    }
    referenced.change("content", "\"Replying to a hidden message\"");
@@ -194,85 +162,41 @@ fn relationship_user(value: &Tree) -> Option<u64> {
    value.id("id").or_else(|| value.id("user/id"))
 }
 
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
 async fn load_blocked() {
-   let rows = match past::ask(
-      "SELECT CAST(v AS TEXT) FROM relationships".to_owned(),
-      Vec::new(),
-   )
-   .await
-   {
-      Ok(rows) => rows,
-      Err(err) => {
-         app::warn(&format!("reading blocked people: {err}"));
-         return;
-      },
-   };
-   let blocked = rows
-      .rows
-      .iter()
-      .filter_map(|row| Tree::parse(&text_of(row.first())?))
-      .filter(|value| value.id("type") == Some(BLOCKED))
-      .filter_map(|value| relationship_user(&value))
-      .collect::<BTreeSet<_>>();
-   STATE.with_borrow_mut(|state| state.blocked = blocked);
+   if let Some(blocked) = names::tied(&[names::BLOCKED]).await {
+      STATE.with_borrow_mut(|state| state.blocked = blocked.into_iter().collect());
+   }
 }
 
 async fn purge(users: Vec<u64>) {
    if users.is_empty() {
       return;
    }
-   let marks = vec!["?"; users.len()].join(",");
-   let query = format!(
-      "SELECT k FROM messages WHERE CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) IN ({marks})"
-   );
-   let rows = match past::ask(query, users.iter().map(u64::to_string).collect()).await {
-      Ok(rows) => rows,
-      Err(err) => {
-         app::warn(&format!("removing hidden messages: {err}"));
-         return;
-      },
-   };
-   for row in rows.rows {
-      let Some(key) = text_of(row.first()) else {
-         continue;
-      };
-      let Some((channel, message)) = key.split_once(':') else {
-         continue;
-      };
-      let (Ok(channel), Ok(message)) = (channel.parse::<u64>(), message.parse::<u64>()) else {
-         continue;
-      };
-      let delete = format!(r#"{{"id":"{message}","channel_id":"{channel}"}}"#);
-      if events::feed(Event::MessageDelete, &delete).is_err() {
+   let query = "SELECT CAST(substr(k, 1, 20) AS INTEGER), CAST(substr(k, 22) AS INTEGER) FROM messages \
+      WHERE CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) IN (SELECT value FROM json_each(?))";
+   let users = users
+      .iter()
+      .map(u64::to_string)
+      .collect::<Vec<_>>()
+      .to_json();
+   for row in past::rows(query, vec![users]).await {
+      if let (Some(channel), Some(message)) = (row.id(0), row.id(1))
+         && events::remove_message(channel, message, None).is_err()
+      {
          return;
       }
    }
 }
 
 fn visible(page: &[Tree]) -> Vec<Tree> {
-   page
-      .iter()
-      .filter(|message| !hides(author_of(message), guild_of(message)))
-      .filter_map(|message| {
+   let mut shown = Vec::with_capacity(page.len());
+   for message in page {
+      if !hides(who_wrote(message), server_it_is_on(message)) {
          soften_reply(message);
-         message.copy()
-      })
-      .collect()
-}
-
-fn query_value(query: &[(String, String)], key: &str) -> Option<String> {
-   query
-      .iter()
-      .find(|(name, _)| name == key)
-      .map(|(_, value)| value.clone())
+         shown.extend(message.copy());
+      }
+   }
+   shown
 }
 
 fn edge_ids(page: &[Tree]) -> (Option<u64>, Option<u64>) {
@@ -285,11 +209,11 @@ async fn top_up(channel: u64, before: bool, page: &[Tree], wanted: usize) -> Opt
    let mut kept = visible(page);
    let (mut first, mut last) = edge_ids(page);
    let mut last_len = page.len();
-   for _ in 0..TOP_UP_PAGES {
+   for _ in 0..PAGES_FOR_MORE {
       if kept.len() >= wanted || last_len < PAGE.min(wanted) {
          break;
       }
-      if app::clock().saturating_sub(started) > TOP_UP_BUDGET_MS {
+      if app::clock().saturating_sub(started) > TIME_FOR_MORE {
          return None;
       }
       let anchor = if before { last } else { first }?;
@@ -341,21 +265,10 @@ fn array_text(items: &[Tree]) -> String {
    )
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Hide messages".to_owned(),
-         icon:   Some(Icon::Named("EyeSlash".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   vec![Choice {
-         label:  "Hide this person".to_owned(),
-         icon:   Some(Icon::Named("EyeSlash".to_owned())),
-         danger: true,
-      }],
-   }
+fn row_for_menu() -> Row {
+   Row::new("Hide messages", "EyeSlash").asking().with(vec![
+      Choice::new("Hide this person").icon("EyeSlash").risky(),
+   ])
 }
 
 struct ClientSideBlock;
@@ -372,38 +285,23 @@ struct ClientSideBlock;
 impl Plugin for ClientSideBlock {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![
-         events::listen_first(Hook::Created, Event::MessageCreate, all)
-            .map_err(|err| format!("no message events: {err:?}"))?,
-         events::listen_first(Hook::Updated, Event::MessageUpdate, all)
-            .map_err(|err| format!("no message events: {err:?}"))?,
-      ];
-      match events::listen_first(Hook::Typing, Event::TypingStart, all) {
-         Ok(hook) => hooks.push(hook),
-         Err(err) => app::note(&format!("typing is not filtered: {err:?}")),
-      }
-      for (hook, event) in [
+      events::listen_first(Hook::Created, Event::MessageCreate, all).needed("no message events")?;
+      events::listen_first(Hook::Updated, Event::MessageUpdate, all).needed("no message events")?;
+      events::listen_first(Hook::Typing, Event::TypingStart, all).offer("typing is not filtered");
+      events::watch([
          (Hook::RelationshipAdd, Event::RelationshipAdd),
          (Hook::RelationshipUpdate, Event::RelationshipUpdate),
          (Hook::RelationshipRemove, Event::RelationshipRemove),
-      ] {
-         if let Ok(subscription) = events::listen(hook, event, all) {
-            hooks.push(subscription);
-         }
-      }
-      let interceptors = vec![rest::hold_answers(
+      ]);
+      stay(rest::hold_answers(
          Hook::MessagesGet,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      )];
-      let menu = menus::add(Hook::Menu, On::Person, &menu_row())
-         .inspect_err(|err| app::note(&format!("no menu row on people: {}", err.name())))
-         .ok();
+      ));
+      menus::add(Hook::Menu, On::Person, &row_for_menu())
+         .offer("the menu of people stays without its row");
       let picked = load_picked();
       STATE.with_borrow_mut(|state| {
          state.picked = picked;
-         state.hooks = hooks;
-         state.interceptors = interceptors;
-         state.menu = menu;
       });
       load_blocked().await;
       purge(hidden_people().into_iter().collect()).await;
@@ -414,7 +312,7 @@ impl Plugin for ClientSideBlock {
       match tag {
          Hook::Created | Hook::Updated => {
             if hides(
-               payload.author().or_else(|| author_of(payload)),
+               payload.author().or_else(|| who_wrote(payload)),
                payload.guild(),
             ) {
                return false;
@@ -465,21 +363,21 @@ impl Plugin for ClientSideBlock {
       let replies_changed = page.iter().any(|message| {
          message
             .at("referenced_message")
-            .is_some_and(|referenced| hides(author_of(&referenced), guild_of(message)))
+            .is_some_and(|referenced| hides(who_wrote(&referenced), server_it_is_on(message)))
       });
       if kept.len() == page.len() && !replies_changed {
          return None;
       }
-      let limit = query_value(&request.query, "limit")
+      let limit = rest::asked(&request.query, "limit")
          .and_then(|value| value.parse::<usize>().ok())
          .unwrap_or(50);
       let refilled = match request.channel {
          Some(channel)
             if kept.len() < page.len()
                && page.len() >= limit
-               && query_value(&request.query, "around").is_none() =>
+               && rest::asked(&request.query, "around").is_none() =>
          {
-            let before = query_value(&request.query, "after").is_none();
+            let before = rest::asked(&request.query, "after").is_none();
             top_up(channel, before, &page, page.len()).await
          },
          _ => None,
@@ -493,16 +391,17 @@ impl Plugin for ClientSideBlock {
 
    fn row_children(_tag: Hook, _target: On, id: u64) -> Vec<Choice> {
       let hidden = STATE.with_borrow(|state| state.picked.contains(&id));
-      vec![Choice {
-         label:  if hidden {
-            "Show this person again"
-         } else {
-            "Hide this person"
-         }
-         .to_owned(),
-         icon:   None,
-         danger: !hidden,
-      }]
+      vec![
+         Choice::new(
+            if hidden {
+               "Show this person again"
+            } else {
+               "Hide this person"
+            }
+            .to_owned(),
+         )
+         .risky_if(!hidden),
+      ]
    }
 
    async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {
@@ -524,7 +423,7 @@ impl Plugin for ClientSideBlock {
       });
       if hidden {
          purge(vec![id]).await;
-         screen::toast("Hidden. You won't see their messages anymore");
+         screen::toast("They're hidden now, and so is all they write");
       } else {
          screen::toast("Shown again. Reopen a channel to see their messages");
       }

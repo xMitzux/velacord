@@ -36,7 +36,7 @@ impl CodeMap<'_> {
          Op::Ret => None,
          _ => return None,
       };
-      if insns > most && !borrows_frame(&steps) {
+      if insns > most && !uses_callers_frame(&steps) {
          return None;
       }
       let hop = tail.filter(|&tail| steps.len() == 1 && tail != target);
@@ -45,7 +45,8 @@ impl CodeMap<'_> {
    }
 
    fn unlisted_stub(&self, target: usize, hops: bool) -> Option<Vec<Step>> {
-      let mut steps = op::decode_head(self.image, self.isa, target, target + LONGEST * 4, LONGEST);
+      let mut steps =
+         op::read_first_op(self.image, self.isa, target, target + LONGEST * 4, LONGEST);
       let ends = |step: &Step| matches!(step.op, Op::Jump(_) | Op::Ret) || flow::jumps_away(step);
       let end = steps.iter().position(ends)?;
       if steps[..end].iter().any(|step| !is_plain(step)) {
@@ -70,8 +71,8 @@ const fn is_plain(step: &Step) -> bool {
    !flow::calls(step) && !step.op.is_branch() && (step.moved_base.is_none() || moves_stack)
 }
 
-fn borrows_frame(steps: &[Step]) -> bool {
-   const CALLEE_SAVED: std::ops::RangeInclusive<u8> = 19..=28;
+fn uses_callers_frame(steps: &[Step]) -> bool {
+   const KEPT_BY_CALLEE: std::ops::RangeInclusive<u8> = 19..=28;
    let mut own = 0;
    steps.iter().any(|step| {
       let base = match step.op {
@@ -82,7 +83,8 @@ fn borrows_frame(steps: &[Step]) -> bool {
             place.map(|place| place.base)
          },
       };
-      let borrowed = base.is_some_and(|base| CALLEE_SAVED.contains(&base) && own >> base & 1 == 0);
+      let borrowed =
+         base.is_some_and(|base| KEPT_BY_CALLEE.contains(&base) && own >> base & 1 == 0);
       own |= step.writes;
       borrowed
    })

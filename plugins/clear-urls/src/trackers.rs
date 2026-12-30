@@ -1,3 +1,5 @@
+use velacord_sdk::coding;
+
 enum Site {
    Domain(&'static str),
    Brand(&'static str),
@@ -330,19 +332,7 @@ fn is_on(host: &str, sites: &[Site]) -> bool {
 }
 
 fn decoded(name: &str) -> String {
-   let bytes = name.as_bytes();
-   let mut out = Vec::with_capacity(bytes.len());
-   let mut at = 0;
-   while let Some(byte) = bytes.get(at) {
-      let sign = (*byte == b'%')
-         .then(|| name.get(at + 1..at + 3))
-         .flatten()
-         .filter(|digits| digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
-         .and_then(|digits| u8::from_str_radix(digits, 16).ok());
-      out.push(sign.unwrap_or(*byte));
-      at += if sign.is_some() { 3 } else { 1 };
-   }
-   String::from_utf8_lossy(&out).to_ascii_lowercase()
+   coding::from_percent(name).to_ascii_lowercase()
 }
 
 fn fits(name: &str, rule: &str) -> bool {
@@ -388,25 +378,18 @@ mod tests {
 
    #[test]
    fn a_brand_counts_with_any_country_and_any_part_before_it() {
-      for host in [
-         "amazon.de",
-         "www.amazon.co.uk",
-         "smile.amazon.de",
-         "amazon.com.au",
+      let taken = "amazon.de www.amazon.co.uk smile.amazon.de amazon.com.au";
+      let left = "amazon amazon.evil.com myamazon.de amazon.de.evil.com amazon.c0m";
+      let counts = |host: &&str| is_on(host, AMAZON);
+      assert_eq!(taken.split(' ').find(|host| !counts(host)), None);
+      assert_eq!(left.split(' ').find(counts), None);
+      for (host, name) in [
+         ("de.aliexpress.com", "spm"),
+         ("aliexpress.us", "spm"),
+         ("news.google.com", "ved"),
       ] {
-         assert!(is_on(host, AMAZON), "{host}");
+         assert!(is_tracker(host, name), "{name} on {host}");
       }
-      for host in [
-         "amazon",
-         "amazon.evil.com",
-         "myamazon.de",
-         "amazon.de.evil.com",
-         "amazon.c0m",
-      ] {
-         assert!(!is_on(host, AMAZON), "{host}");
-      }
-      assert!(is_tracker("de.aliexpress.com", "spm") && is_tracker("aliexpress.us", "spm"));
-      assert!(is_tracker("news.google.com", "ved"));
    }
 
    #[test]

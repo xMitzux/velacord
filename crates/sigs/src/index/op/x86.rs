@@ -111,8 +111,8 @@ fn lower(image: &Image<'_>, insn: &Instruction, pushed: Option<u64>) -> Op {
       .is_ip_rel_memory_operand()
       .then(|| address(insn.ip_rel_memory_address()));
    let near = || Some(address(insn.near_branch_target())).filter(|&target| target != 0);
-   let behind_global = || global.and_then(|slot| image.read_usize(slot));
-   let in_code = |target: &usize| image.is_code(*target);
+   let behind_global = || global.and_then(|slot| image.one_word_from(slot));
+   let in_code = |target: &usize| image.is_made_of_code(*target);
    let lowered = match insn.flow_control() {
       FlowControl::Return => Some(Op::Ret),
       FlowControl::ConditionalBranch => near().map(Op::Fork),

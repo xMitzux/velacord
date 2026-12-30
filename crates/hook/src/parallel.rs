@@ -1,4 +1,5 @@
 use std::{
+   iter,
    panic,
    sync::{
       LazyLock,
@@ -25,16 +26,11 @@ pub fn each<Item: Sync, Done: Send>(
    work: impl Fn(&Item) -> Done + Sync,
 ) -> Vec<Done> {
    let next = AtomicUsize::new(0);
-   let worker = || {
-      let mut done = Vec::new();
-      loop {
-         let at = next.fetch_add(1, Ordering::Relaxed);
-         let Some(item) = items.get(at) else {
-            return done;
-         };
-         done.push((at, work(item)));
-      }
+   let one_more = || {
+      let at = next.fetch_add(1, Ordering::Relaxed);
+      Some((at, work(items.get(at)?)))
    };
+   let worker = || iter::from_fn(one_more).collect::<Vec<_>>();
    let mut done = thread::scope(|scope| {
       let helpers: Vec<_> = (1..workers.min(items.len()).min(cores()))
          .filter_map(|_| thread::Builder::new().spawn_scoped(scope, worker).ok())

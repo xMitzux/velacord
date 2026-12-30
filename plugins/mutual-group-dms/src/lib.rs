@@ -1,78 +1,34 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Tree,
    app,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
    },
-   past::{
-      self,
-      Cell,
-      Table,
-   },
+   names,
+   past,
 };
 
-const FRESH_MS: u64 = 60_000;
+const FRESH_FOR: u64 = 60_000;
 const SHOWN_NAMES: usize = 4;
 const REMEMBERED: usize = 500;
 
-thread_local! {
-   static SECTION: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static FOUND: RefCell<HashMap<u64, (Vec<String>, u64)>> = RefCell::new(HashMap::new());
-   static LOOKING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
-}
-
-fn cell_text(rows: &Table, row: &[Cell], column: &str) -> Option<String> {
-   let index = rows.columns.iter().position(|name| name == column)?;
-   match row.get(index)? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Whole(number) => Some(number.to_string()),
-      Cell::Number(number) => Some(number.to_string()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Nothing => None,
-   }
-}
-
-fn padded(id: u64) -> String {
-   format!("{id:020}")
+velacord_sdk::memory! {
+   SECTION: Option<Marker>;
+   FOUND: HashMap<u64, (Vec<String>, u64)>;
+   LOOKING: HashSet<u64>;
 }
 
 async fn user_names(ids: &[u64]) -> HashMap<u64, String> {
-   if ids.is_empty() {
-      return HashMap::new();
-   }
-   let marks = vec!["?"; ids.len()].join(",");
-   let query = format!(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name') AS shown, \
-       json_extract(CAST(v AS TEXT), '$.username') AS username FROM users WHERE k IN ({marks})"
-   );
-   let Ok(rows) = past::ask(query, ids.iter().map(|id| padded(*id)).collect()).await else {
-      return HashMap::new();
-   };
-   rows
-      .rows
-      .iter()
-      .filter_map(|row| {
-         let id = cell_text(&rows, row, "k")?
-            .trim_start_matches('0')
-            .parse()
-            .ok()?;
-         let name = cell_text(&rows, row, "shown")
-            .filter(|name| !name.is_empty())
-            .or_else(|| cell_text(&rows, row, "username"))?;
-         Some((id, name))
-      })
-      .collect()
+   let people = names::people(ids).await;
+   let named = people.iter().map(|person| person.id.zip(person.name()));
+   named.flatten().collect()
 }
 
 async fn mutual_groups(user: u64) -> Result<Vec<String>, String> {
@@ -87,20 +43,12 @@ async fn mutual_groups(user: u64) -> Result<Vec<String>, String> {
    let me = app::me();
    let mut groups = Vec::new();
    for row in &rows.rows {
-      let people = cell_text(&rows, row, "people")
-         .and_then(|text| Tree::parse(&text))
-         .map(|list| {
-            list
-               .items()
-               .iter()
-               .filter_map(Tree::as_id)
-               .collect::<Vec<_>>()
-         })
-         .unwrap_or_default();
+      let people = row.list(1);
+      let people = people.iter().filter_map(Tree::as_id).collect::<Vec<_>>();
       if !people.contains(&user) {
          continue;
       }
-      let name = cell_text(&rows, row, "name").filter(|name| !name.trim().is_empty());
+      let name = row.text(0);
       groups.push((name, people));
    }
    let unnamed = groups
@@ -180,7 +128,7 @@ impl Plugin for MutualGroupDms {
       let known = FOUND.with_borrow(|found| found.get(&id).cloned());
       let stale = known
          .as_ref()
-         .is_none_or(|(_, at)| app::clock().saturating_sub(*at) > FRESH_MS);
+         .is_none_or(|(_, at)| app::clock().saturating_sub(*at) > FRESH_FOR);
       if stale && LOOKING.with_borrow_mut(|looking| looking.insert(id)) {
          app::later(0u32, id);
       }
@@ -188,14 +136,7 @@ impl Plugin for MutualGroupDms {
       if groups.is_empty() {
          return None;
       }
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    summary(&groups),
-            color:   None,
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(summary(&groups), None))
    }
 
    async fn later(_tag: u32, id: u64) {

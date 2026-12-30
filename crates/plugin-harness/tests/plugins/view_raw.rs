@@ -1,4 +1,4 @@
-use phoenix_runtime::MenuTarget;
+use phoenix_runtime::WhereInMenu;
 use plugin_harness::{
    App,
    Message,
@@ -7,7 +7,7 @@ use plugin_harness::{
 };
 
 fn raw<'app>(app: &'app App, text: &str) -> Page<'app> {
-   app.row(MenuTarget::Message)
+   app.row(WhereInMenu::Message)
       .press(&Message::new(900).text(text));
    app.page()
 }
@@ -16,9 +16,13 @@ fn raw<'app>(app: &'app App, text: &str) -> Page<'app> {
 fn opens_a_page_with_the_raw_text() {
    with_plugin(|app| {
       let page = raw(app, "**hi**");
-      let buttons = ["Copy raw message", "Copy raw JSON", "Copy message ID"];
+      let buttons = [
+         "Copy the text as written",
+         "Copy the JSON",
+         "Copy message ID",
+      ];
       assert_eq!(page.buttons(), buttons);
-      assert_eq!(page.title(), "View Raw · someone");
+      assert_eq!(page.title(), "Raw message from someone");
       assert!(page.texts().contains(&"**hi**"));
    });
 }
@@ -28,11 +32,11 @@ fn copies_the_message_id() {
    with_plugin(|app| {
       raw(app, "**hi**").press("Copy message ID");
       assert_eq!(app.copied(), ["900"]);
-      assert_eq!(app.toasts(), ["Copied message ID"]);
+      assert_eq!(app.toasts(), ["The message ID is copied"]);
    });
 }
 
 #[test]
 fn offers_no_raw_text_for_a_message_without_any() {
-   with_plugin(|app| assert_eq!(raw(app, "").buttons(), ["Copy raw JSON", "Copy message ID"]));
+   with_plugin(|app| assert_eq!(raw(app, "").buttons(), ["Copy the JSON", "Copy message ID"]));
 }

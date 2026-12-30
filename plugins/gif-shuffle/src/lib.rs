@@ -1,26 +1,23 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Spot,
    ToJson as _,
    Trouble,
    app,
-   desktop,
+   chance::Dice,
+   rest,
    rest::{
-      self,
       Method,
       SavedGif,
    },
+   screen,
    screen::{
-      self,
+      Fixed,
+      Fixture,
       Slot,
    },
    view::{
       Button,
       ButtonLook,
-      Node,
-      Part,
       Touch,
    },
 };
@@ -28,25 +25,13 @@ use velacord_sdk::{
 const SHUFFLE: u32 = 1;
 const ARROWS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3,18 7,18 16,6 21,6"/><polyline points="3,6 7,6 9.5,9.4"/><polyline points="13.5,14.7 16,18 21,18"/><polyline points="18.5,3.5 21,6 18.5,8.5"/><polyline points="18.5,15.5 21,18 18.5,20.5"/></svg>"##;
 
-struct Shown {
-   _mounted: screen::Shown,
-   _button:  Node,
-}
-
-thread_local! {
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   static BUTTON: Fixture = Fixture::new(Slot::GifPicker, SHUFFLE);
 }
 
 fn pick(mut gifs: Vec<SavedGif>) -> Option<SavedGif> {
-   if gifs.is_empty() {
-      return None;
-   }
-   let dice = desktop::random(8)
-      .into_iter()
-      .fold(0_usize, |number, byte| {
-         number.wrapping_mul(256).wrapping_add(usize::from(byte))
-      });
-   Some(gifs.swap_remove(dice % gifs.len()))
+   let drawn = Dice::default().place_in(&gifs);
+   (drawn < gifs.len()).then(|| gifs.swap_remove(drawn))
 }
 
 async fn load_favorites() -> Result<Vec<SavedGif>, &'static str> {
@@ -58,7 +43,7 @@ async fn load_favorites() -> Result<Vec<SavedGif>, &'static str> {
       match err {
          Trouble::NotReady => "Discord is still starting. Try again in a moment",
          Trouble::Offline => "Couldn't load your favorite GIFs. Try again later",
-         _ => "Couldn't read your favorite GIFs",
+         _ => "Your favorite GIFs can't be read",
       }
    })
 }
@@ -91,8 +76,8 @@ async fn post(channel: u64, link: &str) -> Result<(), &'static str> {
 }
 
 async fn send_random(channel: Option<u64>) -> Result<(), &'static str> {
-   let channel = channel.ok_or("Open a channel first")?;
-   let gif = pick(load_favorites().await?).ok_or("No favorite GIFs yet")?;
+   let channel = channel.ok_or("Go to a channel before you do this")?;
+   let gif = pick(load_favorites().await?).ok_or("There are no favorite GIFs here so far")?;
    post(channel, &gif.url).await
 }
 
@@ -106,21 +91,14 @@ struct GifShuffle;
 )]
 impl Plugin for GifShuffle {
    async fn start() -> Result<(), String> {
-      let button = Node::new(
-         SHUFFLE,
-         &Part::Button(Button {
-            label:    "Send a random favorite GIF".to_owned(),
-            icon:     Some(Icon::Drawn(ARROWS.to_owned())),
-            look:     ButtonLook::Symbol,
-            active:   false,
-            disabled: false,
-         }),
-      )?;
-      let mounted = screen::place(Slot::GifPicker, &button)?;
-      SHOWN.set(Some(Shown {
-         _mounted: mounted,
-         _button:  button,
-      }));
+      BUTTON.show(true, || {
+         Button::new(
+            "Sends one of your favorite GIFs at random",
+            ButtonLook::Symbol,
+         )
+         .drawn(ARROWS)
+         .into()
+      });
       Ok(())
    }
 

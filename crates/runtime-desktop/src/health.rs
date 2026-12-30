@@ -49,12 +49,12 @@ impl HookHealth {
    }
 
    #[must_use]
-   pub fn critical_failures(&self) -> Vec<Patch> {
+   pub fn worst_failures(&self) -> Vec<Patch> {
       self.failed(Kind::Critical)
    }
 
    #[must_use]
-   pub fn feature_failures(&self) -> Vec<Patch> {
+   pub fn broken_features(&self) -> Vec<Patch> {
       self.failed(Kind::Feature)
    }
 }
@@ -66,7 +66,7 @@ pub fn require(ok: bool, error: &str) -> Result<(), String> {
 pub fn record(name: &'static str, kind: Kind, outcome: Result<(), String>) {
    let error = outcome.err();
    if let Some(error) = &error {
-      log::warn!("patch health: {name} ({kind:?}) failed: {error}");
+      log::warn!("patches: {name} ({kind:?}) is broken: {error}");
    }
    locked(&HEALTH).note(Patch { name, kind, error });
 }
@@ -77,14 +77,18 @@ pub fn critical(name: &'static str, outcome: Result<(), String>) {
 
 pub fn feature(name: &'static str, install: impl FnOnce()) {
    if safe_mode::features_off() && !KEPT_IN_SAFE_MODE.contains(&name) {
-      log::info!("safe mode: {name} stays off");
+      log::info!("safe mode: {name} isn't loaded");
       return;
    }
    let before = console::problems();
    install();
    let outcome = match console::problems().wrapping_sub(before) {
       0 => Ok(()),
-      count => Err(format!("{count} warning(s) while installing, see the log")),
+      count => {
+         Err(format!(
+            "{count} warning(s) on the way in, the log has them"
+         ))
+      },
    };
    record(name, Kind::Feature, outcome);
 }
@@ -99,21 +103,21 @@ pub fn names(patches: &[Patch]) -> String {
    names.join(", ")
 }
 
-pub fn log_summary() {
+pub fn report_health() {
    let health = snapshot();
-   let (critical, features) = (health.critical_failures(), health.feature_failures());
+   let (critical, features) = (health.worst_failures(), health.broken_features());
    if critical.is_empty() && features.is_empty() {
-      log::info!("patch health: all {} patches ok", health.patches.len());
+      log::info!("patches: all {} work", health.patches.len());
       return;
    }
    log::warn!(
-      "patch health: critical failed [{}], features failed [{}]",
+      "patches: critical ones broken [{}], features broken [{}]",
       names(&critical),
       names(&features)
    );
 }
 
-fn friendly_name(name: &str) -> String {
+fn name_for_people(name: &str) -> String {
    let known = match name {
       "avatar_viewer" => "saving avatars",
       "builtin_commands" => "built-in slash commands",
@@ -122,10 +126,10 @@ fn friendly_name(name: &str) -> String {
       "composer_buttons" => "buttons next to the message box",
       "context_menu" => "right-click menu rows",
       "favorite_media" => "favorite buttons on pictures",
-      "gif_picker" => "GIF picker extras",
-      "message" => "extra message actions",
+      "gif_picker" => "additions to the GIF picker",
+      "message" => "more actions on messages",
       "own_buttons" => "buttons on your own activity",
-      "server_list" => "server list buttons",
+      "server_list" => "buttons in the server list",
       "user_panel" => "plugin panels above your account",
       other => return other.replace('_', " "),
    };
@@ -137,11 +141,11 @@ pub fn friendly_list(names: &[&str]) -> String {
    let Some((last, others)) = names.split_last() else {
       return String::new();
    };
-   let last = friendly_name(last);
+   let last = name_for_people(last);
    if others.is_empty() {
       return last;
    }
-   let others: Vec<_> = others.iter().map(|name| friendly_name(name)).collect();
+   let others: Vec<_> = others.iter().map(|name| name_for_people(name)).collect();
    format!("{} and {last}", others.join(", "))
 }
 
@@ -167,8 +171,8 @@ mod tests {
          ("emoji", Kind::Feature, None),
          ("stream", Kind::Feature, Some("gone")),
       ]);
-      assert_eq!(names(&health.critical_failures()), "gateway");
-      assert_eq!(names(&health.feature_failures()), "badges, stream");
+      assert_eq!(names(&health.worst_failures()), "gateway");
+      assert_eq!(names(&health.broken_features()), "badges, stream");
    }
 
    #[test]
@@ -178,7 +182,7 @@ mod tests {
          ("modal", Kind::Critical, Some("it did not render")),
       ]);
       assert_eq!(health.patches.len(), 1);
-      assert_eq!(names(&health.critical_failures()), "modal");
+      assert_eq!(names(&health.worst_failures()), "modal");
    }
 
    #[test]
@@ -200,7 +204,7 @@ mod tests {
       assert_eq!(friendly_list(&["completions"]), "command suggestions");
       assert_eq!(
          friendly_list(&["image_zoom", "message", "gif_picker"]),
-         "image zoom, extra message actions and GIF picker extras"
+         "image zoom, more actions on messages and additions to the GIF picker"
       );
    }
 

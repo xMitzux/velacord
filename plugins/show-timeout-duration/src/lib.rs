@@ -1,38 +1,30 @@
-mod clock;
-
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
+   Hold,
    Message,
    Tree,
    app,
+   clock,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   marks,
    marks::{
-      self,
-      Art,
       Drawing,
       Marker,
       Piece,
       Place,
       Symbol,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
 };
 
@@ -57,12 +49,11 @@ struct Member {
 
 #[derive(Default)]
 struct State {
-   writers:   HashMap<u64, Option<Member>>,
-   oldest:    VecDeque<u64>,
-   ends:      HashMap<Member, Option<u64>>,
-   asked:     HashSet<u64>,
-   headers:   Option<Marker>,
-   listeners: Vec<Listener>,
+   writers: HashMap<u64, Option<Member>>,
+   oldest:  VecDeque<u64>,
+   ends:    HashMap<Member, Option<u64>>,
+   asked:   HashSet<u64>,
+   headers: Option<Marker>,
 }
 
 impl State {
@@ -97,41 +88,22 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn end_in(member: &Tree) -> Option<Option<u64>> {
    let end = member.at(TIMEOUT_END)?;
-   Some(end.as_text().and_then(|stamp| clock::unix_ms(&stamp)))
-}
-
-fn text_in(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Nothing | Cell::Whole(_) | Cell::Number(_) => None,
-   }
-}
-
-async fn first_row(query: &str, key: String) -> Option<Vec<Cell>> {
-   match past::ask(query.to_owned(), vec![key]).await {
-      Ok(found) => found.rows.into_iter().next(),
-      Err(err) => {
-         app::warn(&format!("Discord's saved data can't be read: {err}"));
-         None
-      },
-   }
+   Some(end.as_text().and_then(|stamp| clock::read(&stamp)))
 }
 
 async fn server_of(channel: u64) -> Option<u64> {
-   let row = first_row(
-      "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
+   let row = past::find("SELECT k FROM channels WHERE k LIKE ? LIMIT 1", vec![
       format!("%:{channel:020}"),
-   )
+   ])
    .await;
    if let Some(row) = row {
-      let key = text_in(row.first())?;
+      let key = row.any_text(0)?;
       let guild = key.split(':').next()?.parse::<u64>().ok()?;
       return (guild != 0).then_some(guild);
    }
@@ -148,25 +120,17 @@ async fn writer_of(message: &Message) -> Option<Member> {
    Some(Member { guild, user })
 }
 
-async fn look_up(member: Member) {
+async fn search_for(member: Member) {
    let Member { guild, user } = member;
-   let row = first_row(
+   let row = past::find(
       "SELECT json_extract(CAST(v AS TEXT), '$.communication_disabled_until') FROM members \
        WHERE k = ? LIMIT 1",
-      format!("{guild:020}:{user:020}"),
+      vec![format!("{guild:020}:{user:020}")],
    )
    .await;
    if let Some(row) = row {
-      let end = text_in(row.first()).and_then(|stamp| clock::unix_ms(&stamp));
+      let end = row.any_text(0).and_then(|stamp| clock::read(&stamp));
       STATE.with_borrow_mut(|state| state.note_end(member, end));
-   }
-}
-
-fn piece(text: String, icons: Vec<Symbol>) -> Piece {
-   Piece {
-      text,
-      color: Some(RED),
-      symbols: icons,
    }
 }
 
@@ -183,13 +147,10 @@ impl Plugin for ShowTimeoutDuration {
    async fn start() -> Result<(), String> {
       let headers = marks::add(Hook::Header, Place::MessageHeader, 0)?;
       let everywhere = Only::ALL;
-      let listeners = vec![
-         events::listen(Hook::Written, Event::MessageCreate, everywhere)?,
-         events::listen(Hook::MemberChanged, Event::GuildMemberUpdate, everywhere)?,
-      ];
+      events::listen(Hook::Written, Event::MessageCreate, everywhere).hold()?;
+      events::listen(Hook::MemberChanged, Event::GuildMemberUpdate, everywhere).hold()?;
       STATE.with_borrow_mut(|state| {
          state.headers = Some(headers);
-         state.listeners = listeners;
       });
       Ok(())
    }
@@ -207,16 +168,12 @@ impl Plugin for ShowTimeoutDuration {
             }
             return None;
          };
-         let left = clock::time_left(end?, app::clock())?;
-         let clock = Symbol {
-            art:   Art::Still(CLOCK.to_owned()),
-            color: Some(RED),
-            link:  None,
-         };
-         Some(Drawing {
-            pieces: vec![piece(String::new(), vec![clock]), piece(left, Vec::new())],
-            wash:   None,
-         })
+         let left = time_left(end?, app::clock())?;
+         let clock = Symbol::svg(CLOCK, RED);
+         Some(Drawing::row([
+            Piece::icons([clock]).tinted(RED),
+            Piece::words(left).tinted(RED),
+         ]))
       })
    }
 
@@ -236,7 +193,7 @@ impl Plugin for ShowTimeoutDuration {
          },
       };
       if let Some(member) = writer {
-         look_up(member).await;
+         search_for(member).await;
       }
       STATE.with_borrow_mut(|state| state.asked.remove(&id));
    }
@@ -264,5 +221,34 @@ impl Plugin for ShowTimeoutDuration {
       if let (Some(user), Some(end)) = (user, end_in(&json)) {
          STATE.with_borrow_mut(|state| state.note_end(Member { guild, user }, end));
       }
+   }
+}
+
+fn time_left(until: u64, now: u64) -> Option<String> {
+   let left = until.checked_sub(now).filter(|left| *left > 0)?;
+   let minutes = left.div_ceil(clock::MINUTE);
+   let (days, hours, minutes) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+   Some(match (days, hours, minutes) {
+      (0, 0, minutes) => format!("{minutes}m"),
+      (0, hours, 0) => format!("{hours}h"),
+      (0, hours, minutes) => format!("{hours}h {minutes}m"),
+      (days, 0, _) => format!("{days}d"),
+      (days, hours, _) => format!("{days}d {hours}h"),
+   })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn the_two_biggest_units_are_enough() {
+      assert_eq!(time_left(1_000, 1_000), None);
+      assert_eq!(time_left(1_000, 5_000), None);
+      assert_eq!(time_left(1_000, 0).as_deref(), Some("1m"));
+      assert_eq!(time_left(135 * clock::MINUTE, 0).as_deref(), Some("2h 15m"));
+      assert_eq!(time_left(120 * clock::MINUTE, 0).as_deref(), Some("2h"));
+      assert_eq!(time_left(1440 * clock::MINUTE, 0).as_deref(), Some("1d"));
+      assert_eq!(time_left(1500 * clock::MINUTE, 0).as_deref(), Some("1d 1h"));
    }
 }

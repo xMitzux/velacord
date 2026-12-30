@@ -1,6 +1,5 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   ToJson,
    Tree,
    events::{
       self,
@@ -21,23 +20,13 @@ use velacord_sdk::{
 
 const PROXY_HOST: &str = "media.discordapp.net";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Quality {
-   #[offer(value = "sharp", label = "Sharp images, still resized to fit")]
-   Sharp,
-   #[offer(value = "original", label = "Original files, may use more data")]
-   Original,
-}
-
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "quality",
-      title = "Image quality",
-      about = "Original files load the image exactly as it was uploaded. Animated images then always play.",
-      usual = Quality::Sharp
-   )]
-   quality: Quality,
+velacord_sdk::options! {
+   quality = one_of Quality {
+      *Sharp "Sharp images, still resized to fit",
+      Original "Original files, may use more data",
+   },
+      "Image quality",
+      "Original files load the image exactly as it was uploaded. Animated images then always play.";
 }
 
 struct Held {
@@ -45,28 +34,8 @@ struct Held {
    _rest:    Vec<rest::Watch>,
 }
 
-thread_local! {
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-}
-
-fn text_of(value: &Tree, key: &str) -> Option<String> {
-   value.field(key).and_then(|text| text.as_text())
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         b'\n' => "\\n".to_owned(),
-         byte => format!("\\u{byte:04x}"),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
+velacord_sdk::memory! {
+   HELD: Option<Held>;
 }
 
 fn lossless(url: &str) -> Option<String> {
@@ -85,30 +54,32 @@ fn lossless(url: &str) -> Option<String> {
 }
 
 fn is_image(attachment: &Tree) -> bool {
-   text_of(attachment, "content_type").is_some_and(|kind| kind.starts_with("image/"))
+   attachment
+      .text("content_type")
+      .is_some_and(|kind| kind.starts_with("image/"))
 }
 
 fn better_attachment(attachment: &Tree, quality: Quality) {
    if !is_image(attachment) {
       return;
    }
-   let Some(proxy) = text_of(attachment, "proxy_url") else {
+   let Some(proxy) = attachment.text("proxy_url") else {
       return;
    };
    let wanted = match quality {
-      Quality::Original => text_of(attachment, "url").filter(|url| *url != proxy),
+      Quality::Original => attachment.text("url").filter(|url| *url != proxy),
       Quality::Sharp => lossless(&proxy),
    };
    if let Some(url) = wanted {
-      attachment.change("proxy_url", &quoted(&url));
+      attachment.change("proxy_url", &url.to_json());
    }
 }
 
 fn better_media(embed: &Tree, key: &str) {
    if let Some(media) = embed.field(key)
-      && let Some(url) = text_of(&media, "proxy_url").and_then(|proxy| lossless(&proxy))
+      && let Some(url) = media.text("proxy_url").and_then(|proxy| lossless(&proxy))
    {
-      media.change("proxy_url", &quoted(&url));
+      media.change("proxy_url", &url.to_json());
    }
 }
 

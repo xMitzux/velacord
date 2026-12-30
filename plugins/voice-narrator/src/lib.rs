@@ -1,35 +1,22 @@
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    Trouble,
-   app::{
-      self,
-      Level,
-   },
+   app,
+   app::Level,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
-   sound::{
-      self,
-      Speaker,
-   },
+   sound,
+   sound::Speaker,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -39,41 +26,31 @@ enum Hook {
    Passive,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(key = "joins", title = "Say who joins", usual = true)]
-   joins:  bool,
-   #[option(key = "leaves", title = "Say who leaves", usual = true)]
-   leaves: bool,
-   #[option(
-      key = "self",
-      title = "Say when you join or leave",
-      about = "Also speaks your own moves between voice channels",
-      usual = false
-   )]
-   own:    bool,
-   #[option(
-      key = "volume",
-      title = "Voice volume",
-      about = "From 0 to 100",
-      usual = 80.0
-   )]
-   volume: f64,
-   #[option(
-      key = "speed",
-      title = "Speaking speed",
-      about = "From -10 (slow) to 10 (fast)",
-      usual = 0.0
-   )]
-   speed:  f64,
+velacord_sdk::options! {
+   joins = switch(on),
+      "Say who joins";
+
+   leaves = switch(on),
+      "Say who leaves";
+
+   own as "self" = switch(off),
+      "Say when you join or leave",
+      "Also speaks your own moves between voice channels";
+
+   volume = number(80.0),
+      "Voice volume",
+      "From 0 to 100";
+
+   speed = number(0.0),
+      "Speaking speed",
+      "From -10 (slow) to 10 (fast)";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static WHERE: RefCell<HashMap<u64, u64>> = RefCell::default();
-   static NAMES: RefCell<HashMap<u64, String>> = RefCell::default();
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static WARNED: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   WHERE: HashMap<u64, u64>;
+   NAMES: HashMap<u64, String>;
+   WARNED: Cell<bool>;
 }
 
 fn options() -> Options {
@@ -83,7 +60,7 @@ fn options() -> Options {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 0..=100 first"
+   reason = "it stays between 0 and 100"
 )]
 fn volume(options: &Options) -> u8 {
    if options.volume.is_finite() {
@@ -93,7 +70,10 @@ fn volume(options: &Options) -> u8 {
    }
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "clamped to -10..=10 first")]
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "it stays between -10 and 10"
+)]
 fn rate(options: &Options) -> i8 {
    if options.speed.is_finite() {
       options.speed.clamp(-10.0, 10.0).round() as i8
@@ -169,7 +149,7 @@ fn learn(json: &Tree) {
       },
       data::Kind::Object => {
          if let Some(user) = json.id("user_id") {
-            remember(user, json.id("channel_id"));
+            remember(user, json.channel());
             return;
          }
          for key in ["voice_states", "updated_voice_states", "guilds"] {
@@ -182,16 +162,7 @@ fn learn(json: &Tree) {
    }
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-   .filter(|text| !text.trim().is_empty())
-}
-
-async fn name_of(user: u64) -> String {
+async fn its_name(user: u64) -> String {
    if let Some(known) = NAMES.with_borrow(|names| names.get(&user).cloned()) {
       return known;
    }
@@ -205,7 +176,7 @@ async fn name_of(user: u64) -> String {
    {
       Ok(rows) => {
          let row = rows.rows.into_iter().next().unwrap_or_default();
-         cell_text(row.first()).or_else(|| cell_text(row.get(1)))
+         row.text(0).or_else(|| row.text(1))
       },
       Err(err) => {
          app::log(Level::Debug, &format!("voice-narrator: name lookup: {err}"));
@@ -241,7 +212,7 @@ async fn live(json: &Tree) {
       learn(json);
       return;
    };
-   let after = json.id("channel_id");
+   let after = json.channel();
    let mine = WHERE.with_borrow(|places| places.get(&me).copied());
    let before = remember(user, after);
    let Some(said) = change(me, mine, user, before, after) else {
@@ -251,7 +222,7 @@ async fn live(json: &Tree) {
    if !wanted(&said, &options) {
       return;
    }
-   let name = name_of(user).await;
+   let name = its_name(user).await;
    say(&sentence(&said, &name), &options).await;
 }
 
@@ -269,25 +240,13 @@ struct VoiceNarrator;
 impl Plugin for VoiceNarrator {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![events::listen(Hook::Live, Event::VoiceStateUpdate, all)?];
-      for (hook, event) in [
+      events::listen(Hook::Live, Event::VoiceStateUpdate, all).hold()?;
+      events::watch([
          (Hook::Bulk, Event::GuildCreate),
          (Hook::Bulk, Event::ReadySupplemental),
          (Hook::Bulk, Event::CallCreate),
          (Hook::Passive, Event::PassiveUpdateV2),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => {
-               app::note(&format!(
-                  "voice-narrator: {} is not followed: {}",
-                  event.name(),
-                  err.name()
-               ));
-            },
-         }
-      }
-      HOOKS.set(hooks);
+      ]);
       Ok(())
    }
 

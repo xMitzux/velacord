@@ -8,11 +8,11 @@ use crate::{
       Op,
       Step,
    },
-   locate::CodePatch,
+   locate::PatchOfCode,
    pick::Pick,
 };
 
-pub const RELAUNCH_SCRIPT: &[u8] =
+pub const SCRIPT_TO_COME_BACK: &[u8] =
    br#"while kill -0 "$0" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n "$1"; rm -rf "$2""#;
 
 const RELAUNCH_HELPER: &[u8] = b"the relaunch helper only waits for the process that starts it";
@@ -29,7 +29,7 @@ pub fn relaunch(ix: &CodeMap<'_>) -> Found<RestartWay> {
          .into_iter()
          .single("relaunch script or helper")
    };
-   only(RELAUNCH_SCRIPT)
+   only(SCRIPT_TO_COME_BACK)
       .map(RestartWay::Script)
       .or_else(|_| only(RELAUNCH_HELPER).map(RestartWay::Helper))
 }
@@ -37,10 +37,10 @@ pub fn relaunch(ix: &CodeMap<'_>) -> Found<RestartWay> {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum UnderFrame {
    Getter(usize),
-   Reads(Vec<CodePatch>),
+   Reads(Vec<PatchOfCode>),
 }
 
-pub fn pages_under_frame(ix: &CodeMap<'_>) -> Found<UnderFrame> {
+pub fn shows_pages_below(ix: &CodeMap<'_>) -> Found<UnderFrame> {
    let helper = ix
       .literal(b"webview: ordered under the window's frame")
       .one("webview helper that logs the frame order")?;
@@ -98,14 +98,14 @@ fn tested_flag(steps: &[Step]) -> Option<usize> {
    })
 }
 
-fn reads_as_unset(ix: &CodeMap<'_>, flag: usize) -> Found<Vec<CodePatch>> {
+fn reads_as_unset(ix: &CodeMap<'_>, flag: usize) -> Found<Vec<PatchOfCode>> {
    const LDRB_MASK: u32 = 0xFFC0_0000;
    const LDRB: u32 = 0x3940_0000;
    const MOV_ZERO: u32 = 0x5280_0000;
    let unset = |site: usize| {
       match ix.image.read_u32(site) {
          Some(word) if word & LDRB_MASK == LDRB => {
-            CodePatch::at(ix, site, &(MOV_ZERO | word & 0x1F).to_le_bytes())
+            PatchOfCode::at(ix, site, &(MOV_ZERO | word & 0x1F).to_le_bytes())
          },
          _ => Err(format!("{site:#x} uses the frame flag without a byte load")),
       }

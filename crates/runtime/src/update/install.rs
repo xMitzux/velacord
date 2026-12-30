@@ -5,7 +5,7 @@ use super::{
    site::Asset,
 };
 use crate::{
-   RowLook,
+   LookOfRow,
    display::display_name,
    installer,
    installs::{
@@ -45,12 +45,12 @@ pub(super) fn install_all<'a>(
    for (name, code) in names.into_iter().zip(codes) {
       match code.and_then(|code| install(name, code, |added| allow(name, added))) {
          Ok(Taken::Installed) => {
-            log::info!("ota updated plugin {name}");
+            log::info!("updates: {name} is new now");
             report.updated.push(name.clone());
          },
          Ok(Taken::Declined) => report.declined.push(name.clone()),
          Err(error) => {
-            log::error!("ota update {name} failed: {error}");
+            log::error!("updates: {name} stays as it is: {error}");
             report.failed.push(display_name(name));
          },
       }
@@ -68,7 +68,7 @@ fn compile_ahead(names: &[&String], codes: &[Result<Vec<u8>, String>]) {
       .zip(codes)
       .filter_map(|(name, code)| Some((name.as_str(), seal::open(code.clone().ok()?))))
       .collect::<Vec<_>>();
-   host.compile_new(&new, &state.choices_path());
+   host.compile_new(&new, &state.file_of_choices());
 }
 
 pub(super) fn download(update: &Update, name: &str) -> Result<Vec<u8>, String> {
@@ -103,11 +103,11 @@ pub(super) fn check_installed(name: &str) -> Result<(), String> {
    let here = crate::is_installed(name) || crate::is_outdated(name);
    here
       .then_some(())
-      .ok_or_else(|| format!("{name} was uninstalled"))
+      .ok_or_else(|| format!("{name} is no longer installed"))
 }
 
 pub(super) fn added_reach(name: &str, code: &[u8]) -> Result<Vec<Permission>, String> {
-   let newer = crate::component_reach(name, code).map_err(|error| error.to_string())?;
+   let newer = crate::reach_of_component(name, code).map_err(|error| error.to_string())?;
    Ok(match crate::reach(name) {
       Some(current) => current.widened(&newer),
       None if repos::sources().contains_key(name) => newer.declared(),
@@ -122,11 +122,11 @@ pub(super) fn ask(name: &str, added: &[Permission]) -> bool {
    let plugin = display_name(name);
    let [title, message] = question(&plugin, added, catalog::note_on(name));
    let options = [
-      RowLook::new("Allow and Update", true),
-      RowLook::new("Not Now", false),
+      LookOfRow::new("Yes, Allow It", true),
+      LookOfRow::new("Not Now", false),
    ];
    let picked = platform.choose(Some(&title), Some(&message), &options);
-   log::info!("{plugin}'s update asks for {added:?}: {picked:?}");
+   log::info!("updates: {plugin} wants {added:?} too, answer {picked:?}");
    matches!(picked, Ok(Some(0)))
 }
 
@@ -136,10 +136,10 @@ fn question(plugin: &str, added: &[Permission], note: Option<String>) -> [String
    let added = added.iter().map(line).collect::<String>();
    let note = note.map_or_else(String::new, |note| format!("\n\nWhat it does: {note}"));
    let message = format!(
-      "The update for {plugin} also asks for:{added}{note}\n\nAllow it only if you trust \
-       {plugin}. If you pick Not Now, it keeps running the copy you have."
+      "{plugin} wants to do more after this update:{added}{note}\n\nOnly say yes if you trust \
+       {plugin}. With Not Now you keep the version you have."
    );
-   [format!("Allow {plugin}'s update?"), message]
+   [format!("Let {plugin} do more?"), message]
 }
 
 #[cfg(test)]
@@ -151,12 +151,12 @@ mod tests {
       let added = [Permission::Http, Permission::Voice];
       let note = Some("Looks things up.".to_owned());
       let [title, message] = question("Finder", &added, note);
-      assert_eq!(title, "Allow Finder's update?");
-      assert!(message.starts_with("The update for Finder also asks for:\n- "));
+      assert_eq!(title, "Let Finder do more?");
+      assert!(message.starts_with("Finder wants to do more after this update:\n- "));
       for permission in added {
          assert!(message.contains(permission.summary()));
       }
-      assert!(message.contains("\n\nWhat it does: Looks things up.\n\nAllow it only if"));
+      assert!(message.contains("\n\nWhat it does: Looks things up.\n\nOnly say yes if"));
       let [_, message] = question("Finder", &added[..1], None);
       assert!(!message.contains("What it does"));
    }

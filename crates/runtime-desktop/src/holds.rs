@@ -22,7 +22,7 @@ use crate::{
    picture_viewer,
    reactions,
    sidebar,
-   sound_volume,
+   sound_level,
    stream,
    stream_codec::{
       self,
@@ -32,9 +32,9 @@ use crate::{
    switches::{
       ALL_ROLES,
       CodeSwitch,
+      KEEP_PLACE,
       Music,
       NO_GIFT_BUTTON,
-      STAY_AFTER_FORWARD,
       UNLOADED_USERS,
       locked,
    },
@@ -113,22 +113,22 @@ impl Hold {
       match self {
          Self::AnnouncedImageMetadata | Self::StrippedImageMetadata => "image uploads",
          Self::PictureViewer => "avatar viewer",
-         Self::CallIdleOff(_) => "call idle timers",
+         Self::CallIdleOff(_) => "hanging up when idle",
          Self::CollapsedChannels => "channel sidebar",
          Self::CoveredAvatars => "avatars",
-         Self::CtrlEnterSend => "message box keys",
+         Self::CtrlEnterSend => "keys in the message box",
          Self::ExpandRoles => "profile roles",
          Self::FavoriteMedia => "favorite media",
          Self::GifPaste => "GIF picker",
-         Self::HiddenCalls => "DM call buttons",
+         Self::HiddenCalls => "call buttons in DMs",
          Self::HiddenCount(_) => "request counts",
          Self::HiddenGift => "gift button",
-         Self::HiddenRow(_) => "DM list rows",
+         Self::HiddenRow(_) => "rows of the DM list",
          Self::NativeTitlebar => "titlebar",
          Self::NoF1 => "F1 key",
          Self::NoMessageFade => "message fade",
          Self::OpenUnloadedUsers => "user links",
-         Self::QuickDeleteButton => "message hover bar",
+         Self::QuickDeleteButton => "bar on hovered messages",
          Self::QuickReactions(_) => "quick reactions",
          Self::ReplyPingExcept
          | Self::ReplyPingFor(_)
@@ -154,7 +154,7 @@ impl Hold {
          Self::HiddenGift => Some(&NO_GIFT_BUTTON),
          Self::OpenUnloadedUsers => Some(&UNLOADED_USERS),
          Self::Spotify(music) => Some(music.switch()),
-         Self::StayAfterForward => Some(&STAY_AFTER_FORWARD),
+         Self::StayAfterForward => Some(&KEEP_PLACE),
          _ => None,
       }
    }
@@ -192,12 +192,12 @@ impl Hold {
          Self::PictureViewer => picture_viewer::ready(),
          Self::CoveredAvatars => views::can_cover_avatars(),
          Self::CtrlEnterSend => {
-            only!(any(x86_desktop, target_os = "macos") => crate::ctrl_enter::ready())
+            only!(any(x86_desktop, target_os = "macos") => crate::enter_to_send::ready())
          },
          Self::FavoriteMedia => only!(x86_desktop => crate::favorite_media::ready()),
          Self::GifPaste => only!(any(x86_desktop, arm64_desktop) => crate::gif_paste::ready()),
          Self::HiddenCalls => call_bar::ready(),
-         Self::HiddenRow(_) => buttons::ids_hooked(),
+         Self::HiddenRow(_) => buttons::watches_ids(),
          Self::NativeTitlebar => only!(target_os = "linux" => crate::titlebar::ready()),
          Self::NoMessageFade => only!(x86_desktop => crate::fade_times::ready()),
          Self::QuickDeleteButton => {
@@ -208,9 +208,9 @@ impl Hold {
          | Self::ReplyPingFor(_)
          | Self::ReplyPingOff
          | Self::ReplyPingRole(_)
-         | Self::ReplyPingShift => only!(x86_desktop => crate::reply_ping::ready()),
+         | Self::ReplyPingShift => only!(x86_desktop => crate::reply_mention::ready()),
          Self::SharperStreams(_) => upscale::ready(),
-         Self::SoundVolume(_) => sound_volume::ready(),
+         Self::SoundVolume(_) => sound_level::ready(),
          Self::StreamCodec(_) => stream_codec::ready(),
          Self::StreamHeight(_) | Self::StreamKilobits(_) | Self::StreamRate(_) => stream::shapes(),
          Self::StreamQuality => stream::ready(),
@@ -269,13 +269,13 @@ impl Holds {
    fn apply(&self) {
       picture_viewer::unlock(self.has(Hold::PictureViewer));
       call_bar::hide(self.has(Hold::HiddenCalls));
-      call_idle::turn_off(self.all(of!(CallIdleOff)));
-      composer::hide_rows(self.all(of!(HiddenRow)));
+      call_idle::switch_away(self.all(of!(CallIdleOff)));
+      composer::drop_rows(self.all(of!(HiddenRow)));
       counts::hide(self.all(of!(HiddenCount)));
       image_metadata::announce(self.has(Hold::AnnouncedImageMetadata));
       image_metadata::enable(self.has(Hold::StrippedImageMetadata));
-      phoenix_ui_desktop::take_f1(self.has(Hold::NoF1));
-      sound_volume::set(self.all(of!(SoundVolume)));
+      phoenix_ui_desktop::claim_f1(self.has(Hold::NoF1));
+      sound_level::set(self.all(of!(SoundVolume)));
       stream::reshape(stream::Shape {
          height:   self.newest(of!(StreamHeight)),
          rate:     self.newest(of!(StreamRate)),
@@ -294,7 +294,7 @@ impl Holds {
       {
          crate::favorite_media::enable(self.has(Hold::FavoriteMedia));
          crate::fade_times::enable(self.has(Hold::NoMessageFade));
-         crate::reply_ping::set(crate::reply_ping::Rules {
+         crate::reply_mention::set(crate::reply_mention::Rules {
             on:              self.has(Hold::ReplyPingOff),
             shift_pings:     self.has(Hold::ReplyPingShift),
             everyone_except: self.has(Hold::ReplyPingExcept),
@@ -303,7 +303,7 @@ impl Holds {
          });
       }
       #[cfg(any(x86_desktop, target_os = "macos"))]
-      crate::ctrl_enter::enable(self.has(Hold::CtrlEnterSend));
+      crate::enter_to_send::enable(self.has(Hold::CtrlEnterSend));
       #[cfg(any(x86_desktop, arm64_desktop))]
       crate::gif_paste::enable(self.has(Hold::GifPaste));
       #[cfg(all(windows, x86_desktop))]

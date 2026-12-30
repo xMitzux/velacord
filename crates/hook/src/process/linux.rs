@@ -6,7 +6,6 @@ use std::{
    },
    fs,
    io,
-   ops::Range,
    os::unix::fs::FileExt as _,
    ptr,
    slice,
@@ -35,7 +34,7 @@ impl Image<'static> {
    pub unsafe fn loaded() -> Vec<Self> {
       unsafe extern "C" fn add(library: *mut dl_phdr_info, _: usize, images: *mut c_void) -> c_int {
          let images = unsafe { &mut *images.cast::<Vec<Image<'static>>>() };
-         let image = unsafe { read_headers(&*library, images.is_empty()) };
+         let image = unsafe { load_headers(&*library, images.is_empty()) };
          images.push(image);
          0
       }
@@ -45,7 +44,7 @@ impl Image<'static> {
    }
 }
 
-unsafe fn read_headers(library: &dl_phdr_info, is_program: bool) -> Image<'static> {
+unsafe fn load_headers(library: &dl_phdr_info, is_program: bool) -> Image<'static> {
    let named = (!library.dlpi_name.is_null()).then(|| unsafe { CStr::from_ptr(library.dlpi_name) });
    let mut path = named.unwrap_or_default().to_string_lossy().into_owned();
    if is_program && matches!(path.as_str(), "" | "/proc/self/exe") {
@@ -68,7 +67,7 @@ unsafe fn read_headers(library: &dl_phdr_info, is_program: bool) -> Image<'stati
             holds_code: allows(libc::PF_X),
             writable: allows(libc::PF_W),
          }),
-         libc::PT_NOTE => image.build_id = image.build_id.or_else(|| BuildId::from_notes(bytes())),
+         libc::PT_NOTE => image.build_id = image.build_id.or_else(|| BuildId::out_of_notes(bytes())),
          libc::PT_GNU_EH_FRAME => image.table = FunctionTable::Unwind(Unwind::new(addr)),
          _ => {},
       }
@@ -76,20 +75,16 @@ unsafe fn read_headers(library: &dl_phdr_info, is_program: bool) -> Image<'stati
    image
 }
 
-struct Mapping {
-   pages:   Range<usize>,
-   allowed: c_int,
-}
+fn allowed_at(maps: &str, addr: usize) -> Option<c_int> {
+   const RIGHTS: [(u8, c_int); 3] = [(b'r', libc::PROT_READ), (b'w', libc::PROT_WRITE), (b'x', libc::PROT_EXEC)];
 
-fn mapping(line: &str) -> Option<Mapping> {
-   let mut words = line.split(' ');
-   let (from, to) = words.next()?.split_once('-')?;
-   let flags = words.next()?;
-   let known = [('r', libc::PROT_READ), ('w', libc::PROT_WRITE), ('x', libc::PROT_EXEC)];
-   Some(Mapping {
-      pages:   usize::from_str_radix(from, 16).ok()?..usize::from_str_radix(to, 16).ok()?,
-      allowed: known.iter().filter(|(letter, _)| flags.contains(*letter)).map(|(_, flag)| flag).sum(),
-   })
+   let rights = maps.lines().find_map(|line| {
+      let (pages, rest) = line.split_once(' ')?;
+      let (from, to) = pages.split_once('-')?;
+      let [from, to] = [from, to].map(|end| usize::from_str_radix(end, 16));
+      (from.ok()?..to.ok()?).contains(&addr).then_some(rest.as_bytes())
+   })?;
+   Some(RIGHTS.iter().zip(rights).filter(|((letter, _), given)| letter == *given).map(|((_, flag), _)| flag).sum())
 }
 
 pub struct Writable {
@@ -101,11 +96,9 @@ impl Writable {
    pub fn open(pages: &[usize], size: usize) -> Result<Self, Error> {
       let failed = |addr: usize| move |source: io::Error| Error::Protect { addr, source };
       let maps = fs::read_to_string("/proc/self/maps").map_err(failed(pages.first().copied().unwrap_or(0)))?;
-      let maps: Vec<Mapping> = maps.lines().filter_map(mapping).collect();
       let mut known = Vec::with_capacity(pages.len());
       for &page in pages {
-         let mapping = maps.iter().find(|mapping| mapping.pages.contains(&page));
-         known.push((page, mapping.ok_or(Error::Unmapped { addr: page })?.allowed));
+         known.push((page, allowed_at(&maps, page).ok_or(Error::Unmapped { addr: page })?));
       }
 
       let mut open = Self { pages: Vec::with_capacity(pages.len()), size };
@@ -163,7 +156,7 @@ pub fn code_changed(at: usize, len: usize) {
 pub const fn code_changed(_: usize, _: usize) {}
 
 #[must_use]
-pub fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
+pub fn copy_from_process(addr: usize, len: usize) -> Option<Vec<u8>> {
    let mut bytes: Vec<u8> = Vec::with_capacity(len);
    let to = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: len };
    let from = libc::iovec { iov_base: addr as *mut c_void, iov_len: len };
@@ -190,9 +183,22 @@ mod tests {
 
    #[test]
    fn a_line_of_the_memory_map_tells_the_rights() {
-      let line = "7f0010000000-7f0010002000 r-xp 00001000 08:01 42   /usr/lib/libc.so";
-      let mapping = mapping(line).unwrap();
-      assert_eq!((mapping.pages, mapping.allowed), (0x7F00_1000_0000..0x7F00_1000_2000, libc::PROT_READ | libc::PROT_EXEC));
+      let maps = "\
+         55d000000000-55d000001000 rw-p 00000000 08:01 7   /opt/wxr\n\
+         no line\n\
+         7f0010000000-7f0010002000 r-xp 00001000 08:01 42   /usr/lib/libc.so\n\
+         7f0010002000-7f0010003000 ---s 00000000 00:00 0";
+      let (read, write, run) = (libc::PROT_READ, libc::PROT_WRITE, libc::PROT_EXEC);
+      for (addr, allowed) in [
+         (0x55D0_0000_0000, Some(read | write)),
+         (0x55D0_0000_1000, None),
+         (0x7F00_1000_0000, Some(read | run)),
+         (0x7F00_1000_1FFF, Some(read | run)),
+         (0x7F00_1000_2000, Some(0)),
+         (0x7F00_1000_3000, None),
+      ] {
+         assert_eq!(allowed_at(maps, addr), allowed, "{addr:#x}");
+      }
    }
 
    #[test]

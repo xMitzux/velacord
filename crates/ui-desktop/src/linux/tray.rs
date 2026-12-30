@@ -10,8 +10,8 @@ use std::{
 
 use super::tools;
 use crate::{
-   DEVTOOLS_SHORTCUT,
    Error,
+   SHORTCUT_FOR_DEVTOOLS,
    tray::{
       self,
       MENU,
@@ -23,7 +23,7 @@ const ICON: &str = "com.discord.libdiscord";
 
 pub fn start() {
    if let Err(err) = run() {
-      log::info!("tray: {err}, press {DEVTOOLS_SHORTCUT} in Discord for Velacord DevTools");
+      log::info!("tray: {err}. {SHORTCUT_FOR_DEVTOOLS} inside Discord opens the DevTools too");
    }
 }
 
@@ -44,12 +44,12 @@ fn run() -> Result<(), Error> {
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
       .spawn()
-      .map_err(|err| Error::new(format!("python3 for the tray: {err}")))?;
+      .map_err(|err| Error::new(format!("the tray needs python3: {err}")))?;
    let keep_open = child.stdin.take();
    let clicks = child
       .stdout
       .take()
-      .ok_or_else(|| Error::new("tray pipes missing"))?;
+      .ok_or_else(|| Error::new("the tray came without its pipes"))?;
    crate::spawn("velacord-tray", move || {
       for line in BufReader::new(clicks).lines().map_while(Result::ok) {
          if let Ok(at) = line.trim().parse() {
@@ -59,8 +59,8 @@ fn run() -> Result<(), Error> {
       drop(keep_open);
       if child.wait().is_ok_and(|status| !status.success()) {
          log::info!(
-            "tray: needs python3 with GTK 3 and AppIndicator bindings; press {DEVTOOLS_SHORTCUT} \
-             in Discord for Velacord DevTools"
+            "tray: python3 is missing GTK 3 or AppIndicator. {SHORTCUT_FOR_DEVTOOLS} inside \
+             Discord opens the DevTools too"
          );
       }
    })

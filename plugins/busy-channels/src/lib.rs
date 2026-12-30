@@ -1,26 +1,20 @@
-use std::{
-   cell::{
-      Cell as Counter,
-      RefCell,
-   },
-   collections::{
-      BTreeMap,
-      HashMap,
-      VecDeque,
-   },
+use std::collections::{
+   BTreeMap,
+   HashMap,
+   VecDeque,
 };
 
 use velacord_sdk::{
+   Hold,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
@@ -28,21 +22,10 @@ use velacord_sdk::{
 };
 
 const REFRESH_EVERY_MS: u32 = 20_000;
-const MINUTE_MS: u64 = 60_000;
+const ONE_MINUTE: u64 = 60_000;
 const MOST_COUNTED: usize = 999;
 const MOST_MARKS: usize = 5_000;
 const FLAME_ORANGE: u32 = 0xFFFF_7A45;
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Window {
-   #[offer(value = "5", label = "5 minutes")]
-   Five,
-   #[default]
-   #[offer(value = "10", label = "10 minutes")]
-   Ten,
-   #[offer(value = "30", label = "30 minutes")]
-   Thirty,
-}
 
 impl Window {
    const fn minutes(self) -> u64 {
@@ -52,21 +35,6 @@ impl Window {
          Self::Thirty => 30,
       }
    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Threshold {
-   #[offer(value = "5", label = "5 messages")]
-   Five,
-   #[offer(value = "10", label = "10 messages")]
-   Ten,
-   #[default]
-   #[offer(value = "15", label = "15 messages")]
-   Fifteen,
-   #[offer(value = "25", label = "25 messages")]
-   TwentyFive,
-   #[offer(value = "50", label = "50 messages")]
-   Fifty,
 }
 
 impl Threshold {
@@ -81,22 +49,24 @@ impl Threshold {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "window",
-      title = "Count messages from the last",
-      about = "How far back messages count toward a busy channel",
-      usual = Window::Ten
-   )]
-   window:    Window,
-   #[option(
-      key = "threshold",
-      title = "Busy from",
-      about = "How many messages in that time make a channel busy",
-      usual = Threshold::Fifteen
-   )]
-   threshold: Threshold,
+velacord_sdk::options! {
+   window = one_of Window {
+      Five as "5" "5 minutes",
+      *Ten as "10" "10 minutes",
+      Thirty as "30" "30 minutes",
+   },
+      "Count messages from the last",
+      "How far back messages count toward a busy channel";
+
+   threshold = one_of Threshold {
+      Five as "5" "5 messages",
+      Ten as "10" "10 messages",
+      *Fifteen as "15" "15 messages",
+      TwentyFive as "25" "25 messages",
+      Fifty as "50" "50 messages",
+   },
+      "Busy from",
+      "How many messages in that time make a channel busy";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -112,12 +82,11 @@ struct State {
    threshold: usize,
    rules:     Option<RuleSet>,
    shown:     Vec<(u64, String)>,
-   hooks:     Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static ROUND: Counter<u64> = const { Counter::new(0) };
+velacord_sdk::memory! {
+   STATE: State;
+   ROUND: Cell<u64>;
 }
 
 fn counted(payload: &Heard) {
@@ -181,7 +150,7 @@ fn refresh() {
 
 fn take_options(options: &Options) {
    STATE.with_borrow_mut(|state| {
-      state.window_ms = options.window.minutes() * MINUTE_MS;
+      state.window_ms = options.window.minutes() * ONE_MINUTE;
       state.threshold = options.threshold.messages();
    });
 }
@@ -205,12 +174,10 @@ impl Plugin for BusyChannels {
       }
       let list_rules = lists::rules(Which::Channels).map_err(|err| err.name().to_owned())?;
       let all = Only::ALL;
-      let hooks = events::listen(Hook::Created, Event::MessageCreate, all)
-         .map_err(|err| format!("no message events: {err:?}"))?;
+      events::listen(Hook::Created, Event::MessageCreate, all).needed("no message events")?;
       take_options(&Options::load());
       STATE.with_borrow_mut(|state| {
          state.rules = Some(list_rules);
-         state.hooks = vec![hooks];
          state.shown.clear();
       });
       let round = ROUND.get() + 1;

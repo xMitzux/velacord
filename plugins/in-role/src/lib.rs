@@ -1,42 +1,19 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    app,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
+      Slash,
       Takes,
    },
    data::Kind,
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
 };
 
 const MOST_LETTERS: usize = 1700;
-
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()).filter(|text| !text.is_empty()),
-      Cell::Bytes(bytes) => {
-         String::from_utf8(bytes.clone())
-            .ok()
-            .filter(|text| !text.is_empty())
-      },
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
 
 fn has_role(member: &Tree, role: u64) -> bool {
    member
@@ -64,20 +41,20 @@ async fn members_with(guild: u64, role: u64) -> Result<Vec<String>, String> {
    .await?;
    let mut names = Vec::new();
    for row in &rows.rows {
-      let Some(member) = cell_text(row.get(1)).and_then(|text| Tree::parse(&text)) else {
+      let Some(member) = row.tree(1) else {
          continue;
       };
       if !has_role(&member, role) {
          continue;
       }
-      let user = cell_text(row.first()).and_then(|key| {
+      let user = row.text(0).and_then(|key| {
          key.split_once(':')
             .and_then(|(_, user)| user.parse::<u64>().ok())
       });
       let nick = member.text("nick").filter(|nick| !nick.is_empty());
       let name = nick
-         .or_else(|| cell_text(row.get(2)))
-         .or_else(|| cell_text(row.get(3)))
+         .or_else(|| row.text(2))
+         .or_else(|| row.text(3))
          .or_else(|| user.map(|user| format!("<@{user}>")))
          .unwrap_or_else(|| "someone".to_owned());
       names.push(name);
@@ -117,21 +94,9 @@ struct InRole;
 )]
 impl Plugin for InRole {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
-         "inrole",
-         "Lists the members who have a role",
-         None,
-         &Form::Fields(vec![Field {
-            name: "role".to_owned(),
-            about: "The role to look up".to_owned(),
-            takes: Takes::Role,
-            needed: true,
-            ..Field::default()
-         }]),
-      )
-      .map_err(|err| format!("no /inrole: {err:?}"))?;
-      COMMAND.set(Some(command));
+      Slash::new("inrole", "Lists the members who have a role")
+         .asks([Field::new(Takes::Role, "role", "The role to look up").needed()])
+         .needed(0u32)?;
       Ok(())
    }
 

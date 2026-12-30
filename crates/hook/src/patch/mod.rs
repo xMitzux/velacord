@@ -29,10 +29,10 @@ impl Image<'static> {
          let place = NonNull::new(addr as *mut c_void).filter(|_| usable);
          place.ok_or(Error::Unmapped { addr })
       };
-      Ok([known(addr, self.is_code(addr))?, known(detour, true)?])
+      Ok([known(addr, self.is_made_of_code(addr))?, known(detour, true)?])
    }
 
-   pub unsafe fn hook_entry(&self, addr: usize, detour: usize) -> Result<usize, Error> {
+   pub unsafe fn redirect_entry(&self, addr: usize, detour: usize) -> Result<usize, Error> {
       let [target, detour] = self.ends(addr, detour)?;
       let hook = unsafe { Inline::attach_in(Some(self), target, detour, None) }?;
       Ok(hook.original().addr().get())
@@ -45,7 +45,7 @@ pub unsafe fn observe(
    observer: Observer,
    ctx: usize,
 ) -> Result<HookWatch, Error> {
-   let (stub, original) = observing(observer, ctx).ok_or_else(|| refused(addr, "there is no memory for the stub"))?;
+   let (stub, original) = observing(observer, ctx).ok_or_else(|| refused(addr, "no room is left for the stub"))?;
    let [target, stub] = image.ends(addr, stub)?;
    let hook = unsafe { Inline::attach_in(Some(image), target, stub, Some(original)) }?;
    Ok(HookWatch { addr, hook })
@@ -85,7 +85,7 @@ mod tests {
 
    fn own_image(at: usize) -> Image<'static> {
       let images = unsafe { Image::loaded() };
-      images.into_iter().find(|image| image.is_code(at)).unwrap()
+      images.into_iter().find(|image| image.is_made_of_code(at)).unwrap()
    }
 
    #[test]
@@ -98,7 +98,7 @@ mod tests {
       let seen: Vec<u64> = SEEN.iter().map(|slot| slot.load(Ordering::Relaxed)).collect();
       let second = if cfg!(windows) && cfg!(target_arch = "x86_64") { seen[3] } else { seen[2] };
       assert_eq!((seen[0], seen[1], second), (0xC0DE, 3, 4));
-      assert!(image.is_code(seen[4] as usize), "the return address is in this program");
+      assert!(image.is_made_of_code(seen[4] as usize), "the return address is in this program");
       assert_eq!(observed.addr(), call as usize);
 
       unsafe { observed.remove() }.unwrap();
@@ -126,9 +126,9 @@ mod tests {
 
       let call = black_box(triple as Triple);
       let image = own_image(call as usize);
-      let original = unsafe { image.hook_entry(call as usize, plus_one as *const () as usize) }.unwrap();
+      let original = unsafe { image.redirect_entry(call as usize, plus_one as *const () as usize) }.unwrap();
       ORIGINAL.store(original, Ordering::Release);
       assert_eq!(call(5), 16);
-      assert!(matches!(unsafe { image.hook_entry(0x10, call as usize) }, Err(Error::Unmapped { addr: 0x10 })));
+      assert!(matches!(unsafe { image.redirect_entry(0x10, call as usize) }, Err(Error::Unmapped { addr: 0x10 })));
    }
 }

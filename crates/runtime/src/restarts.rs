@@ -6,8 +6,8 @@ use std::{
 };
 
 use crate::{
+   LookOfRow,
    Platform,
-   RowLook,
    display::display_name,
    platform,
    plugin,
@@ -18,24 +18,24 @@ static WAITING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub(crate) fn needs_restart(name: &str) {
    if plugin(name).is_some_and(|plugin| plugin.header.restart) {
-      request_restart(name);
+      ask_for_restart(name);
    }
 }
 
-pub fn request_restart(name: &str) {
+pub fn ask_for_restart(name: &str) {
    held(&WAITING).insert(name.to_owned());
 }
 
-pub fn cancel_restart(name: &str) {
+pub fn drop_restart(name: &str) {
    held(&WAITING).remove(name);
 }
 
 #[must_use]
-pub fn restart_pending() -> Vec<String> {
+pub fn awaiting_restart() -> Vec<String> {
    Vec::from_iter(held(&WAITING).clone())
 }
 
-pub fn offer_pending_restart() {
+pub fn propose_waiting_restart() {
    let waiting = mem::take(&mut *held(&WAITING));
    let names = waiting
       .iter()
@@ -49,12 +49,12 @@ pub fn offer_pending_restart() {
 }
 
 fn offer(platform: &dyn Platform, names: &str) {
-   let message = format!("Your changes to {names} apply after Discord restarts.");
-   let answers = ["Restart Now", "Later"].map(|answer| RowLook::new(answer, false));
+   let message = format!("Restart Discord to use what you changed in {names}.");
+   let answers = ["Restart Now", "Later"].map(|answer| LookOfRow::new(answer, false));
    let answer = platform.choose(Some("Restart Discord?"), Some(&message), &answers);
    if let Ok(Some(0)) = answer
       && let Err(error) = platform.restart()
    {
-      log::error!("restart for {names}: {error:?}");
+      log::error!("couldn't restart {names}: {error:?}");
    }
 }

@@ -17,7 +17,7 @@ mod stubs;
 mod tables;
 mod text;
 
-pub(crate) use self::text::LITERAL_REACH;
+pub(crate) use self::text::LITERAL_SPAN;
 pub use self::{
    func::{
       Func,
@@ -40,12 +40,13 @@ pub use self::{
       RegSet,
       Touch,
       compared,
-      last_write,
+      newest_write,
+      passes,
    },
    tables::{
-      PARTS_VERSION,
       Parts,
       Shared,
+      UNWIND_VERSION,
    },
    text::{
       Location,
@@ -135,13 +136,17 @@ impl<'img> CodeMap<'img> {
    #[must_use]
    pub fn function(&self, addr: usize) -> Option<Func<'_>> {
       let behind = self.functions.partition_point(|&(start, _)| start <= addr);
-      let &(start, end) = self.functions[..behind].last()?;
-      let func = Func {
+      let func = self.listed(behind.checked_sub(1)?)?;
+      func.holds(addr).then_some(func)
+   }
+
+   fn listed(&self, place: usize) -> Option<Func<'_>> {
+      let &(start, end) = self.functions.get(place)?;
+      Some(Func {
          ix: self,
          start,
          end,
-      };
-      func.holds(addr).then_some(func)
+      })
    }
 
    pub fn func(&self, start: usize) -> Found<Func<'_>> {
@@ -155,7 +160,7 @@ impl<'img> CodeMap<'img> {
    }
 
    #[must_use]
-   pub fn is_block_copy(&self, addr: usize) -> bool {
+   pub fn copies_a_block(&self, addr: usize) -> bool {
       const HEAD: usize = 8;
       const DISTANCE: u32 = 0xCB01_0000;
       let head = self.func(addr).map(|func| func.head(HEAD));
@@ -168,26 +173,24 @@ impl<'img> CodeMap<'img> {
       self.range(&self.tables().addrs, targets)
    }
 
-   pub fn loads_of(&self, targets: Range<usize>) -> Vec<(usize, usize)> {
+   pub fn reads_of(&self, targets: Range<usize>) -> Vec<(usize, usize)> {
       self.each_load(targets).collect()
    }
 
-   pub fn all_calls(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-      self.range(&self.tables().calls, 0..usize::MAX)
+   pub fn calls_to(&self, callees: Range<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
+      self.range(&self.tables().calls, callees)
    }
 
    pub fn call_sites(&self, callee: usize) -> Vec<usize> {
-      let calls = self.range(&self.tables().calls, callee..callee + 1);
+      let calls = self.calls_to(callee..callee + 1);
       calls.map(|(site, _)| site).collect()
    }
 
-   #[must_use]
    pub fn loaders(&self, targets: Range<usize>) -> FuncList<'_> {
       self.funcs(self.each_load(targets).map(|(site, _)| site))
    }
 
-   #[must_use]
-   pub fn flat_loaders(&self, targets: Range<usize>) -> FuncList<'_> {
+   pub fn plain_loaders(&self, targets: Range<usize>) -> FuncList<'_> {
       let loaders = self.loaders(targets).into_iter();
       let sites = loaders.flat_map(|loader| {
          match self.stub(loader.start) {
@@ -198,7 +201,6 @@ impl<'img> CodeMap<'img> {
       self.funcs(sites)
    }
 
-   #[must_use]
    pub fn heads(&self, steps: usize, keep: impl Fn(&[Step]) -> bool + Sync) -> FuncList<'_> {
       let longest = match self.isa {
          Isa::X86_64 { .. } => 15,
@@ -283,7 +285,7 @@ mod tests {
       let index = CodeMap::new(&image, Isa::Aarch64);
       assert_eq!(index.functions, [(CALLER, CALLEE), (CALLEE, CALLEE + 4)]);
       assert_eq!(index.call_sites(CALLEE), [CALLER]);
-      assert_eq!(index.loads_of(DATA..DATA + 1), [(CALLER + 4, DATA)]);
+      assert_eq!(index.reads_of(DATA..DATA + 1), [(CALLER + 4, DATA)]);
       assert_eq!(index.literal(GREETING.as_bytes()).starts(), [CALLER]);
       assert!(index.func(CALLER + 4).is_err() && index.function(CODE).is_none());
    }
@@ -294,7 +296,7 @@ mod tests {
       let index = CodeMap::new(&image, Isa::Aarch64);
       let caller = index.func(CALLER).unwrap();
       assert!(caller.calls().is_empty());
-      let [whole, flat] = [caller.steps(), caller.flat_steps()].map(|steps| {
+      let [whole, flat] = [caller.steps(), caller.plain_steps()].map(|steps| {
          let ops = steps.into_iter().map(|step| step.op);
          ops.collect::<Vec<_>>()
       });
@@ -316,14 +318,14 @@ mod tests {
          panic!("{} texts instead of one", copy.strs().len());
       };
       assert_eq!((text.slot, text.ptr), (DATA, index.strs()[0].ptr));
-      assert_eq!(copy.str_of(*text), GREETING);
+      assert_eq!(copy.words_behind(*text), GREETING);
    }
 
    #[test]
    fn a_foreign_index_is_refused() {
       let image = leaked(image());
       let parts = *leaked(leaked(CodeMap::new(image, Isa::Aarch64)).share()).parts();
-      let version = PARTS_VERSION + 1;
+      let version = UNWIND_VERSION + 1;
       for foreign in [Parts { version, ..parts }, Parts {
          base: DATA,
          ..parts

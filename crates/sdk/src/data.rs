@@ -12,6 +12,8 @@ use crate::{
       FromJson,
       ToJson,
    },
+   names::Person,
+   wording::filled,
 };
 
 pub type Message = Tree;
@@ -64,6 +66,16 @@ impl Tree {
    }
 
    #[must_use]
+   pub fn word(&self, path: &str) -> Option<String> {
+      self.text(path).and_then(filled)
+   }
+
+   #[must_use]
+   pub fn yes(&self, path: &str) -> bool {
+      self.truth(path) == Some(true)
+   }
+
+   #[must_use]
    pub fn items(&self) -> Vec<Self> {
       self.list("")
    }
@@ -96,6 +108,13 @@ impl Tree {
    }
 
    #[must_use]
+   pub fn people(&self, path: &str) -> Vec<Id> {
+      let people = self.at(path).and_then(|list| list.read::<Vec<Person>>());
+      let people = people.into_iter().flatten();
+      people.filter_map(|person| person.id).collect()
+   }
+
+   #[must_use]
    pub fn content(&self) -> Option<String> {
       self.text("content")
    }
@@ -117,7 +136,7 @@ impl Tree {
 
    #[must_use]
    pub fn by_bot(&self) -> bool {
-      self.truth("author/bot") == Some(true)
+      self.yes("author/bot")
    }
 
    #[must_use]

@@ -1,8 +1,7 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Trouble,
    app,
+   build,
    options::{
       self,
       Value,
@@ -169,8 +168,8 @@ struct Window {
    colors:   [ColorField; 2],
 }
 
-thread_local! {
-   static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   WINDOW: Option<Window>;
 }
 
 fn parse(code: &str) -> Option<u32> {
@@ -237,11 +236,7 @@ fn chat_switch(options: &Options) -> view::Part {
 fn colored(value: &str, style: Lettering, color: Option<u32>) -> Option<Node> {
    node(
       0,
-      &view::Part::Words(Words {
-         text:      value.to_owned(),
-         lettering: style,
-         color:     color.map(|color| color & !OPAQUE),
-      }),
+      &view::Part::from(Words::new(value, style).tinted(color.map(|color| color & !OPAQUE))),
    )
 }
 
@@ -269,7 +264,7 @@ fn look_option(style: Look, options: &Options) -> Option<Node> {
    let used = look(options) == style;
    let column = node(0, &view::Part::Column(stack(Gap::Small, Align::Stretch)))?;
    let deleted = sample("Ada", (style == Look::Background).then_some(color), &[
-      colored("A deleted message", Lettering::Normal, Some(color)),
+      colored("This message was deleted", Lettering::Normal, Some(color)),
       options
          .deleted_time
          .then(|| colored(&format!("Deleted · {time}"), Lettering::Quiet, Some(color)))
@@ -286,7 +281,7 @@ fn look_option(style: Look, options: &Options) -> Option<Node> {
    Some(column)
 }
 
-fn side_by_side() -> Option<Node> {
+fn next_to_each_other() -> Option<Node> {
    node(
       0,
       &view::Part::Scroll(Scroll {
@@ -297,7 +292,7 @@ fn side_by_side() -> Option<Node> {
 }
 
 fn deleted_preview(options: &Options) -> Option<Node> {
-   let grid = side_by_side()?;
+   let grid = next_to_each_other()?;
    for style in [Look::Background, Look::Text] {
       grid.put(&look_option(style, options)?, None);
    }
@@ -339,7 +334,7 @@ fn edited_preview(options: &Options) -> Option<Node> {
    if !options.keep_edits {
       return sample("Ben", None, &[text("See you at 8", Lettering::Normal)]);
    }
-   let grid = side_by_side()?;
+   let grid = next_to_each_other()?;
    for place in [Spot::Below, Spot::Above] {
       grid.put(&place_option(place, options)?, None);
    }
@@ -347,10 +342,10 @@ fn edited_preview(options: &Options) -> Option<Node> {
 }
 
 fn labelled(label: &str, fields: &[&Node]) -> Option<Node> {
-   let group = node(0, &view::Part::Column(stack(Gap::Small, Align::Stretch)))?;
-   group.put(&text(label, Lettering::Label)?, None);
-   for field in fields {
-      group.put(field, None);
+   let group = build::column(0, Gap::Small)?;
+   let title = text(label, Lettering::Label)?;
+   for part in [&title].into_iter().chain(fields.iter().copied()) {
+      group.put(part, None);
    }
    Some(group)
 }
@@ -375,7 +370,7 @@ fn color_field(part: Part, options: &Options) -> Option<ColorField> {
    )
    .ok()?;
    let code = code_input(part, code)?;
-   let both = side_by_side()?;
+   let both = next_to_each_other()?;
    both.put(&pick, None);
    both.put(&code, None);
    Some(ColorField {
@@ -425,7 +420,7 @@ pub fn open() {
          None,
       );
       let dialog = Dialog {
-         title:    "Message Logger style".to_owned(),
+         title:    "The look of Message Logger".to_owned(),
          subtitle: Some("Only for deleted and edited messages. Changes show right away".to_owned()),
          size:     DialogSize::Medium,
       };
@@ -465,7 +460,7 @@ fn show_preview() {
    });
 }
 
-fn show_color(part: Part, typed: bool) {
+fn paint_color(part: Part, typed: bool) {
    WINDOW.with_borrow_mut(|window| {
       let Some(field) = window
          .as_mut()
@@ -522,13 +517,13 @@ fn pick_place(place: Spot) {
    show_preview();
 }
 
-fn pick_color(part: Part, row: &str) {
+fn choose_color(part: Part, row: &str) {
    if row == OWN {
       return;
    }
    let code = if row == GRAY { "" } else { row };
    if save(part.key(), &Value::Text(code.to_owned())) {
-      show_color(part, false);
+      paint_color(part, false);
       show_preview();
    }
 }
@@ -540,7 +535,7 @@ fn type_color(part: Part, code: &str) {
       && code != part.saved(&Options::load())
       && save(part.key(), &Value::Text(code.to_owned()))
    {
-      show_color(part, true);
+      paint_color(part, true);
       show_preview();
    }
 }
@@ -558,12 +553,12 @@ fn reset() {
       screen::toast("Back to the normal style");
    }
    show_switches();
-   show_color(Part::Deleted, false);
-   show_color(Part::Edited, false);
+   paint_color(Part::Deleted, false);
+   paint_color(Part::Edited, false);
    show_preview();
 }
 
-pub fn ui_event(tag: Hook, event: Touch) {
+pub fn when_clicked_on(tag: Hook, event: Touch) {
    match (tag, event) {
       (Hook::LookRoot, Touch::Closed) => WINDOW.set(None),
       (Hook::LookBackground, Touch::Pressed) => pick_look(Look::Background),
@@ -582,8 +577,8 @@ pub fn ui_event(tag: Hook, event: Touch) {
          }
          show_switches();
       },
-      (Hook::LookDeletedColor, Touch::Typed(row)) => pick_color(Part::Deleted, &row),
-      (Hook::LookEditedColor, Touch::Typed(row)) => pick_color(Part::Edited, &row),
+      (Hook::LookDeletedColor, Touch::Typed(row)) => choose_color(Part::Deleted, &row),
+      (Hook::LookEditedColor, Touch::Typed(row)) => choose_color(Part::Edited, &row),
       (Hook::LookDeletedCode, Touch::Typed(code) | Touch::Entered(code)) => {
          type_color(Part::Deleted, &code)
       },

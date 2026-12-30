@@ -1,23 +1,19 @@
-mod names;
-mod proto;
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Spot,
    app,
    build,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data::Kind,
+   past,
+   proto,
+   proto::Proto,
    rest,
-   screen::{
-      self,
-      Shown,
-   },
+   screen,
+   screen::Shown,
    view::{
       Gap,
       Lettering,
@@ -48,23 +44,9 @@ struct Connection {
    activity: bool,
 }
 
-thread_local! {
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<(Shown, Node)>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
-}
-
-async fn settings_proto() -> Option<Vec<u8>> {
-   let response = rest::get("/users/@me/settings-proto/1".to_owned())
-      .await
-      .inspect_err(|err| app::warn(&format!("{PLUGIN}: settings: {err:?}")))
-      .ok()?;
-   if !(200..300).contains(&response.status) {
-      app::warn(&format!("{PLUGIN}: settings HTTP {}", response.status));
-      return None;
-   }
-   let text = response.body.tree()?.text("settings")?;
-   proto::decode_base64(&text)
+velacord_sdk::memory! {
+   PAGE: Option<(Shown, Node)>;
+   BUSY: bool;
 }
 
 async fn connections() -> Option<Vec<Connection>> {
@@ -103,10 +85,10 @@ async fn connections() -> Option<Vec<Connection>> {
 }
 
 async fn my_servers() -> Vec<u64> {
-   names::rows(PLUGIN, "SELECT k FROM guilds", Vec::new())
+   past::rows("SELECT k FROM guilds", Vec::new())
       .await
       .iter()
-      .filter_map(|row| names::cell_text(row.first())?.parse().ok())
+      .filter_map(|row| row.number(0))
       .collect()
 }
 
@@ -136,8 +118,8 @@ fn service(kind: &str) -> String {
    }
 }
 
-fn friend_requests(privacy: &[u8]) -> Line {
-   let flags = proto::wrapped_number(privacy, 11);
+fn requests_from_friends(privacy: &Proto) -> Line {
+   let flags = privacy.part_number(11);
    let (value, open) = match flags {
       None => ("Everyone".to_owned(), true),
       Some(flags) if flags & 8 != 0 => ("Everyone".to_owned(), true),
@@ -164,8 +146,8 @@ fn friend_requests(privacy: &[u8]) -> Line {
    }
 }
 
-fn discovery(privacy: &[u8]) -> Option<Line> {
-   let flags = proto::wrapped_number(privacy, 12)?;
+fn discovery(privacy: &Proto) -> Option<Line> {
+   let flags = privacy.part_number(12)?;
    let mut ways = Vec::new();
    if flags & 2 != 0 {
       ways.push("phone number");
@@ -192,24 +174,24 @@ fn in_servers(list: &[u64], servers: &[u64]) -> usize {
       .count()
 }
 
-fn server_lines(privacy: &[u8], servers: &[u64]) -> Vec<Line> {
+fn server_lines(privacy: &Proto, servers: &[u64]) -> Vec<Line> {
    let total = servers.len();
    let mut lines = Vec::new();
-   let blocked_dms = in_servers(&proto::id_list(privacy, 3), servers);
+   let blocked_dms = in_servers(&privacy.ids(3), servers);
    lines.push(Line {
       title: "Direct messages from server members",
       value: format!("Allowed in {} of {total} servers", total - blocked_dms),
       hint:  "Change it per server in its privacy settings".to_owned(),
       open:  blocked_dms < total,
    });
-   let hidden_activity = in_servers(&proto::id_list(privacy, 13), servers);
+   let hidden_activity = in_servers(&privacy.ids(13), servers);
    lines.push(Line {
       title: "Servers that see your activity",
       value: format!("{} of {total}", total - hidden_activity),
       hint:  "Change it per server in its privacy settings".to_owned(),
       open:  hidden_activity < total,
    });
-   let no_joining = in_servers(&proto::id_list(privacy, 15), servers);
+   let no_joining = in_servers(&privacy.ids(15), servers);
    lines.push(Line {
       title: "Servers where people can join your activity",
       value: format!("{} of {total}", total - no_joining),
@@ -219,12 +201,14 @@ fn server_lines(privacy: &[u8], servers: &[u64]) -> Vec<Line> {
    lines
 }
 
-fn status_lines(settings: &[u8]) -> Vec<Line> {
-   let Some(status) = proto::message(settings, STATUS) else {
+fn status_lines(settings: &Proto) -> Vec<Line> {
+   let Some(status) = settings.part(STATUS) else {
       return Vec::new();
    };
    let mut lines = Vec::new();
-   let chosen = proto::wrapped_text(status, 1)
+   let chosen = status
+      .part(1)
+      .and_then(|chosen| chosen.text(1))
       .filter(|text| !text.is_empty())
       .unwrap_or_else(|| "online".to_owned());
    let label = match chosen.as_str() {
@@ -243,7 +227,7 @@ fn status_lines(settings: &[u8]) -> Vec<Line> {
       },
       open:  chosen != "invisible",
    });
-   let shows_game = proto::wrapped_bool(status, 3).unwrap_or(true);
+   let shows_game = status.part_number(3) != Some(0);
    lines.push(Line {
       title: "Share your activity",
       value: if shows_game {
@@ -355,7 +339,7 @@ async fn show() {
       screen::toast("Still checking, one moment");
       return;
    }
-   let settings = settings_proto().await;
+   let settings = proto::my_settings().await;
    let links = connections().await;
    let servers = my_servers().await;
    BUSY.set(false);
@@ -363,14 +347,15 @@ async fn show() {
       screen::toast("Discord didn't share your privacy settings right now. Try again in a moment");
       return;
    };
-   let privacy = proto::message(&settings, PRIVACY).unwrap_or(&[]);
-   let mut account = vec![friend_requests(privacy)];
-   account.extend(discovery(privacy));
+   let settings = Proto::read(&settings).unwrap_or_default();
+   let privacy = settings.part(PRIVACY).unwrap_or_default();
+   let mut account = vec![requests_from_friends(&privacy)];
+   account.extend(discovery(&privacy));
    account.extend(status_lines(&settings));
    let server_lines = if servers.is_empty() {
       Vec::new()
    } else {
-      server_lines(privacy, &servers)
+      server_lines(&privacy, &servers)
    };
    PAGE.set(None);
    let Some(root) = build(&account, &server_lines, links.as_deref()) else {
@@ -395,15 +380,11 @@ struct PrivacySettings;
 )]
 impl Plugin for PrivacySettings {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
+      Slash::new(
          "privacysettings",
          "See who can reach you and what others see",
-         None,
-         &Form::Words,
       )
-      .map_err(|err| format!("no /privacysettings command: {}", err.name()))?;
-      SLASH.set(Some(command));
+      .needed(COMMAND)?;
       Ok(())
    }
 

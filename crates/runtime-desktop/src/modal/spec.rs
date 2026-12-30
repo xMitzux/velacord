@@ -1,16 +1,16 @@
 use std::sync::Arc;
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
-use phoenix_runtime::PageKind;
+use phoenix_runtime::KindOfPage;
 use phoenix_runtime::{
    DialogSize,
-   PageNode,
+   NodeOnPage,
    PageTouch,
 };
 
 use crate::gpui::ButtonKind;
 
-pub type OnPress = Arc<dyn Fn() + Send + Sync>;
+pub type WhenPressed = Arc<dyn Fn() + Send + Sync>;
 pub type OnTurn = Arc<dyn Fn(bool) + Send + Sync>;
 pub type OnText = Arc<dyn Fn(String) + Send + Sync>;
 pub type OnEvent = Arc<dyn Fn(PageTouch) + Send + Sync>;
@@ -26,7 +26,7 @@ pub struct DialogButton {
    pub label:    String,
    pub primary:  bool,
    pub danger:   bool,
-   pub on_press: OnPress,
+   pub on_press: WhenPressed,
 }
 
 impl DialogButton {
@@ -50,7 +50,7 @@ pub struct ModalRow {
 #[derive(Clone)]
 pub enum DialogSection {
    Tree {
-      root:     PageNode,
+      root:     NodeOnPage,
       page:     u64,
       on_event: OnEvent,
    },
@@ -99,8 +99,8 @@ pub enum DialogSection {
       chosen:      String,
       label:       String,
       description: Option<String>,
-      options:     Vec<(String, bool, OnPress)>,
-      toggle:      OnPress,
+      options:     Vec<(String, bool, WhenPressed)>,
+      toggle:      WhenPressed,
    },
    Field {
       id:          String,
@@ -131,14 +131,14 @@ impl PageDialogSpec {
 
    #[cfg(any(x86_desktop, target_os = "macos"))]
    pub(super) fn holds_many_lines(&self) -> bool {
-      let mut nodes: Vec<&PageNode> = Vec::new();
+      let mut nodes: Vec<&NodeOnPage> = Vec::new();
       for section in &self.sections {
          if let DialogSection::Tree { root, .. } = section {
             nodes.push(root);
          }
       }
       while let Some(node) = nodes.pop() {
-         if matches!(node.kind, PageKind::Input {
+         if matches!(node.kind, KindOfPage::Input {
             multiline: true,
             ..
          }) {

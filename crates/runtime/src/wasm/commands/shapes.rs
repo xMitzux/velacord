@@ -4,9 +4,9 @@ use crate::{
       Argument,
       ArgumentRule,
       Choice,
-      ParameterKind,
+      KindOfBranch,
+      KindOfValue,
       Subcommand,
-      SubcommandKind,
       Value,
    },
    wasm::bindings::velacord::api::commands::{
@@ -30,7 +30,7 @@ pub(super) fn checked(form: Form) -> Result<Shape, String> {
       Form::Fields(fields) => (Some(arguments::validate(parameters(fields))?), Vec::new()),
       Form::Branches(branches) => {
          let branches = branches.into_iter().map(Subcommand::from).collect();
-         (Some(Vec::new()), arguments::validate_subcommands(branches)?)
+         (Some(Vec::new()), arguments::check_branches(branches)?)
       },
    })
 }
@@ -39,7 +39,7 @@ fn parameters(fields: Vec<Field>) -> Vec<ArgumentRule> {
    fields.into_iter().map(ArgumentRule::from).collect()
 }
 
-impl From<Takes> for ParameterKind {
+impl From<Takes> for KindOfValue {
    fn from(takes: Takes) -> Self {
       match takes {
          Takes::Text => Self::Text,
@@ -90,7 +90,7 @@ impl From<Field> for ArgumentRule {
 impl From<Step> for Subcommand {
    fn from(step: Step) -> Self {
       Self {
-         kind:        SubcommandKind::Leaf(parameters(step.fields)),
+         kind:        KindOfBranch::Leaf(parameters(step.fields)),
          name:        step.name,
          description: step.about,
       }
@@ -103,7 +103,7 @@ impl From<Branch> for Subcommand {
          Branch::Step(step) => step.into(),
          Branch::Chapter(chapter) => {
             Self {
-               kind:        SubcommandKind::Group(
+               kind:        KindOfBranch::Group(
                   chapter.steps.into_iter().map(Self::from).collect(),
                ),
                name:        chapter.name,
@@ -163,7 +163,7 @@ mod tests {
    fn a_field_keeps_everything_it_says() {
       let parameter = ArgumentRule::from(field("count", Takes::Whole));
       assert!(parameter.required && parameter.suggested && parameter.name == "count");
-      assert_eq!(parameter.kind, ParameterKind::Integer);
+      assert_eq!(parameter.kind, KindOfValue::Integer);
       assert_eq!(
          (parameter.floor_value, parameter.max_chars),
          (Some(1.0), Some(9))
@@ -184,10 +184,10 @@ mod tests {
          about: String::new(),
          steps: vec![show],
       });
-      let SubcommandKind::Group(inside) = Subcommand::from(chapter).kind else {
+      let KindOfBranch::Group(inside) = Subcommand::from(chapter).kind else {
          panic!("not a group");
       };
-      assert!(matches!(&inside[0].kind, SubcommandKind::Leaf(fields) if fields[0].name == "who"));
+      assert!(matches!(&inside[0].kind, KindOfBranch::Leaf(fields) if fields[0].name == "who"));
    }
 
    #[test]

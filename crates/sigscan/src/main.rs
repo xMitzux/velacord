@@ -2,7 +2,7 @@ mod check;
 mod look;
 
 use std::{
-   collections::HashMap,
+   collections::HashSet,
    env,
    fs,
 };
@@ -15,8 +15,8 @@ use misstep::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
    file::{
-      BinaryFile,
       Machine,
+      ProgramFile,
    },
    index::{
       CodeMap,
@@ -64,7 +64,7 @@ fn main() -> misstep::Result<()> {
    let words: Vec<String> = words.collect();
 
    let bytes = fs::read(&path).with_context(|| format!("reading {path}"))?;
-   let file = BinaryFile::parse(&path, &bytes)?;
+   let file = ProgramFile::parse(&path, &bytes)?;
    let (image, machine) = (file.image(), file.machine());
    let index = || CodeMap::new(image, isa(image, machine));
    let look = look::Look {
@@ -101,7 +101,7 @@ fn main() -> misstep::Result<()> {
          let names = locate::commands::names(&index()).map_err(Report::msg)?;
          names.iter().for_each(|name| println!("{name}"));
       },
-      "check" => check::everything(&index(), machine, matches!(file, BinaryFile::MachO(_)))?,
+      "check" => check::everything(&index(), machine, file.is_macho())?,
       "only" => check::named(&index(), &words.join(" ")),
       "strings" => look.strings(&words.join(" "))?,
       "scan" => look.scan(&words.join(" "))?,
@@ -118,43 +118,41 @@ fn main() -> misstep::Result<()> {
 
 fn overview(image: &Image<'_>, index: &CodeMap<'_>) -> misstep::Result<()> {
    let build = image.build_id.map_or_else(
-      || "without a build ID".to_owned(),
+      || "the build ID is missing".to_owned(),
       |id| format!("build {id}"),
    );
    println!("{} {build}", image.file_name());
 
    let registry = EventTable::locate(image)?;
-   let mut names: HashMap<usize, Vec<&str>> = HashMap::new();
-   for (_, entry) in registry.iter() {
-      names.entry(entry.handler).or_default().push(&entry.name);
-   }
+   let entries: Vec<_> = registry.iter().map(|(_, entry)| entry).collect();
+   let handlers: HashSet<usize> = entries.iter().map(|entry| entry.handler).collect();
    println!(
-      "registry: {} events, {} handlers",
-      registry.iter().count(),
-      names.len()
+      "{} events and {} handlers are listed",
+      entries.len(),
+      handlers.len()
    );
-   for (_, entry) in registry.iter() {
-      let others: Vec<&str> = names[&entry.handler]
+   for entry in &entries {
+      let others = entries
          .iter()
-         .copied()
-         .filter(|name| *name != entry.name)
-         .collect();
+         .filter(|other| other.handler == entry.handler && other.name != entry.name)
+         .map(|other| other.name.as_str())
+         .collect::<Vec<_>>();
       let note = if others.is_empty() {
          String::new()
       } else {
-         format!(" shared with {others:?}")
+         format!(" also used by {others:?}")
       };
       println!("   {:<40} {:#010x}{note}", entry.name, entry.handler);
    }
 
-   if let Ok(http) = locate::http::http_transport(index) {
+   if let Ok(http) = locate::http::transport_for_http(index) {
       let [alloc, dealloc] = [http.heap.alloc, http.heap.free]
          .map(|addr| addr.map_or_else(|| "none".to_owned(), |addr| format!("{addr:#010x}")));
       let (send, sends) = (http.send.func, http.send.slots.len());
       let (poll, polls) = (http.poll.func, http.poll.slots.len());
       println!(
-         "http:     send={send:#010x} ({sends} slots), poll={poll:#010x} ({polls} slots), \
-          alloc={alloc}, dealloc={dealloc}"
+         "http:     sent by {send:#010x} ({sends} slots), polled by {poll:#010x} ({polls} slots), \
+          memory {alloc} and {dealloc}"
       );
    }
    Ok(())

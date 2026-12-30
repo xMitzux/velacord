@@ -8,10 +8,10 @@ use std::time::Duration;
 
 pub use hooks::{
    CallFilter,
-   add_request_hook,
-   add_response_hook,
-   remove_request_hook,
-   remove_response_hook,
+   unwatch_requests,
+   unwatch_responses,
+   watch_requests,
+   watch_responses,
 };
 pub use requests::{
    RequestVerdict,
@@ -21,12 +21,12 @@ pub use responses::{
    Checked,
    PendingCall,
    check_response,
-   log_response_headers,
-   run_response_hooks,
-   take_response,
-   track_response,
+   claim_response,
+   expect_response,
+   follow_response,
+   note_response_headers,
+   tell_response_watchers,
    watch_call,
-   watch_response,
 };
 use serde_json::{
    Map,
@@ -34,8 +34,8 @@ use serde_json::{
 };
 pub use sessions::{
    Account,
-   session_request,
-   signed_in,
+   has_login,
+   request_in_session,
    token_of,
 };
 
@@ -45,23 +45,22 @@ use crate::{
 };
 
 pub const TIMEOUT: Duration = Duration::from_secs(30);
-pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_mins(10);
+pub const AUTHORIZE_LIMIT: Duration = Duration::from_mins(10);
 
 #[derive(Debug, flub::Error)]
 pub enum ApiFault {
-   #[error("phoenix has not started")]
+   #[error("Discord isn't up yet")]
    NotStarted,
-   #[error("Phoenix has not made an API request as this account yet, so there is no session")]
+   #[error(
+      "Discord hasn't asked its API for anything on this account so far, so its session isn't \
+       known"
+   )]
    NoSession,
-   #[error("Phoenix's bridge is not up yet")]
-   NoBridge,
-   #[error("Phoenix's host names are not read yet")]
-   NoHostNames,
-   #[error("this platform cannot reach Phoenix's session yet")]
+   #[error("Discord's session can't be reached on this system so far")]
    Unsupported,
-   #[error("{path}: not a path under the API base")]
+   #[error("{path} doesn't belong to Discord's API")]
    Path { path: String },
-   #[error("{path}: no answer in {} seconds", TIMEOUT.as_secs())]
+   #[error("{path} gave no answer within {} seconds", TIMEOUT.as_secs())]
    Timeout { path: String },
    #[error("{path}: {message}")]
    Network { path: String, message: String },
@@ -71,12 +70,8 @@ pub enum ApiFault {
    CommandPending { name: String },
    #[error("{name}: {message}")]
    Command { name: String, message: String },
-   #[error("authorize: could not open Phoenix's authorize screen: {message}")]
-   Open { message: String },
-   #[error("authorize: the user declined")]
+   #[error("the question to authorize was turned down")]
    Declined,
-   #[error("authorize: the user did not authorize in {} minutes", AUTHORIZE_TIMEOUT.as_secs() / 60)]
-   NotAuthorized,
 }
 
 fn platform() -> Result<&'static dyn Platform, ApiFault> {
@@ -95,7 +90,7 @@ fn api(url: &str) -> Option<(&str, &str)> {
 }
 
 #[must_use]
-pub fn api_path(url: &str) -> Option<&str> {
+pub fn path_in_api(url: &str) -> Option<&str> {
    let (_, path) = api(url)?;
    path.starts_with('/').then_some(path)
 }
@@ -146,7 +141,7 @@ mod tests {
    fn an_api_address_has_a_version() {
       let url = "https://discord.com/api/v9/users/@me?x=/api/v1/";
       assert_eq!(api(url).unwrap().0, "https://discord.com/api/v9");
-      assert_eq!(api_path(url), Some("/users/@me?x=/api/v1/"));
+      assert_eq!(path_in_api(url), Some("/users/@me?x=/api/v1/"));
       for other in [
          "https://discord.com/users/1",
          "https://discord.com/api/v/users/1",
@@ -154,7 +149,7 @@ mod tests {
          "https://discord.com/api/v9users/1",
          "http://discord.com/api/v9/users/1",
       ] {
-         assert_eq!(api_path(other), None, "{other}");
+         assert_eq!(path_in_api(other), None, "{other}");
       }
    }
 }

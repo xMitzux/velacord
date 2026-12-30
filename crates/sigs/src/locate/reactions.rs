@@ -10,14 +10,14 @@ use crate::{
       Step,
       Value,
    },
-   locate::stack_arity,
+   locate::arguments_on_stack,
    pick::Pick,
 };
 
 pub const SHIPPED: u8 = 3;
 const TAKEN: u64 = SHIPPED as u64;
 
-pub fn quick_reaction_take(ix: &CodeMap<'_>) -> Found<usize> {
+pub fn takes_quick_reaction(ix: &CodeMap<'_>) -> Found<usize> {
    let called = |source: &str| {
       let source = ix.source(source);
       source.iter().flat_map(Func::calls).settled()
@@ -33,7 +33,7 @@ pub fn quick_reaction_take(ix: &CodeMap<'_>) -> Found<usize> {
          .into_iter()
          .filter_map(|callee| ix.func(callee).ok());
       funcs
-         .filter_map(|func| take_site(ix, &func))
+         .filter_map(|func| where_it_takes(ix, &func))
          .collect::<Vec<_>>()
    };
    let places: [&dyn Fn() -> Vec<usize>; 3] = [
@@ -43,7 +43,10 @@ pub fn quick_reaction_take(ix: &CodeMap<'_>) -> Found<usize> {
    ];
    let found = places.into_iter().map(|callees| takes(callees()));
    let found = found.into_iter().find(|found| !found.is_empty());
-   found.into_iter().flatten().single("quick reaction take")
+   found
+      .into_iter()
+      .flatten()
+      .single("taking a quick reaction")
 }
 
 const MOVZ: u32 = 0x5280_0000;
@@ -70,7 +73,7 @@ pub fn with_count(isa: Isa, code: [u8; 4], count: u8) -> [u8; 4] {
    word.to_le_bytes()
 }
 
-fn take_site(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
+fn where_it_takes(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
    const REACH: usize = 10;
    let steps = func.steps();
    let tests = steps
@@ -154,17 +157,17 @@ pub struct ReactionCheck {
 
 pub fn reaction_checks(ix: &CodeMap<'_>) -> Found<Vec<ReactionCheck>> {
    let futures = ix.spelled(b"super reactions need Nitro");
-   let polls = futures.iter().filter_map(|func| reaction_poll(ix, func));
+   let polls = futures.iter().filter_map(|func| polls_reaction(ix, func));
    let polls = polls.collect::<Vec<_>>();
    if polls.is_empty() {
-      return Err("no reaction future reads its burst flag".to_owned());
+      return Err("whether a reaction is a burst is never read".to_owned());
    }
    Ok(polls)
 }
 
-fn reaction_poll(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<ReactionCheck> {
+fn polls_reaction(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<ReactionCheck> {
    const HEAD: usize = 32;
-   let body = Body::given(ix, func.flat_steps(), &[(ix.isa.slot_arg(0)?, 0)]);
+   let body = Body::given(ix, func.plain_steps(), &[(ix.isa.slot_arg(0)?, 0)]);
    let bases = body.from_given();
    let ops = || body.steps.iter().map(|step| step.op).zip(&bases);
 
@@ -239,7 +242,7 @@ pub fn super_entry(ix: &CodeMap<'_>, polls: &[ReactionCheck]) -> Found<SuperEntr
          .any(|&callee| colors.starts_with(callee));
       fetches && takes_eight(ix, func)
    });
-   let entry = entries.single("pane reaction entry")?.start;
+   let entry = entries.single("a reaction in a pane")?.start;
 
    let [mut queries, mut checks] = [const { Vec::new() }; 2];
    for poll in polls {
@@ -263,7 +266,7 @@ pub fn super_entry(ix: &CodeMap<'_>, polls: &[ReactionCheck]) -> Found<SuperEntr
 fn takes_eight(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const ARGS: usize = 8;
    let fits_registers = || ix.isa.arg(ARGS - 1).is_some();
-   stack_arity(ix, func).map_or_else(fits_registers, |args| args == ARGS)
+   arguments_on_stack(ix, func).map_or_else(fits_registers, |args| args == ARGS)
 }
 
 fn checks_burst(ix: &CodeMap<'_>, func: &Func<'_>, queries: &[usize]) -> bool {

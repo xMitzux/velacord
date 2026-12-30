@@ -42,7 +42,8 @@ impl Home {
 
    pub fn picked_discord(&self) -> Option<PathBuf> {
       let folder = PathBuf::from(self.line("discord.txt")?);
-      discord::app_in(&folder).or_else(|| folder.join("Update.exe").is_file().then_some(folder))
+      discord::discord_inside(&folder)
+         .or_else(|| folder.join("Update.exe").is_file().then_some(folder))
    }
 
    pub fn pick_discord(&self, app: &Path) -> io::Result<()> {

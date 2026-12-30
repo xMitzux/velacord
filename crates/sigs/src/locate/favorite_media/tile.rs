@@ -42,7 +42,7 @@ impl GifFields {
 
 pub fn tile_fields(ix: &CodeMap<'_>, render: usize) -> Found<GifFields> {
    let abi = Abi::of(ix.isa)?;
-   let body = Body::at(ix, abi, render).ok_or("GIF tile render is unreadable")?;
+   let body = Body::at(ix, abi, render).ok_or("what draws a GIF tile can't be read")?;
    let sources = body
       .flow(ix)
       .calls

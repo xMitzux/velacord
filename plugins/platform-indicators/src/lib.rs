@@ -1,11 +1,8 @@
 mod devices;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
@@ -68,43 +65,26 @@ const EVENTS: [(Hook, &str); 7] = [
    (Hook::Message, "MESSAGE_CREATE"),
 ];
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "memberList",
-      title = "Show in the member list",
-      about = "The devices after a name in the member list and in your list of direct messages",
-      usual = true
-   )]
-   member_list:     bool,
-   #[option(
-      key = "messageHeaders",
-      title = "Show in message headers",
-      about = "The devices after the name above a message",
-      usual = true
-   )]
-   message_headers: bool,
-   #[option(
-      key = "profileBadges",
-      title = "Show on profiles",
-      about = "One badge for each device when you open someone's profile",
-      usual = true
-   )]
-   profile_badges:  bool,
-   #[option(
-      key = "ignoreBots",
-      title = "Ignore bots",
-      about = "Bots get no device icons",
-      usual = true
-   )]
-   ignore_bots:     bool,
-   #[option(
-      key = "showSelf",
-      title = "Show my own",
-      about = "You also see the devices you are signed in on yourself",
-      usual = true
-   )]
-   show_self:       bool,
+velacord_sdk::options! {
+   member_list = switch(on),
+      "Tags in the member list",
+      "The devices after a name in the member list and in your list of direct messages";
+
+   message_headers = switch(on),
+      "Next to names in the chat",
+      "The devices after the name above a message";
+
+   profile_badges = switch(on),
+      "Show on profiles",
+      "One badge for each device when you open someone's profile";
+
+   ignore_bots = switch(on),
+      "Ignore bots",
+      "Bots get no device icons";
+
+   show_self = switch(on),
+      "On your own name too",
+      "You also see the devices you are signed in on yourself";
 }
 
 struct State {
@@ -132,7 +112,7 @@ impl State {
       }
    }
 
-   fn make_room(&mut self) {
+   fn drop_oldest(&mut self) {
       if self.people.len() < MOST_PEOPLE {
          return;
       }
@@ -149,7 +129,7 @@ impl State {
       let before = if online.is_nothing() {
          self.people.remove(&user)
       } else {
-         self.make_room();
+         self.drop_oldest();
          self.people.insert(user, online)
       };
       if before.unwrap_or_default() != online {
@@ -171,7 +151,7 @@ impl State {
       Some(id)
    }
 
-   fn read_presence(&mut self, presence: &Tree, owner: Option<u64>) {
+   fn presence_from(&mut self, presence: &Tree, owner: Option<u64>) {
       let user = presence
          .at("user")
          .and_then(|user| self.read_user(&user))
@@ -191,14 +171,14 @@ impl State {
    fn read_member(&mut self, member: &Tree) {
       let user = member.at("user").and_then(|user| self.read_user(&user));
       if let Some(presence) = member.at("presence") {
-         self.read_presence(&presence, user);
+         self.presence_from(&presence, user);
       }
    }
 
-   fn read_list(&mut self, list: &Tree) {
-      for change in items(list, "ops") {
+   fn list_from(&mut self, list: &Tree) {
+      for change in list.list("ops") {
          let one = change.at("item");
-         for item in items(&change, "items").iter().chain(&one) {
+         for item in change.list("items").iter().chain(&one) {
             if let Some(member) = item.at("member") {
                self.read_member(&member);
             }
@@ -217,12 +197,8 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-}
-
-fn items(json: &Tree, key: &str) -> Vec<Tree> {
-   json.field(key).map(|list| list.items()).unwrap_or_default()
+velacord_sdk::memory! {
+   STATE: Option<State>;
 }
 
 fn with_state<T>(run: impl FnOnce(&mut State) -> T) -> Option<T> {
@@ -265,33 +241,34 @@ async fn read_bots() {
 
 fn follow(state: &mut State, tag: Hook, event: &Tree) {
    match tag {
-      Hook::Presence => state.read_presence(event, None),
+      Hook::Presence => state.presence_from(event, None),
       Hook::Presences => {
          for presence in event.items() {
-            state.read_presence(&presence, None);
+            state.presence_from(&presence, None);
          }
       },
       Hook::Chunk => {
-         for member in items(event, "members") {
+         for member in event.list("members") {
             state.read_member(&member);
          }
-         for presence in items(event, "presences") {
-            state.read_presence(&presence, None);
+         for presence in event.list("presences") {
+            state.presence_from(&presence, None);
          }
       },
       Hook::SignIn => {
          if let Some(merged) = event.at("merged_presences") {
-            let servers = items(&merged, "guilds");
-            for presence in items(&merged, "friends")
+            let servers = merged.list("guilds");
+            for presence in merged
+               .list("friends")
                .into_iter()
                .chain(servers.iter().flat_map(Tree::items))
             {
-               state.read_presence(&presence, None);
+               state.presence_from(&presence, None);
             }
          }
          app::later(Hook::ReadBots, 0);
       },
-      Hook::List => state.read_list(event),
+      Hook::List => state.list_from(event),
       Hook::Sessions => {
          if let Some(me) = app::me() {
             state.sessions_know = Some(me);
@@ -311,9 +288,9 @@ struct PlatformIndicators;
 
 #[velacord_sdk::plugin(
    description: "Shows if people are on their PC, phone, browser, console or VR headset, and their status on each of them",
-   version: "1.0.7",
+   version: "1.0.8",
    author: "Velacord",
-   warning: "Downloads its device icons from velacord.dev, which sees your IP address. No IDs or names are sent",
+   warning: "Loads the badges for profiles from velacord.dev, which sees your IP address. No IDs or names are sent",
    enabled: false,
    tags: Hook,
    options: Options,
@@ -371,10 +348,10 @@ impl Plugin for PlatformIndicators {
 
    fn draw(tag: Hook, user: u64) -> Option<Drawing> {
       with_state(|state| {
-         let wanted = match tag {
-            Hook::Members => state.options.member_list,
-            Hook::Headers => state.options.message_headers,
-            _ => false,
+         let (wanted, view) = match tag {
+            Hook::Members => (state.options.member_list, devices::IN_LISTS),
+            Hook::Headers => (state.options.message_headers, devices::IN_CHATS),
+            _ => return None,
          };
          if !wanted {
             return None;
@@ -382,8 +359,7 @@ impl Plugin for PlatformIndicators {
          if state.drawn.len() < MOST_PEOPLE {
             state.drawn.insert(user);
          }
-         let pieces = state.shown(user)?.pieces();
-         Some(Drawing { pieces, wash: None })
+         Some(state.shown(user)?.drawing(view))
       })?
    }
 
@@ -407,7 +383,7 @@ impl Plugin for PlatformIndicators {
       }
       let all = badges
          .into_iter()
-         .chain(items(&profile, "badges").iter().map(|it| it.json(false)))
+         .chain(profile.list("badges").iter().map(|it| it.json(false)))
          .collect::<Vec<_>>()
          .join(",");
       profile.change("badges", &format!("[{all}]"));

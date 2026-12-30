@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Tree,
    app,
@@ -18,6 +16,7 @@ use velacord_sdk::{
       Route,
       Target,
    },
+   stay,
 };
 
 const FINERY: [&str; 8] = [
@@ -31,7 +30,7 @@ const FINERY: [&str; 8] = [
    "theme_colors",
 ];
 
-const SIGN_IN: [&str; 2] = ["READY", "READY_SUPPLEMENTAL"];
+const ON_SIGN_IN: [&str; 2] = ["READY", "READY_SUPPLEMENTAL"];
 
 const PEOPLE: [&str; 17] = [
    "USER_UPDATE",
@@ -63,20 +62,14 @@ enum Hook {
    Answer,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "keepOwn",
-      title = "Keep my own",
-      about = "You still see the decoration on your own profile. Restart Discord after a change",
-      usual = true
-   )]
-   keep_own: bool,
+velacord_sdk::options! {
+   keep_own = switch(on),
+      "Mine stays as it is",
+      "You still see the decoration on your own profile. Restart Discord after a change";
 }
 
-thread_local! {
-   static EVENTS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static ANSWERS: RefCell<Vec<rest::Watch>> = const { RefCell::new(Vec::new()) };
+velacord_sdk::memory! {
+   EVENTS: Vec<Listener>;
 }
 
 fn finery() -> Vec<String> {
@@ -139,7 +132,7 @@ struct NoProfileThemes;
 impl Plugin for NoProfileThemes {
    async fn start() -> Result<(), String> {
       let groups: [(Hook, &[&str]); 3] = [
-         (Hook::SignIn, &SIGN_IN),
+         (Hook::SignIn, &ON_SIGN_IN),
          (Hook::People, &PEOPLE),
          (Hook::Message, &MESSAGES),
       ];
@@ -160,16 +153,17 @@ impl Plugin for NoProfileThemes {
       if EVENTS.with_borrow(Vec::is_empty) {
          return Err("Decorations can't be removed in this Discord version".to_owned());
       }
-      let answers = [
+      for endpoint in [
          path("/users/"),
          Endpoint::Messages.into(),
          Endpoint::Search.into(),
          Endpoint::Pins.into(),
-      ]
-      .into_iter()
-      .map(|endpoint| rest::hold_answers(Hook::Answer, &Route::to(endpoint).only(Method::Get)))
-      .collect();
-      ANSWERS.set(answers);
+      ] {
+         stay(rest::hold_answers(
+            Hook::Answer,
+            &Route::to(endpoint).only(Method::Get),
+         ));
+      }
       Ok(())
    }
 

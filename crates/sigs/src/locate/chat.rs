@@ -12,7 +12,7 @@ use crate::{
       Op,
       Step,
       flow::Val,
-      last_write,
+      newest_write,
    },
    pick::Pick,
 };
@@ -29,7 +29,7 @@ const EDIT: u64 = 1;
 const ACTIONS_SOURCE: &str = "discord-desktop-app-api/src/chat.rs";
 const ACTION_CALLERS: usize = 8;
 const ACTION_CASES: usize = 64;
-const CASE_STEPS: usize = 0x200;
+const STEPS_PER_CASE: usize = 0x200;
 
 pub fn reply_start(ix: &CodeMap<'_>) -> Found<usize> {
    let mut runners = ix
@@ -51,7 +51,7 @@ pub fn reply_start(ix: &CodeMap<'_>) -> Found<usize> {
          .iter()
          .map(|(func, _)| func.start)
          .collect::<Vec<_>>();
-      return Err(format!("message action runners: {starts:x?}"));
+      return Err(format!("what runs actions on messages: {starts:x?}"));
    };
    let cases = table_cases(ix, runner, *table, ACTION_CASES);
    let reply = usize::try_from(REPLY).map_err(|err| err.to_string())?;
@@ -61,7 +61,7 @@ pub fn reply_start(ix: &CodeMap<'_>) -> Found<usize> {
    let reached = reached_calls(runner, case).into_iter();
    let started_here = reached.filter(|&callee| ix.call_sites(callee).len() == 1);
    let start = started_here.agreed("the reply action's start")?;
-   crate::locate::entry_hookable(ix, start)?;
+   crate::locate::check_entry_for_hook(ix, start)?;
    Ok(start)
 }
 
@@ -81,7 +81,7 @@ fn reached_calls(func: &Func<'_>, from: usize) -> Vec<usize> {
       };
       while let Some(step) = steps.get(index) {
          walked += 1;
-         if walked > CASE_STEPS {
+         if walked > STEPS_PER_CASE {
             return calls;
          }
          match step.op {
@@ -118,7 +118,7 @@ impl<'ix> Commands<'ix> {
       Ok(Self {
          ix,
          entries: entries
-            .map(|entry| (entry.start, entry.flat_callers()))
+            .map(|entry| (entry.start, entry.plain_callers()))
             .collect(),
       })
    }
@@ -130,7 +130,7 @@ impl<'ix> Commands<'ix> {
       });
       let callbacks = self.ix.funcs(senders).into_iter();
       let handled = callbacks.filter_map(|func| Some((func, handler(self.ix, &func).ok()?)));
-      let run = handled.filter(|&(_, handler)| menu_item_runs(self.ix, item, handler));
+      let run = handled.filter(|&(_, handler)| runs_of_items(self.ix, item, handler));
       run.single(&format!(
          "message command {command} callback behind the menu's {} item",
          String::from_utf8_lossy(item)
@@ -138,13 +138,13 @@ impl<'ix> Commands<'ix> {
    }
 }
 
-pub fn pane_commands(ix: &CodeMap<'_>) -> Found<PaneActions> {
+pub fn commands_of_pane(ix: &CodeMap<'_>) -> Found<PaneActions> {
    let commands = Commands::find(ix)?;
    let (replies, reply) = commands.callback(REPLY, b"reply")?;
    let (edits, edit) = commands.callback(EDIT, b"edit")?;
    let pane_kind = pane_kind(ix, &edits)?;
    if self::pane_kind(ix, &replies)? != pane_kind {
-      return Err("reply and edit check different pane types".to_owned());
+      return Err("reply and edit don't look for the same pane".to_owned());
    }
    Ok(PaneActions {
       reply,
@@ -153,40 +153,39 @@ pub fn pane_commands(ix: &CodeMap<'_>) -> Found<PaneActions> {
    })
 }
 
-fn menu_item_runs(ix: &CodeMap<'_>, item: &[u8], handler: usize) -> bool {
-   let sites = item_sites(ix, handler);
-   let mut items = sites.iter().filter_map(|(func, at)| item_id(ix, func, *at));
-   items.any(|id| id == item)
-}
-
-fn item_sites<'ix>(ix: &'ix CodeMap<'ix>, handler: usize) -> Vec<(Func<'ix>, usize)> {
+fn runs_of_items(ix: &CodeMap<'_>, item: &[u8], handler: usize) -> bool {
    const RUN_SLOTS: [usize; 3] = [0x18, 0x20, 0x28];
    const LAYERS: usize = 3;
    const WRAPPER: usize = 0x200;
    let wraps = |func: &Func<'_>| func.size() <= WRAPPER;
-   let Some(handler) = ix.function(handler) else {
-      return Vec::new();
-   };
-   let runs = handler.callers().into_iter();
-   let slots = runs.flat_map(|run| ix.image.pointers_to(run.start));
+   let runs = ix.function(handler).map(|handler| handler.callers());
+   let slots = runs
+      .iter()
+      .flat_map(FuncList::starts)
+      .flat_map(|run| ix.image.words_leading_to(run));
    let vtables = slots.flat_map(|slot| RUN_SLOTS.map(|at| slot.checked_sub(at)));
    let users = vtables.flatten().flat_map(|vtable| ix.uses(vtable));
    let mut layer = ix.funcs(users).filter(wraps);
-   let mut sites = Vec::new();
    for _ in 0..LAYERS {
       let mut outer = Vec::new();
       for made in layer.iter() {
+         let builds_item = |builder: &Func<'_>| {
+            let steps = builder.plain_steps();
+            let mut lines = steps.iter().enumerate();
+            lines.any(|(at, step)| {
+               step.op == Op::Call(made.start)
+                  && id_of_item(ix, builder, at).as_deref() == Some(item)
+            })
+         };
          let (wrappers, builders): (Vec<_>, Vec<_>) = made.callers().into_iter().partition(wraps);
+         if builders.iter().any(builds_item) {
+            return true;
+         }
          outer.extend(wrappers.iter().map(|func| func.start));
-         sites.extend(builders.into_iter().flat_map(|builder| {
-            let steps = builder.flat_steps().into_iter().enumerate();
-            let calls = steps.filter(|(_, step)| step.op == Op::Call(made.start));
-            calls.map(move |(at, _)| (builder, at))
-         }));
       }
       layer = ix.funcs(outer);
    }
-   sites
+   false
 }
 
 fn spelled(ix: &CodeMap<'_>, text: Val, len: Val) -> Option<Vec<u8>> {
@@ -220,10 +219,10 @@ fn straightened(func: &Func<'_>, steps: &[Step], from: usize, most: usize) -> Ve
    path
 }
 
-fn item_id(ix: &CodeMap<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
+fn id_of_item(ix: &CodeMap<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
    const BEFORE: usize = 16;
    const AFTER: usize = 24;
-   let steps = builder.flat_steps();
+   let steps = builder.plain_steps();
    let lead = &steps[at.saturating_sub(BEFORE)..=at];
    let ctor = lead.len() - 1;
    let mut path = lead.to_vec();
@@ -240,12 +239,12 @@ fn item_id(ix: &CodeMap<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
          let Val::Imm(action) = line.arg(0) else {
             return None;
          };
-         action_id(ix, callee, usize::try_from(action).ok()?)
+         id_of_action(ix, callee, usize::try_from(action).ok()?)
       })
    });
    id.or_else(|| {
       let case = switch_case(ix, builder, steps[at].at)?;
-      let ids = named().filter_map(|(_, callee)| action_id(ix, callee, case));
+      let ids = named().filter_map(|(_, callee)| id_of_action(ix, callee, case));
       ids.alike("menu item id").ok()
    })
 }
@@ -364,7 +363,7 @@ fn switch_case(ix: &CodeMap<'_>, builder: &Func<'_>, site: usize) -> Option<usiz
    }
 }
 
-fn action_id(ix: &CodeMap<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
+fn id_of_action(ix: &CodeMap<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
    const CASES: usize = 256;
    const LONGEST: u64 = 64;
    const SPAN: usize = 8;
@@ -405,10 +404,8 @@ fn action_id(ix: &CodeMap<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
 
 fn passes(func: &Func<'_>, shim: usize, command: u64) -> bool {
    const NEAR: usize = 6;
-   let Some(reg) = func.index().isa.arg(1) else {
-      return false;
-   };
-   let steps = func.flat_steps();
+   let [_, reg] = func.index().isa.first_args();
+   let steps = func.plain_steps();
    let given = Op::Imm {
       reg,
       value: command,
@@ -416,32 +413,26 @@ fn passes(func: &Func<'_>, shim: usize, command: u64) -> bool {
    steps.iter().enumerate().any(|(at, step)| {
       let near = &steps[at.saturating_sub(NEAR)..at];
       let enters = step.at == shim || step.op == Op::Call(shim);
-      enters && last_write(near, reg).is_some_and(|set| near[set].op == given)
+      enters && newest_write(near, reg).is_some_and(|set| near[set].op == given)
    })
 }
 
 fn pane_kind(ix: &CodeMap<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
-   if ix.isa == Isa::Aarch64 {
-      return built_type(ix, callback);
+   let compared = || {
+      let mut steps = callback.steps().into_iter();
+      let read = steps.find_map(|step| step.op.reads_global())?;
+      ix.bytes(read)
+   };
+   match ix.isa {
+      Isa::Aarch64 => type_being_built(ix, callback),
+      Isa::X86_64 { .. } => compared().ok_or_else(|| format!("{callback:?} reads no pane type")),
    }
-   let read = callback.steps().into_iter().find_map(|step| {
-      match step.op {
-         Op::Global {
-            target,
-            store: false,
-         } => Some(target),
-         _ => None,
-      }
-   });
-   read
-      .and_then(|at| ix.bytes(at))
-      .ok_or_else(|| format!("{callback:?} reads no pane type"))
 }
 
 fn handler(ix: &CodeMap<'_>, callback: &Func<'_>) -> Found<usize> {
    const CALL_MUT: usize = 0x20;
    const MOST_ALIGN: usize = 16;
-   let slots = ix.image.pointers_to(callback.start).into_iter();
+   let slots = ix.image.words_leading_to(callback.start).into_iter();
    let tables = slots.filter_map(|slot| slot.checked_sub(CALL_MUT));
    let aligned = tables.filter(|&table| {
       ix.vtable(table)
@@ -449,20 +440,16 @@ fn handler(ix: &CodeMap<'_>, callback: &Func<'_>) -> Found<usize> {
    });
    let table = aligned.single("pane command vtable")?;
    let makers = ix.funcs(ix.uses(table));
-   Ok(makers.one("pane command handler")?.start)
+   Ok(makers.one("handling a pane's commands")?.start)
 }
 
-fn built_type(ix: &CodeMap<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
+fn type_being_built(ix: &CodeMap<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
    const STUB: usize = 0x40;
-   let called = callback
-      .calls()
-      .into_iter()
-      .filter_map(|callee| ix.function(callee));
-   let stubs = called.filter(|func| func.size() <= STUB);
-   let steps = callback
-      .flat_steps()
-      .into_iter()
-      .chain(stubs.flat_map(|stub| stub.steps()));
+   let stubs = ix
+      .funcs(callback.calls())
+      .filter(|func| func.size() <= STUB);
+   let own = callback.plain_steps().into_iter();
+   let steps = own.chain(stubs.iter().flat_map(Func::steps));
    let halves = steps.filter_map(|step| whole_number(&step)).settled();
    let pairs = halves.iter().flat_map(|low| {
       let others = halves.iter().filter(move |&high| high != low);
@@ -475,7 +462,7 @@ fn built_type(ix: &CodeMap<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
 }
 
 fn whole_number(step: &Step) -> Option<u64> {
-   let last_part = matches!(
+   let ending_of = matches!(
       step.native,
       Native::Arm64(Insn::MovK {
          shift: 48,
@@ -483,6 +470,6 @@ fn whole_number(step: &Step) -> Option<u64> {
          ..
       })
    );
-   let (_, number) = step.op.constant().filter(|_| last_part)?;
+   let (_, number) = step.op.constant().filter(|_| ending_of)?;
    Some(number)
 }

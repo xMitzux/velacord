@@ -1,6 +1,5 @@
 use std::{
    collections::BTreeMap,
-   io::ErrorKind,
    path::{
       Path,
       PathBuf,
@@ -134,7 +133,7 @@ impl Save {
       while let Some(bytes) = self.next() {
          let saved = bytes
             .map_err(std::io::Error::from)
-            .and_then(|bytes| crate::atomic_file::replace(&self.plugin.storage, &bytes));
+            .and_then(|bytes| crate::whole_file::replace(&self.plugin.storage, &bytes));
          if let Err(err) = saved {
             self.plugin.storage_failed(&err);
             lock(&self.plugin.stored).broken = true;
@@ -160,17 +159,12 @@ impl Shared {
    }
 
    fn read_storage(&self) -> Result<Values, Trouble> {
-      let bytes = match std::fs::read(&self.storage) {
-         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Values::new()),
-         read => {
-            read.map_err(|err| {
-               self.storage_failed(&err);
-               Trouble::Failed
-            })?
-         },
-      };
-      serde_json::from_slice(&bytes).map_err(|err| {
-         log::error!("[{}] storage is not JSON: {err}", self.name);
+      let saved = crate::whole_file::load_json(&self.storage).map_err(|err| {
+         self.storage_failed(&err);
+         Trouble::Failed
+      })?;
+      saved.map_err(|err| {
+         log::error!("[{}] what it saved isn't JSON: {err}", self.name);
          Trouble::Invalid
       })
    }
@@ -185,7 +179,7 @@ impl Shared {
       Ok(with(stored.values.get_or_insert_default()))
    }
 
-   fn save_soon(self: &Arc<Self>) -> Result<(), Trouble> {
+   fn plan_saving(self: &Arc<Self>) -> Result<(), Trouble> {
       let mut stored = lock(&self.stored);
       stored.unsaved = true;
       let running = std::mem::replace(&mut stored.saving, true);
@@ -224,12 +218,12 @@ impl Host for Guest {
       self
          .plugin
          .values(|values| drop(values.insert(key, value)))?;
-      self.plugin.save_soon()
+      self.plugin.plan_saving()
    }
 
    fn forget(&mut self, key: String) {
       let had_it = self.plugin.values(|values| values.remove(&key).is_some());
-      if had_it.is_ok_and(|had_it| had_it) && self.plugin.save_soon().is_err() {
+      if had_it.is_ok_and(|had_it| had_it) && self.plugin.plan_saving().is_err() {
          self.plugin.storage_failed(&"Disk");
       }
    }
@@ -243,10 +237,10 @@ impl Host for Guest {
 
    fn save_file(&mut self, name: String, bytes: Vec<u8>) -> Result<(), Trouble> {
       files::put(&self.plugin.files(), &name, &bytes).map_err(|err| {
-         if err == files::FileError::Disk {
+         if err == files::FileTrouble::Disk {
             self
                .plugin
-               .storage_failed(&format_args!("could not write file {name}"));
+               .storage_failed(&format_args!("{name} can't be saved"));
          }
          err.into()
       })
@@ -257,10 +251,10 @@ impl Host for Guest {
    }
 
    fn delete_file(&mut self, name: String) {
-      if files::remove(&self.plugin.files(), &name) == Err(files::FileError::Disk) {
+      if files::remove(&self.plugin.files(), &name) == Err(files::FileTrouble::Disk) {
          self
             .plugin
-            .storage_failed(&format_args!("could not remove file {name}"));
+            .storage_failed(&format_args!("{name} can't be deleted"));
       }
    }
 

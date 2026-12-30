@@ -1,36 +1,24 @@
-mod cache;
-mod clock;
-mod opts;
-mod page;
-mod voice;
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Spot,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   names,
    options,
+   options::OptionRow,
+   page,
    screen,
    travel,
    view::{
@@ -40,6 +28,8 @@ use velacord_sdk::{
       Node,
       Touch,
    },
+   voice,
+   wording,
 };
 
 const HOOK_VOICE: u32 = 1;
@@ -77,16 +67,14 @@ struct Room {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
    friends: HashSet<u64>,
    shown:   Vec<(u64, Option<u64>)>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static FILTER: Flag<View> = const { Flag::new(View::All) };
-   static WAITING: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   FILTER: Cell<View> = View::All;
+   WAITING: Cell<bool>;
 }
 
 fn rooms() -> Vec<Room> {
@@ -187,7 +175,7 @@ async fn build() -> Option<Node> {
    build::add(
       &tiles,
       build::stat(
-         "People in voice",
+         "Who is in a call",
          &everyone.len().to_string(),
          None,
          Some(BLUE),
@@ -196,7 +184,7 @@ async fn build() -> Option<Node> {
    build::add(
       &tiles,
       build::stat(
-         "Friends in voice",
+         "Friends in calls",
          &everyone
             .iter()
             .filter(|(user, _)| friends.contains(user))
@@ -247,7 +235,7 @@ async fn build() -> Option<Node> {
    }
    let mut shown = Vec::new();
    for (index, room) in (0u32..).zip(list.iter().take(CHANNEL_LIMIT)) {
-      let title = cache::place_label(room.channel, room.guild).await;
+      let title = names::place(room.channel, room.guild).await;
       let accent = if room.live > 0 {
          RED
       } else if room.friends > 0 {
@@ -258,12 +246,12 @@ async fn build() -> Option<Node> {
       let card = build::card(
          Some(&format!(
             "{title} \u{b7} {}",
-            cache::plural(room.people.len() as u64, "person", "people")
+            wording::count(room.people.len() as u64, "person", "people")
          )),
          Some(accent),
       )?;
       for (user, voice) in room.people.iter().take(PEOPLE_PER_CHANNEL) {
-         let name = cache::user_name(*user).await;
+         let name = names::person(*user).await;
          build::add(
             &card,
             build::text(
@@ -316,7 +304,7 @@ async fn refresh() {
 }
 
 async fn open() {
-   if let Some(friends) = cache::friends().await {
+   if let Some(friends) = names::friends().await {
       STATE.with_borrow_mut(|state| state.friends = friends);
    }
    if page::open("Voice right now", PAGE_ROOT) {
@@ -336,7 +324,10 @@ fn open_room(index: u32) {
       return;
    };
    if let Err(err) = travel::to_channel(guild, channel) {
-      app::note(&format!("opening a voice channel: {}", err.name()));
+      app::note(&format!(
+         "the voice channel can't be opened: {}",
+         err.name()
+      ));
       screen::toast("Couldn't open that channel");
    }
 }
@@ -351,40 +342,20 @@ struct VoiceOverview;
 )]
 impl Plugin for VoiceOverview {
    async fn start() -> Result<(), String> {
-      options::show(&[opts::button(
+      options::show(&[OptionRow::button([
          "open",
          "Open voice right now",
          "Shows who is in voice in your servers",
-      )]);
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in voice::EVENTS {
-         match events::listen(HOOK_VOICE, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      ])]);
+      if !events::watch(voice::EVENTS.map(|event| (HOOK_VOICE, event))) {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
-      let command = commands::add(
-         COMMAND,
-         "voicenow",
-         "See who is in voice in your servers right now",
-         None,
-         &Form::Words,
-      )
-      .inspect_err(|err| app::note(&format!("no /voicenow: {err:?}")))
-      .ok();
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = command;
-      });
+      Slash::new("voicenow", "See who is in voice in your servers right now").offer(COMMAND);
       Ok(())
    }
 
    async fn heard(_tag: u32, payload: &Heard) {
-      let changes = voice::handle(&payload.name.clone(), payload);
+      let changes = voice::handle(&payload.name, payload);
       if !changes.is_empty() {
          refresh_soon();
       }

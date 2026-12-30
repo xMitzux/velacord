@@ -312,14 +312,7 @@ pub fn disasm(code: &[u8], pc: usize, count: usize) -> Vec<(usize, String)> {
 }
 
 #[must_use]
-pub fn function(image: &Image<'_>, addr: usize) -> Option<(usize, Vec<(usize, Insn)>)> {
-   let (start, end) = image.function_bounds(addr)?;
-   let code = image.read(start, end - start)?;
-   Some((start, decode_each(code, start).collect()))
-}
-
-#[must_use]
-pub fn thunk_target(image: &Image<'_>, thunk: usize) -> Option<usize> {
+pub fn where_thunk_leads(image: &Image<'_>, thunk: usize) -> Option<usize> {
    let mut insns = decode_each(image.read(thunk, 3 * WORD)?, thunk).map(|(_, insn)| insn);
    let (Insn::Adrp { rd: reg @ (16 | 17), page }, Insn::AddImm { rd, rn, imm }, Insn::Br { rn: to }) =
       (insns.next()?, insns.next()?, insns.next()?)
@@ -331,7 +324,7 @@ pub fn thunk_target(image: &Image<'_>, thunk: usize) -> Option<usize> {
 
 fn behind(image: &Image<'_>, callee: usize) -> Option<usize> {
    if image.format == Format::Pe {
-      return thunk_target(image, callee);
+      return where_thunk_leads(image, callee);
    }
    if image.has_function_starts() {
       return None;
@@ -404,7 +397,7 @@ fn all_references(image: &Image<'_>, base: usize) -> Vec<u64> {
 }
 
 #[must_use]
-pub fn code_refs(image: &Image<'_>, targets: &[Range<usize>]) -> Vec<(usize, usize)> {
+pub fn references_in_code(image: &Image<'_>, targets: &[Range<usize>]) -> Vec<(usize, usize)> {
    let Some(base) = image.segments.iter().map(|segment| segment.addr).min() else {
       return Vec::new();
    };
@@ -477,20 +470,20 @@ mod tests {
       words.extend([nop; 10]);
       words.extend([0xB940_2422, 0xB940_2822]);
       let image = code(Format::MachO, &words);
-      assert_eq!(code_refs(&image, &[0x1000..0x2000]), [(0x1030, 0x1024)]);
+      assert_eq!(references_in_code(&image, &[0x1000..0x2000]), [(0x1030, 0x1024)]);
 
       let mut words = vec![0x9000_0001, 0x9100_8020];
       words.resize(16, nop);
       let image = code(Format::MachO, &words);
-      assert_eq!(code_refs(&image, &[0x1020..0x1021, 0x1021..0x1030]), [(0x1004, 0x1020)]);
-      assert_eq!(code_refs(&Image::new("", Format::Elf), &[0..usize::MAX]), []);
+      assert_eq!(references_in_code(&image, &[0x1020..0x1021, 0x1021..0x1030]), [(0x1004, 0x1020)]);
+      assert_eq!(references_in_code(&Image::new("", Format::Elf), &[0..usize::MAX]), []);
    }
 
    #[test]
    fn a_call_also_refers_to_what_lies_behind_a_jump() {
       let words = [0x9400_0002, 0xD65F_03C0, 0x1400_0002, 0xD65F_03C0, 0xD65F_03C0];
       let every = 0x1000..0x1014;
-      assert_eq!(code_refs(&code(Format::Elf, &words), &[every.clone()]), [
+      assert_eq!(references_in_code(&code(Format::Elf, &words), &[every.clone()]), [
          (0x1000, 0x1008),
          (0x1000, 0x1010),
          (0x1008, 0x1010),
@@ -498,7 +491,7 @@ mod tests {
 
       let words = [0x9400_0002, 0xD65F_03C0, 0x9000_0010, 0x9100_1210, 0xD61F_0200];
       let image = code(Format::Pe, &words);
-      assert_eq!(thunk_target(&image, 0x1008), Some(0x1004));
-      assert_eq!(code_refs(&image, &[0x1004..0x1005]), [(0x1000, 0x1004), (0x100C, 0x1004)]);
+      assert_eq!(where_thunk_leads(&image, 0x1008), Some(0x1004));
+      assert_eq!(references_in_code(&image, &[0x1004..0x1005]), [(0x1000, 0x1004), (0x100C, 0x1004)]);
    }
 }

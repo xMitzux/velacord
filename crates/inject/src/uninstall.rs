@@ -35,9 +35,9 @@ pub fn run(local: &Path, home: &Home, asked: Option<&Path>, settings: Option<&Pa
       return continue_outside();
    }
    let app = asked
-      .and_then(discord::app_in)
+      .and_then(discord::discord_inside)
       .or_else(|| home.picked_discord())
-      .unwrap_or_else(|| discord::default_app(local));
+      .unwrap_or_else(|| discord::usual_discord(local));
    if discord::phoenix(&app).is_some_and(|client| has_velacord(&client)) {
       dialogs::alert(
          "Discord is still running with Velacord. Quit Discord, also in the tray, then try again.",

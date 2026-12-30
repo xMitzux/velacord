@@ -1,17 +1,14 @@
-mod clock;
-mod history;
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Spot,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   history,
    screen,
    travel,
    view::{
@@ -30,16 +27,6 @@ const PAGE_ROOT: u32 = 2;
 const JUMP_BASE: u32 = 10_000;
 const AMBER: u32 = 0xFFF0_B232;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Depth {
-   #[offer(value = "100", label = "Your last 100 messages")]
-   Short,
-   #[offer(value = "250", label = "Your last 250 messages")]
-   Medium,
-   #[offer(value = "500", label = "Your last 500 messages")]
-   Long,
-}
-
 impl Depth {
    const fn pages(self) -> usize {
       match self {
@@ -50,23 +37,18 @@ impl Depth {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "depth",
-      title = "How far back to check",
-      about = "Older messages take longer because Discord search is slow",
-      usual = Depth::Medium
-   )]
-   depth:   Depth,
-   #[option(
-      key = "private",
-      title = "Your private words",
-      about = "Your real name, street, school or anything else you don't want in old messages. One per line, only checked on this device",
-      usual = "",
-      lines
-   )]
-   private: String,
+velacord_sdk::options! {
+   depth = one_of Depth {
+      Short as "100" "Your last 100 messages",
+      *Medium as "250" "Your last 250 messages",
+      Long as "500" "Your last 500 messages",
+   },
+      "How far back to check",
+      "Older messages take longer because Discord search is slow";
+
+   private = lines,
+      "Your private words",
+      "Your real name, street, school or anything else you don't want in old messages. One per line, only checked on this device";
 }
 
 struct Finding {
@@ -83,10 +65,9 @@ struct Shown {
    guild:    Option<u64>,
 }
 
-thread_local! {
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   BUSY: bool;
 }
 
 fn looks_like_email(word: &str) -> bool {
@@ -265,7 +246,7 @@ fn build(findings: &[Finding], checked: usize, scope: &str) -> Option<Node> {
             &format!(
                "Contains {} · {}",
                finding.what.join(", "),
-               clock::short(clock::snowflake_ms(finding.message))
+               clock::long_recent(clock::made(finding.message))
             ),
             Lettering::Quiet,
          ),
@@ -301,7 +282,6 @@ async fn run(place: Spot) {
    let private = private_words(&options.private);
    screen::toast("Checking your older messages…");
    let result = history::search(
-      PLUGIN,
       place.guild,
       channel,
       &format!("author_id={me}"),
@@ -332,10 +312,7 @@ async fn run(place: Spot) {
       if what.is_empty() {
          continue;
       }
-      let (Some(id), Some(channel)) = (
-         history::message_id(message),
-         history::id_of(message.at("channel_id")),
-      ) else {
+      let (Some(id), Some(channel)) = (message.id("id"), message.channel()) else {
          continue;
       };
       findings.push(Finding {
@@ -386,15 +363,11 @@ struct OldMessageCheck;
 )]
 impl Plugin for OldMessageCheck {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
+      Slash::new(
          "checkmymessages",
          "Find personal details in your older messages here",
-         None,
-         &Form::Words,
       )
-      .map_err(|err| format!("no /checkmymessages command: {}", err.name()))?;
-      SLASH.set(Some(command));
+      .needed(COMMAND)?;
       Ok(())
    }
 

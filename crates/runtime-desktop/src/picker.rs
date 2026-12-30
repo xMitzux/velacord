@@ -2,31 +2,30 @@ use std::{
    ffi::c_void,
    mem::MaybeUninit,
    ptr,
-   sync::{
-      Mutex,
-      OnceLock,
-      PoisonError,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
-   },
+   sync::Mutex,
 };
 
 use phoenix_hook::image::Image;
 
 use crate::{
+   detour::{
+      Original,
+      guarded,
+   },
    gpui::{
       self,
+      BareBox,
       ClosureTable,
-      RawDiv,
       RawElement,
-      W_FULL,
-      argb_to_hsla,
+      argb_as_hsla,
       gpui_px,
    },
    modal,
    os,
+   switches::{
+      Flag,
+      locked,
+   },
 };
 
 #[repr(C)]
@@ -38,64 +37,44 @@ struct Hitbox {
    behavior: u64,
 }
 
-type InsertFn = unsafe extern "C" fn(*mut Hitbox, *mut c_void, *const [f32; 4], u32) -> *mut Hitbox;
+type InsertCall =
+   unsafe extern "C" fn(*mut Hitbox, *mut c_void, *const [f32; 4], u32) -> *mut Hitbox;
 
-const BUTTON: usize = 0x10;
-const LEFT: u8 = 2;
 const MOST_HITBOXES: usize = 20_000;
 #[cfg(x86_desktop)]
 const BLUR_PX: f32 = 10.0;
-const FRAME_PX: f32 = 2.0;
+const FRAME_EDGE: f32 = 2.0;
 const FRAME_COLOR: u32 = 0xFF58_65F2;
 const REMOVE_COLOR: u32 = 0xFFF2_3F43;
-const POSITION_ABSOLUTE: u8 = 1;
 const REGIONS_FILE: &str = "quick-blur-regions.txt";
 
-static ORIG: OnceLock<InsertFn> = OnceLock::new();
-static PICKING: AtomicBool = AtomicBool::new(false);
-static SHOWN: AtomicBool = AtomicBool::new(false);
+const MOST_POOLED: usize = 6_000;
+
+static INSERT: Original<InsertCall> = Original::new();
+static PICKING: Flag = Flag::off();
+static SHOWN: Flag = Flag::off();
 static FRAME: Mutex<Vec<Hitbox>> = Mutex::new(Vec::new());
 static LAST: Mutex<Vec<Hitbox>> = Mutex::new(Vec::new());
-const MOST_POOLED: usize = 6_000;
 static REGIONS: Mutex<Option<Vec<[f32; 4]>>> = Mutex::new(None);
-
-static SHIELD_VTBL: ClosureTable = ClosureTable {
-   drop_in_place: keep_data as *const c_void,
-   size:          0,
-   align:         1,
-   run_once:      shield_press as *const c_void,
-   run_again:     shield_press as *const c_void,
-   call:          shield_press as *const c_void,
-   extra:         ptr::null(),
-};
-
-const unsafe extern "C" fn keep_data(_data: *mut u8) {}
+static SHIELD: ClosureTable = ClosureTable::zst(shield_press as *const c_void);
 
 pub fn install(image: &Image<'static>, insert_hitbox: usize) {
-   if ORIG.get().is_some() || insert_hitbox == 0 {
-      return;
-   }
-   if let Some(orig) = unsafe {
-      crate::hook_sret::<InsertFn>(
-         image,
-         insert_hitbox,
-         insert_detour as *const () as usize,
-         "picker: insert_hitbox hook failed",
-      )
-   } {
-      let _ = ORIG.set(orig);
+   let what = "picker: insert_hitbox hook failed";
+   if insert_hitbox != 0
+      && !INSERT.is_hooked()
+      && unsafe { INSERT.at_builder(image, insert_hitbox, insert, what) }
+   {
       log::info!("picker: hitboxes are tracked while picking");
    }
 }
 
-unsafe extern "C" fn insert_detour(
+unsafe extern "C" fn insert(
    out: *mut Hitbox,
    window: *mut c_void,
    bounds: *const [f32; 4],
    behavior: u32,
 ) -> *mut Hitbox {
-   let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
-   let out = unsafe { orig(out, window, bounds, behavior) };
+   let out = unsafe { INSERT.function()(out, window, bounds, behavior) };
    if !bounds.is_null() {
       crate::arrange::measure(
          window.addr(),
@@ -103,9 +82,9 @@ unsafe extern "C" fn insert_detour(
          u64::from(behavior),
       );
    }
-   if PICKING.load(Ordering::Relaxed) && !out.is_null() {
+   if PICKING.is_on() && !out.is_null() {
       let hit = unsafe { out.read_unaligned() };
-      let mut frame = FRAME.lock().unwrap_or_else(PoisonError::into_inner);
+      let mut frame = locked(&FRAME);
       if frame.len() < MOST_HITBOXES {
          frame.push(hit);
       }
@@ -114,31 +93,31 @@ unsafe extern "C" fn insert_detour(
 }
 
 pub fn ready() -> bool {
-   ORIG.get().is_some()
+   INSERT.is_hooked()
 }
 
 pub fn set_picking(on: bool) {
-   PICKING.store(on, Ordering::Release);
+   PICKING.turn(on);
    if !on {
-      FRAME.lock().unwrap_or_else(PoisonError::into_inner).clear();
-      LAST.lock().unwrap_or_else(PoisonError::into_inner).clear();
+      locked(&FRAME).clear();
+      locked(&LAST).clear();
    }
-   modal::refresh_overlays();
+   modal::redraw_overlays();
 }
 
 pub fn set_shown(on: bool) {
-   SHOWN.store(on, Ordering::Release);
-   modal::refresh_overlays();
+   SHOWN.turn(on);
+   modal::redraw_overlays();
 }
 
 pub fn clear() {
    with_regions(Vec::clear);
    save();
-   modal::refresh_overlays();
+   modal::redraw_overlays();
 }
 
 fn with_regions<T>(f: impl FnOnce(&mut Vec<[f32; 4]>) -> T) -> T {
-   let mut guard = REGIONS.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut guard = locked(&REGIONS);
    let regions = guard.get_or_insert_with(load);
    f(regions)
 }
@@ -202,7 +181,7 @@ fn contains(outer: &[f32; 4], inner: &[f32; 4]) -> bool {
 }
 
 fn target(window: *const c_void, bigger: bool) -> Option<[f32; 4]> {
-   let last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+   let last = locked(&LAST);
    let biggest = last
       .iter()
       .filter_map(visible)
@@ -236,39 +215,35 @@ unsafe fn shield_press(
    window: *const c_void,
    app: *mut u8,
 ) {
-   let _ = std::panic::catch_unwind(|| {
-      if phase != modal::PHASE_CAPTURE || !PICKING.load(Ordering::Acquire) {
-         return;
-      }
-      if unsafe { event.add(BUTTON).read() } != LEFT {
+   guarded(|| {
+      let is_pick = phase == modal::CAPTURING && PICKING.is_on();
+      if !is_pick || !unsafe { modal::is_left(event) } {
          return;
       }
       unsafe { modal::stop_propagation(app) };
-      let bigger = os::tap_modifiers().shift;
-      let Some(rect) = target(window, bigger) else {
+      let Some(rect) = target(window, os::modifiers_held().shift) else {
          return;
       };
       with_regions(|regions| {
-         if let Some(at) = regions.iter().position(|region| contains(region, &rect)) {
-            regions.remove(at);
-         } else {
-            regions.push(rect);
+         match regions.iter().position(|region| contains(region, &rect)) {
+            Some(known) => drop(regions.remove(known)),
+            None => regions.push(rect),
          }
       });
       save();
-      modal::refresh_overlays();
+      modal::redraw_overlays();
    });
 }
 
 pub fn begin_frame() {
-   if !PICKING.load(Ordering::Acquire) {
+   if !PICKING.is_on() {
       return;
    }
-   let frame = std::mem::take(&mut *FRAME.lock().unwrap_or_else(PoisonError::into_inner));
+   let frame = std::mem::take(&mut *locked(&FRAME));
    if frame.is_empty() {
       return;
    }
-   let mut pool = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut pool = locked(&LAST);
    if pool.len() + frame.len() > MOST_POOLED {
       let keep = MOST_POOLED.saturating_sub(frame.len());
       let cut = pool.len().saturating_sub(keep);
@@ -285,24 +260,12 @@ pub fn begin_frame() {
    }
 }
 
-fn placed(rect: [f32; 4]) -> Option<RawDiv> {
-   let mut div = gpui::raw_div()?;
-   gpui::style_div(&mut div, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], gpui_px(rect[1]));
-      s.length(s.at.inset[3], gpui_px(rect[0]));
-      s.length(s.at.size[0], gpui_px(rect[2]));
-      s.length(s.at.size[1], gpui_px(rect[3]));
-   });
-   Some(div)
-}
-
 #[cfg(x86_desktop)]
 fn frosted(rect: [f32; 4]) -> Option<RawElement> {
-   let mut div = placed(rect)?;
-   gpui::style_div(&mut div, |s| s.lengths(&s.at.border.corners, gpui_px(4.0)));
+   let mut div = gpui::placed(rect)?;
+   gpui::dress_box(&mut div, |s| s.lengths(&s.at.border.corners, gpui_px(4.0)));
    let mut any = MaybeUninit::<RawElement>::uninit();
-   gpui::write_any(div, any.as_mut_ptr());
+   gpui::store_any(div, any.as_mut_ptr());
    crate::blur::backdrop_any(unsafe { any.assume_init() }, BLUR_PX).ok()
 }
 
@@ -311,36 +274,36 @@ fn blurred(rect: [f32; 4]) -> Option<RawElement> {
    if let Some(done) = frosted(rect) {
       return Some(done);
    }
-   let mut cover = placed(rect)?;
-   gpui::style_div(&mut cover, |s| {
+   let mut cover = gpui::placed(rect)?;
+   gpui::dress_box(&mut cover, |s| {
       s.lengths(&s.at.border.corners, gpui_px(4.0));
-      s.solid_background([0.0, 0.0, 0.1, 0.92]);
+      s.plain_ground([0.0, 0.0, 0.1, 0.92]);
    });
    let mut any = MaybeUninit::<RawElement>::uninit();
-   gpui::write_any(cover, any.as_mut_ptr());
+   gpui::store_any(cover, any.as_mut_ptr());
    Some(unsafe { any.assume_init() })
 }
 
-fn frame(rect: [f32; 4], remove: bool) -> Option<RawDiv> {
+fn frame(rect: [f32; 4], remove: bool) -> Option<BareBox> {
    let grown = [
-      rect[0] - FRAME_PX,
-      rect[1] - FRAME_PX,
-      rect[2] + FRAME_PX * 2.0,
-      rect[3] + FRAME_PX * 2.0,
+      rect[0] - FRAME_EDGE,
+      rect[1] - FRAME_EDGE,
+      rect[2] + FRAME_EDGE * 2.0,
+      rect[3] + FRAME_EDGE * 2.0,
    ];
-   let mut div = placed(grown)?;
+   let mut div = gpui::placed(grown)?;
    let color = if remove { REMOVE_COLOR } else { FRAME_COLOR };
-   gpui::style_div(&mut div, |s| {
-      s.lengths(&s.at.border.widths, gpui_px(FRAME_PX));
-      s.hsla(s.at.border.color, argb_to_hsla(color));
+   gpui::dress_box(&mut div, |s| {
+      s.lengths(&s.at.border.widths, gpui_px(FRAME_EDGE));
+      s.hsla(s.at.border.color, argb_as_hsla(color));
       s.lengths(&s.at.border.corners, gpui_px(4.0));
    });
    Some(div)
 }
 
-pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
-   let picking = PICKING.load(Ordering::Acquire);
-   let regions = if SHOWN.load(Ordering::Acquire) {
+pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<BareBox> {
+   let picking = PICKING.is_on();
+   let regions = if SHOWN.is_on() {
       with_regions(|regions| regions.clone())
    } else {
       Vec::new()
@@ -348,25 +311,20 @@ pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    if !picking && regions.is_empty() {
       return None;
    }
-   let mut root = gpui::raw_div()?;
-   gpui::style_div(&mut root, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.lengths(&s.at.inset, gpui_px(0.0));
-      s.lengths(&s.at.size, W_FULL);
-   });
+   let mut root = gpui::covering()?;
    for rect in &regions {
       if let Some(mut any) = blurred(*rect) {
-         gpui::push_any(&mut root, &mut any);
+         gpui::append_any(&mut root, &mut any);
       }
    }
    if picking {
-      if let Some(rect) = target(window, os::tap_modifiers().shift) {
+      if let Some(rect) = target(window, os::modifiers_held().shift) {
          let remove = regions.iter().any(|region| contains(region, &rect));
          if let Some(div) = frame(rect, remove) {
-            root = gpui::push_div(root, div);
+            root = gpui::append_box(root, div);
          }
       }
-      modal::listen_mouse_down(&mut root, ptr::dangling_mut::<u8>(), &SHIELD_VTBL);
+      modal::on_mouse_press(&mut root, ptr::dangling_mut::<u8>(), &SHIELD);
       unsafe { modal::request_animation_frame(window, app) };
    }
    Some(root)

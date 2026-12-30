@@ -16,7 +16,7 @@ use crate::{
    permissions::Links,
    wasm::{
       bindings::velacord::api::rest::Request,
-      calls::hand_over,
+      calls::pass_along,
       data::{
          Document,
          Lease,
@@ -25,7 +25,10 @@ use crate::{
          Vouched,
          text_discord_can_read,
       },
-      session::Session,
+      session::{
+         Call,
+         Session,
+      },
    },
 };
 
@@ -90,19 +93,12 @@ impl Draft {
 
    pub(super) fn show(&mut self, session: &Arc<Session>, tag: u32, request: Request) {
       let code = self.code();
-      let lease = self.lend(false);
-      session.run_first(Box::new(move |accessor, exports| {
-         Box::pin(async move {
-            if let Some(handler) = &exports.answer {
-               let tree = hand_over(accessor, lease.root())?;
-               handler
-                  .call_answered(accessor, tag, request, code, tree)
-                  .await?;
-            }
-            lease.end();
-            Ok(())
-         })
-      }));
+      session.run_first(Call::Answered {
+         tag,
+         request,
+         code,
+         body: self.lend(false),
+      });
    }
 
    pub(super) fn let_rewrite(&mut self, session: &Arc<Session>, tag: u32, request: Request) {
@@ -111,11 +107,11 @@ impl Draft {
       let inside = lease.clone();
       let (answer, answered) = mpsc::channel();
       let started = Instant::now();
-      session.run_first(Box::new(move |accessor, exports| {
+      session.run_first(Call::Own(Box::new(move |accessor, exports| {
          Box::pin(async move {
             let replaced = match &exports.held_answer {
                Some(handler) => {
-                  let tree = hand_over(accessor, inside.root())?;
+                  let tree = pass_along(accessor, inside.root())?;
                   handler
                      .call_held(accessor, tag, request, code, tree)
                      .await?
@@ -128,7 +124,7 @@ impl Draft {
             }
             Ok(())
          })
-      }));
+      })));
       let answered = answered.recv_timeout(crate::discord::TIMEOUT);
       let plugin = &session.shared;
       delays::note(Step::Loading, &plugin.name, started.elapsed());
@@ -145,7 +141,7 @@ impl Draft {
          None => {
             let Some(text) = lease.document().read(text_discord_can_read) else {
                log::warn!(
-                  "[{}] dropped a response rewrite nested too deep",
+                  "[{}] a changed answer with too many layers is left out",
                   plugin.name
                );
                self.page = None;
@@ -161,7 +157,7 @@ impl Draft {
          .is_some()
       {
          log::warn!(
-            "[{}] dropped a response rewrite adding a foreign host",
+            "[{}] a changed answer that adds another host is left out",
             plugin.name
          );
          if edited {

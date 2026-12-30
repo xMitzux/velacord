@@ -24,6 +24,9 @@ pub use crate::raw::velacord::api::{
 };
 use crate::{
    FromJson,
+   Tree,
+   Trouble,
+   app,
    raw::velacord::api::{
       rest,
       rest_edit,
@@ -78,6 +81,11 @@ impl Route {
    }
 }
 
+fn pause(seconds: Option<f64>) -> u32 {
+   let wait = seconds.unwrap_or(5.0) * 1000.0;
+   wait.clamp(500.0, 60_000.0) as u32 + 250
+}
+
 impl Answer {
    #[must_use]
    pub const fn went_well(&self) -> bool {
@@ -85,9 +93,73 @@ impl Answer {
    }
 
    #[must_use]
+   pub fn wait(&self) -> u32 {
+      let answer = self.body.tree();
+      pause(answer.and_then(|answer| answer.number("retry_after")))
+   }
+
+   #[must_use]
    pub fn read<T: FromJson>(&self) -> Option<T> {
       T::from_packed(self.body.pull(&T::SHAPE.text()))
    }
+}
+
+#[must_use]
+pub fn explain(trouble: &Trouble, subject: &str) -> String {
+   match trouble {
+      Trouble::NotReady => "Discord is still starting. Try again in a moment.".to_owned(),
+      Trouble::Offline => "Discord could not be reached. Try again later.".to_owned(),
+      _ => format!("Couldn't load {subject}"),
+   }
+}
+
+#[must_use]
+pub fn refused(status: u16, subject: &str) -> String {
+   match status {
+      401 | 403 => format!("You don't have access to {subject}"),
+      404 => format!("Discord couldn't find {subject}"),
+      429 => "Discord asked to slow down. Try again in a few seconds.".to_owned(),
+      _ => format!("Couldn't load {subject} right now"),
+   }
+}
+
+pub async fn finish(
+   method: Method,
+   path: impl Into<String>,
+   body: Option<String>,
+) -> Result<Answer, String> {
+   let answer = send(method, path.into(), body)
+      .await
+      .map_err(|trouble| format!("Discord couldn't be reached ({})", trouble.name()))?;
+   if answer.went_well() {
+      return Ok(answer);
+   }
+   Err(format!("Discord's answer was {}", answer.status))
+}
+
+pub async fn load(path: impl Into<String>, subject: &str) -> Result<Tree, String> {
+   let path = path.into();
+   let answer = match get(path.clone()).await {
+      Ok(answer) => answer,
+      Err(trouble) => {
+         app::warn(&format!("{path}: {}", trouble.name()));
+         return Err(explain(&trouble, subject));
+      },
+   };
+   if !answer.went_well() {
+      app::warn(&format!("{path}: Discord's answer was {}", answer.status));
+      return Err(refused(answer.status, subject));
+   }
+   answer
+      .body
+      .tree()
+      .ok_or_else(|| format!("Couldn't read {subject}"))
+}
+
+#[must_use]
+pub fn asked(query: &[(String, String)], name: &str) -> Option<String> {
+   let mut given = query.iter().filter(|(key, _)| key == name);
+   given.next().map(|(_, value)| value.clone())
 }
 
 pub fn follow(tag: impl Into<u32>, route: &Route) -> Watch {
@@ -105,6 +177,19 @@ pub fn hold_answers(tag: impl Into<u32>, route: &Route) -> Watch {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn a_break_is_never_endless() {
+      for (seconds, wait) in [
+         (Some(1.682), 1932),
+         (Some(11.0), 11_250),
+         (Some(0.0), 750),
+         (Some(900.0), 60_250),
+         (None, 5250),
+      ] {
+         assert_eq!(pause(seconds), wait, "{seconds:?}");
+      }
+   }
 
    #[test]
    fn a_missing_end_makes_a_whole_path() {

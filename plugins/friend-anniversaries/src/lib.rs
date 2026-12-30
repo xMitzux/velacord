@@ -1,24 +1,22 @@
-mod clock;
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Spot,
-   Tree,
-   app::{
-      self,
-      Level,
-   },
+   app,
+   app::Level,
    build,
+   clock,
+   clock::{
+      Date,
+      Moment,
+   },
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
    data::Kind,
    rest,
+   screen,
    screen::{
-      self,
       Note,
       Shown,
    },
@@ -37,21 +35,16 @@ const ROOT: u32 = 2;
 const COPY_LIST: u32 = 3;
 const FIRST_LOOK_MS: u32 = 90_000;
 const LOOK_EVERY_MS: u32 = 3_600_000;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const SOON_DAYS: i64 = 30;
 const MOST_ROWS: usize = 200;
 const SEEN_KEY: &str = "notified";
 const GOLD: u32 = 0xF0_B232;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "notify",
-      title = "Notify me on anniversaries",
-      about = "Sends a notification on the day you and a friend have been friends for another full year",
-      usual = true
-   )]
-   notify: bool,
+velacord_sdk::options! {
+   notify = switch(on),
+      "Notify me on anniversaries",
+      "Sends a notification on the day you and a friend have been friends for another full year";
 }
 
 #[derive(Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -75,67 +68,22 @@ struct Page {
 
 #[derive(Default)]
 struct State {
-   notify:  Option<bool>,
-   command: Option<Command>,
-   page:    Option<Page>,
+   notify: Option<bool>,
+   page:   Option<Page>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn wants_notifications() -> bool {
    STATE.with_borrow_mut(|state| *state.notify.get_or_insert_with(|| Options::load().notify))
 }
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let before = usize::try_from(month - 1).unwrap_or(0);
-   clock::new_year(year) + clock::month_lengths(year).iter().take(before).sum::<i64>() + day - 1
-}
-
-fn parse_iso(text: &str) -> Option<u64> {
-   let year: i64 = text.get(0..4)?.parse().ok()?;
-   let month: i64 = text.get(5..7)?.parse().ok()?;
-   let day: i64 = text.get(8..10)?.parse().ok()?;
-   let hour: i64 = text
-      .get(11..13)
-      .and_then(|hour| hour.parse().ok())
-      .unwrap_or(0);
-   let minute: i64 = text
-      .get(14..16)
-      .and_then(|minute| minute.parse().ok())
-      .unwrap_or(0);
-   let days = days_from_civil(year, month, day);
-   u64::try_from(days * 86_400_000 + hour * 3_600_000 + minute * 60_000).ok()
-}
-
-fn is_leap(year: i64) -> bool {
-   (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn month_day(at: u64) -> (i64, usize, i64) {
-   clock::civil(clock::day(at))
-}
-
-fn anniversary_in(year: i64, month: usize, day: i64) -> i64 {
-   let day = if month == 1 && day == 29 && !is_leap(year) {
-      28
-   } else {
-      day
-   };
-   days_from_civil(year, i64::try_from(month).unwrap_or(0) + 1, day)
-}
-
 fn next_anniversary(friend: &Friend, today: i64) -> (i64, i64) {
-   let (since_year, month, day) = month_day(friend.since);
-   let (this_year, ..) = clock::civil(today);
-   let mut year = this_year;
-   let mut at = anniversary_in(year, month, day);
-   if at < today {
-      year += 1;
-      at = anniversary_in(year, month, day);
-   }
-   (at - today, year - since_year)
+   let since = Moment::here(friend.since).date();
+   let next = since.again(today);
+   (next.number() - today, next.year - since.year)
 }
 
 fn years_text(years: i64) -> String {
@@ -147,7 +95,7 @@ fn years_text(years: i64) -> String {
 }
 
 fn friendship_length(since: u64) -> String {
-   let days = app::clock().saturating_sub(since) / DAY_MS;
+   let days = app::clock().saturating_sub(since) / ONE_DAY;
    if days < 31 {
       if days == 1 {
          "1 day".to_owned()
@@ -166,19 +114,6 @@ fn friendship_length(since: u64) -> String {
    }
 }
 
-fn id_of(value: Option<Tree>) -> Option<u64> {
-   let value = value?;
-   value
-      .as_id()
-      .or_else(|| value.as_text().and_then(|text| text.parse().ok()))
-}
-
-fn text_of(value: Option<Tree>) -> Option<String> {
-   value
-      .and_then(|value| value.as_text())
-      .filter(|text| !text.trim().is_empty())
-}
-
 async fn friends() -> Result<Vec<Friend>, String> {
    let response = rest::get("/users/@me/relationships".to_owned())
       .await
@@ -195,18 +130,32 @@ async fn friends() -> Result<Vec<Friend>, String> {
       if item.whole("type") != Some(1) {
          continue;
       }
-      let Some(id) =
-         id_of(item.at("id")).or_else(|| id_of(item.at("user").and_then(|user| user.at("id"))))
-      else {
+      let Some(id) = item.id("id").or_else(|| {
+         item
+            .at("user")
+            .and_then(|user| user.at("id"))
+            .and_then(|value| value.id(""))
+      }) else {
          continue;
       };
-      let Some(since) = text_of(item.at("since")).and_then(|since| parse_iso(&since)) else {
+      let Some(since) = item.word("since").and_then(|since| clock::read(&since)) else {
          continue;
       };
       let user = item.at("user");
-      let name = text_of(item.at("nickname"))
-         .or_else(|| text_of(user.as_ref().and_then(|user| user.at("global_name"))))
-         .or_else(|| text_of(user.as_ref().and_then(|user| user.at("username"))))
+      let name = item
+         .word("nickname")
+         .or_else(|| {
+            user
+               .as_ref()
+               .and_then(|user| user.at("global_name"))
+               .and_then(|value| value.word(""))
+         })
+         .or_else(|| {
+            user
+               .as_ref()
+               .and_then(|user| user.at("username"))
+               .and_then(|value| value.word(""))
+         })
          .unwrap_or_else(|| format!("User {id}"));
       found.push(Friend { id, name, since });
    }
@@ -236,7 +185,7 @@ async fn look_once() {
       },
    };
    let today = clock::day(app::clock());
-   let (year, ..) = clock::civil(today);
+   let year = Date::of(today).year;
    let first_run = load_notified().is_none();
    let mut notified = load_notified()
       .filter(|notified| notified.year == year)
@@ -294,7 +243,7 @@ fn show(list: &[Friend]) -> Option<Page> {
    let root = build::column(ROOT, Gap::Medium)?;
    let mut nodes = Vec::new();
    let soon = coming_up(list, today);
-   let a_year_ago = app::clock().saturating_sub(365 * DAY_MS);
+   let a_year_ago = app::clock().saturating_sub(365 * ONE_DAY);
    if let Some(row) = build::row(0, Gap::Medium) {
       build::add(
          &row,
@@ -339,7 +288,7 @@ fn show(list: &[Friend]) -> Option<Page> {
    if let Some(buttons) = build::row(0, Gap::Small) {
       build::add(
          &buttons,
-         build::button(COPY_LIST, "Copy the list", ButtonLook::Second),
+         build::button(COPY_LIST, "Copy This List", ButtonLook::Second),
       );
       root.put(&buttons, None);
       nodes.push(buttons);
@@ -380,7 +329,7 @@ fn show(list: &[Friend]) -> Option<Page> {
             build::text(
                &format!(
                   "Friends since {} · {}",
-                  clock::date(friend.since),
+                  clock::short_date(friend.since),
                   friendship_length(friend.since)
                ),
                Lettering::Quiet,
@@ -405,7 +354,7 @@ fn show(list: &[Friend]) -> Option<Page> {
          format!(
             "{}: friends since {}",
             friend.name,
-            clock::date(friend.since)
+            clock::short_date(friend.since)
          )
       })
       .collect::<Vec<_>>()
@@ -449,16 +398,11 @@ struct FriendAnniversaries;
 )]
 impl Plugin for FriendAnniversaries {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
+      Slash::new(
          "friendships",
          "Shows how long you have been friends and which anniversaries are coming",
-         None,
-         &Form::Words,
       )
-      .inspect_err(|err| app::note(&format!("friend-anniversaries: no /friendships: {err:?}")))
-      .ok();
-      STATE.with_borrow_mut(|state| state.command = command);
+      .offer(0u32);
       app::later(LOOP, 0);
       Ok(())
    }

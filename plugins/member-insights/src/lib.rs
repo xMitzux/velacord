@@ -1,25 +1,24 @@
 mod shared;
-use std::cell::RefCell;
 
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
-   Trouble,
    app,
    build,
+   clock,
+   clock::{
+      Date,
+      Moment,
+   },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   names,
+   past,
+   screen,
+   screen::Shown,
    view::{
       Gap,
       Lettering,
@@ -29,28 +28,20 @@ use velacord_sdk::{
 };
 
 use crate::shared::{
-   DAY_MS,
    GREY,
    LIST_CAP,
+   ONE_DAY,
    VIOLET,
    YELLOW,
-   cell_text,
-   created_ms,
-   date,
-   iso_ms,
-   month_of,
    more_line,
-   rows,
-   server_name,
-   short_month,
    span_words,
 };
 
 const MENU: u32 = 1;
 const PAGE_ROOT: u32 = 10;
 const NEWEST: usize = 20;
-const BAR_WIDTH: usize = 24;
-const FRESH_ACCOUNT_MS: u64 = 7 * DAY_MS;
+const WIDTH_OF_BAR: usize = 24;
+const FRESH_ACCOUNT_MS: u64 = 7 * ONE_DAY;
 
 struct Member {
    user:     u64,
@@ -65,76 +56,82 @@ struct Page {
    _root:    Node,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 async fn loaded_members(guild: u64) -> Vec<Member> {
-   let found = rows(
-      "SELECT m.k, json_extract(CAST(m.v AS TEXT), '$.joined_at'), \
+   let found = past::rows("SELECT m.k, json_extract(CAST(m.v AS TEXT), '$.joined_at'), \
        json_extract(CAST(m.v AS TEXT), '$.premium_since'), json_extract(CAST(u.v AS TEXT), '$.bot'), \
        json_extract(CAST(m.v AS TEXT), '$.nick'), json_extract(CAST(u.v AS TEXT), '$.global_name'), \
        json_extract(CAST(u.v AS TEXT), '$.username') \
-       FROM members m LEFT JOIN users u ON u.k = substr(m.k, 22) WHERE m.k LIKE ?",
-      vec![format!("{guild:020}:%")],
-   )
+       FROM members m LEFT JOIN users u ON u.k = substr(m.k, 22) WHERE m.k LIKE ?", vec![format!("{guild:020}:%")])
    .await;
    found
       .iter()
       .filter_map(|row| {
-         let user = cell_text(row.first())?
-            .split_once(':')?
-            .1
-            .parse::<u64>()
-            .ok()?;
-         let bot = cell_text(row.get(3)).is_some_and(|value| value == "1" || value == "true");
-         let name = cell_text(row.get(4))
-            .or_else(|| cell_text(row.get(5)))
-            .or_else(|| cell_text(row.get(6)))
+         let user = row.text(0)?.split_once(':')?.1.parse::<u64>().ok()?;
+         let bot = row
+            .text(3)
+            .is_some_and(|value| value == "1" || value == "true");
+         let name = row
+            .text(4)
+            .or_else(|| row.text(5))
+            .or_else(|| row.text(6))
             .unwrap_or_else(|| format!("User {user}"));
          Some(Member {
             user,
             name,
-            joined: cell_text(row.get(1)).and_then(|text| iso_ms(&text)),
-            boosting: cell_text(row.get(2)).and_then(|text| iso_ms(&text)),
+            joined: row.text(1).and_then(|text| clock::read(&text)),
+            boosting: row.text(2).and_then(|text| clock::read(&text)),
             bot,
          })
       })
       .collect()
 }
 
+const MONTHS_SHOWN: usize = 12;
+
 fn month_lines(members: &[Member]) -> Vec<(String, usize)> {
-   let (mut year, mut month) = month_of(app::clock());
-   let mut months = Vec::new();
-   for _ in 0..12 {
-      months.push((year, month));
-      if month == 0 {
-         month = 11;
-         year -= 1;
-      } else {
-         month -= 1;
+   let mut lines: Vec<(Date, usize)> = Vec::with_capacity(MONTHS_SHOWN);
+   let mut first = first_of_month(app::clock());
+   for _ in 0..MONTHS_SHOWN {
+      lines.push((first, 0));
+      first = Date {
+         day: 1,
+         ..Date::of(first.number() - 1)
+      };
+   }
+   for joined in members.iter().filter_map(|member| member.joined) {
+      let month = first_of_month(joined);
+      if let Some((_, count)) = lines.iter_mut().find(|(first, _)| *first == month) {
+         *count += 1;
       }
    }
-   months.reverse();
-   months
+   lines
       .into_iter()
-      .map(|(year, month)| {
-         let count = members
-            .iter()
-            .filter_map(|member| member.joined)
-            .filter(|&joined| month_of(joined) == (year, month))
-            .count();
-         (short_month(year, month), count)
+      .rev()
+      .map(|(first, count)| {
+         (
+            format!("{} {}", &first.month_name()[..3], first.year),
+            count,
+         )
       })
       .collect()
+}
+
+fn first_of_month(at: u64) -> Date {
+   Date {
+      day: 1,
+      ..Moment::here(at).date()
+   }
 }
 
 fn bar(count: usize, most: usize) -> String {
    if count == 0 || most == 0 {
       return String::new();
    }
-   let width = (count * BAR_WIDTH).div_ceil(most).max(1);
+   let width = (count * WIDTH_OF_BAR).div_ceil(most).max(1);
    "█".repeat(width)
 }
 
@@ -176,8 +173,8 @@ fn newest_card(members: &[Member]) -> Option<Node> {
          build::add(&head, build::badge("Bot", GREY));
       }
       entry.put(&head, None);
-      let account_age = at.saturating_sub(created_ms(member.user));
-      let joined = member.joined.map(date).unwrap_or_default();
+      let account_age = at.saturating_sub(clock::made(member.user));
+      let joined = member.joined.map(clock::long_date).unwrap_or_default();
       if account_age < FRESH_ACCOUNT_MS {
          build::add(
             &entry,
@@ -227,7 +224,7 @@ fn boosters_card(members: &[Member]) -> Option<Node> {
          build::text(
             &format!(
                "Boosting since {} ({})",
-               date(since),
+               clock::long_date(since),
                span_words(at.saturating_sub(since))
             ),
             Lettering::Quiet,
@@ -251,7 +248,7 @@ async fn open_insights(guild: u64) {
       screen::toast("Discord hasn't loaded any members of this server yet");
       return;
    }
-   let server = server_name(guild)
+   let server = names::server(guild)
       .await
       .unwrap_or_else(|| "this server".to_owned());
    let at = app::clock();
@@ -259,7 +256,7 @@ async fn open_insights(guild: u64) {
       members
          .iter()
          .filter_map(|member| member.joined)
-         .filter(|&joined| at.saturating_sub(joined) <= days * DAY_MS)
+         .filter(|&joined| at.saturating_sub(joined) <= days * ONE_DAY)
          .count()
    };
    let bots = members.iter().filter(|member| member.bot).count();
@@ -304,7 +301,7 @@ async fn open_insights(guild: u64) {
       build::add(
          &grid,
          build::stat(
-            "Joined in 7 days",
+            "New within 7 days",
             &joined_within(7).to_string(),
             None,
             None,
@@ -313,7 +310,7 @@ async fn open_insights(guild: u64) {
       build::add(
          &grid,
          build::stat(
-            "Joined in 30 days",
+            "New within 30 days",
             &joined_within(30).to_string(),
             None,
             None,
@@ -339,17 +336,8 @@ async fn open_insights(guild: u64) {
    }
 }
 
-fn menu_row() -> Row {
-   Row {
-      face:       Choice {
-         label:  "Member insights".to_owned(),
-         icon:   Some(Icon::Named("Group".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: false,
-      children:   Vec::new(),
-   }
+fn row_for_menu() -> Row {
+   Row::new("Member insights", "Group")
 }
 
 struct MemberInsights;
@@ -362,18 +350,8 @@ struct MemberInsights;
 )]
 impl Plugin for MemberInsights {
    async fn start() -> Result<(), String> {
-      let entry = menu_row();
-      let action = match menus::add(MENU, On::Guild, &entry) {
-         Err(Trouble::OtherSystem) => {
-            menus::add(MENU, Menu::Message, &Row {
-               asks_first: true,
-               ..entry
-            })
-         },
-         placed => placed,
-      }
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
+      let entry = row_for_menu();
+      menus::keep(MENU, On::Guild, entry)?;
       Ok(())
    }
 

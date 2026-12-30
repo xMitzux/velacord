@@ -1,47 +1,31 @@
-use velacord_sdk::{
-   ToJson as _,
-   build,
-};
-mod clock;
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
+   ToJson as _,
    Tree,
-   app::{
-      self,
-      Level,
-   },
+   app,
+   build,
+   clock,
    data,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   past,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
@@ -151,29 +135,19 @@ struct Page {
 
 #[derive(Default)]
 struct State {
-   hooks:          Vec<Listener>,
-   menus:          Vec<Entry>,
    live:           HashMap<u64, Live>,
    seeded:         HashSet<u64>,
    voice_channels: HashSet<u64>,
    names:          HashMap<u64, String>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static SERVERS: RefCell<Option<Vec<Server>>> = const { RefCell::new(None) };
-   static VISITS: RefCell<Option<Vec<Visit>>> = const { RefCell::new(None) };
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static DIALOG: RefCell<Option<Shown>> = const { RefCell::new(None) };
-}
-
-fn id(json: &Tree, key: &str) -> Option<u64> {
-   json.field(key)?.as_id()
-}
-
-fn text(json: &Tree, key: &str) -> Option<String> {
-   json.field(key)?.as_text().filter(|text| !text.is_empty())
+velacord_sdk::memory! {
+   STATE: State;
+   SERVERS: Option<Vec<Server>>;
+   VISITS: Option<Vec<Visit>>;
+   SAVING: Cell<bool>;
+   PAGE: Option<Page>;
+   DIALOG: Option<Shown>;
 }
 
 fn with_servers<R>(work: impl FnOnce(&mut Vec<Server>) -> R) -> R {
@@ -192,7 +166,7 @@ fn with_visits<R>(work: impl FnOnce(&mut Vec<Visit>) -> R) -> R {
    })
 }
 
-fn save_soon() {
+fn write_shortly() {
    if !SAVING.replace(true) {
       app::later(HOOK_SAVE, 0);
    }
@@ -353,7 +327,7 @@ fn credit(user: u64, live: Live, until: u64) {
       };
       add_seconds(&mut server.rooms[room_at].days, today, seconds);
    });
-   save_soon();
+   write_shortly();
 }
 
 fn tick() {
@@ -376,10 +350,10 @@ fn tick() {
 
 fn remember_name(user: u64, json: &Tree) {
    let name = json.at("member").and_then(|member| {
-      text(&member, "nick").or_else(|| {
+      member.word("nick").or_else(|| {
          member
             .at("user")
-            .and_then(|user| text(&user, "global_name").or_else(|| text(&user, "username")))
+            .and_then(|user| user.word("global_name").or_else(|| user.word("username")))
       })
    });
    if let Some(name) = name {
@@ -506,7 +480,7 @@ fn apply(user: u64, guild: Option<u64>, channel: Option<u64>, seeding: bool) {
       },
       (None, None) => {},
    }
-   save_soon();
+   write_shortly();
 }
 
 fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<(Tree, Option<u64>)>) {
@@ -517,14 +491,14 @@ fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<(Tree, Option<u64>)>
          }
       },
       data::Kind::Object => {
-         let guild = id(json, "guild_id").or(guild);
+         let guild = json.guild().or(guild);
          if json.at("user_id").is_some() {
             if let Some(state) = json.at("") {
                found.push((state, guild));
             }
             return;
          }
-         let inner = id(json, "id").or(guild);
+         let inner = json.id("id").or(guild);
          for key in ["voice_states", "guilds"] {
             if let Some(list) = json.field(key) {
                collect(&list, if key == "guilds" { None } else { inner }, found);
@@ -539,7 +513,7 @@ fn learn_channels(json: &Tree) {
    let mut voice = Vec::new();
    let mut others = Vec::new();
    let mut look = |channel: &Tree| {
-      if let Some(channel_id) = id(channel, "id") {
+      if let Some(channel_id) = channel.id("id") {
          match channel.whole("type") {
             Some(VOICE | STAGE) => voice.push(channel_id),
             Some(_) => others.push(channel_id),
@@ -566,16 +540,16 @@ fn learn_channels(json: &Tree) {
 fn seed(json: &Tree) {
    let mut guilds = Vec::new();
    if let Some(list) = json.at("guilds") {
-      guilds.extend(list.items().iter().filter_map(|guild| id(guild, "id")));
-   } else if let Some(guild) = id(json, "id") {
+      guilds.extend(list.items().iter().filter_map(|guild| guild.id("id")));
+   } else if let Some(guild) = json.id("id") {
       guilds.push(guild);
    }
    let mut found = Vec::new();
    collect(json, None, &mut found);
    for (state, guild) in &found {
-      if let Some(user) = id(state, "user_id") {
+      if let Some(user) = state.id("user_id") {
          remember_name(user, state);
-         apply(user, *guild, id(state, "channel_id"), true);
+         apply(user, *guild, state.channel(), true);
       }
    }
    STATE.with_borrow_mut(|state| state.seeded.extend(guilds));
@@ -583,43 +557,20 @@ fn seed(json: &Tree) {
 }
 
 fn handle(json: &Tree, guild: Option<u64>) {
-   let Some(user) = id(json, "user_id") else {
+   let Some(user) = json.id("user_id") else {
       return;
    };
    remember_name(user, json);
-   apply(user, guild, id(json, "channel_id"), false);
+   apply(user, guild, json.channel(), false);
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
-async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   match past::ask(query.to_owned(), args).await {
-      Ok(found) => found.rows.into_iter().next().unwrap_or_default(),
-      Err(err) => {
-         app::log(Level::Debug, &format!("reading the cache: {err}"));
-         Vec::new()
-      },
-   }
-}
-
-async fn user_name(user: u64) -> String {
+async fn name_of_user(user: u64) -> String {
    if let Some(name) = STATE.with_borrow(|state| state.names.get(&user).cloned()) {
       return name;
    }
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1",
-      vec![format!("{user:020}")],
-   )
+   let row = past::first("SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1", vec![format!("{user:020}")])
    .await;
-   match cell_text(row.first()).or_else(|| cell_text(row.get(1))) {
+   match row.text(0).or_else(|| row.text(1)) {
       Some(name) => {
          STATE.with_borrow_mut(|state| state.names.insert(user, name.clone()));
          name
@@ -628,22 +579,13 @@ async fn user_name(user: u64) -> String {
    }
 }
 
-async fn channel_name(channel: u64) -> Option<String> {
-   let row = first_row(
+async fn name_of_channel(channel: u64) -> Option<String> {
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1",
       vec![format!("%:{channel:020}")],
    )
    .await;
-   cell_text(row.first())
-}
-
-async fn guild_name(guild: u64) -> Option<String> {
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1",
-      vec![format!("{guild:020}")],
-   )
-   .await;
-   cell_text(row.first()).or_else(|| cell_text(row.get(1)))
+   row.text(0)
 }
 
 async fn load_voice_channels() {
@@ -662,13 +604,7 @@ async fn load_voice_channels() {
    let found = rows
       .rows
       .iter()
-      .filter_map(|row| {
-         cell_text(row.first())?
-            .rsplit(':')
-            .next()?
-            .parse::<u64>()
-            .ok()
-      })
+      .filter_map(|row| row.text(0)?.rsplit(':').next()?.parse::<u64>().ok())
       .collect::<Vec<_>>();
    STATE.with_borrow_mut(|state| state.voice_channels.extend(found));
 }
@@ -685,7 +621,7 @@ fn server_copy(guild: u64) -> Option<Server> {
    with_servers(|servers| servers.iter().find(|server| server.guild == guild).cloned())
 }
 
-async fn page_node(guild: u64) -> Option<Node> {
+async fn node_for_page(guild: u64) -> Option<Node> {
    tick();
    let today = clock::day(app::clock());
    let server = server_copy(guild).unwrap_or_default();
@@ -711,9 +647,9 @@ async fn page_node(guild: u64) -> Option<Node> {
       .max_by_key(|(_, seconds)| *seconds);
    let busiest_label = match busiest {
       Some((channel, _)) => {
-         channel_name(channel)
+         name_of_channel(channel)
             .await
-            .unwrap_or_else(|| "A voice channel".to_owned())
+            .unwrap_or_else(|| "Unknown voice channel".to_owned())
       },
       None => "\u{2014}".to_owned(),
    };
@@ -769,7 +705,7 @@ async fn page_node(guild: u64) -> Option<Node> {
    let board = build::column(0, Gap::Small)?;
    for (rank, (person, week, month)) in people.iter().take(RANK_LIMIT).enumerate() {
       let name = if person.name.is_empty() {
-         user_name(person.user).await
+         name_of_user(person.user).await
       } else {
          person.name.clone()
       };
@@ -810,11 +746,11 @@ async fn page_node(guild: u64) -> Option<Node> {
 
 async fn open_leaderboard(guild: u64) {
    PAGE.set(None);
-   let title = match guild_name(guild).await {
+   let title = match names::server(guild).await {
       Some(name) => format!("Voice leaderboard \u{b7} {name}"),
       None => "Voice leaderboard".to_owned(),
    };
-   let Some(content) = page_node(guild).await else {
+   let Some(content) = node_for_page(guild).await else {
       screen::toast("Couldn't open the voice leaderboard");
       return;
    };
@@ -847,7 +783,7 @@ async fn forget_server() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    with_servers(|servers| servers.retain(|server| server.guild != guild));
@@ -858,14 +794,14 @@ async fn forget_server() {
 
 async fn visit_line(visit: &Visit, still_here: bool) -> (u64, String) {
    let name = if visit.name.is_empty() {
-      user_name(visit.user).await
+      name_of_user(visit.user).await
    } else {
       visit.name.clone()
    };
    let moved_to = if visit.to == 0 {
       String::new()
    } else {
-      match channel_name(visit.to).await {
+      match name_of_channel(visit.to).await {
          Some(other) => format!(", then moved to {other}"),
          None => ", then moved to another channel".to_owned(),
       }
@@ -881,7 +817,7 @@ async fn visit_line(visit: &Visit, still_here: bool) -> (u64, String) {
    let came = if visit.from == 0 {
       "joined".to_owned()
    } else {
-      match channel_name(visit.from).await {
+      match name_of_channel(visit.from).await {
          Some(other) => format!("came over from {other}"),
          None => "came over from another channel".to_owned(),
       }
@@ -935,12 +871,12 @@ async fn open_visitors(channel: u64) {
       if !has_open {
          early.push(format!(
             "{} has been here since at least {}",
-            user_name(*user).await,
+            name_of_user(*user).await,
             clock::time(*since)
          ));
       }
    }
-   let title = channel_name(channel).await;
+   let title = name_of_channel(channel).await;
    let opened = (|| {
       let root = build::column(DIALOG_ROOT, Gap::Small)?;
       if lines.is_empty() && early.is_empty() {
@@ -982,17 +918,8 @@ async fn open_visitors(channel: u64) {
    }
 }
 
-fn menu_row(label: &str, icon: &str, conditional: bool) -> Row {
-   Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named(icon.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: conditional,
-      children:   Vec::new(),
-   }
+fn row_for_menu(label: &str, icon: &str, conditional: bool) -> Row {
+   Row::new(label, icon).asking_if(conditional)
 }
 
 struct VoiceActivity;
@@ -1007,12 +934,9 @@ struct VoiceActivity;
 impl Plugin for VoiceActivity {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = vec![
-         events::listen(HOOK_VOICE, events::Event::VoiceStateUpdate, all).map_err(|_| {
-            "This Discord version doesn't share voice updates with plugins".to_owned()
-         })?,
-      ];
-      for (hook, event) in [
+      events::listen(HOOK_VOICE, events::Event::VoiceStateUpdate, all)
+         .needed("This Discord version doesn't share voice updates with plugins")?;
+      events::watch([
          (HOOK_BATCH, events::Event::VoiceStateUpdateBatch.name()),
          (HOOK_PASSIVE, events::Event::PassiveUpdateV2.name()),
          (HOOK_READY, events::Event::Ready.name()),
@@ -1022,34 +946,21 @@ impl Plugin for VoiceActivity {
          (HOOK_CHANNEL, events::Event::ChannelCreate.name()),
          (HOOK_CHANNEL, events::Event::ChannelUpdate.name()),
          (HOOK_CHANNEL_GONE, events::Event::ChannelDelete.name()),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
-         }
-      }
-      let mut menus = Vec::new();
+      ]);
       for (tag, target, row) in [
          (
             MENU_SERVER,
             On::Guild,
-            menu_row("Voice leaderboard", "Headphones", false),
+            row_for_menu("Voice leaderboard", "Headphones", false),
          ),
          (
             MENU_CHANNEL,
             On::Channel,
-            menu_row("Recent voice visitors", "Headphones", true),
+            row_for_menu("Recent voice visitors", "Headphones", true),
          ),
       ] {
-         match menus::add(tag, target, &row) {
-            Ok(action) => menus.push(action),
-            Err(err) => app::note(&format!("no menu row: {}", err.name())),
-         }
+         menus::add(tag, target, &row).offer("the menu stays without its row");
       }
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.menus = menus;
-      });
       load_voice_channels().await;
       app::later(HOOK_TICK, 0);
       Ok(())
@@ -1059,7 +970,7 @@ impl Plugin for VoiceActivity {
       let json = payload;
       match tag {
          HOOK_VOICE => {
-            let guild = id(&json, "guild_id");
+            let guild = json.guild();
             handle(&json, guild);
          },
          HOOK_BATCH => {
@@ -1070,7 +981,7 @@ impl Plugin for VoiceActivity {
             }
          },
          HOOK_PASSIVE => {
-            let guild = id(&json, "guild_id");
+            let guild = json.guild();
             for state in json.list("updated_voice_states") {
                handle(&state, guild);
             }
@@ -1101,7 +1012,7 @@ impl Plugin for VoiceActivity {
          HOOK_SEED => seed(&json),
          HOOK_GUILD_GONE => {
             let gone = json.truth("unavailable") != Some(true);
-            if let Some(guild) = id(&json, "id").filter(|_| gone) {
+            if let Some(guild) = json.id("id").filter(|_| gone) {
                tick();
                STATE.with_borrow_mut(|state| {
                   state.live.retain(|_, live| live.guild != guild);
@@ -1111,7 +1022,7 @@ impl Plugin for VoiceActivity {
          },
          HOOK_CHANNEL => learn_channels(&json),
          HOOK_CHANNEL_GONE => {
-            if let Some(channel) = id(&json, "id") {
+            if let Some(channel) = json.id("id") {
                STATE.with_borrow_mut(|state| state.voice_channels.remove(&channel));
             }
          },
@@ -1141,10 +1052,10 @@ impl Plugin for VoiceActivity {
    }
 
    async fn row_chosen(tag: u32, _child: Option<u32>, _target: On, id: u64) {
-      match tag {
-         MENU_SERVER => open_leaderboard(id).await,
-         MENU_CHANNEL => open_visitors(id).await,
-         _ => {},
+      if tag == MENU_SERVER {
+         open_leaderboard(id).await;
+      } else {
+         open_visitors(id).await;
       }
    }
 

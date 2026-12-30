@@ -67,7 +67,7 @@ main() {
    write_menu
 
    if [ -n "$refresh" ]; then
-      echo "Velacord's launcher is up to date."
+      echo "Velacord's launcher is the newest one."
       return
    fi
    echo "Downloading Velacord${channel:+ ($channel)}..."

@@ -47,6 +47,8 @@ use super::{
 };
 use crate::{
    Face,
+   LookDenied,
+   Platform,
    permissions::Permission,
 };
 
@@ -54,10 +56,10 @@ pub struct Look(u64);
 
 impl Drop for Look {
    fn drop(&mut self) {
-      let Some(shown_on) = crate::platform() else {
+      let Some(entries_for) = crate::platform() else {
          return;
       };
-      shown_on.look_dropped(self.0);
+      entries_for.look_dropped(self.0);
    }
 }
 
@@ -71,11 +73,11 @@ fn failed(why: &str) -> LookTrouble {
 
 async fn away<R: Send + 'static>(
    plugin: &Arc<Shared>,
-   work: impl FnOnce() -> Result<R, LookTrouble> + Send + 'static,
+   work: impl FnOnce(&dyn Platform, &Shared) -> Result<R, LookDenied> + Send + 'static,
 ) -> Result<R, LookTrouble> {
-   aside(plugin, work)
-      .await
-      .unwrap_or_else(|| Err(failed("no thread")))
+   let shared = Arc::clone(plugin);
+   let done = aside(plugin, move || Ok(work(platform()?, &shared)?)).await;
+   done.unwrap_or_else(|| Err(failed("no thread")))
 }
 
 const MOST_PIECES: usize = 32;
@@ -256,9 +258,9 @@ fn emoji_dir(files: &Path, style: &str) -> Result<PathBuf, LookTrouble> {
 }
 
 impl Guest {
-   fn set_look(&mut self, look: &crate::Look) -> Result<Resource<Look>, LookTrouble> {
+   fn wear_look(&mut self, look: &crate::Look) -> Result<Resource<Look>, LookTrouble> {
       let id = next_id();
-      platform()?.set_look(id, look)?;
+      platform()?.wear_look(id, look)?;
       self
          .table
          .push(Look(id))
@@ -280,23 +282,23 @@ impl Host for Guest {
    }
 
    fn open_themes(&mut self) -> Result<(), LookTrouble> {
-      Ok(platform()?.open_themes_folder()?)
+      Ok(platform()?.show_theme_folder()?)
    }
 
    fn use_theme(&mut self, file: String) -> Result<Resource<Look>, LookTrouble> {
-      self.set_look(&crate::Look::ThemeCard(file))
+      self.wear_look(&crate::Look::ThemeCard(file))
    }
 
    fn style(&mut self, css: String) -> Result<Resource<Look>, LookTrouble> {
-      self.set_look(&crate::Look::ThemeCss(css))
+      self.wear_look(&crate::Look::ThemeCss(css))
    }
 
    fn fonts(&mut self) -> Result<Vec<String>, LookTrouble> {
-      Ok(platform()?.font_families()?)
+      Ok(platform()?.fonts_here()?)
    }
 
    fn use_fonts(&mut self, text: String, code: String) -> Result<Resource<Look>, LookTrouble> {
-      self.set_look(&crate::Look::Fonts {
+      self.wear_look(&crate::Look::Fonts {
          main: text,
          mono: code,
       })
@@ -304,14 +306,14 @@ impl Host for Guest {
 
    fn use_emoji(&mut self, style: String) -> Result<Resource<Look>, LookTrouble> {
       let dir = emoji_dir(&self.plugin.files(), &style)?;
-      self.set_look(&crate::Look::EmojiStyle(dir))
+      self.wear_look(&crate::Look::EmojiStyle(dir))
    }
 
    fn furnish(&mut self, room: Room) -> Result<Resource<Look>, LookTrouble> {
       let dir = self.plugin.files();
       let backdrop = room.backdrop.as_ref();
       let picture = backdrop.map(|shown| picture(&dir, shown)).transpose()?;
-      self.set_look(&crate::Look::Arrangement(crate::Arrangement {
+      self.wear_look(&crate::Look::Arrangement(crate::Arrangement {
          servers_right: room.servers == Side::Right,
          channels_right: room.channels == Side::Right,
          members_left: room.members == Side::Left,
@@ -338,7 +340,7 @@ impl Host for Guest {
    }
 
    fn set_server_bar(&mut self, bar: ServerBar) -> Result<Resource<Look>, LookTrouble> {
-      self.set_look(&crate::Look::ServerBar(crate::ServerBar {
+      self.wear_look(&crate::Look::ServerBar(crate::ServerBar {
          place:    edge(bar.at),
          icons:    bar.icon_size,
          spacing:  bar.gap,
@@ -349,7 +351,7 @@ impl Host for Guest {
    }
 
    fn set_folders(&mut self, folders: Folders) -> Result<Resource<Look>, LookTrouble> {
-      self.set_look(&crate::Look::Folders(crate::FolderRules {
+      self.wear_look(&crate::Look::Folders(crate::FolderRules {
          second_bar:            folders.own_bar,
          animate:               folders.moves,
          keep_icons:            folders.icons_stay,
@@ -368,12 +370,12 @@ impl Host for Guest {
 
    fn lay_out(&mut self, tiles: Vec<Tile>) -> Result<Resource<Look>, LookTrouble> {
       let pieces = pieces(&self.plugin.files(), tiles)?;
-      self.set_look(&crate::Look::Layout(pieces))
+      self.wear_look(&crate::Look::Layout(pieces))
    }
 
    fn camera_picture(&mut self, file: String) -> Result<Resource<Look>, LookTrouble> {
       let file = picture_file(&self.plugin.files(), &file)?;
-      self.set_look(&crate::Look::CameraPicture(file))
+      self.wear_look(&crate::Look::CameraPicture(file))
    }
 
    fn restart(&mut self) -> Result<(), LookTrouble> {
@@ -384,27 +386,28 @@ impl Host for Guest {
 
 impl HostLook for Guest {
    fn drop(&mut self, look: Resource<Look>) -> wasmtime::Result<()> {
-      self.table.delete(look)?;
-      Ok(())
+      self.release(look)
    }
 }
 
 impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
    async fn letter(accessor: &Accessor<T, Self>, lettering: Lettering) -> Result<(), LookTrouble> {
-      let plugin = owner(accessor);
-      let name = plugin.name.clone();
       let face = match lettering {
          Lettering::Usual => Face::Discord,
          Lettering::System => Face::System,
-         Lettering::Imported => Face::ReadTheme,
+         Lettering::Imported => Face::LoadTheme,
       };
-      away(&plugin, move || Ok(platform()?.set_face(&name, face)?)).await
+      away(&owner(accessor), move |platform, plugin| {
+         platform.set_face(&plugin.name, face)
+      })
+      .await
    }
 
    async fn import_font(accessor: &Accessor<T, Self>) -> Result<bool, LookTrouble> {
-      let plugin = owner(accessor);
-      let name = plugin.name.clone();
-      away(&plugin, move || Ok(platform()?.import_font(&name)?)).await
+      away(&owner(accessor), |platform, plugin| {
+         platform.import_font(&plugin.name)
+      })
+      .await
    }
 
    async fn fetch_font(accessor: &Accessor<T, Self>, link: String) -> Result<String, LookTrouble> {
@@ -412,14 +415,16 @@ impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
       if !allowed(&plugin, Permission::Http) {
          return Err(failed("Adding fonts from a link needs the web permission."));
       }
-      let dir = plugin.files().join("fonts");
-      away(&plugin, move || Ok(platform()?.add_font(&dir, &link)?)).await
+      away(&plugin, move |platform, plugin| {
+         platform.add_font(&plugin.files().join("fonts"), &link)
+      })
+      .await
    }
 
    async fn fetch_emoji(accessor: &Accessor<T, Self>, style: String) -> Result<u32, LookTrouble> {
       let plugin = owner(accessor);
       let dir = emoji_dir(&plugin.files(), &style)?;
-      away(&plugin, move || Ok(platform()?.get_emoji_style(&dir)?)).await
+      away(&plugin, move |platform, _| platform.get_emoji_style(&dir)).await
    }
 
    async fn edit_tiles(
@@ -428,16 +433,15 @@ impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
    ) -> Result<Option<Vec<Tile>>, LookTrouble> {
       let plugin = owner(accessor);
       let pieces = pieces(&plugin.files(), given)?;
-      away(&plugin, move || {
-         Ok(platform()?.edit_layout(&pieces)?.map(tiles))
-      })
-      .await
+      let edited = away(&plugin, move |platform, _| platform.edit_layout(&pieces)).await?;
+      Ok(edited.map(tiles))
    }
 
    async fn pick_picture(accessor: &Accessor<T, Self>) -> Result<Option<String>, LookTrouble> {
-      let plugin = owner(accessor);
-      let dir = plugin.files();
-      away(&plugin, move || Ok(platform()?.pick_picture(&dir)?)).await
+      away(&owner(accessor), |platform, plugin| {
+         platform.pick_picture(&plugin.files())
+      })
+      .await
    }
 
    async fn save_design(
@@ -452,27 +456,23 @@ impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
       if !pictures.iter().all(|name| files::valid_name(name)) {
          return Err(failed("that is no picture name"));
       }
-      let plugin = owner(accessor);
-      let dir = plugin.files();
-      away(&plugin, move || {
-         Ok(platform()?.export_design(&dir, &name, &design, &pictures)?)
+      away(&owner(accessor), move |platform, plugin| {
+         platform.export_design(&plugin.files(), &name, &design, &pictures)
       })
       .await
    }
 
    async fn open_design(accessor: &Accessor<T, Self>) -> Result<Option<DesignFile>, LookTrouble> {
-      let plugin = owner(accessor);
-      let dir = plugin.files();
-      away(&plugin, move || {
-         let found = platform()?.import_design(&dir)?;
-         Ok(found.map(|found| {
-            DesignFile {
-               design:   found.design,
-               pictures: found.pictures,
-            }
-         }))
+      let found = away(&owner(accessor), |platform, plugin| {
+         platform.import_design(&plugin.files())
       })
-      .await
+      .await?;
+      Ok(found.map(|found| {
+         DesignFile {
+            design:   found.design,
+            pictures: found.pictures,
+         }
+      }))
    }
 }
 

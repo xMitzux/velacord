@@ -28,8 +28,8 @@ use crate::{
    },
 };
 
-type TurnedFn = unsafe extern "C" fn(*mut u8, *const Turn, u8, *mut u8, *mut u8);
-type LineHeightFn = unsafe extern "C" fn(*const u8) -> f32;
+type TurnedCall = unsafe extern "C" fn(*mut u8, *const Turn, u8, *mut u8, *mut u8);
+type LineHeightCall = unsafe extern "C" fn(*const u8) -> f32;
 
 const COUNTED_IN_LINES: u32 = 1;
 const LINES_PER_NOTCH: f32 = 3.0;
@@ -44,8 +44,8 @@ struct Turn {
 }
 
 static PLACES: OnceLock<Wheel> = OnceLock::new();
-static OVER_LIST: Original<TurnedFn> = Original::new();
-static OVER_GLIDE: Original<TurnedFn> = Original::new();
+static OVER_LIST: Original<TurnedCall> = Original::new();
+static OVER_GLIDE: Original<TurnedCall> = Original::new();
 static USERS: Users = Users::none();
 static BY_TEXT: Flag = Flag::off();
 static STORED: AtomicU64 = AtomicU64::new(LINE_STEP.to_bits());
@@ -77,11 +77,11 @@ pub fn release() {
    });
 }
 
-fn text_line(places: &Wheel, window: *const u8) -> Option<f32> {
+fn line_of_text(places: &Wheel, window: *const u8) -> Option<f32> {
    if window.is_null() || !BY_TEXT.is_on() {
       return None;
    }
-   let height = unsafe { function_at::<LineHeightFn>(places.line_height)(window) };
+   let height = unsafe { function_at::<LineHeightCall>(places.height_of_line)(window) };
    (1.0..=500.0).contains(&height).then_some(height)
 }
 
@@ -103,7 +103,7 @@ fn store(places: &Wheel, distance: f64) {
 }
 
 fn follow_text(places: &Wheel, window: *const u8) -> Option<f32> {
-   let height = text_line(places, window);
+   let height = line_of_text(places, window);
    store(places, height.map_or(LINE_STEP, f64::from));
    height
 }
@@ -141,7 +141,10 @@ extern "C" fn over_list(
 ) {
    let places = PLACES.wait();
    let height = follow_text(places, window);
-   #[expect(clippy::cast_possible_truncation, reason = "a few px per line")]
+   #[expect(
+      clippy::cast_possible_truncation,
+      reason = "only a few px for each line"
+   )]
    let factor = height
       .zip(places.step)
       .map(|(height, step)| height / step as f32);

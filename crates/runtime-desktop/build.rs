@@ -1,5 +1,5 @@
-#[path = "../platform.rs"] mod platform;
+include!("../platform.rs");
 
 fn main() {
-   platform::aliases();
+   aliases();
 }

@@ -23,14 +23,14 @@ use crate::{
    pick::Pick,
 };
 
-const TOOLBAR_MEMBERS_ID: &[u8] = b"tb-members";
-const STACK_ARGS: u64 = 0x80;
+const MEMBERS_BUTTON: &[u8] = b"tb-members";
+const ARGS_ON_STACK: u64 = 0x80;
 
 #[derive(
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
-pub struct ChannelToolbar {
-   pub button:  ToolbarButton,
+pub struct ToolbarOfChannel {
+   pub button:  ButtonInToolbar,
    pub add:     usize,
    pub members: usize,
    pub bytes:   usize,
@@ -39,19 +39,19 @@ pub struct ChannelToolbar {
 #[derive(
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
-pub struct ToolbarButton {
+pub struct ButtonInToolbar {
    pub make:       usize,
    pub bytes:      usize,
    pub click:      usize,
    pub takes_flag: bool,
 }
 
-pub fn channel_toolbar(ix: &CodeMap<'_>) -> Found<ChannelToolbar> {
-   let ids = ix.text(TOOLBAR_MEMBERS_ID).into_iter();
+pub fn toolbar_of_channel(ix: &CodeMap<'_>) -> Found<ToolbarOfChannel> {
+   let ids = ix.text(MEMBERS_BUTTON).into_iter();
    let loads = ids.flat_map(|id| ix.uses(id).map(move |site| (site, id)));
    let mut missed = None;
    let toolbars = loads.filter_map(|(site, id)| {
-      let toolbar = toolbar_at(ix, site, id);
+      let toolbar = toolbar_near(ix, site, id);
       toolbar.map_err(|err| missed = Some(err)).ok()
    });
    let toolbars = toolbars.settled();
@@ -61,11 +61,11 @@ pub fn channel_toolbar(ix: &CodeMap<'_>) -> Found<ChannelToolbar> {
    }
 }
 
-fn toolbar_at(ix: &CodeMap<'_>, load: usize, members_id: usize) -> Found<ChannelToolbar> {
+fn toolbar_near(ix: &CodeMap<'_>, load: usize, members_id: usize) -> Found<ToolbarOfChannel> {
    const CLOSURE: usize = 16;
-   let toolbar = ix
-      .function(load)
-      .ok_or_else(|| format!("the members button id at {load:#x} is in no function"))?;
+   let toolbar = ix.function(load).ok_or_else(|| {
+      format!("{load:#x} reads the id of the members button, but no function is there")
+   })?;
    let body = toolbar.flat_body();
    let loaded = body
       .find(load)
@@ -77,7 +77,7 @@ fn toolbar_at(ix: &CodeMap<'_>, load: usize, members_id: usize) -> Found<Channel
    let mut behind = body.after(built.at);
    let returned = behind
       .find(|line| line.op() == Op::Ret)
-      .ok_or("the members toolbar never returns past its button")?;
+      .ok_or("after its button, the members toolbar has no end")?;
    let behind = body
       .calls()
       .filter(|(line, _)| (built.at + 1..returned.at).contains(&line.at));
@@ -96,12 +96,13 @@ fn toolbar_at(ix: &CodeMap<'_>, load: usize, members_id: usize) -> Found<Channel
    }
    let handlers = setters
       .iter()
-      .filter_map(|&setter| handler_store(ix, setter));
-   let (on_click, button_size) = handlers.single("members toolbar click handler")?;
+      .filter_map(|&setter| where_handler_goes(ix, setter));
+   let (called_on_click, button_size) = handlers.single("a click on the members button")?;
    let toolbar_size = appended_size(ix, append)?;
-   if on_click + CLOSURE > button_size {
+   if called_on_click + CLOSURE > button_size {
       return Err(format!(
-         "the click handler +{on_click:#x} sits past the {button_size:#x} bytes of its button"
+         "the click handler +{called_on_click:#x} sits past the {button_size:#x} bytes of its \
+          button"
       ));
    }
    if button_size.max(toolbar_size) > layout::SCRATCH_BYTES {
@@ -110,11 +111,11 @@ fn toolbar_at(ix: &CodeMap<'_>, load: usize, members_id: usize) -> Found<Channel
           scratch buffers"
       ));
    }
-   Ok(ChannelToolbar {
-      button:  ToolbarButton {
+   Ok(ToolbarOfChannel {
+      button:  ButtonInToolbar {
          make:       button,
          bytes:      button_size,
-         click:      on_click,
+         click:      called_on_click,
          takes_flag: takes_flag(ix, button)?,
       },
       add:     append,
@@ -125,14 +126,16 @@ fn toolbar_at(ix: &CodeMap<'_>, load: usize, members_id: usize) -> Found<Channel
 
 fn appended_size(ix: &CodeMap<'_>, append: usize) -> Found<usize> {
    let toolbar = ix.isa.takes_after_slot(0)?;
-   let steps = ix.func(append)?.flat_steps();
-   let copied = copies_from(ix, &steps, toolbar);
+   let steps = ix.func(append)?.plain_steps();
+   let copied = copies_made_from(ix, &steps, toolbar);
    if copied.is_empty()
       && let Some(size) = inline_move(ix, &steps, toolbar)
    {
       return Ok(size);
    }
-   copied.into_iter().single("members toolbar append copy")
+   copied
+      .into_iter()
+      .single("copying into the members toolbar")
 }
 
 fn takes_flag(ix: &CodeMap<'_>, button: usize) -> Found<bool> {
@@ -171,7 +174,7 @@ fn last_on_stack(ix: &CodeMap<'_>, func: &Func<'_>, win64: bool) -> Found<Option
    let code = ix
       .image
       .read(func.start, func.size())
-      .ok_or_else(|| format!("{:#x} is unmapped", func.start))?;
+      .ok_or_else(|| format!("there's no code at {:#x}", func.start))?;
    let mut depth = 0_u64;
    let (mut framed, mut last) = (None, None);
    for insn in &mut Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE) {
@@ -203,7 +206,7 @@ fn last_on_stack(ix: &CodeMap<'_>, func: &Func<'_>, win64: bool) -> Found<Option
          _ => None,
       };
       if let Some(entry) = below.and_then(|below| insn.memory_displacement64().checked_sub(below))
-         && (first..first + STACK_ARGS).contains(&entry)
+         && (first..first + ARGS_ON_STACK).contains(&entry)
       {
          let index = registers + usize::try_from((entry - first) / 8).unwrap_or(0);
          last = last.max(Some(index - 1));
@@ -213,35 +216,32 @@ fn last_on_stack(ix: &CodeMap<'_>, func: &Func<'_>, win64: bool) -> Found<Option
 }
 
 fn last_in_register(func: &Func<'_>) -> Option<usize> {
-   let mut last = None;
-   let mut written = 0_u32;
-   for step in func.steps() {
-      if flow::calls(&step) {
-         break;
-      }
+   let steps = func.steps();
+   let mut given = RegSet::default();
+   (0..8).for_each(|reg| given.add(reg));
+   let before_call = steps.iter().take_while(|step| !flow::calls(step));
+   let read = before_call.filter_map(|step| {
       let read = match step.op {
-         Op::Move { src, .. } => Some(src),
-         Op::Store {
-            value: Value::Reg(value),
+         Op::Move { src, .. }
+         | Op::Store {
+            value: Value::Reg(src),
             ..
-         } => Some(value),
+         } => given.has(src).then_some(usize::from(src)),
          _ => None,
       };
-      if let Some(reg) = read.filter(|&reg| reg < 8 && written & 1 << reg == 0) {
-         last = last.max(Some(usize::from(reg)));
-      }
-      written |= step.writes;
-   }
-   last
+      given.forget(step.writes);
+      read
+   });
+   read.max()
 }
 
-fn handler_store(ix: &CodeMap<'_>, setter: usize) -> Option<(usize, usize)> {
+fn where_handler_goes(ix: &CodeMap<'_>, setter: usize) -> Option<(usize, usize)> {
    let button = ix.isa.slot_arg(0)?;
    let body = ix.func(setter).ok()?.flat_body();
-   let held = RegSet::along(ix.isa, &body.steps, button);
+   let lines = body.lines().zip(RegSet::along(ix.isa, &body.steps, button));
    let mut words = Vec::new();
    let mut vtables = Vec::new();
-   for (line, held) in body.lines().zip(held) {
+   for (line, held) in lines {
       let is_vtable = |value: Value| matches!(line.value(value), Val::Addr(_));
       match line.op() {
          Op::Store {
@@ -267,30 +267,30 @@ fn handler_store(ix: &CodeMap<'_>, setter: usize) -> Option<(usize, usize)> {
    }
    let on_clicks = vtables.into_iter().filter(|disp| words.contains(disp));
    let on_clicks = on_clicks.filter_map(|disp| usize::try_from(disp).ok());
-   let on_click = on_clicks.settled().into_iter().lone()?;
-   let size = copies_from(ix, &body.steps, button).into_iter().lone()?;
-   Some((on_click, size))
+   let called_on_click = on_clicks.settled().into_iter().lone()?;
+   let size = copies_made_from(ix, &body.steps, button)
+      .into_iter()
+      .lone()?;
+   Some((called_on_click, size))
 }
 
-fn copies_from(ix: &CodeMap<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
+fn copies_made_from(ix: &CodeMap<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
    const RSI: Reg = 6;
-   let (Some(from), Some(len)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
-      return Vec::new();
-   };
    let body = Body::new(ix, steps.to_vec());
-   let held = RegSet::along(ix.isa, steps, src);
-   let sizes = body.lines().zip(held).filter_map(|(line, held)| {
+   let lines = body.lines().zip(RegSet::along(ix.isa, steps, src));
+   let sizes = lines.filter_map(|(line, held)| {
       let (from, len, unit) = match line.step.native {
          Native::X86(Mnemonic::Movsb) => (RSI, 1, 1),
          Native::X86(Mnemonic::Movsq) => (RSI, 1, 8),
-         _ if flow::calls(line.step) || matches!(line.op(), Op::Jump(_)) => (from, len, 1),
+         _ if flow::calls(line.step) || matches!(line.op(), Op::Jump(_)) => {
+            (ix.isa.arg(1)?, ix.isa.arg(2)?, 1)
+         },
          _ => return None,
       };
-      let Val::Imm(count) = line.reg(len) else {
-         return None;
-      };
-      let count = usize::try_from(count).ok()?;
-      held.has(from).then_some(count * unit)
+      match line.reg(len) {
+         Val::Imm(count) if held.has(from) => Some(usize::try_from(count).ok()? * unit),
+         _ => None,
+      }
    });
    sizes.settled()
 }

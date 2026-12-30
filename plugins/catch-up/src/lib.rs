@@ -1,22 +1,19 @@
-mod clock;
-mod history;
-mod names;
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Spot,
    Tree,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
+   history,
+   links,
+   names,
    screen,
    travel,
    view::{
@@ -59,45 +56,33 @@ struct Shown {
    guild:    Option<u64>,
 }
 
-thread_local! {
-   static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static BUSY: RefCell<bool> = const { RefCell::new(false) };
+velacord_sdk::memory! {
+   SHOWN: Option<Shown>;
+   BUSY: bool;
 }
 
 fn content(message: &Tree) -> String {
    message.text("content").unwrap_or_default()
 }
 
-fn links_in(text: &str) -> Vec<String> {
-   text
-      .split_whitespace()
-      .filter_map(|word| {
-         let start = word.find("https://").or_else(|| word.find("http://"))?;
-         let link = word[start..].trim_end_matches(['.', ',', ')', '>', '!', '?', '*', '_', '|']);
-         (link.len() > 10).then(|| link.to_owned())
-      })
-      .collect()
-}
-
 fn addressed_to(message: &Tree, me: u64) -> bool {
    let mentioned = message
       .list("mentions")
       .iter()
-      .any(|user| history::id_of(user.at("id")) == Some(me));
+      .any(|user| user.id("id") == Some(me));
    let replied = message
       .at("referenced_message")
       .and_then(|reference| reference.at("author"))
-      .and_then(|author| history::id_of(author.at("id")))
+      .and_then(|author| author.id("id"))
       == Some(me);
    mentioned || replied
 }
 
 fn summarize(mut messages: Vec<Tree>, me: u64) -> Summary {
-   messages.sort_by_key(|message| history::message_id(message).unwrap_or(0));
+   messages.sort_by_key(|message| message.id("id").unwrap_or(0));
    let last_mine = messages
       .iter()
-      .rposition(|message| history::author_id(message) == Some(me));
+      .rposition(|message| message.author() == Some(me));
    let found_me = last_mine.is_some();
    let fresh = match last_mine {
       Some(at) => messages.split_off(at + 1),
@@ -109,10 +94,10 @@ fn summarize(mut messages: Vec<Tree>, me: u64) -> Summary {
    let mut links = Vec::new();
    let mut media_count = 0;
    for message in &fresh {
-      let Some(id) = history::message_id(message) else {
+      let Some(id) = message.id("id") else {
          continue;
       };
-      let name = history::author_name(message);
+      let name = names::author(message);
       *counts.entry(name.clone()).or_default() += 1;
       let text = content(message);
       let preview = format!("{name}: {}", wording::clip(&text, 160));
@@ -127,7 +112,7 @@ fn summarize(mut messages: Vec<Tree>, me: u64) -> Summary {
       if plain.contains('?') && plain.len() > 8 {
          questions.push((id, preview));
       }
-      for link in links_in(&text) {
+      for link in links::addresses(&text) {
          if !links.iter().any(|(_, known)| *known == link) {
             links.push((id, link));
          }
@@ -135,7 +120,7 @@ fn summarize(mut messages: Vec<Tree>, me: u64) -> Summary {
       media_count += message
          .list("attachments")
          .iter()
-         .filter(|attachment| history::text_of(attachment, "url").is_some())
+         .filter(|attachment| attachment.word("url").is_some())
          .count();
    }
    let mut people = counts.into_iter().collect::<Vec<_>>();
@@ -158,7 +143,7 @@ fn jump_rows(card: &Node, rows: &[(u64, String)], jumps: &mut Vec<u64>) -> Optio
       build::add(&words, build::text(preview, Lettering::Normal));
       build::add(
          &words,
-         build::text(&clock::short(clock::snowflake_ms(*id)), Lettering::Quiet),
+         build::text(&clock::long_recent(clock::made(*id)), Lettering::Quiet),
       );
       line.put(&words, None);
       let offset = u32::try_from(jumps.len()).ok()?;
@@ -280,7 +265,7 @@ fn build(title: &str, summary: &Summary) -> Option<(Node, screen::Shown, Vec<u64
 
 async fn show(place: Spot) {
    let Some(channel) = place.channel else {
-      screen::toast("Open a channel or chat first");
+      screen::toast("Go to a channel or chat before you do this");
       return;
    };
    let Some(me) = app::me() else {
@@ -291,7 +276,7 @@ async fn show(place: Spot) {
       screen::toast("Still reading, one moment");
       return;
    }
-   let result = history::recent(PLUGIN, channel, SCANNED).await;
+   let result = history::recent(channel, SCANNED).await;
    BUSY.set(false);
    let messages = match result {
       Ok(messages) => messages,
@@ -309,8 +294,11 @@ async fn show(place: Spot) {
       screen::toast("Nothing new since your last message here");
       return;
    }
-   let first = summary.messages.first().and_then(history::message_id);
-   let title = names::place_title(PLUGIN, channel, "Catch up").await;
+   let first = summary
+      .messages
+      .first()
+      .and_then(|message| message.id("id"));
+   let title = names::titled(channel, "Catch up").await;
    SHOWN.set(None);
    match build(&title, &summary) {
       Some((root, mounted, jumps, links)) => {
@@ -352,15 +340,7 @@ struct CatchUp;
 )]
 impl Plugin for CatchUp {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
-         "catchup",
-         "Sum up what you missed in this chat",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /catchup command: {}", err.name()))?;
-      SLASH.set(Some(command));
+      Slash::new("catchup", "Sum up what you missed in this chat").needed(COMMAND)?;
       Ok(())
    }
 

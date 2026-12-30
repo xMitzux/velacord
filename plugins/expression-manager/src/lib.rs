@@ -1,36 +1,32 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Message,
    Spot,
    Tree,
    Trouble,
    app,
+   coding,
+   emoji,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   rest,
    rest::{
-      self,
       Method,
       Parcel,
    },
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
    },
+   view,
    view::{
-      self,
       Align,
       Button,
       ButtonLook,
@@ -46,8 +42,7 @@ use velacord_sdk::{
 
 const CLONE_EMOJI: u32 = 0;
 const CLONE_STICKER: u32 = 1;
-const COPY_LINK: u32 = 2;
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const COPY_ITS_LINK: u32 = 2;
 const NO_EMOJI_SLOTS: u64 = 30_008;
 const NO_STICKER_SLOTS: u64 = 30_039;
 const FILE_TOO_BIG: u64 = 50_045;
@@ -165,11 +160,8 @@ struct Naming {
    _mounted:   Shown,
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static EMOJI_ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static STICKER_ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-   static NAMING: RefCell<Option<Naming>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   NAMING: Option<Naming>;
 }
 
 fn valid_name(name: &str) -> bool {
@@ -187,30 +179,14 @@ fn emoji_url(emoji: &Emoji) -> String {
 
 fn emojis_in(text: &str) -> Vec<Emoji> {
    let mut found: Vec<Emoji> = Vec::new();
-   let mut rest = text;
-   while let Some(start) = rest.find('<') {
-      rest = &rest[start + 1..];
-      let Some(end) = rest.find('>') else {
-         break;
-      };
-      let inside = &rest[..end];
-      let (animated, body) = match inside.strip_prefix("a:") {
-         Some(body) => (true, body),
-         None => (false, inside.strip_prefix(':').unwrap_or("")),
-      };
-      if let Some((name, id)) = body.split_once(':')
-         && !name.is_empty()
-         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-         && let Ok(id) = id.parse::<u64>()
-         && !found.iter().any(|known| known.id == id)
-      {
+   for emoji in emoji::find(text) {
+      if found.iter().all(|known| known.id != emoji.id) {
          found.push(Emoji {
-            name: name.to_owned(),
-            id,
-            animated,
+            name:     emoji.name,
+            id:       emoji.id,
+            animated: emoji.moves,
          });
       }
-      rest = &rest[end..];
    }
    found
 }
@@ -239,64 +215,16 @@ fn expressions(message: &Message) -> Vec<Expression> {
    all
 }
 
-fn plain(label: String) -> Choice {
-   Choice {
-      label,
-      icon: None,
-      danger: false,
-   }
-}
-
 async fn pick<T: Clone>(title: &str, items: &[T], label: impl Fn(&T) -> String) -> Option<T> {
    match items {
       [] => None,
       [only] => Some(only.clone()),
       _ => {
-         let options = items.iter().map(|item| plain(label(item))).collect();
+         let options = items.iter().map(|item| Choice::new(label(item))).collect();
          let index = screen::ask(Some(title.to_owned()), None, options).await?;
          items.get(usize::try_from(index).ok()?).cloned()
       },
    }
-}
-
-fn base64(bytes: &[u8]) -> String {
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let first = chunk[0];
-      let second = chunk.get(1).copied().unwrap_or(0);
-      let third = chunk.get(2).copied().unwrap_or(0);
-      let joined = (u32::from(first) << 16) | (u32::from(second) << 8) | u32::from(third);
-      let digit = |shift: u32| char::from(BASE64[((joined >> shift) & 63) as usize]);
-      out.push(digit(18));
-      out.push(digit(12));
-      out.push(if chunk.len() > 1 { digit(6) } else { '=' });
-      out.push(if chunk.len() > 2 { digit(0) } else { '=' });
-   }
-   out
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
-fn id_of(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
-}
-
-fn bits(value: Option<Tree>) -> u64 {
-   value
-      .and_then(|value| {
-         value
-            .as_text()
-            .and_then(|text| text.parse().ok())
-            .or_else(|| value.as_id())
-      })
-      .unwrap_or(0)
 }
 
 async fn can_add_emojis(guild: &Tree, guild_id: u64, me: u64) -> bool {
@@ -305,7 +233,7 @@ async fn can_add_emojis(guild: &Tree, guild_id: u64, me: u64) -> bool {
       .and_then(|properties| properties.at("owner_id"))
       .or_else(|| guild.at("owner_id"))
       .as_ref()
-      .and_then(id_of);
+      .and_then(Tree::as_id);
    if owner == Some(me) {
       return true;
    }
@@ -315,23 +243,27 @@ async fn can_add_emojis(guild: &Tree, guild_id: u64, me: u64) -> bool {
    )
    .await
    .ok()
-   .and_then(|rows| cell_text(rows.rows.first()?.first()))
+   .and_then(|rows| rows.rows.first()?.any_text(0))
    .and_then(|text| Tree::parse(&text));
    let held = member
       .and_then(|member| member.at("roles"))
-      .map(|roles| roles.items().iter().filter_map(id_of).collect::<Vec<_>>())
+      .map(|roles| {
+         roles
+            .items()
+            .iter()
+            .filter_map(Tree::as_id)
+            .collect::<Vec<_>>()
+      })
       .unwrap_or_default();
    let perms = guild
       .list("roles")
       .iter()
       .filter(|role| {
          role
-            .at("id")
-            .as_ref()
-            .and_then(id_of)
+            .id("id")
             .is_some_and(|id| id == guild_id || held.contains(&id))
       })
-      .fold(0, |perms, role| perms | bits(role.at("permissions")));
+      .fold(0, |perms, role| perms | role.id("permissions").unwrap_or(0));
    perms & (ADMINISTRATOR | MANAGE_EXPRESSIONS | CREATE_EXPRESSIONS) != 0
 }
 
@@ -353,7 +285,7 @@ async fn servers() -> Vec<(u64, String)> {
    };
    let mut list = Vec::new();
    for row in &rows.rows {
-      let Some(id) = cell_text(row.first()).and_then(|key| {
+      let Some(id) = row.any_text(0).and_then(|key| {
          key.rsplit(':')
             .next()?
             .trim_start_matches('0')
@@ -362,7 +294,7 @@ async fn servers() -> Vec<(u64, String)> {
       }) else {
          continue;
       };
-      let Some(guild) = cell_text(row.get(1)).and_then(|text| Tree::parse(&text)) else {
+      let Some(guild) = row.tree(1) else {
          continue;
       };
       let Some(name) = guild
@@ -415,26 +347,11 @@ fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
 }
 
 fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, style)))
 }
 
 fn open_namer(expression: Expression) -> Result<(), Trouble> {
-   let stack = |align| {
-      Stack {
-         gap: Gap::Small,
-         align,
-         wraps: false,
-      }
-   };
+   let stack = |align| Stack::new(Gap::Small, align);
    let root = node(Hook::Part, &Part::Column(stack(Align::Stretch)))?;
    let field = node(
       Hook::Field,
@@ -490,7 +407,7 @@ fn name_it(expression: Expression) {
    }
 }
 
-async fn finish_naming() {
+async fn end_naming() {
    let checked = NAMING.with_borrow(|naming| {
       naming.as_ref().map(|naming| {
          let name = naming.draft.trim().to_owned();
@@ -562,7 +479,7 @@ async fn clone_emoji(emoji: Emoji, name: String) {
    let kind = if emoji.animated { "gif" } else { "png" };
    let body = format!(
       "{{\"name\":\"{name}\",\"image\":\"data:image/{kind};base64,{}\"}}",
-      base64(&bytes)
+      coding::base64(&bytes)
    );
    let sent = rest::send(Method::Post, format!("/guilds/{server}/emojis"), Some(body)).await;
    report("emoji", sent, &called, &server_name);
@@ -617,68 +534,29 @@ struct ExpressionManager;
 )]
 impl Plugin for ExpressionManager {
    async fn start() -> Result<(), String> {
-      let action = menus::add(Hook::Action, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Emojis and stickers".to_owned(),
-            icon:   Some(Icon::Named("EmojiGrinningFaceWithBigEyes".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   vec![
-            Choice {
-               label:  "Clone emoji to a server".to_owned(),
-               icon:   None,
-               danger: false,
-            },
-            Choice {
-               label:  "Clone sticker to a server".to_owned(),
-               icon:   None,
-               danger: false,
-            },
-            Choice {
-               label:  "Copy emoji or sticker link".to_owned(),
-               icon:   Some(Icon::Named("Link".to_owned())),
-               danger: false,
-            },
-         ],
-      })
-      .map_err(|err| err.name().to_owned())?;
-      ACTION.set(Some(action));
-      match menus::add(
+      menus::keep(
+         Hook::Action,
+         Menu::Message,
+         Row::new("Emojis and Stickers in Here", "EmojiGrinningFaceWithBigEyes")
+            .asking()
+            .with(vec![
+               Choice::new("Clone emoji to a server"),
+               Choice::new("Clone sticker to a server"),
+               Choice::new("Copy emoji or sticker link").icon("Link"),
+            ]),
+      )?;
+      menus::add(
          Hook::Emoji,
          Menu::Emoji,
-         &Row::of(Choice {
-            label:  "Clone emoji to a server".to_owned(),
-            icon:   Some(Icon::Named("Copy".to_owned())),
-            danger: false,
-         }),
-      ) {
-         Ok(action) => EMOJI_ACTION.set(Some(action)),
-         Err(err) => {
-            app::note(&format!(
-               "expression-manager: no emoji picker row: {}",
-               err.name()
-            ));
-         },
-      }
-      match menus::add(
+         &Row::of(Choice::new("Clone emoji to a server").icon("Copy")),
+      )
+      .offer("no emoji picker row");
+      menus::add(
          Hook::Sticker,
          Menu::Sticker,
-         &Row::of(Choice {
-            label:  "Clone sticker to a server".to_owned(),
-            icon:   Some(Icon::Named("Copy".to_owned())),
-            danger: false,
-         }),
-      ) {
-         Ok(action) => STICKER_ACTION.set(Some(action)),
-         Err(err) => {
-            app::note(&format!(
-               "expression-manager: no sticker picker row: {}",
-               err.name()
-            ));
-         },
-      }
+         &Row::of(Choice::new("Clone sticker to a server").icon("Copy")),
+      )
+      .offer("no sticker picker row");
       Ok(())
    }
 
@@ -749,8 +627,8 @@ impl Plugin for ExpressionManager {
             };
             name_sticker(sticker);
          },
-         Some(COPY_LINK) => {
-            match pick("Copy which link?", &all, Expression::label).await {
+         Some(COPY_ITS_LINK) => {
+            match pick("Which link do you want to copy?", &all, Expression::label).await {
                Some(expression) => {
                   screen::copy(&expression.link());
                   screen::toast("Link copied");
@@ -777,9 +655,9 @@ impl Plugin for ExpressionManager {
                   naming.draft = text;
                }
             });
-            finish_naming().await;
+            end_naming().await;
          },
-         (Hook::Next, view::Touch::Pressed) => finish_naming().await,
+         (Hook::Next, view::Touch::Pressed) => end_naming().await,
          (Hook::Cancel, view::Touch::Pressed) => {
             if NAMING.take().is_some() {
                screen::toast("Nothing was cloned");

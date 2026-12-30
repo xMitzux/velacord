@@ -1,36 +1,30 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Tree,
    Trouble,
    data,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   options::{
-      self,
-      Control,
-      OptionRow,
-   },
+   options,
+   options::OptionRow,
+   rest,
    rest::{
-      self,
       Method,
       Request,
       Route,
       Target,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   screen,
+   screen::Shown,
+   stay,
    store,
+   view,
    view::{
-      self,
       Align,
       Button,
       ButtonLook,
@@ -48,7 +42,7 @@ use velacord_sdk::{
 };
 
 const OVERRIDES_KEY: &str = "overrides";
-const OPEN_KEY: &str = "openExperiments";
+const KEY_TO_OPEN: &str = "openExperiments";
 
 const PAGE: u32 = 0;
 const NAME_INPUT: u32 = 1;
@@ -76,16 +70,14 @@ struct Page {
 
 #[derive(Default)]
 struct State {
-   _hook:        Option<Listener>,
-   _interceptor: Option<rest::Watch>,
-   received:     Vec<(u64, i64)>,
-   page:         Option<Page>,
-   name:         String,
-   bucket:       String,
+   received: Vec<(u64, i64)>,
+   page:     Option<Page>,
+   name:     String,
+   bucket:   String,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn murmur3(text: &str) -> u32 {
@@ -176,20 +168,16 @@ fn apply(assignments: &Tree, wanted: &[Override]) -> Option<String> {
    Some(format!("[{}]", parts.join(",")))
 }
 
-fn remember_received(assignments: &Tree) {
-   let received = assignments
-      .items()
-      .iter()
-      .filter_map(|entry| Some((hash_of(entry)?, bucket_of(entry)?)))
-      .collect::<Vec<_>>();
-   STATE.with_borrow_mut(|state| state.received = received);
-}
-
 fn patch(holder: &Tree, key: &str) {
    let Some(assignments) = holder.field(key) else {
       return;
    };
-   remember_received(&assignments);
+   let received = assignments.items();
+   let received = received
+      .iter()
+      .map(|entry| hash_of(entry).zip(bucket_of(entry)));
+   let received = received.flatten().collect();
+   STATE.with_borrow_mut(|state| state.received = received);
    let wanted = overrides();
    if wanted.is_empty() {
       return;
@@ -200,29 +188,15 @@ fn patch(holder: &Tree, key: &str) {
 }
 
 fn stack(gap: Gap, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wraps: false,
-   }
+   Stack::new(gap, align)
 }
 
 fn text(value: String, style: Lettering) -> Part {
-   Part::Words(Words {
-      text:      value,
-      lettering: style,
-      color:     None,
-   })
+   Part::from(Words::new(value, style))
 }
 
 fn button(label: &str, style: ButtonLook) -> Part {
-   Part::Button(Button {
-      label:    label.to_owned(),
-      icon:     None,
-      look:     style,
-      active:   false,
-      disabled: false,
-   })
+   Part::from(Button::new(label, style))
 }
 
 fn input(placeholder: &str) -> Part {
@@ -381,11 +355,7 @@ fn build_page() -> Result<Page, Trouble> {
    let adder = card(Some("Add an override"), Some(BLUE))?;
    let add = Node::new(
       PAGE,
-      &Part::Row(Stack {
-         gap:   Gap::Small,
-         align: Align::Middle,
-         wraps: true,
-      }),
+      &Part::Row(Stack::new(Gap::Small, Align::Middle).wrapping()),
    )?;
    add.put(
       &Node::new(NAME_INPUT, &input("Experiment name or ID"))?,
@@ -434,7 +404,7 @@ fn open() {
             screen::toast("Could not show your overrides");
          }
       },
-      Err(_) => screen::toast("Could not open the experiments page"),
+      Err(_) => screen::toast("The page for experiments didn't open"),
    }
 }
 
@@ -474,7 +444,7 @@ fn add_override() {
    if save(&list) {
       changed("Override saved. Restart Discord to use it");
    } else {
-      screen::toast("Could not save the override");
+      screen::toast("Your choice wasn't saved");
    }
 }
 
@@ -488,7 +458,7 @@ fn remove_override(index: usize) {
    if save(&list) {
       changed("Override removed. Restart Discord to undo it");
    } else {
-      screen::toast("Could not remove the override");
+      screen::toast("Your choice wasn't removed");
    }
 }
 
@@ -519,22 +489,16 @@ struct Experiments;
 )]
 impl Plugin for Experiments {
    async fn start() -> Result<(), String> {
-      options::show(&[OptionRow {
-         key:     OPEN_KEY.to_owned(),
-         title:   "Open experiments".to_owned(),
-         about:   Some("Add or remove experiment overrides".to_owned()),
-         control: Control::Button(None),
-      }]);
-      let hook = events::listen_first(READY_HOOK, Event::Ready, Only::ALL)
-         .map_err(|err| err.name().to_owned())?;
-      let interceptor = rest::hold_answers(
+      options::show(&[OptionRow::button([
+         KEY_TO_OPEN,
+         "Open experiments",
+         "Add or remove experiment overrides",
+      ])]);
+      events::listen_first(READY_HOOK, Event::Ready, Only::ALL).hold()?;
+      stay(rest::hold_answers(
          RESPONSE_HOOK,
          &Route::to(Target::Path("/experiments".to_owned())).only(Method::Get),
-      );
-      STATE.with_borrow_mut(|state| {
-         state._hook = Some(hook);
-         state._interceptor = Some(interceptor);
-      });
+      ));
       Ok(())
    }
 
@@ -554,7 +518,7 @@ impl Plugin for Experiments {
    }
 
    async fn pressed(key: String) {
-      if key == OPEN_KEY {
+      if key == KEY_TO_OPEN {
          open();
       }
    }

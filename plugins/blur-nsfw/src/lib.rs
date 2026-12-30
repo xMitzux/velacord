@@ -1,39 +1,31 @@
 mod cover;
 
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
+   Hold,
    Message,
    Tree,
    Trouble,
    Verdict,
    app,
    data::file_mark,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   recent::Recent,
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
       Route,
    },
+   stay,
 };
 
 const MOST_EDITABLE: usize = 500;
@@ -48,36 +40,22 @@ enum Hook {
    Editing,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "blurImages",
-      title = "Blur images",
-      about = "Cover pictures and the preview pictures of links in age-restricted channels until you click them",
-      usual = true
-   )]
-   blur_images:         bool,
-   #[option(
-      key = "blurVideos",
-      title = "Blur videos",
-      about = "Cover videos and links with a video preview in age-restricted channels until you click them",
-      usual = true
-   )]
-   blur_videos:         bool,
-   #[option(
-      key = "blurGifs",
-      title = "Blur GIFs",
-      about = "Cover GIF files and GIFs from the GIF picker in age-restricted channels until you click them",
-      usual = true
-   )]
-   blur_gifs:           bool,
-   #[option(
-      key = "ignoreOwnMessages",
-      title = "Ignore your own messages",
-      about = "What you post yourself stays visible for you",
-      usual = false
-   )]
-   ignore_own_messages: bool,
+velacord_sdk::options! {
+   blur_images = switch(on),
+      "Blur images",
+      "Cover pictures and the preview pictures of links in age-restricted channels until you click them";
+
+   blur_videos = switch(on),
+      "Blur videos",
+      "Cover videos and links with a video preview in age-restricted channels until you click them";
+
+   blur_gifs = switch(on),
+      "Blur GIFs",
+      "Cover GIF files and GIFs from the GIF picker in age-restricted channels until you click them";
+
+   ignore_own_messages = switch(off),
+      "Leave your own messages as they are",
+      "What you post yourself stays visible for you";
 }
 
 #[derive(Clone, Copy)]
@@ -97,30 +75,22 @@ impl Options {
    }
 }
 
-#[derive(Default)]
 struct State {
-   restricted:    HashSet<u64>,
-   covered:       HashMap<u64, Vec<String>>,
-   order:         VecDeque<u64>,
-   subscriptions: Vec<Listener>,
-   interceptors:  Vec<rest::Watch>,
+   restricted: HashSet<u64>,
+   covered:    Recent<Vec<String>>,
 }
 
-impl State {
-   fn remember(&mut self, message: u64, parts: Vec<String>) {
-      if self.covered.insert(message, parts).is_none() {
-         self.order.push_back(message);
-      }
-      if self.order.len() > MOST_EDITABLE
-         && let Some(oldest) = self.order.pop_front()
-      {
-         self.covered.remove(&oldest);
+impl Default for State {
+   fn default() -> Self {
+      Self {
+         restricted: HashSet::new(),
+         covered:    Recent::at_least(MOST_EDITABLE),
       }
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn media_by_ending(name: &str) -> Option<Media> {
@@ -208,7 +178,7 @@ fn cover_message(message: &Message, options: &Options) -> Result<(), Trouble> {
       && !parts.is_empty()
       && let Some(id) = message.id("id")
    {
-      STATE.with_borrow_mut(|state| state.remember(id, parts));
+      STATE.with_borrow_mut(|state| state.covered.keep(id, parts));
    }
    Ok(())
 }
@@ -222,21 +192,13 @@ fn cover_and_log(message: &Message, options: &Options) {
    }
 }
 
-fn id_in(cell: &Cell) -> Option<u64> {
-   match cell {
-      Cell::Text(text) => text.parse().ok(),
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      _ => None,
-   }
-}
-
 async fn load_restricted_channels() {
    match past::ask(RESTRICTED_CHANNELS.to_owned(), Vec::new()).await {
       Ok(found) => {
          let ids = found
             .rows
             .iter()
-            .filter_map(|row| id_in(row.first()?))
+            .filter_map(|row| row.first()?.id())
             .collect::<Vec<_>>();
          STATE.with_borrow_mut(|state| state.restricted.extend(ids));
       },
@@ -261,42 +223,21 @@ struct BlurNsfw;
 impl Plugin for BlurNsfw {
    async fn start() -> Result<(), String> {
       let everywhere = Only::ALL;
-      let mut subscriptions = vec![
-         events::listen_first(Hook::Arriving, Event::MessageCreate, everywhere)?,
-         events::listen_first(Hook::Arriving, Event::MessageUpdate, everywhere)?,
-      ];
-      for event in [
-         Event::Ready,
-         Event::GuildCreate,
-         Event::ChannelCreate,
-         Event::ChannelUpdate,
-      ] {
-         match events::listen(Hook::Channels, event, everywhere) {
-            Ok(subscription) => subscriptions.push(subscription),
-            Err(err) => {
-               app::warn(&format!(
-                  "blur-nsfw: no {} events: {}",
-                  event.name(),
-                  err.name()
-               ))
-            },
-         }
-      }
+      events::listen_first(Hook::Arriving, Event::MessageCreate, everywhere).hold()?;
+      events::listen_first(Hook::Arriving, Event::MessageUpdate, everywhere).hold()?;
+      events::watch([
+         (Hook::Channels, Event::Ready),
+         (Hook::Channels, Event::GuildCreate),
+         (Hook::Channels, Event::ChannelCreate),
+         (Hook::Channels, Event::ChannelUpdate),
+      ]);
       let loading =
          |api: Endpoint| rest::hold_answers(Hook::Loading, &Route::to(api).only(Method::Get));
-      let editing = rest::hold_requests(
+      stay([Endpoint::Messages, Endpoint::Pins, Endpoint::Search].map(loading));
+      stay(rest::hold_requests(
          Hook::Editing,
          &Route::to(Endpoint::Message).only(Method::Patch),
-      );
-      STATE.with_borrow_mut(|state| {
-         state.subscriptions = subscriptions;
-         state.interceptors = vec![
-            loading(Endpoint::Messages),
-            loading(Endpoint::Pins),
-            loading(Endpoint::Search),
-            editing,
-         ];
-      });
+      ));
       load_restricted_channels().await;
       Ok(())
    }
@@ -337,7 +278,7 @@ impl Plugin for BlurNsfw {
    fn asked(_tag: Hook, request: Request, body: &Tree) -> Verdict {
       let parts = request
          .message
-         .and_then(|id| STATE.with_borrow(|state| state.covered.get(&id).cloned()));
+         .and_then(|id| STATE.with_borrow(|state| state.covered.get(id).cloned()));
       let Some(parts) = parts else {
          return Verdict::Keep;
       };

@@ -56,7 +56,7 @@ pub fn origin_in(json: &str) -> Option<Origin> {
 
 pub fn on_screen(message: u64) -> Option<Origin> {
    let drawn = || rows::json(message).map(|json| json.to_string());
-   origin_in(&context_menu::menu_message(message).or_else(drawn)?)
+   origin_in(&context_menu::message_of_menu(message).or_else(drawn)?)
 }
 
 fn saved(database: &Path, message: u64) -> Option<String> {
@@ -81,13 +81,13 @@ pub fn author(message: u64) -> Option<u64> {
       author: Person,
    }
 
-   let files = phoenix_runtime::state()?.files_dir();
+   let files = phoenix_runtime::state()?.folder_for_files();
    let json = saved(&store::database(&files).ok()?, message)?;
    read::<Message>(&json)?.author.id.parse().ok()
 }
 
 pub fn shown(message: u64) -> Option<Shown> {
-   let files = phoenix_runtime::state().map(|state| state.files_dir());
+   let files = phoenix_runtime::state().map(|state| state.folder_for_files());
    let database = files.and_then(|files| store::database(&files).ok());
    let database = database.as_deref();
    let from_disk = || origin_in(&saved(database?, message)?);

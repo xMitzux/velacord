@@ -1,12 +1,9 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    app,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
 };
@@ -15,34 +12,23 @@ const CHAT: u32 = 1;
 const MEMBERS: u32 = 2;
 const MUTED: u32 = 0xFF94_9BA4;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "chat",
-      title = "Next to names in chat",
-      about = "Show the ID after the author's name on messages",
-      usual = true
-   )]
-   chat:    bool,
-   #[option(
-      key = "members",
-      title = "In the member list",
-      about = "Show the ID after names in the member list",
-      usual = false
-   )]
-   members: bool,
-   #[option(
-      key = "short",
-      title = "Short form",
-      about = "Shows only the last 6 digits, enough to tell people apart",
-      usual = false
-   )]
-   short:   bool,
+velacord_sdk::options! {
+   chat = switch(on),
+      "Next to names in chat",
+      "Show the ID after the author's name on messages";
+
+   members = switch(off),
+      "IDs in the member list",
+      "Show the ID after names in the member list";
+
+   short = switch(off),
+      "Short form",
+      "Shows only the last 6 digits, enough to tell people apart";
 }
 
-thread_local! {
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static DECORATORS: RefCell<Vec<Marker>> = const { RefCell::new(Vec::new()) };
+velacord_sdk::memory! {
+   OPTIONS: Option<Options>;
+   DECORATORS: Vec<Marker>;
 }
 
 fn options() -> Options {
@@ -97,14 +83,7 @@ impl Plugin for UserIdTags {
       } else {
          full
       };
-      Some(Drawing {
-         pieces: vec![Piece {
-            text,
-            color: Some(MUTED),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(text, MUTED))
    }
 
    async fn changed(_key: OptionsKey, options: Options) {

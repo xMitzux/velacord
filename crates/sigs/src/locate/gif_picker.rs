@@ -8,7 +8,6 @@ use crate::{
       CodeMap,
       Func,
       Isa,
-      LITERAL_REACH,
       Line,
       Native,
       Op,
@@ -24,8 +23,8 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GifPicker {
-   pub search_bar: usize,
-   pub header_row: Option<usize>,
+   pub field_above:   usize,
+   pub row_of_header: Option<usize>,
 }
 
 const SEARCH: &[u8] = b"gif-search";
@@ -33,39 +32,41 @@ const SHARED: usize = 1000;
 
 pub fn gif_picker(ix: &CodeMap<'_>) -> Found<GifPicker> {
    let searches = ix.literal(SEARCH);
-   let with_bar = searches.filter(|func| SearchBar::locate(ix, func).is_ok());
-   let render = with_bar.one("GIF picker render").or_else(|_| {
+   let with_bar = searches.filter(|func| FieldAbove::locate(ix, func).is_ok());
+   let render = with_bar.one("drawing the GIF picker").or_else(|_| {
       let favorites = ix.literal(b"FAVORITE_GIF_CATEGORIES_EMPTY_CATEGORY");
-      ix.literal(SEARCH).and(&favorites).one("GIF picker render")
+      ix.literal(SEARCH)
+         .and(&favorites)
+         .one("drawing the GIF picker")
    })?;
-   let bar = SearchBar::locate(ix, &render)?;
-   let header_row = bar.is_child.then(|| header_row(ix, &render, bar.func));
+   let bar = FieldAbove::locate(ix, &render)?;
+   let row_of_header = bar.is_child.then(|| row_of_header(ix, &render, bar.func));
    Ok(GifPicker {
-      search_bar: bar.func,
-      header_row: header_row.transpose()?,
+      field_above:   bar.func,
+      row_of_header: row_of_header.transpose()?,
    })
 }
 
-pub fn gif_send(ix: &CodeMap<'_>) -> Found<usize> {
+pub fn sends_gif(ix: &CodeMap<'_>) -> Found<usize> {
    const SPANS: [&[u8]; 2] = [
       b"<discord_desktop_chat::chat::pane::ChatPaneView as \
         discord_desktop_chat::chat::pane_pickers::PanePickers>::chat_send_gif_link::{{closure}}",
       b"::chat_send_gif_link::{{closure}}",
    ];
-   let [exact, short] = SPANS.map(|span| ix.literal(span).one("GIF send span"));
-   let update = exact.or(short)?.callers().one("GIF send update")?;
+   let [exact, short] = SPANS.map(|span| ix.literal(span).one("span around sending a GIF"));
+   let update = exact.or(short)?.callers().one("update that sends a GIF")?;
    Ok(update.callers().one("GIF send")?.start)
 }
 
-struct SearchBar {
+struct FieldAbove {
    func:     usize,
    is_child: bool,
 }
 
-impl SearchBar {
+impl FieldAbove {
    fn locate(ix: &CodeMap<'_>, render: &Func<'_>) -> Found<Self> {
       const WRAPPER: usize = 3;
-      let calls = render.calls_at();
+      let calls = render.calls_near();
       let last = |callee: usize| {
          calls
             .iter()
@@ -97,7 +98,7 @@ impl SearchBar {
          .filter(|builder| first.is_none_or(|child| builder.0 < child.0));
       let before = before.copied().collect::<Vec<_>>();
       let builders = if before.is_empty() { builders } else { before };
-      let (built, builder) = builders.into_iter().single("GIF search bar")?;
+      let (built, builder) = builders.into_iter().single("searching for GIFs")?;
       let child = children.into_iter().filter(|child| child.0 > built).max();
       Ok(Self {
          func:     child.map_or(builder, |(_, child)| child),
@@ -112,23 +113,23 @@ fn is_shared_with_child(
    calls: &[(usize, usize)],
    callee: usize,
 ) -> bool {
-   let sites = ix.call_sites(callee);
-   if sites.len() != 2 {
-      return false;
-   }
-   let users = sites.into_iter().filter_map(|site| ix.function(site));
-   let Some(other) = users.filter(|func| func.start != render.start).lone() else {
+   let [first, second] = ix.call_sites(callee)[..] else {
       return false;
    };
-   other.callers().iter().any(|caller| {
-      caller.start == render.start
-         || calls.iter().any(|&(_, callee)| callee == caller.start)
-         || caller.callers().starts_with(render.start)
+   let users = [first, second].into_iter();
+   let users = users.filter_map(|site| ix.function(site));
+   let child = users.filter(|func| func.start != render.start).lone();
+   child.is_some_and(|child| {
+      child.callers().iter().any(|caller| {
+         caller.start == render.start
+            || calls.iter().any(|&(_, callee)| callee == caller.start)
+            || caller.callers().starts_with(render.start)
+      })
    })
 }
 
 fn straight_calls(func: &Func<'_>) -> usize {
-   let steps = func.flat_steps();
+   let steps = func.plain_steps();
    let leaves = |op: Op| {
       let outside = |target| !(func.start..func.end).contains(&target);
       op == Op::Ret || matches!(op, Op::Jump(target) if outside(target))
@@ -152,16 +153,14 @@ struct Held {
    bar:    bool,
 }
 
-fn header_row(ix: &CodeMap<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
-   let calls = render.calls_at();
+fn row_of_header(ix: &CodeMap<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
+   let calls = render.calls_near();
    let last = calls.iter().rposition(|&(_, callee)| callee == bar);
-   let (before, after) = calls.split_at(last.map_or(0, |at| at + 1));
-   let &(bar, _) = before
-      .last()
-      .ok_or("the render doesn't call its GIF search bar")?;
+   let last = last.ok_or("the render doesn't call its GIF search bar")?;
+   let (bar, after) = (calls[last].0, &calls[last + 1..]);
    let body = render.flat_body();
    let call_at = |site: usize| body.find(site).filter(|&at| flow::calls(&body.steps[at]));
-   let bar = call_at(bar).ok_or("the GIF search bar's call does not decode")?;
+   let bar = call_at(bar).ok_or("the call of the GIF search can't be read")?;
    let takes_local = |site: usize| {
       let line = call_at(site).and_then(|at| body.line(at));
       line.is_some_and(|line| stack(line.after_slot(1)).is_some())
@@ -170,10 +169,10 @@ fn header_row(ix: &CodeMap<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
    let mut children = children.filter(|&&(_, callee)| !is_imported(ix, callee));
    let &(_, child) = children
       .find(|&&(_, callee)| ix.call_sites(callee).len() >= SHARED)
-      .ok_or("no Div::child after the GIF search bar")?;
+      .ok_or("after the GIF search, Div::child is never called")?;
 
    let joined = || {
-      let load = body.find(input_load(ix, render)?)?;
+      let load = body.find(loads_input(ix, render)?)?;
       let mut lines = body.lines().skip(load);
       let mut held = HashMap::<isize, Held>::new();
       let input = lines.find(|line| flow::calls(line.step))?;
@@ -221,21 +220,13 @@ fn header_row(ix: &CodeMap<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
    }
    let mut later = after.iter().filter(|&&(_, callee)| callee == child).skip(1);
    let row = later.next().map(|&(site, _)| site);
-   row.ok_or_else(|| "no GIF header row after the search bar".to_owned())
+   row.ok_or_else(|| "after the GIF search, there's no row on top".to_owned())
 }
 
-fn input_load(ix: &CodeMap<'_>, render: &Func<'_>) -> Option<usize> {
-   let loads = ix.text(SEARCH).into_iter().flat_map(|text| {
-      let loads = ix.loads_of(text.saturating_sub(LITERAL_REACH)..text + 1);
-      let closest = loads.iter().map(|&(_, target)| target).max();
-      loads
-         .into_iter()
-         .filter(move |&(_, target)| Some(target) == closest)
-   });
-   let sites = loads.map(|(site, _)| site);
-   sites
-      .filter(|site| (render.start..render.end).contains(site))
-      .min()
+fn loads_input(ix: &CodeMap<'_>, render: &Func<'_>) -> Option<usize> {
+   let texts = ix.text(SEARCH).into_iter();
+   let loads = texts.flat_map(|text| ix.loads_up_to(text));
+   loads.filter(|&site| render.holds(site)).min()
 }
 
 fn copied(ix: &CodeMap<'_>, line: &Line<'_>) -> Option<(Option<isize>, Option<isize>)> {
@@ -253,15 +244,15 @@ fn copied(ix: &CodeMap<'_>, line: &Line<'_>) -> Option<(Option<isize>, Option<is
          ix.call_sites(callee).len() >= SHARED
       }
    };
-   (ix.is_block_copy(callee) || sized && is_memcpy()).then_some((to, from))
+   (ix.copies_a_block(callee) || sized && is_memcpy()).then_some((to, from))
 }
 
 fn is_imported(ix: &CodeMap<'_>, mut target: usize) -> bool {
    const STUB_STEPS: usize = 3;
-   const MOST_HOPS: usize = 3;
+   const HOP_LIMIT: usize = 3;
    let leaves = |step: &op::Step| matches!(step.native, Native::Arm64(Insn::Br { .. }));
-   (0..MOST_HOPS).any(|_| {
-      let stub = op::decode_head(
+   (0..HOP_LIMIT).any(|_| {
+      let stub = op::read_first_op(
          ix.image,
          ix.isa,
          target,

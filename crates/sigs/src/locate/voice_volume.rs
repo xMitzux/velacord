@@ -39,11 +39,26 @@ pub struct VoiceVolume {
    pub volumes_of:        usize,
 }
 
+type Calls = Vec<(usize, usize)>;
+
+fn around<'ix>(ix: &'ix CodeMap<'ix>, site: usize) -> Found<(Func<'ix>, [Calls; 2])> {
+   let func = ix.function(site);
+   let func = func.ok_or_else(|| format!("{site:#x} lies outside all functions"))?;
+   let mut before = func.calls_near();
+   let after = before
+      .iter()
+      .copied()
+      .filter(|&(at, _)| at > site)
+      .collect();
+   before.retain(|&(at, _)| at < site);
+   Ok((func, [before, after]))
+}
+
 pub fn sites(ix: &CodeMap<'_>) -> Found<VoiceVolume> {
    let found = ix
       .literal(ITEM)
       .iter()
-      .flat_map(|menu| menu.calls_at())
+      .flat_map(|menu| menu.calls_near())
       .filter(|&(_, callee)| {
          ix.function(callee)
             .is_some_and(|func| has_constant(ix, &func, Mnemonic::Minsd, TOP))
@@ -82,14 +97,10 @@ pub fn sites(ix: &CodeMap<'_>) -> Found<VoiceVolume> {
    let drawn_to_slider = one(&drawn, "slider drawings")?;
    let keys_to_slider = one(&keys, "slider key handlers")?;
 
-   let keys_func = ix
-      .function(keys_to_slider)
-      .ok_or_else(|| format!("no function around {keys_to_slider:#x}"))?;
-   let (keys_to_volume, to_volume) = keys_func
-      .calls_at()
-      .into_iter()
-      .filter(|&(site, _)| site > keys_to_slider)
-      .find(|&(_, callee)| is_to_volume(ix, callee))
+   let (keys_func, [_, after]) = around(ix, keys_to_slider)?;
+   let mut to_volumes = after.into_iter();
+   let to_volume = to_volumes.find(|&(_, callee)| is_to_volume(ix, callee));
+   let (keys_to_volume, to_volume) = to_volume
       .ok_or_else(|| format!("{keys_func:?} never turns the slider back into a volume"))?;
 
    let dragged = ix
@@ -111,22 +122,10 @@ pub fn sites(ix: &CodeMap<'_>) -> Found<VoiceVolume> {
       .collect::<Vec<_>>();
    let dragged_to_volume = one(&dragged, "slider drags")?;
 
-   let menu = ix
-      .function(menu_to_slider)
-      .ok_or_else(|| format!("no function around {menu_to_slider:#x}"))?;
-   let tops = menu
-      .calls_at()
-      .into_iter()
-      .filter(|&(site, _)| site > menu_to_slider)
-      .take(3)
-      .filter_map(|(_, builder)| top_call(ix, &ix.function(builder)?))
-      .collect::<Vec<_>>();
-   let menu_top = one(&tops, "menu slider tops")?;
-   let before = menu
-      .calls_at()
-      .into_iter()
-      .filter(|&(site, _)| site < menu_to_slider)
-      .collect::<Vec<_>>();
+   let (_, [before, after]) = around(ix, menu_to_slider)?;
+   let builders = after.into_iter().take(3);
+   let tops = builders.filter_map(|(_, builder)| top_call(ix, &ix.function(builder)?));
+   let menu_top = one(&tops.collect::<Vec<_>>(), "menu slider tops")?;
    let [.., (_, stream_reader), (_, user_reader)] = before[..] else {
       return Err("the volume menu reads no volumes".to_owned());
    };
@@ -136,19 +135,13 @@ pub fn sites(ix: &CodeMap<'_>) -> Found<VoiceVolume> {
       return Err("the user and stream volume readers are the same".to_owned());
    }
 
-   let drag = ix
-      .function(dragged_to_volume)
-      .ok_or_else(|| format!("no function around {dragged_to_volume:#x}"))?;
-   let set_volume = drag
-      .calls_at()
-      .into_iter()
-      .find(|&(site, _)| site > dragged_to_volume)
-      .map(|(_, callee)| callee)
-      .ok_or("the slider drag stores no volume")?;
+   let (drag, [_, after]) = around(ix, dragged_to_volume)?;
+   let set_volume = after.first().map(|&(_, callee)| callee);
+   let set_volume = set_volume.ok_or("the slider drag stores no volume")?;
    let picked = picked(ix, to_volume, set_volume, [drag.start, keys_func.start])?;
    let volumes_of = ix
       .function(set_volume)
-      .and_then(|func| func.calls_at().first().map(|&(_, callee)| callee))
+      .and_then(|func| func.calls_near().first().map(|&(_, callee)| callee))
       .ok_or("the volume setter has no store")?;
 
    Ok(VoiceVolume {
@@ -200,7 +193,7 @@ fn picked(
       .filter_map(|site| {
          let func = ix.function(site)?;
          let sets = func
-            .calls_at()
+            .calls_near()
             .into_iter()
             .any(|(at, callee)| at > site && callee == set_volume);
          (!known.contains(&func.start) && sets).then_some((site, func))
@@ -323,7 +316,7 @@ fn reader(ix: &CodeMap<'_>, wrapper: usize) -> Option<usize> {
          .find(|insn| insn.mnemonic() == Mnemonic::Jmp)?;
       let target = if jump.is_ip_rel_memory_operand() {
          ix.image
-            .read_usize(usize::try_from(jump.ip_rel_memory_address()).ok()?)?
+            .one_word_from(usize::try_from(jump.ip_rel_memory_address()).ok()?)?
       } else {
          usize::try_from(jump.near_branch_target()).ok()?
       };

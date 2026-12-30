@@ -1,7 +1,4 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
    Tree,
@@ -14,6 +11,7 @@ use velacord_sdk::{
       Request,
       Route,
    },
+   stay,
 };
 
 const REPLY: u64 = 19;
@@ -33,9 +31,8 @@ enum Asked {
    SlowDown,
 }
 
-thread_local! {
-   static WATCH: RefCell<Option<rest::Watch>> = const { RefCell::new(None) };
-   static KNOWN: RefCell<HashMap<u64, Original>> = RefCell::new(HashMap::new());
+velacord_sdk::memory! {
+   KNOWN: HashMap<u64, Original>;
 }
 
 fn unloaded_reply(message: &Tree) -> Option<(u64, u64)> {
@@ -49,9 +46,7 @@ fn unloaded_reply(message: &Tree) -> Option<(u64, u64)> {
       return None;
    }
    let target = reference.id("message_id")?;
-   let channel = reference
-      .id("channel_id")
-      .or_else(|| message.id("channel_id"))?;
+   let channel = reference.channel().or_else(|| message.channel())?;
    Some((channel, target))
 }
 
@@ -144,10 +139,10 @@ struct ValidReply;
 )]
 impl Plugin for ValidReply {
    async fn start() -> Result<(), String> {
-      WATCH.set(Some(rest::hold_answers(
+      stay(rest::hold_answers(
          0u32,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      )));
+      ));
       Ok(())
    }
 

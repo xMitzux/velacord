@@ -9,9 +9,9 @@ use std::{
 };
 
 use phoenix_sigs::{
-   GatewayHandler,
-   HandlerResult,
-   REST_WORDS,
+   EventHandler,
+   HandlerAnswer,
+   REST_SPACE,
    RawEvent,
    RawText,
    registry::EventNumber,
@@ -51,7 +51,7 @@ thread_local! {
 pub(super) struct Call {
    pub(super) store: *mut c_void,
    ctx:              *mut c_void,
-   rest:             [u64; REST_WORDS],
+   rest:             [u64; REST_SPACE],
 }
 
 const fn raw(text: &str) -> RawText {
@@ -97,7 +97,7 @@ pub(super) fn entry() -> usize {
 }
 
 #[must_use]
-pub fn entry_detour_with_fallback() -> usize {
+pub fn redirect_entry_or_call() -> usize {
    entered_with_fallback as *const () as usize
 }
 
@@ -105,7 +105,7 @@ unsafe extern "C" fn entered(
    store: *mut c_void,
    event: *const RawEvent,
    ctx: *mut c_void,
-) -> HandlerResult {
+) -> HandlerAnswer {
    unsafe { entered_with_fallback(store, event, ctx, 0) }
 }
 
@@ -114,7 +114,7 @@ unsafe extern "C" fn entered_with_fallback(
    event: *const RawEvent,
    ctx: *mut c_void,
    fallback: usize,
-) -> HandlerResult {
+) -> HandlerAnswer {
    let event = unsafe { &*event };
    let fallback = (fallback != 0).then(|| unsafe { handler_at(fallback) });
    let call = Call {
@@ -128,7 +128,7 @@ unsafe extern "C" fn entered_with_fallback(
    result
 }
 
-unsafe fn receive(call: Call, event: &RawEvent, fallback: Option<GatewayHandler>) -> HandlerResult {
+unsafe fn receive(call: Call, event: &RawEvent, fallback: Option<EventHandler>) -> HandlerAnswer {
    rewrites::forget();
    if let Some(platform) = crate::platform() {
       platform.gateway(call.store);
@@ -141,12 +141,12 @@ unsafe fn receive(call: Call, event: &RawEvent, fallback: Option<GatewayHandler>
    let id = gateway.registry.id(name);
    let original = fallback.or_else(|| Some(gateway.original(id?)));
    let Some(original) = original else {
-      log::error!("gateway event without a registry entry, dropped");
-      return HandlerResult::ok(gateway.ok);
+      log::error!("events: one isn't in Discord's list, it's left out");
+      return HandlerAnswer::ok(gateway.ok);
    };
    let pass_on = |event: &RawEvent| unsafe { original(call.store, event, call.ctx) };
    let Some(id) = id else {
-      log::warn!("gateway event without a registry entry, forwarding to original handler");
+      log::warn!("events: one isn't in Discord's list, Discord gets it unchanged");
       return pass_on(event);
    };
 
@@ -182,7 +182,7 @@ unsafe fn receive(call: Call, event: &RawEvent, fallback: Option<GatewayHandler>
       Before::Drop => {
          rewrites::record(name, event, EventVerdict::Drop);
          CURRENT.set(None);
-         return HandlerResult::ok(gateway.ok);
+         return HandlerAnswer::ok(gateway.ok);
       },
       Before::Replace(json) => {
          rewrites::record(name, event, EventVerdict::Replace(json.as_str().into()));

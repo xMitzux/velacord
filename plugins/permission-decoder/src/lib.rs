@@ -1,14 +1,10 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Takes,
+      Slash,
    },
    screen,
 };
@@ -67,10 +63,6 @@ const PERMISSIONS: [(u32, &str, bool); 52] = [
    (51, "Pin messages", false),
    (52, "Bypass slow mode", false),
 ];
-
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
 
 fn number_in(text: &str) -> Option<u64> {
    let text = text.trim();
@@ -137,23 +129,16 @@ struct PermissionDecoder;
 )]
 impl Plugin for PermissionDecoder {
    async fn start() -> Result<(), String> {
-      let shape = Form::Fields(vec![Field {
-         name: "value".to_owned(),
-         about: "A permission number like 8, or a bot invite link".to_owned(),
-         takes: Takes::Text,
-         needed: true,
-         longest: Some(500),
-         ..Default::default()
-      }]);
-      let command = commands::add(
-         0u32,
+      Slash::new(
          "permissions",
          "Explain a permission number or bot invite link",
-         None,
-         &shape,
       )
-      .map_err(|err| format!("no /permissions: {err:?}"))?;
-      COMMAND.set(Some(command));
+      .asks([
+         Field::text("value", "A permission number like 8, or a bot invite link")
+            .needed()
+            .up_to(500),
+      ])
+      .needed(0u32)?;
       Ok(())
    }
 

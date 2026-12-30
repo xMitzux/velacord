@@ -16,7 +16,7 @@ use serde_json::{
 const SETTINGS: &str = "PATCH /users/@me/guilds/700/settings";
 const DAY: i64 = 86_400;
 
-fn sign_in(app: &App) {
+fn log_on(app: &App) {
    let me = json!({ "id": app.me().to_string() });
    app.happens(("READY", json!({ "session_id": "session", "user": me })));
 }
@@ -24,7 +24,7 @@ fn sign_in(app: &App) {
 fn joined(app: &App, seconds_ago: i64) {
    let now = SystemTime::now()
       .duration_since(UNIX_EPOCH)
-      .expect("the clock is right");
+      .expect("this computer has the right time");
    let now = i64::try_from(now.as_secs()).expect("the time fits");
    let server = json!({
       "id": "700",
@@ -40,7 +40,7 @@ fn asked(app: &App) -> Vec<(bool, bool)> {
       let body = request
          .strip_prefix(SETTINGS)
          .unwrap_or_else(|| panic!("asked for {request}"));
-      serde_json::from_str::<Value>(body).expect("the settings are JSON")
+      serde_json::from_str::<Value>(body).expect("settings are written as JSON")
    });
    let switch = |body: &Value, name: &str| {
       body[name]
@@ -56,7 +56,7 @@ fn asked(app: &App) -> Vec<(bool, bool)> {
 fn mutes_a_server_the_account_just_joined() {
    with_plugin(|app| {
       app.returns(SETTINGS, 200);
-      sign_in(app);
+      log_on(app);
       joined(app, 0);
       joined(app, 0);
       assert_eq!(asked(app), [(true, true)]);
@@ -66,7 +66,7 @@ fn mutes_a_server_the_account_just_joined() {
 #[test]
 fn leaves_a_server_joined_long_ago() {
    with_plugin(|app| {
-      sign_in(app);
+      log_on(app);
       joined(app, DAY);
       assert_eq!(asked(app), []);
    });
@@ -77,7 +77,7 @@ fn leaves_a_new_server_loud_when_set_to() {
    with_plugin(|app| {
       app.returns(SETTINGS, 200);
       app.set("guild", false);
-      sign_in(app);
+      log_on(app);
       joined(app, 0);
       assert_eq!(asked(app), [(false, true)]);
    });

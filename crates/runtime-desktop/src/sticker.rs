@@ -12,7 +12,7 @@ use crate::{
       function_at,
       guarded,
    },
-   host::word_at,
+   host::nth_word,
    located::{
       self,
       LazyMap,
@@ -23,13 +23,13 @@ use crate::{
    },
 };
 
-type SendFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize, usize, usize, usize, usize);
-type QueueFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize);
-type DropFn = unsafe extern "C" fn(*mut u8);
-type ChangedFn = unsafe extern "C" fn(app: usize, view: u32, generation: u32);
+type SendCall = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize, usize, usize, usize, usize);
+type QueueCall = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize);
+type DropCall = unsafe extern "C" fn(*mut u8);
+type ChangedCall = unsafe extern "C" fn(app: usize, view: u32, generation: u32);
 
-static SEND: Original<SendFn> = Original::new();
-static QUEUE: Original<QueueFn> = Original::new();
+static SEND: Original<SendCall> = Original::new();
+static QUEUE: Original<QueueCall> = Original::new();
 static CLOSE: OnceLock<PickerClose> = OnceLock::new();
 static GATES: CodeSwitch = CodeSwitch::new("sticker gates");
 static LOCKS: CodeSwitch = CodeSwitch::new("sticker locks");
@@ -38,8 +38,8 @@ static IS_ON: Flag = Flag::off();
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    GATES.found(
-      located::get("sticker::locked_gates", || sticker::locked_gates(ix)),
-      "stickers needing Nitro show the ad",
+      located::get("sticker::gates_that_lock", || sticker::gates_that_lock(ix)),
+      "stickers that need Nitro lead to the ad",
    );
    let locks = located::get("sticker::lock_badges2", || sticker::lock_badges(ix));
    if let Ok(locks) = &locks {
@@ -56,14 +56,14 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
       },
       Err(err) => log::warn!("sticker picker: {err}, it stays open after a plugin sends a sticker"),
    }
-   match located::get("sticker::sticker_send", || sticker::sticker_send(ix)) {
+   match located::get("sticker::sends_sticker", || sticker::sends_sticker(ix)) {
       Ok(place) => {
          if unsafe { SEND.at_entry(image, place, sent, "sticker send") } {
-            log::info!("sticker send: hooked @ {place:#x}");
+            log::info!("stickers: following what is sent at {place:#x}");
          }
       },
       Err(err) => {
-         return log::warn!("sticker send: {err}, stickers go straight to Phoenix");
+         return log::warn!("stickers: {err}, Phoenix sends them alone");
       },
    }
    match located::get("sticker::sticker_queue", || sticker::sticker_queue(ix)) {
@@ -114,8 +114,8 @@ impl Pick {
       let (has_channel, channel, sticker) = unsafe {
          (
             pane.cast::<u32>().read_unaligned(),
-            word_at(pane, CHANNEL),
-            word_at(sticker, STICKER),
+            nth_word(pane, CHANNEL),
+            nth_word(sticker, STICKER),
          )
       };
       let pick = Self {
@@ -136,7 +136,7 @@ fn snowflake(id: u64) -> Option<u64> {
 fn is_taken(pane: *const u8, sticker: *const u8) -> bool {
    let ask = || {
       let Some(pick) = (unsafe { Pick::read(pane, sticker) }) else {
-         log::warn!("sticker send: no sticker and channel where expected");
+         log::warn!("stickers: the sticker and channel aren't at their place");
          return false;
       };
       phoenix_runtime::wasm_sticker_pick(pick.sticker, Some(pick.channel))
@@ -153,11 +153,11 @@ unsafe fn close_picker(pane: *mut u8, context: usize) {
       if u64::from(picker.cast::<u32>().read_unaligned()) == found.none {
          return;
       }
-      function_at::<DropFn>(found.drop)(picker);
+      function_at::<DropCall>(found.drop)(picker);
       picker.cast::<u64>().write_unaligned(found.none);
       let context = std::ptr::with_exposed_provenance::<u8>(context);
       let [view, generation] = context.add(8).cast::<[u32; 2]>().read_unaligned();
-      function_at::<ChangedFn>(found.notify)(word_at(context, 0), view, generation);
+      function_at::<ChangedCall>(found.notify)(nth_word(context, 0), view, generation);
    });
 }
 

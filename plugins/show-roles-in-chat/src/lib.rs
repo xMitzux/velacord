@@ -1,32 +1,24 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
       Piece,
       Place,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
    screen,
 };
 
@@ -36,29 +28,18 @@ const CACHE_LIMIT: usize = 20_000;
 const PLAIN_COLOR: u32 = 0xFF94_9BA4;
 const OPAQUE: u32 = 0xFF00_0000;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "roleColors",
-      title = "Use role colors",
-      about = "Show the role name in the role's own color",
-      usual = true
-   )]
-   role_colors: bool,
-   #[option(
-      key = "skipBots",
-      title = "Skip bots",
-      about = "Don't show roles for bot accounts",
-      usual = false
-   )]
-   skip_bots:   bool,
-   #[option(
-      key = "skipRoles",
-      title = "Roles to skip (role IDs)",
-      about = "Role IDs separated by commas. The next highest role shows in their place",
-      usual = ""
-   )]
-   skip_roles:  String,
+velacord_sdk::options! {
+   role_colors = switch(on),
+      "In the colors of the roles",
+      "Show the role name in the role's own color";
+
+   skip_bots = switch(off),
+      "Skip bots",
+      "Don't show roles for bot accounts";
+
+   skip_roles = line,
+      "Roles to skip (role IDs)",
+      "Role IDs separated by commas. The next highest role shows in their place";
 }
 
 struct Cached {
@@ -111,13 +92,12 @@ struct State {
    guild:     Option<u64>,
    me:        Option<u64>,
    decorator: Option<Marker>,
-   hooks:     Vec<Listener>,
    watching:  bool,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static SETTINGS: RefCell<Option<Cached>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   STATE: State;
+   SETTINGS: Option<Cached>;
 }
 
 fn with_settings<T>(read: impl FnOnce(&Cached) -> T) -> T {
@@ -132,15 +112,6 @@ fn invalidate(user: Option<u64>) {
    });
 }
 
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
 async fn row(table: &str, key: String) -> Option<Tree> {
    let rows = past::ask(
       format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"),
@@ -148,14 +119,10 @@ async fn row(table: &str, key: String) -> Option<Tree> {
    )
    .await
    .ok()?;
-   Tree::parse(&text_of(rows.rows.first()?.first())?)
+   rows.rows.first()?.tree(0)
 }
 
-fn id_of(value: &Tree) -> Option<u64> {
-   value.as_id().or_else(|| value.as_text()?.parse().ok())
-}
-
-fn role_color(role: &Tree) -> u32 {
+fn color_of_role(role: &Tree) -> u32 {
    let direct = role.id("color");
    let nested = role.id("colors/primary_color");
    direct
@@ -173,7 +140,7 @@ async fn load(guild: u64, user: u64) -> Option<Facts> {
          roles
             .items()
             .iter()
-            .filter_map(id_of)
+            .filter_map(Tree::as_id)
             .collect::<HashSet<_>>()
       })
       .unwrap_or_default();
@@ -192,7 +159,7 @@ async fn load(guild: u64, user: u64) -> Option<Facts> {
       .list("roles")
       .iter()
       .filter_map(|role| {
-         let id = role.at("id").as_ref().and_then(id_of)?;
+         let id = role.id("id")?;
          if id == guild || !held.contains(&id) {
             return None;
          }
@@ -201,7 +168,7 @@ async fn load(guild: u64, user: u64) -> Option<Facts> {
          Some((position, Role {
             id,
             name,
-            color: role_color(role),
+            color: color_of_role(role),
          }))
       })
       .collect::<Vec<_>>();
@@ -225,11 +192,7 @@ fn pick(facts: &Facts, settings: &Cached) -> Option<Piece> {
    } else {
       PLAIN_COLOR
    };
-   Some(Piece {
-      text:    role.name.clone(),
-      color:   Some(color),
-      symbols: Vec::new(),
-   })
+   Some(Piece::words(role.name.clone()).tinted(color))
 }
 
 struct ShowRolesInChat;
@@ -244,26 +207,14 @@ struct ShowRolesInChat;
 )]
 impl Plugin for ShowRolesInChat {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      events::watch([
          (Hook::MemberUpdate, Event::GuildMemberUpdate.name()),
          (Hook::RoleUpdate, "GUILD_ROLE_UPDATE"),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => {
-               app::note(&format!(
-                  "show-roles-in-chat: {event} is not tracked: {err:?}"
-               ))
-            },
-         }
-      }
+      ]);
       let decorator = marks::add(Hook::Author, Place::AuthorRole, BESIDE_ROLE_ICON)
          .or_else(|_| marks::add(Hook::Author, Place::AuthorName, BESIDE_ROLE_ICON))
          .map_err(|err| err.name().to_owned())?;
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          state.decorator = Some(decorator);
          state.me = app::me();
       });
@@ -289,10 +240,7 @@ impl Plugin for ShowRolesInChat {
          }
       })?;
       let piece = with_settings(|settings| pick(&found, settings))?;
-      Some(Drawing {
-         pieces: vec![piece],
-         wash:   None,
-      })
+      Some(Drawing::row([piece]))
    }
 
    async fn later(tag: Hook, _id: u64) {
@@ -343,7 +291,7 @@ impl Plugin for ShowRolesInChat {
                .at("user")
                .and_then(|user| user.at("id"))
                .as_ref()
-               .and_then(id_of)
+               .and_then(Tree::as_id)
             else {
                return;
             };

@@ -39,49 +39,58 @@ use phoenix_sigs::locate::rail_folders::{
 };
 
 use crate::{
+   detour::Original,
    gpui::{
       self,
+      BareBox,
       ClosureTable,
-      RawDiv,
+      FULL_WIDTH,
       RawElement,
-      W_FULL,
+      append_any,
+      append_box,
+      bare_box,
+      dress_box,
       gpui_px,
-      keep_data,
-      push_any,
-      push_div,
-      raw_div,
-      style_div,
-      v_stack,
-      write_any,
+      pile_up,
+      store_any,
+   },
+   located::{
+      self,
+      LazyMap,
+      OrWarn as _,
    },
    modal::{
       self,
       MouseButton,
    },
    native_div,
+   redraw::{
+      self,
+      Target,
+   },
    server_list,
 };
 
-type ScopeFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-type SetFn = unsafe extern "C" fn(*mut c_void, u64, bool);
-type ReloadFn = unsafe extern "C" fn(*mut u8, *mut c_void);
-type OpenFn = unsafe extern "C" fn(*const u8, *const u64) -> bool;
-type RowsFn = unsafe extern "C" fn(*mut *mut u8, *mut u8, *mut c_void, *mut c_void) -> usize;
-type ShownFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u64) -> f32;
+type ScopeCall = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type SetCall = unsafe extern "C" fn(*mut c_void, u64, bool);
+type ReloadCall = unsafe extern "C" fn(*mut u8, *mut c_void);
+type OpenCall = unsafe extern "C" fn(*const u8, *const u64) -> bool;
+type RowsCall = unsafe extern "C" fn(*mut *mut u8, *mut u8, *mut c_void, *mut c_void) -> usize;
+type ShownCall = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u64) -> f32;
 
 const MOST_POSITIONS: usize = 2000;
 const MOST_SERVERS: usize = 1000;
 const MOST_ASKED: usize = 64;
 const SINGLE: usize = usize::MAX;
-const ALIGN_CENTER: u8 = 4;
-const ALIGN_START: u8 = 2;
+const CENTERED_ITEMS: u8 = 4;
+const STARTING_ITEMS: u8 = 2;
 const HEAD_PX: f32 = 56.0;
 const ABSOLUTE: u8 = 1;
 const AUTO: u64 = 0xFFFF_FFFF;
-const DISPLAY_FLEX: u8 = 1;
+const FLEX_DISPLAY: u8 = 1;
 const COLUMN: u8 = 1;
 const OVERFLOW_VISIBLE: u8 = 0;
-const OVERFLOW_HIDDEN: u8 = 2;
+const CLIPS_OVERFLOW: u8 = 2;
 const TILE_GAP: f32 = 8.0;
 const OPEN_EXTRA: f32 = 9.0;
 const HELD_LOW_FOR: Duration = Duration::from_millis(600);
@@ -97,8 +106,9 @@ const FREE: u8 = 0xFF;
 const MARKS: u8 = 0x80;
 
 static PLACES: OnceLock<RailFolders> = OnceLock::new();
-static SHOWN: OnceLock<ShownFn> = OnceLock::new();
-static ROWS: OnceLock<(RowsFn, isize)> = OnceLock::new();
+static SHOWN: Original<ShownCall> = Original::new();
+static ROWS: Original<RowsCall> = Original::new();
+static ROW_INDEX: OnceLock<isize> = OnceLock::new();
 static RULES: Mutex<Option<FolderRules>> = Mutex::new(None);
 static FRESH: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
@@ -110,7 +120,7 @@ thread_local! {
    static FITS: Cell<bool> = const { Cell::new(false) };
    static SHELVES: RefCell<Vec<Shelf>> = const { RefCell::new(Vec::new()) };
    static MARK: Cell<u8> = const { Cell::new(0) };
-   static ROW_LOOK: Cell<Option<bool>> = const { Cell::new(None) };
+   static LOOK_OF_ROW: Cell<Option<bool>> = const { Cell::new(None) };
    static ROWS_MOVE_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
    static LEFT: RefCell<Vec<LeftRow>> = const { RefCell::new(Vec::new()) };
    static SLIDE: Cell<Slide> = const { Cell::new(Slide::CLOSED) };
@@ -428,30 +438,19 @@ struct Row {
    open:   bool,
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    native_div::install(image);
-   match crate::located::RAIL_FOLDERS.get(ix) {
-      Ok(found) => {
-         let detour = shown_detour as *const () as usize;
-         if let Some(usual) =
-            unsafe { crate::hook::<ShownFn>(image, found.shown, detour, "folder servers") }
-         {
-            let _ = SHOWN.set(usual);
-            let _ = PLACES.set(found);
-         }
-      },
-      Err(err) => log::warn!("folders: {err}, folder rules and the second server bar stay off"),
+   let places = located::RAIL_FOLDERS.get(ix);
+   let without = "folder rules and the second server bar stay off";
+   if let Some(found) = places.or_warn("folders", without)
+      && unsafe { SHOWN.at_entry(image, found.shown, shown_detour, "folder servers") }
+   {
+      PLACES.get_or_init(|| found);
    }
-   match crate::located::RAIL_ROWS.get(ix) {
-      Ok(found) => {
-         let detour = rows_detour as *const () as usize;
-         if let Some(usual) =
-            unsafe { crate::hook::<RowsFn>(image, found.draw, detour, "server list rows") }
-         {
-            let _ = ROWS.set((usual, found.index));
-         }
-      },
-      Err(err) => log::warn!("folders: {err}, a hidden server can leave an empty space"),
+   let rows = located::RAIL_ROWS.get(ix);
+   if let Some(found) = rows.or_warn("folders", "a hidden server can leave an empty space") {
+      ROW_INDEX.get_or_init(|| found.index);
+      unsafe { ROWS.at_entry(image, found.draw, rows_instead, "rows of the server list") };
    }
 }
 
@@ -475,7 +474,7 @@ pub fn set(rules: Option<FolderRules>) -> bool {
    }
    FAILED.store(false, Ordering::Release);
    server_list::refilter();
-   crate::accessories::invalidate_discord_windows();
+   crate::accessories::redraw_all_windows();
    true
 }
 
@@ -530,7 +529,7 @@ unsafe fn folder_at(
          .map(|guild| read::<u64>(guild, guild_id))
          .collect();
       let id = read::<u64>(node, at.folder_id);
-      let is_open = std::mem::transmute::<usize, OpenFn>(at.open);
+      let is_open = std::mem::transmute::<usize, OpenCall>(at.open);
       Some(Folder {
          id,
          servers,
@@ -648,13 +647,13 @@ fn next(
 
 unsafe fn apply(at: &RailFolders, rail: *mut u8, cx: *mut c_void, moves: &[(u64, bool)]) {
    unsafe {
-      let scope = std::mem::transmute::<usize, ScopeFn>(at.scope)(cx);
-      let client = std::mem::transmute::<usize, ScopeFn>(at.client)(scope);
-      let set = std::mem::transmute::<usize, SetFn>(at.set);
+      let scope = std::mem::transmute::<usize, ScopeCall>(at.scope)(cx);
+      let client = std::mem::transmute::<usize, ScopeCall>(at.client)(scope);
+      let set = std::mem::transmute::<usize, SetCall>(at.set);
       for &(id, open) in moves {
          set(client, id, open);
       }
-      std::mem::transmute::<usize, ReloadFn>(at.reload)(rail, cx);
+      std::mem::transmute::<usize, ReloadCall>(at.reload)(rail, cx);
    }
 }
 
@@ -708,13 +707,13 @@ pub unsafe fn follow(rail: *mut u8, cx: *mut c_void) {
    });
    if changed {
       server_list::measure_anew();
-      crate::arrange::redraw_row();
+      redraw::redraw_somehow(&[Target::WindowRow]);
    }
 }
 
 fn settle_rows(now: Instant) {
    let look = in_charge().map(|rules| rules.keep_icons);
-   if ROW_LOOK.replace(look) != look {
+   if LOOK_OF_ROW.replace(look) != look {
       ROWS_MOVE_UNTIL.set(Some(now + ROWS_SETTLE));
    }
    if ROWS_MOVE_UNTIL.get().is_some_and(|until| now < until) {
@@ -732,11 +731,11 @@ pub fn room() -> f32 {
    ROOM.get()
 }
 
-pub fn make_room(bar: Option<f32>) -> f32 {
+pub fn free_a_slot(bar: Option<f32>) -> f32 {
    let fits = bar.is_some();
    if FITS.replace(fits) != fits && rules().is_some_and(|rules| rules.second_bar) {
       server_list::refilter();
-      crate::accessories::invalidate_discord_windows();
+      crate::accessories::redraw_all_windows();
    }
    let now = Instant::now();
    let open = || SHELVES.with_borrow(|shelves| shelves.iter().any(|shelf| shelf.open));
@@ -749,7 +748,7 @@ pub fn make_room(bar: Option<f32>) -> f32 {
    let before = ROOM.replace(room);
    if slide.moving() || before != room {
       server_list::invalidate();
-      crate::arrange::redraw_row();
+      redraw::redraw_somehow(&[Target::WindowRow]);
       crate::user_panel::redraw();
    }
    room
@@ -879,13 +878,13 @@ pub fn without_hidden<T>(rail: *mut u8, index: usize, draw: impl FnOnce() -> T) 
    draw()
 }
 
-unsafe extern "C" fn rows_detour(
+unsafe extern "C" fn rows_instead(
    asked: *mut *mut u8,
    rail: *mut u8,
    window: *mut c_void,
    cx: *mut c_void,
 ) -> usize {
-   let (usual, index) = *ROWS.wait();
+   let (usual, index) = (ROWS.function(), *ROW_INDEX.wait());
    let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
       skip_hidden(asked, rail, index)
    }));
@@ -919,7 +918,7 @@ unsafe fn folder_row(at: &RailFolders, rail: *const u8, index: usize) -> Option<
          return None;
       }
       let folder = read::<u64>(node, at.folder_id);
-      let is_open = std::mem::transmute::<usize, OpenFn>(at.open);
+      let is_open = std::mem::transmute::<usize, OpenCall>(at.open);
       let open = is_open(rail.offset(at.expanded), &raw const folder);
       let guilds = guilds_of(at, node)?;
       let drawn =
@@ -943,7 +942,7 @@ unsafe fn folder_rows(at: &RailFolders, rail: *const u8) -> Vec<Row> {
       .collect()
 }
 
-pub fn draw_row<T>(rail: *mut u8, index: usize, draw: impl FnOnce() -> T) -> T {
+pub fn paint_row<T>(rail: *mut u8, index: usize, draw: impl FnOnce() -> T) -> T {
    without_hidden(rail, index, || {
       let emptied =
          panic::catch_unwind(AssertUnwindSafe(|| unsafe { without_servers(rail, index) }));
@@ -973,20 +972,17 @@ pub fn hold_low(rail: *mut u8, index: usize, built: *mut RawElement) {
    let Some(tall) = LEFT.with_borrow(|left| low_height(left, row.folder, now)) else {
       return;
    };
-   let Some(mut low) = raw_div() else {
+   let Some(mut low) = bare_box() else {
       return;
    };
-   style_div(&mut low, |s| {
-      s.length(s.at.size[0], W_FULL);
+   dress_box(&mut low, |s| {
+      s.length(s.at.size[0], FULL_WIDTH);
       s.length(s.at.max_size[1], gpui_px(tall));
-      s.set(s.at.overflow.x, OVERFLOW_HIDDEN);
-      s.set(s.at.overflow.y, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow.x, CLIPS_OVERFLOW);
+      s.set(s.at.overflow.y, CLIPS_OVERFLOW);
    });
-   let mut inner = unsafe { ptr::read(built) };
-   if push_any(&mut low, &mut inner) {
-      write_any(low, built);
-   } else {
-      unsafe { ptr::write(built, inner) };
+   if let Some(low) = unsafe { gpui::moved_into(low, built) } {
+      store_any(low, built);
    }
 }
 
@@ -1025,27 +1021,27 @@ pub unsafe fn add_bar(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut
    if !joined && !FAILED.swap(true, Ordering::AcqRel) {
       log::warn!("folders: the second server bar could not be drawn and stays off");
       server_list::refilter();
-      crate::accessories::invalidate_discord_windows();
+      crate::accessories::redraw_all_windows();
    }
 }
 
-unsafe fn join(out: *mut u8, bar: RawDiv) -> bool {
-   let (Some(size), Some(mut row)) = (gpui::layout().map(|layout| layout.div.bytes), raw_div())
+unsafe fn join(out: *mut u8, bar: BareBox) -> bool {
+   let (Some(size), Some(mut row)) = (gpui::layout().map(|layout| layout.div.bytes), bare_box())
    else {
       return false;
    };
-   style_div(&mut row, |s| {
-      s.set(s.at.display, DISPLAY_FLEX);
-      s.lengths(&s.at.size, W_FULL);
+   dress_box(&mut row, |s| {
+      s.set(s.at.display, FLEX_DISPLAY);
+      s.lengths(&s.at.size, FULL_WIDTH);
    });
    let wide = gpui_px(crate::arrange::rail_wide());
-   let mut servers = RawDiv::zeroed();
+   let mut servers = BareBox::zeroed();
    unsafe { ptr::copy_nonoverlapping(out, servers.as_mut_ptr(), size) };
-   style_div(&mut servers, |s| {
+   dress_box(&mut servers, |s| {
       s.lengths(&[s.at.size[0], s.at.min_size[0], s.at.max_size[0]], wide);
       s.float(s.at.flex.shrink, 0.0);
    });
-   let row = push_div(push_div(row, servers), bar);
+   let row = append_box(append_box(row, servers), bar);
    unsafe { ptr::copy_nonoverlapping(row.as_ptr(), out, size) };
    true
 }
@@ -1056,16 +1052,16 @@ unsafe fn second_bar(
    window: *mut c_void,
    cx: *mut c_void,
    room: f32,
-) -> Option<RawDiv> {
+) -> Option<BareBox> {
    let bar = crate::arrange::rail_wide();
    let mut shelf = modal::sideways("velacord-folder-servers", bar, 0.0)?;
-   style_div(&mut shelf, |s| {
-      s.length(s.at.size[1], W_FULL);
+   dress_box(&mut shelf, |s| {
+      s.length(s.at.size[1], FULL_WIDTH);
       s.float(s.at.flex.shrink, 0.0);
       s.set(s.at.overflow.y, s.read(s.at.overflow.x));
       s.set(s.at.overflow.x, OVERFLOW_VISIBLE);
       s.set(s.at.flex.direction, COLUMN);
-      s.set(s.at.flex.align, ALIGN_START);
+      s.set(s.at.flex.align, STARTING_ITEMS);
    });
    modal::block_mouse(&mut shelf);
    let rows = unsafe { folder_rows(at, rail) };
@@ -1076,7 +1072,7 @@ unsafe fn second_bar(
          continue;
       };
       moving |= held.moving();
-      shelf = push_div(shelf, unsafe {
+      shelf = append_box(shelf, unsafe {
          folder_cell(at, rail, row, held, bar, [window, cx])
       }?);
    }
@@ -1084,23 +1080,23 @@ unsafe fn second_bar(
    if moving {
       server_list::invalidate();
    }
-   let mut foot = raw_div()?;
-   style_div(&mut foot, |s| {
+   let mut foot = bare_box()?;
+   dress_box(&mut foot, |s| {
       s.length(s.at.size[1], gpui_px(TILE_GAP));
       s.float(s.at.flex.shrink, 0.0);
    });
-   shelf = push_div(shelf, foot);
-   let mut holder = raw_div()?;
-   style_div(&mut holder, |s| {
-      s.set(s.at.display, DISPLAY_FLEX);
+   shelf = append_box(shelf, foot);
+   let mut holder = bare_box()?;
+   dress_box(&mut holder, |s| {
+      s.set(s.at.display, FLEX_DISPLAY);
       s.float(s.at.flex.shrink, 0.0);
       s.length(s.at.size[0], gpui_px(room));
-      s.length(s.at.size[1], W_FULL);
+      s.length(s.at.size[1], FULL_WIDTH);
       s.length(s.at.padding[2], gpui_px(crate::arrange::under_list()));
-      s.set(s.at.overflow.x, OVERFLOW_HIDDEN);
-      s.set(s.at.overflow.y, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow.x, CLIPS_OVERFLOW);
+      s.set(s.at.overflow.y, CLIPS_OVERFLOW);
    });
-   Some(push_div(holder, shelf))
+   Some(append_box(holder, shelf))
 }
 
 const fn shows_icon(icon: FolderIcon, open: usize) -> bool {
@@ -1111,15 +1107,6 @@ const fn shows_icon(icon: FolderIcon, open: usize) -> bool {
    }
 }
 
-fn cell(gap: f32, bar: f32) -> Option<RawDiv> {
-   let mut cell = v_stack(gap)?;
-   style_div(&mut cell, |s| {
-      s.float(s.at.flex.shrink, 0.0);
-      s.length(s.at.size[0], gpui_px(bar));
-   });
-   Some(cell)
-}
-
 unsafe fn folder_cell(
    at: &RailFolders,
    rail: *mut u8,
@@ -1127,11 +1114,17 @@ unsafe fn folder_cell(
    shelf: &Shelf,
    bar: f32,
    [window, cx]: [*mut c_void; 2],
-) -> Option<RawDiv> {
-   let mut whole = cell(0.0, bar)?;
+) -> Option<BareBox> {
+   let cell = || {
+      Some(pile_up(0.0)?.styled(|s| {
+         s.shrink(0.0);
+         s.wide(gpui_px(bar));
+      }))
+   };
+   let mut whole = cell()?;
    let mut built = unsafe {
       let set = rail.offset(at.expanded);
-      let is_open = std::mem::transmute::<usize, OpenFn>(at.open);
+      let is_open = std::mem::transmute::<usize, OpenCall>(at.open);
       let _closed = shelf
          .fresh
          .then(|| PutBack::emptied(set.offset(SET_ITEMS).cast::<usize>()));
@@ -1142,25 +1135,25 @@ unsafe fn folder_cell(
    }?;
    let head = shelf.head.share();
    unsafe { start_card_at(&raw mut built, above_card(head)) };
-   if !push_any(&mut whole, &mut built) {
+   if !append_any(&mut whole, &mut built) {
       return None;
    }
    if head >= 1.0 {
       return Some(whole);
    }
-   style_div(&mut whole, |s| {
+   dress_box(&mut whole, |s| {
       s.length(s.at.margin[0], gpui_px(HEAD_PX * (head - 1.0)))
    });
-   let mut cell = cell(0.0, bar)?;
-   style_div(&mut cell, |s| {
-      s.set(s.at.overflow.x, OVERFLOW_HIDDEN);
-      s.set(s.at.overflow.y, OVERFLOW_HIDDEN);
+   let mut cell = cell()?;
+   dress_box(&mut cell, |s| {
+      s.set(s.at.overflow.x, CLIPS_OVERFLOW);
+      s.set(s.at.overflow.y, CLIPS_OVERFLOW);
       s.length(
          s.at.margin[0],
          gpui_px(TILE_GAP * (1.0 - head) * shelf.faded()),
       );
    });
-   Some(push_div(cell, whole))
+   Some(append_box(cell, whole))
 }
 
 fn above_card(head: f32) -> f32 {
@@ -1180,7 +1173,7 @@ unsafe fn start_card_at(row: *mut RawElement, top: f32) {
       return;
    };
    unsafe {
-      gpui::style_at(card, |s| {
+      gpui::style_behind(card, |s| {
          if s.read(s.at.position) == ABSOLUTE && s.read_solid_background().is_some() {
             s.length(s.at.inset[0], gpui_px(top));
             s.length(s.at.inset[2], gpui_px(0.0));
@@ -1191,7 +1184,7 @@ unsafe fn start_card_at(row: *mut RawElement, top: f32) {
 }
 
 unsafe extern "C" fn shown_detour(window: *mut c_void, cx: *mut c_void, folder: *const u64) -> f32 {
-   let usual = unsafe { SHOWN.wait()(window, cx, folder) };
+   let usual = unsafe { SHOWN.function()(window, cx, folder) };
    if in_charge().is_none() {
       return usual;
    }
@@ -1219,38 +1212,27 @@ pub fn wrap_home(built: *mut RawElement) {
    if !rules().is_some_and(|rules| rules.close_on_home) {
       return;
    }
-   let Some(mut holder) = v_stack(0.0) else {
+   let Some(mut holder) = pile_up(0.0) else {
       return;
    };
-   style_div(&mut holder, |s| s.set(s.at.flex.align, ALIGN_CENTER));
-   listen_home(&mut holder);
-   let mut home = unsafe { ptr::read(built) };
-   if push_any(&mut holder, &mut home) {
-      write_any(holder, built);
-   } else {
-      unsafe { ptr::write(built, home) };
+   dress_box(&mut holder, |s| s.set(s.at.flex.align, CENTERED_ITEMS));
+   watch_home(&mut holder);
+   if let Some(holder) = unsafe { gpui::moved_into(holder, built) } {
+      store_any(holder, built);
    }
 }
 
-pub fn listen_home(div: &mut RawDiv) {
+pub fn watch_home(div: &mut BareBox) {
    if rules().is_some_and(|rules| rules.close_on_home) {
-      modal::listen_mouse_down(div, ptr::null_mut(), &HOME_VTBL);
+      modal::on_mouse_press(div, ptr::null_mut(), &HOME_TABLE);
    }
 }
 
-static HOME_VTBL: ClosureTable = ClosureTable {
-   drop_in_place: keep_data as *const c_void,
-   size:          0,
-   align:         1,
-   run_once:      home_pressed as *const c_void,
-   run_again:     home_pressed as *const c_void,
-   call:          home_pressed as *const c_void,
-   extra:         ptr::null(),
-};
+static HOME_TABLE: ClosureTable = ClosureTable::zst(home_pressed as *const c_void);
 
 fn pressed(event: *mut u8, phase: u8, hit_area: *const c_void, window: *const c_void) -> bool {
    panic::catch_unwind(|| {
-      phase == modal::PHASE_CAPTURE
+      phase == modal::CAPTURING
          && modal::hovered(hit_area, window)
          && unsafe { modal::mouse_button(event.cast()) } == Some(MouseButton::Left)
    })

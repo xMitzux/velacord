@@ -31,41 +31,41 @@ use phoenix_runtime::{
    Here,
    Holding,
    Look,
-   LookError,
+   LookDenied,
+   LookOfRow,
    MemoryUse,
-   MenuTarget,
    Notice,
-   PageControl,
-   PageSpec,
-   PanelSpec,
+   PageCommand,
+   PagePlan,
+   PanelPlan,
    Picker,
    Platform,
+   PluginAction,
    PluginCommand,
    PluginTab,
-   RowLook,
-   ShortcutSpec,
-   ThemeInfo,
+   ShortcutPlan,
+   ThemeFacts,
    Tweak,
    VoiceRefusal,
-   WasmAction,
    WasmEmojiAction,
    WasmHints,
    WasmMark,
    WasmStickerAction,
-   account::FrontAccount,
+   WhereInMenu,
+   account::AccountInFront,
    discord::{
       ApiFault,
       AppConsent,
    },
    fetch::{
-      FetchError,
+      FetchTrouble,
       Request,
       Response,
    },
    store::{
       self,
       Rows,
-      StoreError,
+      StoreTrouble,
    },
 };
 use serde_json::Value;
@@ -112,9 +112,9 @@ pub struct Banner {
 }
 
 pub enum Held {
-   Row(MenuTarget, u64, String),
+   Row(WhereInMenu, u64, String),
    Button(ButtonSpot, u64, String),
-   Page(u64, Box<PageSpec>),
+   Page(u64, Box<PagePlan>),
    Look(Look),
    Tweak(Tweak),
    Hidden(String),
@@ -197,11 +197,11 @@ impl Book {
    }
 
    fn hold(&mut self, name: String, held: Held) {
-      self.let_go(&name);
+      self.release_hold(&name);
       self.held.push((name, held));
    }
 
-   fn let_go(&mut self, name: &str) {
+   fn release_hold(&mut self, name: &str) {
       self.held.retain(|(known, _)| known != name);
    }
 
@@ -209,7 +209,7 @@ impl Book {
       if on {
          self.hold(name.to_owned(), Held::Other);
       } else {
-         self.let_go(name);
+         self.release_hold(name);
       }
    }
 }
@@ -240,7 +240,7 @@ impl Refusal for Denied {
    const MISSING: Self = Self::NotOnThisPlatform;
 }
 
-impl Refusal for LookError {
+impl Refusal for LookDenied {
    const MISSING: Self = Self::NotOnThisPlatform;
 }
 
@@ -275,7 +275,7 @@ fn ask<E: Refusal>(call: &'static str, mut with: String) -> Result<(), E> {
 
 fn gone(call: &'static str, what: &dyn Debug, name: &str) {
    note(call, format!("{what:?}"));
-   book().let_go(name);
+   book().release_hold(name);
 }
 
 pub struct Client;
@@ -286,8 +286,8 @@ impl Platform for Client {
       (host.os(), host.arch())
    }
 
-   fn front_account(&self) -> FrontAccount {
-      FrontAccount::User(ME)
+   fn account_in_front(&self) -> AccountInFront {
+      AccountInFront::User(ME)
    }
 
    fn here(&self) -> Here {
@@ -305,11 +305,11 @@ impl Platform for Client {
 
    fn refresh(&self) {}
 
-   fn send(&self, request: &Request) -> Result<Response, FetchError> {
+   fn send(&self, request: &Request) -> Result<Response, FetchTrouble> {
       note("http", format!("{} {}", request.method, request.url));
       let answer = book().answer_for(&request.url);
       answer.ok_or_else(|| {
-         FetchError::Platform {
+         FetchTrouble::Platform {
             url:     request.url.clone(),
             message: "no test answers here".to_owned(),
          }
@@ -351,7 +351,7 @@ impl Platform for Client {
       if !known {
          return Err(ApiFault::Command {
             name:    name.to_owned(),
-            message: "this Discord build has no such command".to_owned(),
+            message: "Discord doesn't know this command".to_owned(),
          });
       }
       let answer = commands::answer(&mut world(), request);
@@ -363,9 +363,9 @@ impl Platform for Client {
       Ok(format!(r#"{{"ok":{answer}}}"#))
    }
 
-   fn query(&self, database: &Path, sql: &str, values: &[String]) -> Result<Rows, StoreError> {
+   fn query(&self, database: &Path, sql: &str, values: &[String]) -> Result<Rows, StoreTrouble> {
       note("query", sql.to_owned());
-      cache::write(&world(), database).map_err(|err| StoreError::Backend(Box::new(err)))?;
+      cache::write(&world(), database).map_err(|err| StoreTrouble::Backend(Box::new(err)))?;
       store::sqlite(database, sql, values)
    }
 
@@ -397,7 +397,7 @@ impl Platform for Client {
       &self,
       title: Option<&str>,
       message: Option<&str>,
-      options: &[RowLook],
+      options: &[LookOfRow],
    ) -> Result<Option<u32>, Denied> {
       ask::<Denied>("choose", format!("{title:?} {message:?} {options:?}"))?;
       Ok(book().picks.pop_front())
@@ -409,8 +409,8 @@ impl Platform for Client {
       Ok(())
    }
 
-   fn open_url(&self, url: &str) -> Result<(), Denied> {
-      ask::<Denied>("open_url", format!("{url:?}"))?;
+   fn follow_link(&self, url: &str) -> Result<(), Denied> {
+      ask::<Denied>("follow_link", format!("{url:?}"))?;
       book().opened.push(url.to_owned());
       Ok(())
    }
@@ -419,8 +419,8 @@ impl Platform for Client {
       book().memory
    }
 
-   fn insert_composer(&self, text: &str) -> Result<(), Denied> {
-      ask("insert_composer", format!("{text:?}"))
+   fn write_in_composer(&self, text: &str) -> Result<(), Denied> {
+      ask("write_in_composer", format!("{text:?}"))
    }
 
    fn put_button(
@@ -430,17 +430,14 @@ impl Platform for Client {
       id: u64,
       button: &ButtonParts,
    ) -> Result<(), Denied> {
-      ask::<Denied>(
-         "put_button",
-         format!("{plugin:?} {slot:?} {id} {button:?}"),
-      )?;
+      ask::<Denied>("put_button", format!("{plugin:?} {slot:?} {id} {button:?}"))?;
       let held = Held::Button(slot, id, button.label.clone());
       book().hold(format!("button {id}"), held);
       Ok(())
    }
 
-   fn update_button(&self, id: u64, button: &ButtonParts) {
-      note("update_button", format!("{id} {button:?}"));
+   fn refresh_button(&self, id: u64, button: &ButtonParts) {
+      note("refresh_button", format!("{id} {button:?}"));
       for (_, held) in &mut book().held {
          if let Held::Button(_, known, label) = held
             && *known == id
@@ -454,45 +451,45 @@ impl Platform for Client {
       gone("unmount", &id, &format!("button {id}"));
    }
 
-   fn set_folder_icon(&self, id: u64, folder: u64, url: &str) -> Result<(), Denied> {
-      ask("set_folder_icon", format!("{id} {folder} {url:?}"))
+   fn dress_folder(&self, id: u64, folder: u64, url: &str) -> Result<(), Denied> {
+      ask("dress_folder", format!("{id} {folder} {url:?}"))
    }
 
-   fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), Denied> {
-      ask::<Denied>("add_shortcut", format!("{id} {shortcut:?}"))?;
+   fn claim_shortcut(&self, id: u64, shortcut: ShortcutPlan) -> Result<(), Denied> {
+      ask::<Denied>("claim_shortcut", format!("{id} {shortcut:?}"))?;
       book().hold(format!("shortcut {id}"), Held::Other);
       Ok(())
    }
 
-   fn remove_shortcut(&self, id: u64) {
-      gone("remove_shortcut", &id, &format!("shortcut {id}"));
+   fn free_shortcut(&self, id: u64) {
+      gone("free_shortcut", &id, &format!("shortcut {id}"));
    }
 
-   fn user_panels(&self) -> Result<(), Denied> {
-      ask("user_panels", String::new())
+   fn panels_by_user(&self) -> Result<(), Denied> {
+      ask("panels_by_user", String::new())
    }
 
    fn profile_cards(&self) -> Result<(), Denied> {
       Ok(())
    }
 
-   fn show_user_panel(&self, id: u64, panel: Option<&PanelSpec>) {
-      note("show_user_panel", format!("{id} {panel:?}"));
+   fn put_panel_up(&self, id: u64, panel: Option<&PanelPlan>) {
+      note("put_panel_up", format!("{id} {panel:?}"));
       book().hold_while(panel.is_some(), &format!("panel {id}"));
    }
 
-   fn remove_user_panel(&self, id: u64) {
-      gone("remove_user_panel", &id, &format!("panel {id}"));
+   fn take_panel_down(&self, id: u64) {
+      gone("take_panel_down", &id, &format!("panel {id}"));
    }
 
-   fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), Denied> {
+   fn open_page(&self, id: u64, page: &PagePlan) -> Result<(), Denied> {
       ask::<Denied>("open_page", format!("{id} {page:?}"))?;
       book().hold(format!("page {id}"), Held::Page(id, Box::new(page.clone())));
       Ok(())
    }
 
-   fn update_page(&self, id: u64, page: &PageSpec) {
-      note("update_page", format!("{id} {page:?}"));
+   fn refresh_page(&self, id: u64, page: &PagePlan) {
+      note("refresh_page", format!("{id} {page:?}"));
       for (_, held) in &mut book().held {
          if let Held::Page(known, shown) = held
             && *known == id
@@ -502,36 +499,36 @@ impl Platform for Client {
       }
    }
 
-   fn page_control(&self, control: PageControl) -> Result<(), Denied> {
-      ask("page_control", format!("{control:?}"))
+   fn page_command(&self, control: PageCommand) -> Result<(), Denied> {
+      ask("page_command", format!("{control:?}"))
    }
 
-   fn close_page(&self, id: u64) {
-      gone("close_page", &id, &format!("page {id}"));
+   fn take_page_down(&self, id: u64) {
+      gone("take_page_down", &id, &format!("page {id}"));
    }
 
-   fn tab_added(&self, tab: &PluginTab) -> Result<(), Denied> {
-      ask::<Denied>("tab_added", format!("{tab:?}"))?;
+   fn plugin_tab_came(&self, tab: &PluginTab) -> Result<(), Denied> {
+      ask::<Denied>("plugin_tab_came", format!("{tab:?}"))?;
       book().hold(format!("tab {}", tab.id), Held::Other);
       Ok(())
    }
 
-   fn fill_tab(&self, tab: &PluginTab, user: u64, id: u64, page: &PageSpec) -> Result<(), Denied> {
+   fn fill_tab(&self, tab: &PluginTab, user: u64, id: u64, page: &PagePlan) -> Result<(), Denied> {
       ask("fill_tab", format!("{tab:?} {user} {id} {page:?}"))
    }
 
-   fn tab_removed(&self, tab: &PluginTab) {
-      gone("tab_removed", tab, &format!("tab {}", tab.id));
+   fn plugin_tab_left(&self, tab: &PluginTab) {
+      gone("plugin_tab_left", tab, &format!("tab {}", tab.id));
    }
 
-   fn command_added(&self, command: &PluginCommand) -> Result<(), CommandDenied> {
-      ask::<CommandDenied>("command_added", format!("{command:?}"))?;
+   fn plugin_command_came(&self, command: &PluginCommand) -> Result<(), CommandDenied> {
+      ask::<CommandDenied>("plugin_command_came", format!("{command:?}"))?;
       book().hold(format!("command {}", command.id), Held::Other);
       Ok(())
    }
 
-   fn command_removed(&self, id: u64) {
-      gone("command_removed", &id, &format!("command {id}"));
+   fn plugin_command_left(&self, id: u64) {
+      gone("plugin_command_left", &id, &format!("command {id}"));
    }
 
    fn hints_added(&self, completions: WasmHints) -> Result<(), Denied> {
@@ -549,16 +546,16 @@ impl Platform for Client {
       book().hold_while(on, &format!("picker {picker:?}"));
    }
 
-   fn double_taps(&self, on: bool) -> Result<(), Denied> {
-      ask::<Denied>("double_taps", on.to_string())?;
+   fn watch_double_taps(&self, on: bool) -> Result<(), Denied> {
+      ask::<Denied>("watch_double_taps", on.to_string())?;
       book().hold_while(on, "double taps");
       Ok(())
    }
 
-   fn action_added(&self, action: &WasmAction) -> Result<(), Denied> {
+   fn plugin_action_came(&self, action: &PluginAction) -> Result<(), Denied> {
       let label = &action.row.label;
       ask::<Denied>(
-         "action_added",
+         "plugin_action_came",
          format!(
             "{} {:?} {label:?} conditional={}",
             action.plugin, action.target, action.conditional
@@ -569,13 +566,17 @@ impl Platform for Client {
       Ok(())
    }
 
-   fn action_removed(&self, action: &WasmAction) {
-      gone("action_removed", action, &format!("action {}", action.id));
+   fn plugin_action_left(&self, action: &PluginAction) {
+      gone(
+         "plugin_action_left",
+         action,
+         &format!("action {}", action.id),
+      );
    }
 
    fn gif_row_added(&self, action: &GifRow) -> Result<(), Denied> {
       ask::<Denied>("gif_row_added", format!("{action:?}"))?;
-      book().hold(format!("gif action {}", action.id), Held::Other);
+      book().hold(format!("button on a gif: {}", action.id), Held::Other);
       Ok(())
    }
 
@@ -583,7 +584,7 @@ impl Platform for Client {
       gone(
          "gif_row_removed",
          action,
-         &format!("gif action {}", action.id),
+         &format!("button on a gif: {}", action.id),
       );
    }
 
@@ -642,12 +643,12 @@ impl Platform for Client {
       Ok(book().keep(Holding::Hidden, Held::Hidden(id.to_owned())))
    }
 
-   fn let_go(&self, holding: Holding) {
-      gone("let_go", &holding, &format!("{holding:?}"));
+   fn release_hold(&self, holding: Holding) {
+      gone("release_hold", &holding, &format!("{holding:?}"));
    }
 
-   fn set_look(&self, id: u64, look: &Look) -> Result<(), LookError> {
-      ask::<LookError>("set_look", format!("{id} {look:?}"))?;
+   fn wear_look(&self, id: u64, look: &Look) -> Result<(), LookDenied> {
+      ask::<LookDenied>("wear_look", format!("{id} {look:?}"))?;
       book().hold(format!("look {id}"), Held::Look(look.clone()));
       Ok(())
    }
@@ -656,46 +657,46 @@ impl Platform for Client {
       gone("look_dropped", &id, &format!("look {id}"));
    }
 
-   fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
-      ask::<LookError>("themes", String::new())?;
+   fn themes(&self) -> Result<Vec<ThemeFacts>, LookDenied> {
+      ask::<LookDenied>("themes", String::new())?;
       Ok(Vec::new())
    }
 
-   fn open_themes_folder(&self) -> Result<(), LookError> {
-      ask("open_themes_folder", String::new())
+   fn show_theme_folder(&self) -> Result<(), LookDenied> {
+      ask("show_theme_folder", String::new())
    }
 
-   fn font_families(&self) -> Result<Vec<String>, LookError> {
-      ask::<LookError>("font_families", String::new())?;
+   fn fonts_here(&self) -> Result<Vec<String>, LookDenied> {
+      ask::<LookDenied>("fonts_here", String::new())?;
       Ok(FONTS.map(str::to_owned).to_vec())
    }
 
-   fn import_font(&self, plugin: &str) -> Result<bool, LookError> {
-      ask::<LookError>("import_font", format!("{plugin:?}"))?;
+   fn import_font(&self, plugin: &str) -> Result<bool, LookDenied> {
+      ask::<LookDenied>("import_font", format!("{plugin:?}"))?;
       Ok(false)
    }
 
-   fn add_font(&self, _: &Path, link: &str) -> Result<String, LookError> {
-      ask::<LookError>("add_font", format!("{link:?}"))?;
+   fn add_font(&self, _: &Path, link: &str) -> Result<String, LookDenied> {
+      ask::<LookDenied>("add_font", format!("{link:?}"))?;
       Ok(link.trim().to_owned())
    }
 
-   fn set_face(&self, plugin: &str, face: Face) -> Result<(), LookError> {
+   fn set_face(&self, plugin: &str, face: Face) -> Result<(), LookDenied> {
       ask("set_face", format!("{plugin:?} {face:?}"))
    }
 
-   fn restart(&self) -> Result<(), LookError> {
+   fn restart(&self) -> Result<(), LookDenied> {
       ask("restart", String::new())
    }
 
-   fn voice_joins(&self, on: bool) -> Result<(), Denied> {
-      ask::<Denied>("voice_joins", on.to_string())?;
+   fn watch_voice_entry(&self, on: bool) -> Result<(), Denied> {
+      ask::<Denied>("watch_voice_entry", on.to_string())?;
       book().hold_while(on, "voice joins");
       Ok(())
    }
 
-   fn join_voice(&self, channel: u64) -> Result<(), VoiceRefusal> {
-      ask("join_voice", channel.to_string())
+   fn enter_voice(&self, channel: u64) -> Result<(), VoiceRefusal> {
+      ask("enter_voice", channel.to_string())
    }
 }
 
@@ -729,7 +730,7 @@ mod tests {
       book.hold("look 1".to_owned(), Held::Hidden("b".to_owned()));
       assert_eq!(book.names_held(), ["look 1"]);
       assert!(matches!(book.held().next(), Some(Held::Hidden(now)) if now == "b"));
-      book.let_go("look 1");
+      book.release_hold("look 1");
       assert!(book.names_held().is_empty());
    }
 

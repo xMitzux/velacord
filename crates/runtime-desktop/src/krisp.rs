@@ -5,6 +5,7 @@ use std::{
       OsStr,
       c_void,
    },
+   fs,
    os::unix::ffi::OsStrExt,
    path::{
       Path,
@@ -17,7 +18,7 @@ use std::{
 
 use phoenix_hook::image::{
    Image,
-   swap_words,
+   exchange_words,
 };
 
 use crate::{
@@ -27,7 +28,7 @@ use crate::{
 };
 
 type Object = *const c_void;
-type CheckFn = unsafe extern "C" fn(Object, u32, Object) -> i32;
+type CheckCall = unsafe extern "C" fn(Object, u32, Object) -> i32;
 
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
@@ -54,7 +55,7 @@ static CALLS_DONE: Flag = Flag::off();
 
 pub fn install(image: &Image<'static>) {
    let Some(app) = app_of(env::current_exe()) else {
-      return log::warn!("krisp: Discord isn't running from an app bundle, Krisp stays off");
+      return log::warn!("krisp: off, because Discord wasn't started from an app bundle");
    };
    OWN_APP.get_or_init(|| app);
    let header = image_base(image);
@@ -79,22 +80,20 @@ unsafe fn imports<'a>(header: Object) -> Option<&'a [usize]> {
 
 unsafe fn answer_for(header: Object, name: &str) {
    let Some(imports) = (unsafe { imports(header) }) else {
-      return log::warn!("krisp: {name} has no __got, its signature check stays");
+      return log::warn!("krisp: the signature check of {name} stays, it has no __got");
    };
-   let apples = address_of(SecStaticCodeCheckValidity as CheckFn);
-   let own = address_of(check as CheckFn);
+   let apples = address_of(SecStaticCodeCheckValidity as CheckCall);
+   let own = address_of(check as CheckCall);
    let places = imports
       .iter()
       .filter(|&&import| import == apples)
       .map(|import| (ptr::from_ref(import).expose_provenance(), own))
       .collect::<Vec<_>>();
    if places.is_empty() {
-      return log::warn!(
-         "krisp: {name} doesn't import SecStaticCodeCheckValidity, Krisp stays off"
-      );
+      return log::warn!("krisp: off, because {name} never asks for SecStaticCodeCheckValidity");
    }
-   match unsafe { swap_words(&places) } {
-      Ok(_) => log::info!("krisp: hooked {name}'s code signature check"),
+   match unsafe { exchange_words(&places) } {
+      Ok(_) => log::info!("krisp: following the signature check of {name}"),
       Err(err) => log::warn!("krisp: {name} {err}"),
    }
 }
@@ -124,24 +123,21 @@ unsafe extern "C" fn check(code: Object, flags: u32, requirement: Object) -> i32
    if answer != REQUIREMENT_FAILED || !is_ours() {
       return answer;
    }
-   log::info!("krisp: passing Discord's signature requirement for this bundle");
+   log::info!("krisp: this bundle meets Discord's signature rules now");
    FINE
 }
 
 unsafe fn place_of(code: Object) -> Option<PathBuf> {
    let mut url = ptr::null();
-   if code.is_null() || unsafe { SecCodeCopyPath(code, 0, &raw mut url) } != FINE || url.is_null() {
+   let mut path = [0_u8; libc::PATH_MAX as usize];
+   let room = path.len().cast_signed();
+   let known = !code.is_null() && unsafe { SecCodeCopyPath(code, 0, &raw mut url) } == FINE;
+   if !known || url.is_null() {
       return None;
    }
-   let mut path = [0_u8; libc::PATH_MAX as usize];
-   let written = unsafe {
-      let written =
-         CFURLGetFileSystemRepresentation(url, 1, path.as_mut_ptr(), path.len().cast_signed());
-      CFRelease(url);
-      written != 0
-   };
-   let path = CStr::from_bytes_until_nul(&path).ok().filter(|_| written)?;
-   Path::new(OsStr::from_bytes(path.to_bytes()))
-      .canonicalize()
-      .ok()
+   let written = unsafe { CFURLGetFileSystemRepresentation(url, 1, path.as_mut_ptr(), room) };
+   unsafe { CFRelease(url) };
+   let path = CStr::from_bytes_until_nul(&path).ok()?;
+   let path = (written != 0).then(|| OsStr::from_bytes(path.to_bytes()))?;
+   fs::canonicalize(path).ok()
 }

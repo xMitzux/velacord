@@ -1,21 +1,22 @@
-use velacord_sdk::ToJson as _;
+use velacord_sdk::{
+   Hold,
+   ToJson as _,
+   stay,
+};
 mod blocklist;
-
-use std::cell::RefCell;
 
 use blocklist::Blocklist;
 use velacord_sdk::{
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
@@ -33,45 +34,33 @@ enum Hook {
    History,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "blockedWords",
-      title = "Blocked words",
-      about = "One word or phrase per line. Commas separate them too, except when they are regular expressions",
-      usual = "",
-      lines
-   )]
-   blocked_words:        String,
-   #[option(
-      key = "useRegex",
-      title = "Treat entries as regular expressions",
-      about = "Each line is one pattern and matches anywhere in a message, also inside words",
-      usual = false
-   )]
-   use_regex:            bool,
-   #[option(key = "caseSensitive", title = "Case sensitive", usual = false)]
-   case_sensitive:       bool,
-   #[option(key = "checkEmbeds", title = "Also check embeds", usual = true)]
-   check_embeds:         bool,
-   #[option(
-      key = "notifyInvalidRegex",
-      title = "Warn on invalid regular expressions",
-      about = "Tells you when a pattern has a mistake and is skipped",
-      usual = true
-   )]
-   notify_invalid_regex: bool,
+velacord_sdk::options! {
+   blocked_words = lines,
+      "Blocked words",
+      "One word or phrase per line. Commas separate them too, except when they are regular expressions";
+
+   use_regex = switch(off),
+      "Read what you enter as regular expressions",
+      "Each line is one pattern and matches anywhere in a message, also inside words";
+
+   case_sensitive = switch(off),
+      "Case sensitive";
+
+   check_embeds = switch(on),
+      "Look into embeds too";
+
+   notify_invalid_regex = switch(on),
+      "Tell me if a regular expression is broken",
+      "Tells you when a pattern has a mistake and is skipped";
 }
 
 #[derive(Default)]
 struct State {
-   blocklist:     Blocklist,
-   subscriptions: Vec<Listener>,
-   interceptor:   Option<rest::Watch>,
+   blocklist: Blocklist,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 struct Window {
@@ -203,18 +192,12 @@ struct BlockKeywords;
 impl Plugin for BlockKeywords {
    async fn start() -> Result<(), String> {
       let everywhere = Only::ALL;
-      let subscriptions = vec![
-         events::listen_first(Hook::Live, Event::MessageCreate, everywhere)?,
-         events::listen_first(Hook::Live, Event::MessageUpdate, everywhere)?,
-      ];
-      let interceptor = rest::hold_answers(
+      events::listen_first(Hook::Live, Event::MessageCreate, everywhere).hold()?;
+      events::listen_first(Hook::Live, Event::MessageUpdate, everywhere).hold()?;
+      stay(rest::hold_answers(
          Hook::History,
          &Route::to(Endpoint::Messages).only(Method::Get),
-      );
-      STATE.with_borrow_mut(|state| {
-         state.subscriptions = subscriptions;
-         state.interceptor = Some(interceptor);
-      });
+      ));
       apply(&Options::load());
       Ok(())
    }

@@ -1,62 +1,35 @@
-mod cache;
-mod clock;
-
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    app,
+   clock,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
-};
-
-use crate::{
-   cache::{
-      cell_text,
-      first_row,
-   },
-   clock::{
-      date,
-      span,
-   },
+   past,
 };
 
 const MUTED: u32 = 0xFF94_9BA4;
-const FRESH_MS: u64 = 10 * 60_000;
+const FRESH_FOR: u64 = 10 * 60_000;
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "joined",
-      title = "When you joined",
-      about = "Show how long ago you joined the server",
-      usual = true
-   )]
-   joined:   bool,
-   #[option(
-      key = "boosts",
-      title = "Boost level",
-      about = "Show the server's boost level and boost count",
-      usual = true
-   )]
-   boosts:   bool,
-   #[option(
-      key = "nickname",
-      title = "Your nickname there",
-      about = "Show the nickname you use in that server",
-      usual = false
-   )]
-   nickname: bool,
+velacord_sdk::options! {
+   joined = switch(on),
+      "When you joined",
+      "Show how long ago you joined the server";
+
+   boosts = switch(on),
+      "Boost level",
+      "Show the server's boost level and boost count";
+
+   nickname = switch(off),
+      "Your nickname there",
+      "Show the nickname you use in that server";
 }
 
 #[derive(Clone)]
@@ -65,11 +38,11 @@ struct Details {
    at:   u64,
 }
 
-thread_local! {
-   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static KNOWN: RefCell<HashMap<u64, Details>> = RefCell::new(HashMap::new());
-   static LOOKING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+velacord_sdk::memory! {
+   DECORATOR: Option<Marker>;
+   OPTIONS: Option<Options>;
+   KNOWN: HashMap<u64, Details>;
+   LOOKING: HashSet<u64>;
 }
 
 fn options() -> Options {
@@ -78,33 +51,28 @@ fn options() -> Options {
 
 async fn details(guild: u64) -> Option<String> {
    let options = options();
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.joined_at_ms'), \
+   let row = past::first("SELECT json_extract(CAST(v AS TEXT), '$.joined_at_ms'), \
        json_extract(CAST(v AS TEXT), '$.properties.premium_tier'), \
-       json_extract(CAST(v AS TEXT), '$.properties.premium_subscription_count') FROM guilds WHERE k = ? LIMIT 1",
-      vec![format!("{guild:020}")],
-   )
+       json_extract(CAST(v AS TEXT), '$.properties.premium_subscription_count') FROM guilds WHERE k = ? LIMIT 1", vec![format!("{guild:020}")])
    .await;
    let mut parts = Vec::new();
    if options.joined
-      && let Some(joined) = cell_text(row.first())
-         .and_then(|at| at.parse::<u64>().ok())
-         .filter(|at| *at > 0)
+      && let Some(joined) = row.number::<u64>(0).filter(|at| *at > 0)
    {
       let gone = app::clock().saturating_sub(joined);
       if gone < 86_400_000 {
          parts.push("Joined today".to_owned());
       } else {
-         parts.push(format!("Joined {} ago ({})", span(gone), date(joined)));
+         parts.push(format!(
+            "Joined {} ago ({})",
+            clock::words(gone),
+            clock::long_date(joined)
+         ));
       }
    }
    if options.boosts {
-      let tier = cell_text(row.get(1))
-         .and_then(|tier| tier.parse::<u64>().ok())
-         .unwrap_or(0);
-      let count = cell_text(row.get(2))
-         .and_then(|count| count.parse::<u64>().ok())
-         .unwrap_or(0);
+      let tier = row.number::<u64>(1).unwrap_or(0);
+      let count = row.number::<u64>(2).unwrap_or(0);
       match (tier, count) {
          (0, 0) => {},
          (0, count) => parts.push(format!("{count} boosts")),
@@ -114,12 +82,12 @@ async fn details(guild: u64) -> Option<String> {
    if options.nickname
       && let Some(me) = app::me()
    {
-      let row = first_row(
+      let row = past::first(
          "SELECT json_extract(CAST(v AS TEXT), '$.nick') FROM members WHERE k = ? LIMIT 1",
          vec![format!("{guild:020}:{me:020}")],
       )
       .await;
-      if let Some(nick) = cell_text(row.first()) {
+      if let Some(nick) = row.text(0) {
          parts.push(format!("You are {nick} here"));
       }
    }
@@ -148,19 +116,12 @@ impl Plugin for ServerTooltipDetails {
       let known = KNOWN.with_borrow(|known| known.get(&id).cloned());
       let stale = known
          .as_ref()
-         .is_none_or(|known| app::clock().saturating_sub(known.at) > FRESH_MS);
+         .is_none_or(|known| app::clock().saturating_sub(known.at) > FRESH_FOR);
       if stale && LOOKING.with_borrow_mut(|looking| looking.insert(id)) {
          app::later(0u32, id);
       }
       let line = known?.line?;
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    line,
-            color:   Some(MUTED),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(line, MUTED))
    }
 
    async fn later(_tag: u32, id: u64) {

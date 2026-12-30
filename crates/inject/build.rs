@@ -31,7 +31,7 @@ fn main() {
    if target.each_ref().map(Option::as_deref) == [Some("windows"), Some("gnu")] {
       println!("cargo:rustc-link-arg-bins=-Wl,--no-insert-timestamp");
    }
-   winres::Details::program("velacord.exe", "Velacord launcher for Discord Phoenix")
+   winres::Details::program("velacord.exe", "Starts Discord Phoenix with Velacord")
       .manifest(&manifest())
       .icon(include_bytes!("velacord.ico"))
       .embed();

@@ -1,55 +1,40 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Tree,
    Trouble,
    Verdict,
    app,
+   coding,
+   events,
    events::{
-      self,
       Heard,
-      Listener,
       Only,
    },
+   options,
    options::{
-      self,
-      Choice,
-      Control,
       OptionRow,
-      Switch,
       Value,
    },
-   rest::{
-      self,
-      Method,
-   },
+   proto::Proto,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
+      Fixed,
+      Fixture,
       Keys,
       Shown,
       Slot,
    },
+   status,
    status::{
-      TRIES,
-      change,
-      custom_in,
-      decode_base64,
-      encode_base64,
-      fields,
-      number_of,
-      retry_after,
-      status_in,
+      Custom,
+      Outcome,
    },
    store,
+   view,
    view::{
-      self,
       Align,
       Badge,
       Button,
@@ -63,8 +48,8 @@ use velacord_sdk::{
       Stack,
       Words,
    },
+   wire,
    wire::{
-      self,
       Op,
       State,
    },
@@ -73,19 +58,18 @@ use velacord_sdk::{
 const STATUS: &str = "status";
 const CLEAR_ACTIVITIES: &str = "clearActivities";
 const SHORTCUT: &str = "shortcut";
-const SHOW_BUTTON: &str = "showButton";
+const PLACE_BUTTON: &str = "showButton";
 const SHOW_TOAST: &str = "showToastOnToggle";
-const OPEN_MENU: &str = "openMenu";
+const BRING_MENU: &str = "openMenu";
 const TOGGLE_NOW: &str = "toggleNow";
 const DEFAULT_SHORTCUT: &str = "Ctrl+F10";
-const SETTINGS_PATH: &str = "/users/@me/settings-proto/1";
 const PREVIOUS_KEY: &str = "realStatus";
 const TEXT_KEY: &str = "realCustomStatus";
 const GREEN: u32 = 0x23_A55A;
 const GREY: u32 = 0x80_848E;
 const STATUSES: [(&str, &str); 4] = [
    ("invisible", "Invisible / Offline"),
-   ("dnd", "Do Not Disturb (red)"),
+   ("dnd", "Red, for do not disturb"),
    ("idle", "Idle (yellow moon)"),
    ("online", "Online (green dot)"),
 ];
@@ -104,100 +88,54 @@ enum Hook {
    SettingsUpdate,
 }
 
-struct PanelButton {
-   node:     Node,
-   _mounted: Shown,
-}
-
 struct Menu {
    _mounted: Shown,
    pill:     Node,
    confirm:  Node,
 }
 
-thread_local! {
-   static ACTIVE: Cell<bool> = const { Cell::new(false) };
-   static HOOK: RefCell<Option<wire::Watch>> = const { RefCell::new(None) };
-   static SETTINGS_HOOK: RefCell<Option<Listener>> = const { RefCell::new(None) };
-   static BUTTON: RefCell<Option<PanelButton>> = const { RefCell::new(None) };
-   static KEYS: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
-   static PICKED: RefCell<Option<String>> = const { RefCell::new(None) };
-   static CLEAR: Cell<Option<bool>> = const { Cell::new(None) };
-}
-
-async fn current_settings() -> Option<String> {
-   let response = rest::get(SETTINGS_PATH.to_owned()).await.ok()?;
-   if !(200..300).contains(&response.status) {
-      app::warn(&format!("reading status HTTP {}", response.status));
-      return None;
-   }
-   response.body.tree()?.text("settings")
-}
-
-async fn current_status() -> Option<String> {
-   Some(status_in(&current_settings().await?)?.unwrap_or_else(|| "online".to_owned()))
+velacord_sdk::memory! {
+   ACTIVE: Cell<bool>;
+   static BUTTON: Fixture = Fixture::new(Slot::AccountActions, Hook::Button as u32);
+   KEYS: Option<Shown>;
+   MENU: Option<Menu>;
+   PICKED: Option<String>;
+   CLEAR: Cell<Option<bool>>;
 }
 
 fn kept_text() -> Option<Vec<u8>> {
-   let text = store::load::<Tree>(TEXT_KEY).and_then(|value| value.as_text())?;
-   let custom = decode_base64(&text)?;
-   let ends_at = number_of(&fields(&custom)?, 4).unwrap_or(0);
+   let custom = coding::from_base64(&store::load::<String>(TEXT_KEY)?)?;
+   let ends_at = Proto::read(&custom)?.number(4).unwrap_or(0);
    (ends_at == 0 || ends_at > app::clock()).then_some(custom)
 }
 
-fn text_change(settings: &str, hide: bool) -> Option<Option<Vec<u8>>> {
-   let current = custom_in(settings)?;
-   if hide {
-      if !current.is_empty()
-         && let Err(err) = store::write(TEXT_KEY, &format!("\"{}\"", encode_base64(&current)))
-      {
-         app::warn(&format!("saving the custom status failed: {}", err.name()));
-         return None;
-      }
-      return Some(Some(Vec::new()));
+fn text_change(settings: &str, hide: bool) -> Custom {
+   let Some(current) = status::custom_of(settings) else {
+      return Custom::Stop;
+   };
+   if !hide {
+      let kept = kept_text().filter(|_| current.is_empty());
+      return kept.map_or(Custom::Keep, Custom::Put);
    }
-   Some(kept_text().filter(|_| current.is_empty()))
+   if !current.is_empty() && !store::keep(TEXT_KEY, &coding::base64(&current)) {
+      return Custom::Stop;
+   }
+   Custom::Put(Vec::new())
 }
 
-async fn set_status(status: &str, active: bool) -> bool {
-   let account = app::me();
-   for _ in 0..TRIES {
-      let hide = active && status != "invisible" && clear_activities();
-      let body = current_settings().await.and_then(|settings| {
-         let text = text_change(&settings, hide)?;
-         change(&settings, status, text.as_deref(), app::clock())
-      });
-      let Some(body) = body else {
-         app::warn("the current settings could not be read, status left alone");
-         return false;
-      };
-      if ACTIVE.get() != active || app::me() != account {
-         return false;
-      }
-      let result = rest::send(Method::Patch, SETTINGS_PATH.to_owned(), Some(body)).await;
-      match result {
-         Ok(response) if (200..300).contains(&response.status) => {
-            if !hide {
-               store::forget(TEXT_KEY);
-            }
-            return true;
-         },
-         Ok(response) if response.status == 429 => {
-            app::sleep(retry_after(&response.body.text())).await
-         },
-         Ok(response) => {
-            app::warn(&format!("setting status HTTP {}", response.status));
-            return false;
-         },
-         Err(err) => {
-            app::warn(&format!("setting status {err:?}"));
-            return false;
-         },
-      }
+async fn use_status(status: &str, active: bool) -> bool {
+   let hide = active && status != "invisible" && clear_activities();
+   let outcome = status::set(
+      status,
+      |settings| text_change(settings, hide),
+      |_| ACTIVE.get() == active,
+   )
+   .await;
+   let is_set = outcome == Outcome::Set;
+   if is_set && !hide {
+      store::forget(TEXT_KEY);
    }
-   app::warn("setting status: Discord kept asking to wait");
-   false
+   is_set
 }
 
 fn previous() -> Option<String> {
@@ -209,19 +147,19 @@ fn previous() -> Option<String> {
 async fn sync_status() {
    if ACTIVE.get() {
       if previous().is_none() {
-         let Some(real) = current_status().await else {
+         let Some(real) = status::current().await else {
             screen::toast("FakePresence: could not read your status, try again");
             return;
          };
          if let Err(err) = store::write(PREVIOUS_KEY, &format!("\"{real}\"")) {
-            app::warn(&format!("saving status failed: {}", err.name()));
+            app::warn(&format!("the status can't be saved: {}", err.name()));
          }
       }
-      if !set_status(&status(), true).await && ACTIVE.get() {
+      if !use_status(&status(), true).await && ACTIVE.get() {
          screen::toast("FakePresence: Discord did not accept the status, try again");
       }
    } else if let Some(real) = previous() {
-      if set_status(&real, false).await {
+      if use_status(&real, false).await {
          store::forget(PREVIOUS_KEY);
       } else if !ACTIVE.get() {
          screen::toast("FakePresence: could not set your real status back, try again");
@@ -229,81 +167,65 @@ async fn sync_status() {
    }
 }
 
-fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Switch(Switch {
-         on:    default,
-         holds: None,
-      }),
-   }
-}
-
-fn option(value: &str, label: &str) -> options::Offer {
-   options::Offer {
-      value: value.to_owned(),
-      label: label.to_owned(),
-   }
-}
-
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:     STATUS.to_owned(),
-         title:   "Fake status".to_owned(),
-         about:   Some("Which status to broadcast while fake presence is on".to_owned()),
-         control: Control::Choice(Choice {
-            offers: vec![
-               option("invisible", "Invisible / Offline"),
-               option("dnd", "Do Not Disturb (red)"),
-               option("idle", "Idle (yellow)"),
-               option("online", "Online (green)"),
-            ],
-            usual:  "invisible".to_owned(),
-         }),
-      },
-      switch(
-         CLEAR_ACTIVITIES,
-         "Clear activities",
-         "Also clear all activities (game / Spotify / custom status) while fake is on",
+      OptionRow::one_of(
+         [
+            STATUS,
+            "Fake status",
+            "Which status to broadcast while fake presence is on",
+         ],
+         "invisible",
+         &[
+            ["invisible", "Invisible / Offline"],
+            ["dnd", "Red, for do not disturb"],
+            ["idle", "Idle (yellow)"],
+            ["online", "Online (green)"],
+         ],
+      ),
+      OptionRow::switch(
+         [
+            CLEAR_ACTIVITIES,
+            "Clear activities",
+            "Also clear all activities (game / Spotify / custom status) while fake is on",
+         ],
          true,
       ),
-      OptionRow {
-         key:     SHORTCUT.to_owned(),
-         title:   "Toggle hotkey".to_owned(),
-         about:   Some(
+      OptionRow::line(
+         [
+            SHORTCUT,
+            "Toggle hotkey",
             "Press this key combination anywhere in Discord to turn fake presence on or off, like \
-             Ctrl+F10. It needs Ctrl or Alt. Leave empty to turn it off."
-               .to_owned(),
-         ),
-         control: Control::Line(DEFAULT_SHORTCUT.to_owned()),
-      },
-      switch(
-         SHOW_BUTTON,
-         "Show indicator",
-         "Show a fake presence button next to your mic that lights up while active",
+             Ctrl+F10. It needs Ctrl or Alt. Leave empty to turn it off.",
+         ],
+         DEFAULT_SHORTCUT,
+      ),
+      OptionRow::switch(
+         [
+            PLACE_BUTTON,
+            "Show indicator",
+            "Show a fake presence button next to your mic that lights up while active",
+         ],
          true,
       ),
-      switch(
-         SHOW_TOAST,
-         "Show toast on toggle",
-         "Show a toast notification when toggled on/off",
+      OptionRow::switch(
+         [
+            SHOW_TOAST,
+            "Show toast on toggle",
+            "Show a toast notification when toggled on/off",
+         ],
          true,
       ),
-      OptionRow {
-         key:     OPEN_MENU.to_owned(),
-         title:   "Open Fake Presence menu".to_owned(),
-         about:   Some("Pick the fake status and turn it on".to_owned()),
-         control: Control::Button(None),
-      },
-      OptionRow {
-         key:     TOGGLE_NOW.to_owned(),
-         title:   "Toggle Fake Presence (skip menu)".to_owned(),
-         about:   Some("Turn fake presence on or off right away".to_owned()),
-         control: Control::Button(None),
-      },
+      OptionRow::button([
+         BRING_MENU,
+         "Open Fake Presence menu",
+         "Pick the fake status and turn it on",
+      ]),
+      OptionRow::button([
+         TOGGLE_NOW,
+         "Toggle Fake Presence (skip menu)",
+         "Turn fake presence on or off right away",
+      ]),
    ]);
 }
 
@@ -335,54 +257,17 @@ fn shortcut_text() -> String {
    }
 }
 
-fn parse_shortcut(text: &str) -> Option<Keys> {
-   let mut shortcut = Keys {
-      key:   String::new(),
-      ctrl:  false,
-      shift: false,
-      alt:   false,
-   };
-   for part in text
-      .split('+')
-      .map(str::trim)
-      .filter(|part| !part.is_empty())
-   {
-      match part.to_ascii_lowercase().as_str() {
-         "ctrl" | "control" => shortcut.ctrl = true,
-         "shift" => shortcut.shift = true,
-         "alt" => shortcut.alt = true,
-         key if shortcut.key.is_empty() => shortcut.key = key.to_owned(),
-         _ => return None,
-      }
-   }
-   (!shortcut.key.is_empty() && (shortcut.ctrl || shortcut.alt)).then_some(shortcut)
-}
-
 fn bind_shortcut(announce: bool) {
-   KEYS.set(None);
    let text = shortcut_text();
-   if text.trim().is_empty() {
-      if announce {
-         screen::toast("Fake presence hotkey is off");
-      }
-      return;
-   }
-   let Some(shortcut) = parse_shortcut(&text) else {
-      screen::toast("That hotkey does not work. Use Ctrl or Alt plus a key, like Ctrl+F10");
-      return;
-   };
-   match screen::shortcut(Hook::Shortcut, &shortcut) {
-      Ok(held) => {
-         KEYS.set(Some(held));
-         if announce {
-            screen::toast(&format!("Fake presence hotkey is now {}", text.trim()));
-         }
-      },
-      Err(err) => {
-         app::note(&format!("no shortcut: {}", err.name()));
-         screen::toast("Could not set that hotkey. Try another key");
-      },
-   }
+   screen::bind(&KEYS, &text, Keys::needs_two_hands, |keys| {
+      screen::shortcut(Hook::Shortcut, keys)
+   })
+   .tell(
+      "fake presence hotkey",
+      &text,
+      "Use Ctrl or Alt plus a key, like Ctrl+F10",
+      announce,
+   );
 }
 
 fn status_icon(on: bool) -> String {
@@ -394,46 +279,22 @@ fn status_icon(on: bool) -> String {
 }
 
 fn look(on: bool) -> Part {
-   Part::Button(Button {
-      label:    if on {
-         format!("FAKE {}", status().to_uppercase())
-      } else {
-         "Fake presence: off".to_owned()
-      },
-      icon:     Some(Icon::Drawn(status_icon(on))),
-      look:     ButtonLook::Symbol,
-      active:   on,
-      disabled: false,
-   })
+   Part::from(
+      Button::new(
+         if on {
+            format!("FAKE {}", status().to_uppercase())
+         } else {
+            "Fake presence: off".to_owned()
+         },
+         ButtonLook::Symbol,
+      )
+      .drawn(status_icon(on))
+      .lit(on),
+   )
 }
 
 fn redraw() {
-   BUTTON.with_borrow(|button| {
-      if let Some(button) = button {
-         let _ = button.node.change(&look(ACTIVE.get()));
-      }
-   });
-}
-
-fn show_button(on: bool) {
-   if !on {
-      BUTTON.set(None);
-      return;
-   }
-   if BUTTON.with_borrow(Option::is_some) {
-      return;
-   }
-   let made = Node::new(Hook::Button.into(), &look(ACTIVE.get()))
-      .and_then(|node| Ok((screen::place(Slot::AccountActions, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         BUTTON.set(Some(PanelButton {
-            node,
-            _mounted: mounted,
-         }));
-      },
-      Err(err) => app::note(&format!("no account button: {}", err.name())),
-   }
+   BUTTON.draw(|| look(ACTIVE.get()));
 }
 
 fn toggle() {
@@ -486,17 +347,14 @@ fn pill_badge(on: bool) -> Badge {
 }
 
 fn confirm_look(active: bool) -> Part {
-   Part::Button(Button {
-      label:    if active { "Deactivate" } else { "Activate" }.to_owned(),
-      icon:     None,
-      look:     if active {
+   Part::from(Button::new(
+      if active { "Deactivate" } else { "Activate" }.to_owned(),
+      if active {
          ButtonLook::Danger
       } else {
          ButtonLook::Main
       },
-      active:   false,
-      disabled: false,
-   })
+   ))
 }
 
 fn refresh_menu() {
@@ -509,15 +367,14 @@ fn refresh_menu() {
 }
 
 fn stack(tag: u32, vertical: bool, gap: Gap) -> Option<Node> {
-   let stack = Stack {
+   let stack = Stack::new(
       gap,
-      align: if vertical {
+      if vertical {
          Align::Stretch
       } else {
          Align::Middle
       },
-      wraps: false,
-   };
+   );
    built(
       "layout",
       Node::new(
@@ -541,7 +398,7 @@ fn built<T>(part: &str, made: Result<T, Trouble>) -> Option<T> {
    }
 }
 
-fn open_menu() {
+fn bring_menu() {
    MENU.set(None);
    let opened = (|| {
       let root = stack(Hook::MenuRoot.into(), true, Gap::Medium)?;
@@ -552,14 +409,7 @@ fn open_menu() {
       let top = stack(0, false, Gap::Small)?;
       top.put(&pill, None);
       root.put(&top, None);
-      if let Ok(label) = Node::new(
-         0,
-         &Part::Words(Words {
-            text:      "Status".to_owned(),
-            lettering: Lettering::Label,
-            color:     None,
-         }),
-      ) {
+      if let Ok(label) = Node::new(0, &Part::from(Words::new("Status", Lettering::Label))) {
          root.put(&label, None);
       }
       let picked = status();
@@ -592,13 +442,7 @@ fn open_menu() {
       let footer = stack(0, false, Gap::Small)?;
       if let Ok(close) = Node::new(
          Hook::MenuClose.into(),
-         &Part::Button(Button {
-            label:    "Close".to_owned(),
-            icon:     None,
-            look:     ButtonLook::Second,
-            active:   false,
-            disabled: false,
-         }),
+         &Part::from(Button::new("Close", ButtonLook::Second)),
       ) {
          footer.put(&close, None);
       }
@@ -635,7 +479,7 @@ fn shortcut_pressed() {
    if ACTIVE.get() {
       toggle();
    } else {
-      open_menu();
+      bring_menu();
    }
 }
 
@@ -679,15 +523,12 @@ struct FakePresence;
 )]
 impl Plugin for FakePresence {
    async fn start() -> Result<(), String> {
-      define_settings();
-      let hook = wire::follow(Hook::PresenceSend, Op::Presence)?;
-      HOOK.set(Some(hook));
+      set_up_settings();
+      wire::follow(Hook::PresenceSend, Op::Presence).hold()?;
       let all = Only::ALL;
-      match events::listen_first(Hook::SettingsUpdate, "USER_SETTINGS_PROTO_UPDATE", all) {
-         Ok(subscription) => SETTINGS_HOOK.set(Some(subscription)),
-         Err(err) => app::note(&format!("settings updates not tracked: {err:?}")),
-      }
-      show_button(flag(SHOW_BUTTON, true));
+      events::listen_first(Hook::SettingsUpdate, "USER_SETTINGS_PROTO_UPDATE", all)
+         .offer("settings updates not tracked");
+      BUTTON.show(flag(PLACE_BUTTON, true), || look(ACTIVE.get()));
       bind_shortcut(false);
       if previous().is_some() {
          app::later(Hook::Sync, 0);
@@ -701,8 +542,7 @@ impl Plugin for FakePresence {
       }
       let incoming = payload
          .text("settings/proto")
-         .and_then(|proto| status_in(&proto))
-         .flatten();
+         .and_then(|settings| status::of(&settings));
       if incoming.as_deref() == Some(status().as_str()) {
          false
       } else {
@@ -756,7 +596,7 @@ impl Plugin for FakePresence {
 
    async fn pressed(key: String) {
       match key.as_str() {
-         OPEN_MENU => open_menu(),
+         BRING_MENU => bring_menu(),
          TOGGLE_NOW => toggle(),
          _ => {},
       }
@@ -764,7 +604,7 @@ impl Plugin for FakePresence {
 
    async fn changed(key: String, _value: Value) {
       match key.as_str() {
-         SHOW_BUTTON => show_button(flag(SHOW_BUTTON, true)),
+         PLACE_BUTTON => BUTTON.show(flag(PLACE_BUTTON, true), || look(ACTIVE.get())),
          SHORTCUT => bind_shortcut(true),
          STATUS => {
             PICKED.set(None);

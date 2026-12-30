@@ -9,13 +9,11 @@ use std::{
 };
 
 use crate::{
-   BadLink,
    Error,
-   NotAPlugin,
-   RowLook,
+   LookOfRow,
+   Refusal,
    State,
-   atomic_file,
-   component_reach,
+   choices,
    fetch,
    installer::{
       self,
@@ -24,14 +22,18 @@ use crate::{
       Link,
    },
    io_error,
-   manage::plugins_changed,
+   manage::plugin_list_changed,
    needs_restart,
    permissions::Permissions,
    platform,
    plugin,
+   reach_of_component,
    repos,
    seal,
-   shared::held,
+   shared::{
+      held,
+      until,
+   },
    state,
    update,
    wasm::{
@@ -39,6 +41,7 @@ use crate::{
       Host,
       WasmError,
    },
+   whole_file,
 };
 
 pub fn install(link: &str) -> Result<Installed, Error> {
@@ -47,21 +50,8 @@ pub fn install(link: &str) -> Result<Installed, Error> {
    add(name, code, &url, None)
 }
 
-pub fn install_file(file: &str, code: Vec<u8>) -> Result<Installed, Error> {
-   let name = installer::name_of(file, &[file], None).map_err(|error| {
-      match error {
-         Error::Link {
-            url,
-            problem: BadLink::Unusable,
-         } => {
-            Error::NotAPlugin {
-               name:    url,
-               problem: NotAPlugin::OtherFile,
-            }
-         },
-         other => other,
-      }
-   })?;
+pub fn add_from_file(file: &str, code: Vec<u8>) -> Result<Installed, Error> {
+   let name = installer::label_for(&[file], None).ok_or_else(|| Refusal::OtherFile.of(file))?;
    add(name, code, file, None)
 }
 
@@ -73,7 +63,7 @@ pub(crate) fn add(
 ) -> Result<Installed, Error> {
    installer::check(&name, &code)?;
    let from = repo.map_or_else(|| origin.to_owned(), repos::label);
-   agreed(&name, &from, &component_reach(&name, &code)?)?;
+   agreed(&name, &from, &reach_of_component(&name, &code)?)?;
    add_verified(name, code, repo)
 }
 
@@ -99,7 +89,10 @@ fn agreed(name: &str, from: &str, asked: &Permissions) -> Result<(), Error> {
       "Install it only if you trust where it comes from.",
    ]
    .join("\n\n");
-   let answers = [RowLook::new("Install", true), RowLook::new("Cancel", false)];
+   let answers = [
+      LookOfRow::new("Install", true),
+      LookOfRow::new("Cancel", false),
+   ];
    let title = format!("Install {name}?");
    let picked = platform().map(|platform| platform.choose(Some(&title), Some(&message), &answers));
    log::info!(
@@ -116,10 +109,8 @@ fn agreed(name: &str, from: &str, asked: &Permissions) -> Result<(), Error> {
 }
 
 fn site_of(address: &str) -> &str {
-   let Some((_, rest)) = address.split_once("://") else {
-      return address;
-   };
-   &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())]
+   let link = address.split_once("://");
+   link.map_or(address, |(_, rest)| until(rest, &['/', '?', '#']))
 }
 
 pub(crate) fn add_verified(
@@ -128,8 +119,8 @@ pub(crate) fn add_verified(
    repo: Option<&str>,
 ) -> Result<Installed, Error> {
    let before = plugin(&name);
-   let version = wasm::version_of(&seal::open(code.clone()));
-   save_wasm(&name, code)?;
+   let version = wasm::version_in(&seal::open(code.clone()));
+   store_code(&name, code)?;
    repos::record(&name, repo);
    needs_restart(&name);
    let replaced = Exchanged::of(before.as_ref(), version);
@@ -151,23 +142,21 @@ fn components() -> Result<&'static Host, Error> {
    wasm::host().ok_or(Error::Wasm(WasmError::NotStarted))
 }
 
-pub fn save_wasm(name: &str, code: Vec<u8>) -> Result<(), Error> {
+pub fn store_code(name: &str, code: Vec<u8>) -> Result<(), Error> {
    put_wasm(&file_lock(), name, code)
 }
 
 pub(crate) fn put_wasm(_: &FileLock, name: &str, code: Vec<u8>) -> Result<(), Error> {
    let (state, host) = (running()?, components()?);
-   let folder = state.plugins_dir();
-   let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
-   let checked = host
-      .check(name, &seal::open(code.clone()), &choices)
-      .map_err(Error::Wasm)?;
+   let folder = state.folder_for_plugins();
+   let choices = wasm::choices(&state.file_of_choices(), name)?;
+   let checked = host.check(name, &seal::open(code.clone()), &choices)?;
 
    let file = folder.join(format!("{name}.wasm"));
-   atomic_file::replace(&file, &code).map_err(io_error(&file))?;
-   host.load_checked(name, choices, checked, state.storage_path(name));
-   plugins_changed();
-   update::discard_staged(&state.home, name)
+   whole_file::replace(&file, &code).map_err(io_error(&file))?;
+   host.load_after_check(name, choices, checked, state.file_in_storage(name));
+   plugin_list_changed();
+   update::drop_ready(&state.home, name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,17 +167,16 @@ pub enum Uninstalled {
 
 pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
    needs_restart(name);
-   let done = remove(name);
-   plugins_changed();
+   let done = remove(&file_lock(), name);
+   plugin_list_changed();
    done
 }
 
-fn remove(name: &str) -> Result<Uninstalled, Error> {
-   let _busy = file_lock();
+fn remove(_: &FileLock, name: &str) -> Result<Uninstalled, Error> {
    let state = running()?;
-   update::discard_staged(&state.home, name)?;
+   update::drop_ready(&state.home, name)?;
 
-   let folder = state.plugins_dir();
+   let folder = state.folder_for_plugins();
    let gone = |file: &Path| -> Result<(), Error> {
       let removed: io::Result<()> = fs::remove_file(file);
       removed.map_err(io_error(file))?;
@@ -200,11 +188,11 @@ fn remove(name: &str) -> Result<Uninstalled, Error> {
    gone(&folder.join(format!("{name}.wasm")))?;
    host.unload(name);
    let Some(shipped) = host.bundled(name) else {
+      choices::forget_switch(&state.file_of_choices(), name)?;
       return Ok(Uninstalled::Removed);
    };
-   let restored = wasm::choices(&state.choices_path(), name)
-      .and_then(|choices| host.load(name, choices, shipped.to_vec()));
-   restored.map_err(Error::Wasm)?;
+   let choices = wasm::choices(&state.file_of_choices(), name)?;
+   host.load(name, choices, shipped.to_vec())?;
    Ok(Uninstalled::BackToBundled)
 }
 
@@ -215,7 +203,7 @@ mod tests {
    #[test]
    fn only_a_component_gets_as_far_as_the_question() {
       let added = add("probe".to_owned(), b"let a;".to_vec(), "probe.js", None);
-      assert!(matches!(added, Err(Error::NotAPlugin { name, .. }) if name == "probe"));
+      assert!(matches!(added, Err(Error::Refused { what, .. }) if what == "probe"));
       let nothing = Permissions::default();
       let answer = agreed("probe", "https://a.b/probe.wasm", &nothing);
       assert!(matches!(answer, Err(Error::Declined { name }) if name == "probe"));

@@ -272,7 +272,7 @@ fn follow() -> Vec<Arc<str>> {
       &mut *SHOWN.lock().unwrap_or_else(PoisonError::into_inner),
       shown.clone(),
    );
-   crate::accessories::invalidate_discord_windows();
+   crate::accessories::redraw_all_windows();
    let mut old = before
       .into_iter()
       .map(|(_, before)| before.url)
@@ -284,7 +284,7 @@ fn follow() -> Vec<Arc<str>> {
 }
 
 pub fn pick(into: &Path) -> Result<Option<String>, String> {
-   let Some(from) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::PICTURE) else {
+   let Some(from) = phoenix_ui_desktop::choose_path(&phoenix_ui_desktop::Pick::PICTURE) else {
       return Ok(None);
    };
    let picture = fitted(read(&from)?, WIDEST, TALLEST);
@@ -516,10 +516,17 @@ mod tests {
    }
 
    #[test]
-   fn small_areas_take_a_smaller_copy() {
-      assert_eq!(level([1920.0, 1080.0], [384, 270], 1.0), [480, 270]);
-      assert_eq!(level([1920.0, 1080.0], [384, 270], 2.0), [960, 540]);
-      assert_eq!(level([1920.0, 1080.0], [960, 960], 1.0), [1920, 1080]);
+   fn a_copy_is_a_quarter_a_half_or_the_whole_picture() {
+      for (area, zoom, copy) in [
+         ([200, 100], 1.0, [200, 150]),
+         ([100, 151], 1.0, [400, 300]),
+         ([200, 150], 2.0, [400, 300]),
+         ([200, 150], 2.1, [800, 600]),
+         ([4000, 10], 1.0, [800, 600]),
+      ] {
+         assert_eq!(level([800.0, 600.0], area, zoom), copy, "{area:?} x{zoom}");
+      }
+      assert_eq!(level([1.0, 9.0], [0, 0], 1.0), [1, 2]);
    }
 
    #[test]

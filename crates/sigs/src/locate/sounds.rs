@@ -46,7 +46,7 @@ fn saves_volume(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
             .map_or(&steps[..], |ret| &steps[..ret]);
          first_use(&|step| x86_saves(ix, step, volume), body.to_vec())
       },
-      Isa::Aarch64 => first_use(&arm64_saves, func.flat_steps()),
+      Isa::Aarch64 => first_use(&arm64_saves, func.plain_steps()),
    }
 }
 

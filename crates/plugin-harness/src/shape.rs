@@ -79,6 +79,10 @@ const SHAPES: &[(&str, &str)] = &[
    ),
    ("POST /channels/*/messages/*/ack", "{}"),
    ("POST /read-states/ack-bulk", "{}"),
+   (
+      "GET /channels/*/messages",
+      r#"[{ "id": "id", "content": "", "author": { "id": "id", "username": "" } }]"#,
+   ),
    ("GET /users/@me/guilds", r#"[{ "id": "id" }]"#),
    (
       "GET /guilds/*/channels",
@@ -104,12 +108,25 @@ const SHAPES: &[(&str, &str)] = &[
             "id": "id",
             "config": {
                "messages": { "quest_name": "" },
-               "rewards_config": { "rewards": [{ "messages": { "name": "" } }] }
+               "rewards_config": { "rewards": [{ "messages": { "name": "" } }] },
+               "task_config_v2?": { "tasks": { "*": { "target": 0 } } }
             },
-            "user_status": { "completed_at?": "", "claimed_at?": "" }
+            "user_status": {
+               "enrolled_at?": "", "completed_at?": "", "claimed_at?": "",
+               "progress?": { "*": { "value": 0 } }
+            }
          }]
       }"#,
    ),
+   (
+      "POST /quests/*/video-progress",
+      r#"{ "completed_at?": "", "progress?": { "*": { "value": 0 } } }"#,
+   ),
+   (
+      "POST /quests/*/heartbeat",
+      r#"{ "completed_at?": "", "progress?": { "*": { "value": 0 } } }"#,
+   ),
+   ("GET /users/@me/channels", r#"[{ "id": "id" }]"#),
    ("https://discord.com/api/v9/gateway", r#"{ "url": "" }"#),
    (
       "https://discordstatus.com/api/v2/summary.json",
@@ -288,7 +305,10 @@ impl Json {
    pub fn written(what: &str, value: Value) -> Self {
       let json = Self::read(what, value);
       let unknown = Fit::of(&json.shape, &json.value).unknown;
-      assert!(unknown.is_empty(), "{what} has no such field: {unknown:?}");
+      assert!(
+         unknown.is_empty(),
+         "{what} doesn't know the field {unknown:?}"
+      );
       json
    }
 
@@ -298,7 +318,7 @@ impl Json {
       let wrong = Fit::of(&shape, &value).wrong;
       assert!(
          wrong.is_empty(),
-         "{what} does not fit: {wrong:?} in {value}"
+         "{what} has something else at {wrong:?}: {value}"
       );
       Self {
          what: what.to_owned(),
@@ -426,7 +446,7 @@ mod tests {
    }
 
    #[test]
-   #[should_panic(expected = "has no such field")]
+   #[should_panic(expected = "doesn't know the field")]
    fn a_field_too_many_stops_a_test() {
       drop(Json::written(
          "TYPING_START",

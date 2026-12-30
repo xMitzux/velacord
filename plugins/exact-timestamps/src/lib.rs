@@ -1,73 +1,40 @@
-mod clock;
-
-use std::cell::{
-   Cell as Flag,
-   RefCell,
-};
-
 use velacord_sdk::{
    app,
+   clock,
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
 };
 
-use crate::clock::{
-   date,
-   snowflake_ms,
-   span,
-};
-
 const MUTED: u32 = 0xFF94_9BA4;
-const DAY_MS: i64 = 86_400_000;
-
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Shape {
-   #[offer(value = "seconds", label = "Time with seconds, like 14:32:07")]
-   Seconds,
-   #[offer(value = "full", label = "Date and time, like 3 March 2025, 14:32:07")]
-   Full,
-   #[offer(value = "ago", label = "How long ago, like 3 hours ago")]
-   Ago,
+velacord_sdk::options! {
+   shape = one_of Shape {
+      *Seconds "Time with seconds, like 14:32:07",
+      Full "Date and time, like 3 March 2025, 14:32:07",
+      Ago "How long ago, like 3 hours ago",
+   },
+      "Show";
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(key = "shape", title = "Show", usual = Shape::Seconds)]
-   shape: Shape,
-}
-
-thread_local! {
-   static SHAPE: Flag<Shape> = const { Flag::new(Shape::Seconds) };
-   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
-}
-
-fn clock_time(at: u64) -> String {
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   let ms = (i64::try_from(at).unwrap_or(0) + offset).rem_euclid(DAY_MS);
-   format!(
-      "{:02}:{:02}:{:02}",
-      ms / 3_600_000,
-      ms / 60_000 % 60,
-      ms / 1000 % 60
-   )
+velacord_sdk::memory! {
+   SHAPE: Cell<Shape> = Shape::Seconds;
+   DECORATOR: Option<Marker>;
 }
 
 fn label(id: u64) -> String {
-   let at = snowflake_ms(id);
+   let at = clock::made(id);
    match SHAPE.get() {
-      Shape::Seconds => clock_time(at),
-      Shape::Full => format!("{}, {}", date(at), clock_time(at)),
+      Shape::Seconds => clock::seconds(at),
+      Shape::Full => format!("{}, {}", clock::long_date(at), clock::seconds(at)),
       Shape::Ago => {
          let gone = app::clock().saturating_sub(at);
          if gone < 60_000 {
             "just now".to_owned()
          } else {
-            format!("{} ago", span(gone))
+            format!("{} ago", clock::words(gone))
          }
       },
    }
@@ -96,14 +63,7 @@ impl Plugin for ExactTimestamps {
       if id == 0 {
          return None;
       }
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    label(id),
-            color:   Some(MUTED),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(label(id), MUTED))
    }
 
    async fn changed(_key: OptionsKey, options: Options) {

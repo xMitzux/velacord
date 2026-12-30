@@ -1,16 +1,10 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    Tree,
-   Trouble,
    app,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
-      Menu,
       On,
       Row,
    },
@@ -22,24 +16,12 @@ const CDN: &str = "https://cdn.discordapp.com";
 const AVATAR: u32 = 0;
 const BANNER: u32 = 1;
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-}
-
-fn choice(label: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   None,
-      danger: false,
-   }
-}
-
 fn picture(kind: &str, user: u64, hash: &str) -> String {
    let ending = if hash.starts_with("a_") { "gif" } else { "png" };
    format!("{CDN}/{kind}/{user}/{hash}.{ending}?size=4096")
 }
 
-async fn profile_user(user: u64) -> Result<Tree, &'static str> {
+async fn person_on_profile(user: u64) -> Result<Tree, &'static str> {
    let path = format!("/users/{user}/profile?with_mutual_guilds=false&with_mutual_friends=false");
    let response = rest::get(path).await.map_err(|err| {
       app::note(&format!("copy-user-media-urls: {err:?}"));
@@ -48,16 +30,12 @@ async fn profile_user(user: u64) -> Result<Tree, &'static str> {
    if response.status != 200 {
       return Err("Couldn't load this profile. Please try again.");
    }
-   let profile = response.body.tree().ok_or("Couldn't read this profile")?;
-   profile.at("user").ok_or("Couldn't read this profile")
-}
-
-fn hash(user: &Tree, key: &str) -> Option<String> {
-   user.field(key)?.as_text().filter(|hash| !hash.is_empty())
+   let profile = response.body.tree().ok_or("This profile can't be read")?;
+   profile.at("user").ok_or("This profile can't be read")
 }
 
 async fn copy_media(user: u64, which: u32) {
-   let found = match profile_user(user).await {
+   let found = match person_on_profile(user).await {
       Ok(found) => found,
       Err(problem) => {
          screen::toast(problem);
@@ -65,7 +43,7 @@ async fn copy_media(user: u64, which: u32) {
       },
    };
    if which == BANNER {
-      match hash(&found, "banner") {
+      match found.word("banner") {
          Some(banner) => {
             screen::copy(&picture("banners", user, &banner));
             screen::toast("Banner link copied");
@@ -74,7 +52,7 @@ async fn copy_media(user: u64, which: u32) {
       }
       return;
    }
-   let link = hash(&found, "avatar").map_or_else(
+   let link = found.word("avatar").map_or_else(
       || format!("{CDN}/embed/avatars/{}.png", (user >> 22) % 6),
       |avatar| picture("avatars", user, &avatar),
    );
@@ -91,22 +69,11 @@ struct CopyUserMediaUrls;
 )]
 impl Plugin for CopyUserMediaUrls {
    async fn start() -> Result<(), String> {
-      let row = Row {
-         face:       Choice {
-            label:  "Copy avatar or banner link".to_owned(),
-            icon:   Some(Icon::Named("Link".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   vec![choice("Copy avatar link"), choice("Copy banner link")],
-      };
-      let action = match menus::add(0u32, On::Person, &row) {
-         Err(Trouble::OtherSystem) => menus::add(0u32, Menu::Message, &row),
-         placed => placed,
-      }
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      let row = Row::new("Copy avatar or banner link", "Link").with(vec![
+         Choice::new("Copy the Avatar's Link"),
+         Choice::new("Copy the Banner's Link"),
+      ]);
+      menus::keep(0u32, On::Person, row)?;
       Ok(())
    }
 

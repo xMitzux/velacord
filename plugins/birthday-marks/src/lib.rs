@@ -1,44 +1,35 @@
-use std::{
-   cell::{
-      Cell as Counter,
-      RefCell,
-   },
-   collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use velacord_sdk::{
-   Icon,
+   Hold,
    Spot,
    Tree,
    Trouble,
    app,
+   clock,
+   clock::Date,
+   lists,
    lists::{
-      self,
       Label,
       RuleSet,
       Which,
    },
+   menus,
    menus::{
-      self,
-      Choice,
-      Entry,
       On,
       Row,
    },
-   past::{
-      self,
-      Cell,
-   },
+   names,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Note,
       Shown,
    },
    store,
+   view,
    view::{
-      self,
       Align,
       Button,
       ButtonLook,
@@ -54,34 +45,7 @@ use velacord_sdk::{
 const BIRTHDAYS: &str = "birthdays";
 const GREETED: &str = "greeted";
 const LOOK_EVERY_MS: u32 = 60_000;
-const DAY_MS: i64 = 86_400_000;
 const CAKE_PINK: u32 = 0xFFEB_459E;
-const MONTHS: [&str; 12] = [
-   "January",
-   "February",
-   "March",
-   "April",
-   "May",
-   "June",
-   "July",
-   "August",
-   "September",
-   "October",
-   "November",
-   "December",
-];
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
-enum Ahead {
-   #[offer(value = "0", label = "Only on the day")]
-   OnTheDay,
-   #[default]
-   #[offer(value = "3", label = "Up to 3 days before")]
-   ThreeDays,
-   #[offer(value = "7", label = "Up to 7 days before")]
-   Week,
-}
-
 impl Ahead {
    const fn days(self) -> i64 {
       match self {
@@ -92,22 +56,18 @@ impl Ahead {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "ahead",
-      title = "Show the cake",
-      about = "How many days before a birthday the cake appears",
-      usual = Ahead::ThreeDays
-   )]
-   ahead:  Ahead,
-   #[option(
-      key = "remind",
-      title = "Remind me on the day",
-      about = "Send one notification on each birthday",
-      usual = true
-   )]
-   remind: bool,
+velacord_sdk::options! {
+   ahead = one_of Ahead {
+      OnTheDay as "0" "Only on the day",
+      *ThreeDays as "3" "Up to 3 days before",
+      Week as "7" "Up to 7 days before",
+   },
+      "Show the cake",
+      "How many days before a birthday the cake appears";
+
+   remind = switch(on),
+      "Remind me on the day",
+      "Send one notification on each birthday";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -140,71 +100,19 @@ struct State {
    remind:    bool,
    today:     i64,
    lists:     Vec<RuleSet>,
-   menu:      Option<Entry>,
    shown:     Vec<(u64, String)>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static EDITING: RefCell<Option<Editing>> = const { RefCell::new(None) };
-   static ROUND: Counter<u64> = const { Counter::new(0) };
-}
+const LEAP_YEAR: i64 = 2000;
 
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let before = usize::try_from(month - 1).unwrap_or(0);
-   new_year(year) + month_lengths(year).iter().take(before).sum::<i64>() + day - 1
-}
-
-fn year_of(days: i64) -> i64 {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days)
-}
-
-const fn leap(year: i64) -> bool {
-   year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-}
-
-const fn longest_day(month: i64) -> i64 {
-   match month {
-      2 => 29,
-      4 | 6 | 9 | 11 => 30,
-      _ => 31,
-   }
-}
-
-fn local_today() -> i64 {
-   let at = app::clock();
-   let offset_ms = app::utc_offset(at).map_or(0, |seconds| i64::from(seconds) * 1000);
-   (i64::try_from(at).unwrap_or(i64::MAX) + offset_ms).div_euclid(DAY_MS)
-}
-
-fn day_in(year: i64, birthday: Birthday) -> i64 {
-   let day = if birthday.month == 2 && birthday.day == 29 && !leap(year) {
-      28
-   } else {
-      birthday.day
-   };
-   days_from_civil(year, birthday.month, day)
+velacord_sdk::memory! {
+   STATE: State;
+   EDITING: Option<Editing>;
+   ROUND: Cell<u64>;
 }
 
 fn days_until(today: i64, birthday: Birthday) -> i64 {
-   let year = year_of(today);
-   let this_year = day_in(year, birthday);
-   if this_year >= today {
-      this_year - today
-   } else {
-      day_in(year + 1, birthday) - today
-   }
+   in_leap_year(birthday).again(today).number() - today
 }
 
 fn parse_day(text: &str) -> Option<Birthday> {
@@ -214,17 +122,16 @@ fn parse_day(text: &str) -> Option<Birthday> {
       .map(str::parse::<i64>);
    let day = numbers.next()?.ok()?;
    let month = numbers.next()?.ok()?;
-   ((1..=12).contains(&month) && (1..=longest_day(month)).contains(&day))
-      .then_some(Birthday { day, month })
+   let birthday = Birthday { day, month };
+   in_leap_year(birthday).exists().then_some(birthday)
 }
 
 fn spoken(birthday: Birthday) -> String {
-   let month = usize::try_from(birthday.month - 1)
-      .ok()
-      .and_then(|index| MONTHS.get(index))
-      .copied()
-      .unwrap_or("");
-   format!("{} {month}", birthday.day)
+   format!("{} {}", birthday.day, in_leap_year(birthday).month_name())
+}
+
+const fn in_leap_year(birthday: Birthday) -> Date {
+   Date::new(LEAP_YEAR, birthday.month, birthday.day)
 }
 
 fn written(birthday: Birthday) -> String {
@@ -289,7 +196,7 @@ fn remember_greeted(today: i64, people: &[u64]) {
 }
 
 fn mark_greeted(user: u64) {
-   let today = local_today();
+   let today = clock::today();
    let mut people = greeted_today(today);
    if !people.contains(&user) {
       people.push(user);
@@ -297,34 +204,9 @@ fn mark_greeted(user: u64) {
    }
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
-async fn name_of(user: u64) -> String {
-   let query = "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
-                json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1";
-   match past::ask(query.to_owned(), vec![format!("{user:020}")]).await {
-      Ok(rows) => {
-         rows
-            .rows
-            .first()
-            .and_then(|row| {
-               cell_text(row.first())
-                  .filter(|name| !name.trim().is_empty())
-                  .or_else(|| cell_text(row.get(1)))
-            })
-            .unwrap_or_else(|| "Someone you saved".to_owned())
-      },
-      Err(err) => {
-         app::warn(&format!("reading a name: {err}"));
-         "Someone you saved".to_owned()
-      },
-   }
+async fn its_name(user: u64) -> String {
+   let name = names::find_person(user).await;
+   name.unwrap_or_else(|| "Someone you saved".to_owned())
 }
 
 fn cake(days: i64) -> String {
@@ -340,7 +222,7 @@ fn publish() {
       if state.lists.is_empty() {
          return;
       }
-      let today = local_today();
+      let today = clock::today();
       let wanted = state
          .birthdays
          .iter()
@@ -380,7 +262,7 @@ async fn greet() {
    if !remind {
       return;
    }
-   let today = local_today();
+   let today = clock::today();
    let mut greeted = greeted_today(today);
    let due = birthdays
       .iter()
@@ -393,7 +275,7 @@ async fn greet() {
    greeted.extend(&due);
    remember_greeted(today, &greeted);
    for user in due {
-      let name = name_of(user).await;
+      let name = its_name(user).await;
       screen::notify(&Note::new(
          "Birthday today 🎂",
          &format!("It's {name}'s birthday today"),
@@ -402,7 +284,7 @@ async fn greet() {
 }
 
 async fn look() {
-   let today = local_today();
+   let today = clock::today();
    let changed = STATE.with_borrow_mut(|state| std::mem::replace(&mut state.today, today) != today);
    if changed {
       publish();
@@ -415,28 +297,13 @@ fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
 }
 
 fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   node(
-      tag,
-      &Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   node(tag, &Part::from(Button::new(label, style)))
 }
 
-fn open_editor(user: u64, name: &str) -> Result<(), Trouble> {
+fn show_editor(user: u64, name: &str) -> Result<(), Trouble> {
    let current = STATE.with_borrow(|state| state.birthdays.get(&user).copied());
    let initial = current.map(written).unwrap_or_default();
-   let stack = |align| {
-      Stack {
-         gap: Gap::Small,
-         align,
-         wraps: false,
-      }
-   };
+   let stack = |align| Stack::new(Gap::Small, align);
    let root = node(Hook::Part, &Part::Column(stack(Align::Stretch)))?;
    let field = node(
       Hook::Field,
@@ -505,7 +372,7 @@ fn finish_saving() {
       screen::toast("Could not save the birthday, please try again");
       return;
    }
-   if days_until(local_today(), birthday) == 0 {
+   if days_until(clock::today(), birthday) == 0 {
       mark_greeted(user);
    }
    publish();
@@ -560,18 +427,12 @@ impl Plugin for BirthdayMarks {
       if lists.is_empty() {
          app::note("this Discord build cannot label the DM or member list");
       }
-      let menu = menus::add(Hook::Menu, On::Person, &Row {
-         face:       Choice {
-            label:  "Set birthday".to_owned(),
-            icon:   Some(Icon::Named("Gift".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
-      .inspect_err(|err| app::note(&format!("no user menu row: {}", err.name())))
-      .ok();
+      menus::add(
+         Hook::Menu,
+         On::Person,
+         &Row::new("Set birthday", "Gift").asking(),
+      )
+      .offer("the menu of people stays without its row");
       let options = Options::load();
       STATE.with_borrow_mut(|state| {
          state.birthdays = load_birthdays();
@@ -579,7 +440,6 @@ impl Plugin for BirthdayMarks {
          state.remind = options.remind;
          state.today = 0;
          state.lists = lists;
-         state.menu = menu;
          state.shown.clear();
       });
       let round = ROUND.get() + 1;
@@ -614,10 +474,10 @@ impl Plugin for BirthdayMarks {
       if target != On::Person {
          return;
       }
-      let name = name_of(id).await;
-      if let Err(err) = open_editor(id, &name) {
+      let name = its_name(id).await;
+      if let Err(err) = show_editor(id, &name) {
          app::warn(&format!("opening the birthday dialog: {}", err.name()));
-         screen::toast("Could not open the birthday window");
+         screen::toast("The window for birthdays didn't open");
       }
    }
 

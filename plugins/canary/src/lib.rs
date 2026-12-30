@@ -1,7 +1,4 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
    Icon,
@@ -80,11 +77,11 @@ const SIDE_LISTS: [(&str, Which); 4] = [
    ("members", Which::Members),
 ];
 const CACHE_TABLES: [&str; 3] = ["messages", "channels", "guilds"];
-const MENU_ROW: u32 = 1;
+const ROW_FOR_MENU: u32 = 1;
 const NEW_MESSAGES: u32 = 2;
 const FIRST_BUTTON: u32 = 100;
 const FIRST_DECORATION: u32 = 200;
-const MENU_PLACE: &str = "message menu";
+const PLACE_FOR_MENU: &str = "message menu";
 const STORAGE_KEY: &str = "probe";
 const STORAGE_VALUE: &str = "{\"kept\":true}";
 const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="10" cy="8" r="5"/><path d="M14 6l7 2-7 3zM6 12h9v4l-4 6H8z"/></svg>"#;
@@ -99,8 +96,8 @@ struct Probe {
    subscription: Option<Listener>,
 }
 
-thread_local! {
-   static PROBE: RefCell<Probe> = RefCell::default();
+velacord_sdk::memory! {
+   PROBE: Probe;
 }
 
 fn say(line: &str) {
@@ -134,13 +131,7 @@ fn place_at<T: Copy>(places: &[T], first: u32, tag: u32) -> Option<T> {
 fn hang_button(tag: u32, slot: Slot) -> Result<(Node, Shown), Trouble> {
    let button = Node::new(
       tag,
-      &Part::Button(Button {
-         label:    format!("Canary: {}", slot.name()),
-         icon:     Some(Icon::Drawn(ICON.to_owned())),
-         look:     ButtonLook::Symbol,
-         active:   false,
-         disabled: false,
-      }),
+      &Part::from(Button::new(format!("Canary: {}", slot.name()), ButtonLook::Symbol).drawn(ICON)),
    )?;
    let mounted = screen::place(slot, &button)?;
    Ok((button, mounted))
@@ -171,17 +162,11 @@ fn try_side_lists() -> Vec<RuleSet> {
 }
 
 fn try_menu() -> Option<Entry> {
-   let row = Row {
-      face:       Choice {
-         label:  "Canary".to_owned(),
-         icon:   Some(Icon::Drawn(ICON.to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: false,
-      children:   Vec::new(),
-   };
-   report(MENU_PLACE, menus::add(MENU_ROW, Menu::Message, &row))
+   let row = Row::of(Choice::new("Canary").drawn(Icon::Drawn(ICON.to_owned())));
+   report(
+      PLACE_FOR_MENU,
+      menus::add(ROW_FOR_MENU, Menu::Message, &row),
+   )
 }
 
 fn try_gateway() -> Option<Listener> {
@@ -251,7 +236,7 @@ impl Plugin for Canary {
    }
 
    async fn message_chosen(_tag: u32, _child: Option<u32>, _message: &Message) {
-      say(&format!("pressed {MENU_PLACE}"));
+      say(&format!("pressed {PLACE_FOR_MENU}"));
    }
 
    async fn heard(_tag: u32, _payload: &Heard) {

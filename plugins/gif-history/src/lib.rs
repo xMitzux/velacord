@@ -1,30 +1,22 @@
-mod clock;
-use std::{
-   cell::RefCell,
-   collections::VecDeque,
-};
+use std::collections::VecDeque;
 
 use velacord_sdk::{
+   FromJson,
    Spot,
+   ToJson,
    Tree,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
-   screen::{
-      self,
-      Shown,
-   },
+   events,
+   events::Heard,
+   screen,
+   screen::Shown,
    store,
    view::{
       ButtonLook,
@@ -51,13 +43,18 @@ const MOST_KEPT: usize = 120;
 const SEEN_MESSAGES: usize = 300;
 const SAVE_DELAY_MS: u32 = 4000;
 
-#[derive(Clone)]
+#[derive(Clone, FromJson, ToJson)]
 struct Gif {
    url:     String,
+   #[json(usual)]
    preview: String,
+   #[json(usual)]
    width:   u32,
+   #[json(usual)]
    height:  u32,
+   #[json(usual)]
    uses:    u32,
+   #[json(usual)]
    last:    u64,
 }
 
@@ -69,68 +66,20 @@ struct State {
    saving:  bool,
    counted: VecDeque<(u64, String)>,
    mine:    VecDeque<u64>,
-   hooks:   Vec<Listener>,
-   command: Option<Command>,
    page:    Option<(Shown, Node)>,
    shown:   Vec<String>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn quoted(text: &str) -> String {
-   let mut out = String::from("\"");
-   let mut rest = text;
-   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
-      let (plain, special) = rest.split_at(at);
-      out += plain;
-      out += &match special.as_bytes()[0] {
-         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
-         _ => " ".to_owned(),
-      };
-      rest = &special[1..];
-   }
-   out + rest + "\""
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn load() -> Vec<Gif> {
-   let Some(list) = store::load::<Tree>(KEY) else {
-      return Vec::new();
-   };
-   list
-      .items()
-      .iter()
-      .filter_map(|item| {
-         let number = |key: &str| item.field(key).and_then(|value| value.as_id()).unwrap_or(0);
-         Some(Gif {
-            url:     item.text("url")?,
-            preview: item.text("preview").unwrap_or_default(),
-            width:   u32::try_from(number("width")).unwrap_or(0),
-            height:  u32::try_from(number("height")).unwrap_or(0),
-            uses:    u32::try_from(number("uses")).unwrap_or(1).max(1),
-            last:    number("last"),
-         })
-      })
-      .collect()
-}
-
-fn encode(gifs: &[Gif]) -> String {
-   let items = gifs
-      .iter()
-      .map(|gif| {
-         format!(
-            "{{\"url\":{},\"preview\":{},\"width\":{},\"height\":{},\"uses\":{},\"last\":{}}}",
-            quoted(&gif.url),
-            quoted(&gif.preview),
-            gif.width,
-            gif.height,
-            gif.uses,
-            gif.last
-         )
-      })
-      .collect::<Vec<_>>();
-   format!("[{}]", items.join(","))
+   let mut gifs: Vec<Gif> = store::load(KEY).unwrap_or_default();
+   for gif in &mut gifs {
+      gif.uses = gif.uses.max(1);
+   }
+   gifs
 }
 
 fn ensure_loaded() {
@@ -153,12 +102,11 @@ fn schedule_save() {
 }
 
 fn save_now() {
-   let text = STATE.with_borrow_mut(|state| {
+   let is_saved = STATE.with_borrow_mut(|state| {
       state.dirty = false;
-      encode(&state.gifs)
+      store::keep(KEY, &state.gifs)
    });
-   if let Err(err) = store::write(KEY, &text) {
-      app::warn(&format!("{PLUGIN}: saving: {err:?}"));
+   if !is_saved {
       screen::toast("Couldn't save your GIF history");
    }
 }
@@ -171,23 +119,19 @@ fn number(value: &Tree, key: &str) -> u32 {
       .unwrap_or(0)
 }
 
-fn text(value: &Tree, key: &str) -> Option<String> {
-   value.field(key)?.as_text().filter(|text| !text.is_empty())
-}
-
 fn gifs_in(message: &Tree) -> Vec<Gif> {
    let mut found = Vec::new();
    for embed in message.list("embeds") {
-      if text(&embed, "type").as_deref() != Some("gifv") {
+      if embed.word("type").as_deref() != Some("gifv") {
          continue;
       }
-      let Some(url) = text(&embed, "url") else {
+      let Some(url) = embed.word("url") else {
          continue;
       };
       let picture = embed.at("thumbnail");
       let preview = picture
          .as_ref()
-         .and_then(|picture| text(picture, "proxy_url").or_else(|| text(picture, "url")))
+         .and_then(|picture| picture.word("proxy_url").or_else(|| picture.word("url")))
          .unwrap_or_default();
       let (width, height) = picture.as_ref().map_or((0, 0), |picture| {
          (number(picture, "width"), number(picture, "height"))
@@ -202,18 +146,19 @@ fn gifs_in(message: &Tree) -> Vec<Gif> {
       });
    }
    for attachment in message.list("attachments") {
-      let content_type = text(&attachment, "content_type").unwrap_or_default();
-      let name = text(&attachment, "filename")
+      let content_type = attachment.word("content_type").unwrap_or_default();
+      let name = attachment
+         .word("filename")
          .unwrap_or_default()
          .to_ascii_lowercase();
       if content_type != "image/gif" && !name.ends_with(".gif") {
          continue;
       }
-      let Some(url) = text(&attachment, "url") else {
+      let Some(url) = attachment.word("url") else {
          continue;
       };
       found.push(Gif {
-         preview: text(&attachment, "proxy_url").unwrap_or_else(|| url.clone()),
+         preview: attachment.word("proxy_url").unwrap_or_else(|| url.clone()),
          url,
          width: number(&attachment, "width"),
          height: number(&attachment, "height"),
@@ -323,7 +268,7 @@ fn build(gifs: &[Gif]) -> Option<Node> {
    let actions = build::row(0, Gap::Small)?;
    build::add(
       &actions,
-      build::button(CLEAR, "Clear GIF history", ButtonLook::Danger),
+      build::button(CLEAR, "Empty the GIF History", ButtonLook::Danger),
    );
    build::add(&column, Some(actions));
    let grid = build::grid(4)?;
@@ -346,7 +291,7 @@ fn build(gifs: &[Gif]) -> Option<Node> {
       build::add(
          &cell,
          build::text(
-            &format!("{used} · {}", clock::short(gif.last)),
+            &format!("{used} · {}", clock::long_recent(gif.last)),
             Lettering::Quiet,
          ),
       );
@@ -413,29 +358,11 @@ struct GifHistory;
 )]
 impl Plugin for GifHistory {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (tag, event) in [
+      events::watch([
          (CREATED, events::Event::MessageCreate),
          (UPDATED, events::Event::MessageUpdate),
-      ] {
-         match events::listen(tag, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("{PLUGIN}: no {}: {err:?}", event.name())),
-         }
-      }
-      let command = commands::add(
-         COMMAND,
-         "recentgifs",
-         "Show the GIFs you sent recently",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /recentgifs command: {}", err.name()))?;
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.command = Some(command);
-      });
+      ]);
+      Slash::new("recentgifs", "Show the GIFs you sent recently").needed(COMMAND)?;
       Ok(())
    }
 
@@ -484,7 +411,7 @@ impl Plugin for GifHistory {
                state.page = None;
             });
             save_now();
-            screen::toast("GIF history cleared");
+            screen::toast("Your GIF history is empty now");
          },
          tag if tag >= REMOVE_BASE => {
             match shown_url(tag, REMOVE_BASE) {

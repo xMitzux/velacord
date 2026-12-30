@@ -1,30 +1,21 @@
-mod cache;
-mod voice;
-
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::collections::HashSet;
 
 use velacord_sdk::{
    Tree,
    Trouble,
    app,
-   events::{
-      self,
-      Heard,
-      Listener,
-      Only,
-   },
+   events,
+   events::Heard,
+   names,
+   past,
    screen,
-   sound::{
-      self,
-      Clip,
-   },
+   sound,
+   sound::Clip,
    tone::{
       Note,
       melody,
    },
+   voice,
 };
 
 const RECORDERS: &[&str] = &[
@@ -45,33 +36,24 @@ enum Hook {
    Voice,
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "sound",
-      title = "Play a tone",
-      about = "Play a short tone along with the notification",
-      usual = true
-   )]
-   sound:   bool,
-   #[option(
-      key = "already",
-      title = "Bots already in the channel",
-      about = "Also warn when you join a voice channel where a bot is already waiting",
-      usual = true
-   )]
-   already: bool,
+velacord_sdk::options! {
+   sound = switch(on),
+      "Play a tone",
+      "Play a short tone along with the notification";
+
+   already = switch(on),
+      "Bots already in the channel",
+      "Also warn when you join a voice channel where a bot is already waiting";
 }
 
 #[derive(Default)]
 struct State {
    bots:   HashSet<u64>,
    people: HashSet<u64>,
-   hooks:  Vec<Listener>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn learn(json: &Tree) {
@@ -117,12 +99,14 @@ async fn is_bot(user: u64) -> bool {
    if let Some(known) = known {
       return known;
    }
-   let row = cache::first_row(
+   let row = past::first(
       "SELECT json_extract(CAST(v AS TEXT), '$.bot') FROM users WHERE k = ? LIMIT 1",
       vec![format!("{user:020}")],
    )
    .await;
-   let bot = cache::cell_text(row.first()).is_some_and(|flag| flag == "1" || flag == "true");
+   let bot = row
+      .text(0)
+      .is_some_and(|flag| flag == "1" || flag == "true");
    STATE.with_borrow_mut(|state| {
       if bot {
          state.bots.insert(user);
@@ -136,14 +120,14 @@ async fn is_bot(user: u64) -> bool {
 async fn warn(bots: &[u64], channel: u64, guild: Option<u64>, already: bool) {
    let mut names = Vec::new();
    for bot in bots.iter().take(3) {
-      names.push(cache::user_name(*bot).await);
+      names.push(names::person(*bot).await);
    }
    let recorder = names.iter().any(|name| {
       let lower = name.to_lowercase();
       RECORDERS.iter().any(|word| lower.contains(word))
    });
    let place = if guild.is_some() {
-      cache::place_label(channel, guild).await
+      names::place(channel, guild).await
    } else {
       "your call".to_owned()
    };
@@ -190,20 +174,7 @@ struct RecorderAlert;
 )]
 impl Plugin for RecorderAlert {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in voice::EVENTS {
-         match events::listen(Hook::Voice, event, all) {
-            Ok(held) => hooks.push(held),
-            Err(err) => {
-               app::note(&format!(
-                  "recorder-alert: no {event} events: {}",
-                  err.name()
-               ))
-            },
-         }
-      }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
+      events::watch(voice::EVENTS.map(|event| (Hook::Voice, event)));
       Ok(())
    }
 
@@ -213,7 +184,7 @@ impl Plugin for RecorderAlert {
       let Some(me) = app::me() else {
          return;
       };
-      for change in voice::handle(&payload.name.clone(), &json) {
+      for change in voice::handle(&payload.name, &json) {
          if change.seeding {
             continue;
          }

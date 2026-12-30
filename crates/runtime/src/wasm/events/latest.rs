@@ -43,7 +43,7 @@ fn id(json: &Json) -> Option<String> {
    }
 }
 
-fn user_of(json: &Json) -> Option<String> {
+fn person_in(json: &Json) -> Option<String> {
    json
       .pointer("/user/id")
       .or_else(|| json.get("user_id"))
@@ -65,7 +65,7 @@ impl Latest {
    }
 
    fn presence(&mut self, mut presence: Json) {
-      let Some(user) = user_of(&presence) else {
+      let Some(user) = person_in(&presence) else {
          return;
       };
       if let Some(fields) = presence.as_object_mut() {
@@ -80,7 +80,7 @@ impl Latest {
    }
 
    fn voice(&mut self, state: &Json) {
-      let Some(user) = user_of(state) else {
+      let Some(user) = person_in(state) else {
          return;
       };
       let guild = state.get("guild_id").and_then(id);
@@ -102,7 +102,7 @@ impl Latest {
          return;
       };
       friends
-         .retain(|friend| user_of(friend).is_none_or(|user| !self.presences.contains_key(&user)));
+         .retain(|friend| person_in(friend).is_none_or(|user| !self.presences.contains_key(&user)));
       let newer = self
          .presences
          .values()
@@ -141,7 +141,7 @@ impl Latest {
          let states = fields.entry("voice_states").or_insert_with(|| json!([]));
          if let Some(states) = states.as_array_mut() {
             states.retain(|state| {
-               user_of(state).is_none_or(|user| !moved.users.contains(user.as_str()))
+               person_in(state).is_none_or(|user| !moved.users.contains(user.as_str()))
             });
             states.extend(moved.here);
          }

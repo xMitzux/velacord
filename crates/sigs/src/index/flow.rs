@@ -63,17 +63,18 @@ impl Val {
       }
    }
 
-   pub(crate) const fn offset(self, by: isize) -> Self {
-      match self {
-         Self::Addr(at) => Self::Addr(at.wrapping_add_signed(by)),
-         Self::Stack(at) => Self::Stack(at + by),
-         Self::Parked { slot, shift_by } => {
-            Self::Parked {
-               slot,
-               shift_by: shift_by + by,
-            }
-         },
-         Self::Unknown | Self::Imm(_) => Self::Unknown,
+   pub(crate) const fn offset(mut self, by: isize) -> Self {
+      match &mut self {
+         Self::Addr(at) => *at = at.wrapping_add_signed(by),
+         Self::Stack(at) | Self::Parked { shift_by: at, .. } => *at += by,
+         Self::Unknown | Self::Imm(_) => return Self::Unknown,
+      }
+      self
+   }
+
+   const fn keep_if(&mut self, known: bool) {
+      if !known {
+         *self = Self::Unknown;
       }
    }
 
@@ -113,7 +114,7 @@ pub(crate) const fn jumps_away(step: &Step) -> bool {
    matches!(unnamed(step), Some(Unnamed::Jump))
 }
 
-pub(crate) fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
+pub(crate) fn checks_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
    let size = match isa {
       Isa::Aarch64 => 15,
       Isa::X86_64 { win64: true } => 0,
@@ -125,7 +126,7 @@ pub(crate) fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
 }
 
 fn clobbered(isa: Isa, steps: &[Step], index: usize) -> u32 {
-   if calls(&steps[index]) && !probes_stack(isa, steps, index) {
+   if calls(&steps[index]) && !checks_stack(isa, steps, index) {
       isa.caller_saved()
    } else {
       0
@@ -208,18 +209,15 @@ impl State {
 
    fn forget(&mut self, lost: u32) {
       for (reg, val) in self.regs.iter_mut().enumerate() {
-         if lost >> reg & 1 == 1 {
-            *val = Val::Unknown;
-         }
+         val.keep_if(lost >> reg & 1 == 0);
       }
    }
 }
 
 fn meet(into: &mut HeldRegs, other: &HeldRegs) {
    for (val, other) in into.iter_mut().zip(other) {
-      if val != other {
-         *val = Val::Unknown;
-      }
+      let same = val == other;
+      val.keep_if(same);
    }
 }
 

@@ -25,24 +25,19 @@ pub fn accept(key: &str) -> String {
    STANDARD.encode(Sha1::from([key, HANDSHAKE].concat()).digest().bytes())
 }
 
+fn next<const N: usize>(from: &mut impl Read) -> io::Result<[u8; N]> {
+   let mut bytes = [0; N];
+   from.read_exact(&mut bytes).map(|()| bytes)
+}
+
 pub fn read(from: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
-   let mut head = [0; 2];
-   from.read_exact(&mut head)?;
-   let len = match head[1] & 0x7F {
-      TWO_BYTE_LENGTH => {
-         let mut len = [0; 2];
-         from.read_exact(&mut len)?;
-         u64::from(u16::from_be_bytes(len))
-      },
-      EIGHT_BYTE_LENGTH => {
-         let mut len = [0; 8];
-         from.read_exact(&mut len)?;
-         u64::from_be_bytes(len)
-      },
-      len => u64::from(len),
+   let [kind, len] = next(from)?;
+   let len = match len & 0x7F {
+      TWO_BYTE_LENGTH => u16::from_be_bytes(next(from)?).into(),
+      EIGHT_BYTE_LENGTH => u64::from_be_bytes(next(from)?),
+      len => len.into(),
    };
-   let mut mask = [0; 4];
-   from.read_exact(&mut mask)?;
+   let mask: [u8; 4] = next(from)?;
    let mut content = Vec::new();
    if from.take(len).read_to_end(&mut content)? as u64 != len {
       return Err(io::ErrorKind::UnexpectedEof.into());
@@ -50,7 +45,7 @@ pub fn read(from: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
    for (at, byte) in content.iter_mut().enumerate() {
       *byte ^= mask[at % mask.len()];
    }
-   Ok((head[0] & 0x0F, content))
+   Ok((kind & 0x0F, content))
 }
 
 pub struct Sender<W> {
@@ -120,6 +115,21 @@ mod tests {
       );
       assert_eq!(read(&mut &sent[..]).unwrap(), (1, content));
       assert!(read(&mut &sent[..100]).is_err());
+   }
+
+   #[test]
+   fn short_and_long_messages_say_their_length_differently() {
+      for (length, bytes) in [(0_u64, 0), (3, 3), (127, 3), (127, 70_000)] {
+         let mut sent = vec![0x88, 0x80 | length as u8];
+         if length == 127 {
+            sent.extend((bytes as u64).to_be_bytes());
+         }
+         sent.extend([7; 4]);
+         sent.resize(sent.len() + bytes, 7 ^ b'x');
+         assert_eq!(read(&mut &sent[..]).unwrap(), (CLOSE, vec![b'x'; bytes]));
+         sent.pop();
+         assert!(read(&mut &sent[..]).is_err(), "{length} {bytes}");
+      }
    }
 
    #[test]

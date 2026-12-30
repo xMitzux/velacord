@@ -24,7 +24,7 @@ use phoenix_runtime::{
 use crate::{
    accessories::{
       self,
-      RenderedAccessory,
+      DrawnExtra,
       Side,
    },
    answers::Answers,
@@ -43,29 +43,25 @@ pub enum Place {
    Channels,
 }
 
+const SHOWN: [(Decoration, Place, Side); 5] = [
+   (Decoration::NameSpot, Place::Members, Side::Start),
+   (Decoration::AuthorName, Place::Headers, Side::Start),
+   (Decoration::AuthorRole, Place::Headers, Side::End),
+   (Decoration::ChannelStart, Place::Channels, Side::Start),
+   (Decoration::ChannelEnd, Place::Channels, Side::End),
+];
+
 impl Place {
    pub fn of(decoration: Decoration) -> Option<Self> {
-      let places = [Self::Members, Self::Headers, Self::Channels];
-      let shows = |place: &Self| place.shows().iter().any(|&(shown, _)| shown == decoration);
-      places.into_iter().find(shows)
+      let shown = SHOWN.iter().find(|&&(shown, ..)| shown == decoration)?;
+      Some(shown.1)
    }
 
-   const fn shows(self) -> &'static [(Decoration, Side)] {
-      match self {
-         Self::Members => &[(Decoration::NameSpot, Side::Start)],
-         Self::Headers => {
-            &[
-               (Decoration::AuthorName, Side::Start),
-               (Decoration::AuthorRole, Side::End),
-            ]
-         },
-         Self::Channels => {
-            &[
-               (Decoration::ChannelStart, Side::Start),
-               (Decoration::ChannelEnd, Side::End),
-            ]
-         },
-      }
+   fn shown(self) -> impl Iterator<Item = (Decoration, Side)> {
+      let shown = SHOWN
+         .into_iter()
+         .filter(move |&(_, place, _)| place == self);
+      shown.map(|(decoration, _, side)| (decoration, side))
    }
 
    pub const fn decorations(self) -> &'static Decorations {
@@ -80,18 +76,18 @@ impl Place {
       match self {
          Self::Members => super::redraw(),
          Self::Headers => accessories::redraw(),
-         Self::Channels => channels::redraw_soon(),
+         Self::Channels => channels::plan_redraw(),
       }
    }
 
-   fn rendered(self, id: u64) -> (Vec<RenderedAccessory>, bool) {
+   fn rendered(self, id: u64) -> (Vec<DrawnExtra>, bool) {
       let mut items = Vec::new();
       let mut was_busy = false;
-      for &(decoration, side) in self.shows() {
+      for (decoration, side) in self.shown() {
          let (rendered, is_busy) = wasm_decorate_tried(decoration, id);
          was_busy |= is_busy;
          let rendered = rendered.iter();
-         items.extend(rendered.map(|item| RenderedAccessory::from_wasm(item, side)));
+         items.extend(rendered.map(|item| DrawnExtra::from_wasm(item, side)));
       }
       items.sort_by_key(|item| item.priority);
       (items, was_busy)
@@ -109,7 +105,7 @@ pub static CHANNELS: Decorations = Decorations::new(Place::Channels, "velacord-c
 pub struct Decorations {
    place:   Place,
    thread:  &'static str,
-   answers: Answers<Vec<RenderedAccessory>>,
+   answers: Answers<Vec<DrawnExtra>>,
    drawn:   LazyLock<Mutex<Drawn>>,
    tries:   Tries,
    redraw:  Flag,
@@ -128,11 +124,11 @@ impl Decorations {
    }
 
    pub fn active(&self) -> bool {
-      let mut shows = self.place.shows().iter();
-      shows.any(|&(decoration, _)| wasm_decorates(decoration))
+      let mut shown = self.place.shown();
+      shown.any(|(decoration, _)| wasm_decorates(decoration))
    }
 
-   pub fn lookup(&self, id: u64) -> Option<Vec<RenderedAccessory>> {
+   pub fn lookup(&self, id: u64) -> Option<Vec<DrawnExtra>> {
       locked(&self.drawn).note(id, Instant::now());
       let items = self.answers.get(id, Vec::clone);
       items.filter(|items| !items.is_empty())
@@ -141,7 +137,7 @@ impl Decorations {
    pub fn redecorate(&self, id: Option<u64>) {
       match id {
          Some(id) if self.active() => {
-            self.answers.ask_again(id);
+            self.answers.request_anew(id);
          },
          _ => self.redecorate_all(id),
       }

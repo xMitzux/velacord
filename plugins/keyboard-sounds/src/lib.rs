@@ -1,9 +1,5 @@
-use std::cell::{
-   Cell as Counter,
-   RefCell,
-};
-
 use velacord_sdk::{
+   Hold,
    Spot,
    Trouble,
    Verdict,
@@ -30,29 +26,18 @@ const ENTER: u64 = 2;
 const DELETE: u64 = 3;
 const VARIANTS: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Style {
-   #[offer(value = "clicky", label = "Clicky")]
-   Clicky,
-   #[offer(value = "thocky", label = "Deep and soft")]
-   Thocky,
-   #[offer(value = "typewriter", label = "Typewriter")]
-   Typewriter,
-   #[offer(value = "bubbles", label = "Bubbles")]
-   Bubbles,
-}
+velacord_sdk::options! {
+   style = one_of Style {
+      *Clicky "Clicky",
+      Thocky "Deep and soft",
+      Typewriter "Typewriter",
+      Bubbles "Bubbles",
+   },
+      "Sound";
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(key = "style", title = "Sound", usual = Style::Clicky)]
-   style:  Style,
-   #[option(
-      key = "volume",
-      title = "Volume",
-      about = "From 0 to 100",
-      usual = 40.0
-   )]
-   volume: f64,
+   volume = number(40.0),
+      "Volume",
+      "From 0 to 100";
 }
 
 struct Sounds {
@@ -63,11 +48,10 @@ struct Sounds {
    volume:  u8,
 }
 
-thread_local! {
-   static SOUNDS: RefCell<Option<Sounds>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
-   static TURN: Counter<usize> = const { Counter::new(0) };
-   static WARNED: Counter<bool> = const { Counter::new(false) };
+velacord_sdk::memory! {
+   SOUNDS: Option<Sounds>;
+   TURN: Cell<usize>;
+   WARNED: Cell<bool>;
 }
 
 struct Noise(u32);
@@ -207,9 +191,7 @@ struct KeyboardSounds;
 )]
 impl Plugin for KeyboardSounds {
    async fn start() -> Result<(), String> {
-      let hook = typing::follow(0u32, Moment::Key)
-         .map_err(|err| format!("no key hook in this build: {}", err.name()))?;
-      HOOK.set(Some(hook));
+      typing::follow(0u32, Moment::Key).needed("keys can't be followed here")?;
       Ok(())
    }
 

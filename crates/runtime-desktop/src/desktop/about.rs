@@ -18,20 +18,20 @@ pub fn facts() -> Vec<(&'static str, String)> {
       ("Patches", patches(&health::snapshot())),
    ];
    if config::load().developer_mode {
-      facts.push(("Velacord developer mode", "on".to_owned()));
+      facts.push(("Developer mode for Velacord", "on".to_owned()));
    }
    facts
 }
 
 fn patches(health: &HookHealth) -> String {
    let all = health.patches.len();
-   let mut failed = health.critical_failures();
-   failed.extend(health.feature_failures());
+   let mut failed = health.worst_failures();
+   failed.extend(health.broken_features());
    if failed.is_empty() {
-      return format!("all {all} ok");
+      return format!("all {all} work");
    }
    format!(
-      "{} of {all} failed: {}",
+      "{} of {all} don't work: {}",
       failed.len(),
       health::names(&failed)
    )

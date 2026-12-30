@@ -1,11 +1,9 @@
-mod links;
-
 use std::{
-   cell::RefCell,
    collections::{
       HashMap,
       HashSet,
    },
+   net::Ipv4Addr,
 };
 
 use velacord_sdk::{
@@ -14,6 +12,7 @@ use velacord_sdk::{
       self,
       Level,
    },
+   links,
    marks::{
       self,
       Drawing,
@@ -21,9 +20,10 @@ use velacord_sdk::{
       Piece,
    },
    rest,
+   sites,
 };
 
-const FRESH_MS: u64 = 600_000;
+const FRESH_FOR: u64 = 600_000;
 const REMEMBERED: usize = 300;
 const RED: u32 = 0xFFF2_3F43;
 const AMBER: u32 = 0xFFF0_A020;
@@ -34,15 +34,10 @@ const TLDS: &[&str] = &[
    "win", "click", "best", "life", "monster", "space", "website",
 ];
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "only_risky",
-      title = "Only when something looks wrong",
-      about = "Show the section only for profiles with an IP logger, a lookalike site or a hidden short link",
-      usual = false
-   )]
-   only_risky: bool,
+velacord_sdk::options! {
+   only_risky as "only_risky" = switch(off),
+      "Only when something looks wrong",
+      "Show the section only for profiles with an IP logger, a lookalike site or a hidden short link";
 }
 
 #[derive(Clone)]
@@ -51,10 +46,10 @@ struct Found {
    note: Option<(&'static str, u32)>,
 }
 
-thread_local! {
-   static SECTION: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static KNOWN: RefCell<HashMap<u64, (Vec<Found>, u64)>> = RefCell::default();
-   static LOOKING: RefCell<HashSet<u64>> = RefCell::default();
+velacord_sdk::memory! {
+   SECTION: Option<Marker>;
+   KNOWN: HashMap<u64, (Vec<Found>, u64)>;
+   LOOKING: HashSet<u64>;
 }
 
 fn bare_hosts(text: &str) -> Vec<String> {
@@ -85,20 +80,24 @@ fn bare_hosts(text: &str) -> Vec<String> {
       .collect()
 }
 
+fn is_number_address(host: &str) -> bool {
+   host.contains(':') || host.parse::<Ipv4Addr>().is_ok()
+}
+
 fn judge(host: &str) -> Option<(&'static str, u32)> {
-   if links::under_any(host, links::GRABBERS) {
+   if sites::logs_visitors(host) {
       return Some(("IP logger", RED));
    }
    if host.split('.').any(|label| label.starts_with("xn--")) {
       return Some(("lookalike letters", RED));
    }
-   if let Some(brand) = links::imitates(host) {
+   if let Some(brand) = sites::pretends_to_be(host) {
       return Some((brand_note(brand), RED));
    }
-   if links::under_any(host, links::SHORTENERS) {
+   if sites::shortens(host) {
       return Some(("short link, target hidden", AMBER));
    }
-   if links::is_ip_host(host) {
+   if is_number_address(host) {
       return Some(("bare IP address", AMBER));
    }
    None
@@ -115,24 +114,22 @@ fn brand_note(brand: &str) -> &'static str {
    }
 }
 
+const MOST_SITES: usize = 8;
+
 fn scan(texts: &[String]) -> Vec<Found> {
-   let mut hosts = Vec::new();
+   let mut found: Vec<Found> = Vec::new();
    for text in texts {
-      hosts.extend(links::links_in(text).into_iter().map(|link| link.host));
-      hosts.extend(bare_hosts(text));
-   }
-   let mut seen = HashSet::new();
-   hosts
-      .into_iter()
-      .filter(|host| seen.insert(host.clone()))
-      .take(8)
-      .map(|host| {
-         Found {
-            note: judge(&host),
-            host,
+      let linked = links::find(text).into_iter().map(|link| link.host);
+      for host in linked.chain(bare_hosts(text)) {
+         if found.len() < MOST_SITES && found.iter().all(|known| known.host != host) {
+            found.push(Found {
+               note: judge(&host),
+               host,
+            });
          }
-      })
-      .collect()
+      }
+   }
+   found
 }
 
 fn texts_of(profile: &Tree) -> Vec<String> {
@@ -163,7 +160,7 @@ fn texts_of(profile: &Tree) -> Vec<String> {
    texts
 }
 
-async fn look_up(user: u64) -> Vec<Found> {
+async fn search_for(user: u64) -> Vec<Found> {
    let path =
       format!("/users/{user}/profile?with_mutual_guilds=false&with_mutual_friends_count=false");
    match rest::get(path).await {
@@ -194,19 +191,9 @@ fn pieces(found: &[Found]) -> Vec<Piece> {
       let lead = if at == 0 { "" } else { "  ·  " };
       match link.note {
          Some((note, color)) => {
-            pieces.push(Piece {
-               text:    format!("{lead}{} ({note})", link.host),
-               color:   Some(color),
-               symbols: Vec::new(),
-            })
+            pieces.push(Piece::words(format!("{lead}{} ({note})", link.host)).tinted(color))
          },
-         None => {
-            pieces.push(Piece {
-               text:    format!("{lead}{}", link.host),
-               color:   None,
-               symbols: Vec::new(),
-            })
-         },
+         None => pieces.push(Piece::words(format!("{lead}{}", link.host))),
       }
    }
    pieces
@@ -235,7 +222,7 @@ impl Plugin for ProfileLinkCheck {
       let known = KNOWN.with_borrow(|known| known.get(&id).cloned());
       let stale = known
          .as_ref()
-         .is_none_or(|(_, at)| app::clock().saturating_sub(*at) > FRESH_MS);
+         .is_none_or(|(_, at)| app::clock().saturating_sub(*at) > FRESH_FOR);
       if stale && LOOKING.with_borrow_mut(|looking| looking.insert(id)) {
          app::later(0u32, id);
       }
@@ -246,14 +233,11 @@ impl Plugin for ProfileLinkCheck {
       if Options::load().only_risky && !found.iter().any(|link| link.note.is_some()) {
          return None;
       }
-      Some(Drawing {
-         pieces: pieces(&found),
-         wash:   None,
-      })
+      Some(Drawing::row(pieces(&found)))
    }
 
    async fn later(_tag: u32, id: u64) {
-      let found = look_up(id).await;
+      let found = search_for(id).await;
       KNOWN.with_borrow_mut(|known| {
          if known.len() >= REMEMBERED {
             known.clear();

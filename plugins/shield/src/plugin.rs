@@ -1,68 +1,54 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
    FromJson as _,
-   Icon,
    Message,
    Spot,
    Tree,
    Trouble,
    Verdict,
    app,
+   clock,
+   events,
    events::{
-      self,
       Heard,
       Listener,
       Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
+   menus,
    menus::{
-      self,
-      Choice,
       Entry,
       Menu,
       Row,
    },
+   options,
    options::{
-      self,
       Control,
       OptionRow,
-      Switch,
    },
-   past::{
-      self,
-      Table,
-   },
+   past,
    rest,
+   screen,
    screen::{
-      self,
       Dialog,
       DialogSize,
       Shown,
    },
    store,
-   typing::{
-      self,
-      Moment,
-   },
+   typing,
+   typing::Moment,
+   view,
    view::{
-      self,
       Align,
       Badge,
       Button,
@@ -176,7 +162,6 @@ const GREEN: u32 = 0x23A55A;
 const OPAQUE: u32 = 0xFF00_0000;
 const BLUE: u32 = 0x5B8DEF;
 
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const VERIFIED_BOT_FLAG: u64 = 1 << 16;
 const CROSSPOST_FLAG: u64 = 1 << 1;
 const EPHEMERAL_FLAG: u64 = 1 << 6;
@@ -186,7 +171,7 @@ const CACHE_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_DOCUMENT: u64 = 16 * 1024 * 1024;
 const MAX_DIRECTORY: u64 = 16 * 1024 * 1024;
 const MAX_PART: usize = 16 * 1024 * 1024;
-const MAX_TEXT: usize = 24 * 1024 * 1024;
+const TEXT_LETTERS: usize = 24 * 1024 * 1024;
 const PARALLEL_DOWNLOADS: u32 = 2;
 const PENDING_REQUEST: u64 = 3;
 const SAFETY_TIP: &str = "Never send codes, change your email, scan QR codes or run programs because someone asks. If a friend sent this, check with them outside Discord: their account may be hacked.";
@@ -307,7 +292,7 @@ struct Seen {
    id:           u64,
    guild:        Option<u64>,
    channel:      u64,
-   author_id:    u64,
+   id_of_author: u64,
    username:     String,
    display_name: String,
    bot:          bool,
@@ -333,8 +318,8 @@ impl Seen {
       }
    }
 
-   fn sent_at(&self) -> i64 {
-      i64::try_from((self.id >> 22) + DISCORD_EPOCH_MS).unwrap_or(0)
+   fn when_sent(&self) -> i64 {
+      i64::try_from(clock::made(self.id)).unwrap_or(0)
    }
 }
 
@@ -355,7 +340,7 @@ fn seen_from(message: &Message) -> Option<Seen> {
       id: raw.id.or_else(|| message.id("id"))?,
       guild: raw.guild_id.or_else(|| message.guild()),
       channel: raw.channel_id.or_else(|| message.channel()).unwrap_or(0),
-      author_id: author.id.unwrap_or(0),
+      id_of_author: author.id.unwrap_or(0),
       username: author.username.unwrap_or_default(),
       display_name: author.global_name.unwrap_or_default(),
       bot: author.bot.unwrap_or(false),
@@ -501,9 +486,9 @@ impl State {
 
 #[derive(Clone)]
 struct InviteInfo {
-   guild_id:   u64,
-   guild_name: String,
-   verified:   bool,
+   guild_id:             u64,
+   how_server_is_called: String,
+   verified:             bool,
 }
 
 struct Held {
@@ -512,13 +497,13 @@ struct Held {
    _send:          typing::Watch,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
-   static DECORATORS: RefCell<Vec<Marker>> = const { RefCell::new(Vec::new()) };
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static DIALOG: RefCell<Option<(Shown, Option<u64>)>> = const { RefCell::new(None) };
-   static DOWNLOADS: Cell<u32> = const { Cell::new(0) };
-   static REFRESHING: Cell<bool> = const { Cell::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   DECORATORS: Vec<Marker>;
+   HELD: Option<Held>;
+   DIALOG: Option<(Shown, Option<u64>)>;
+   DOWNLOADS: Cell<u32>;
+   REFRESHING: Cell<bool>;
 }
 
 struct Options {
@@ -543,7 +528,7 @@ fn switch(key: &str, default: bool) -> bool {
    }
 }
 
-fn text_setting(key: &str, default: &str) -> String {
+fn setting_with_text(key: &str, default: &str) -> String {
    match options::read(key) {
       options::Value::Text(text) => text,
       _ => default.to_owned(),
@@ -572,128 +557,120 @@ impl Options {
          scam_list:        switch(SCAM_LIST, true),
          warn_grabbers:    switch(WARN_GRABBERS, true),
          warn_lookalikes:  switch(WARN_LOOKALIKES, true),
-         grabbers:         split_list(&text_setting(GRABBER_LIST, DEFAULT_GRABBERS)),
-         trusted:          split_list(&text_setting(TRUSTED_SITES, DEFAULT_TRUSTED)),
+         grabbers:         split_list(&setting_with_text(GRABBER_LIST, DEFAULT_GRABBERS)),
+         trusted:          split_list(&setting_with_text(TRUSTED_SITES, DEFAULT_TRUSTED)),
       }
    }
 }
 
-fn spec(key: &str, title: &str, description: Option<&str>, kind: Control) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   description.map(str::to_owned),
-      control: kind,
-   }
-}
-
-fn on(default: bool) -> Control {
-   Control::Switch(Switch {
-      on:    default,
-      holds: None,
-   })
-}
-
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      spec(
-         SCAN_SERVERS,
-         "Protect in servers too",
-         Some("Protect in servers too, not only in DMs and group DMs (messages and files)."),
-         on(true),
+      OptionRow::of(
+         [
+            SCAN_SERVERS,
+            "Protect in servers too",
+            "Protect in servers too, not only in DMs and group DMs (messages and files).",
+         ],
+         options::switch(true),
       ),
-      spec(
-         NOTIFY_DMS,
-         "Notify me about dangerous DMs",
-         Some(
+      OptionRow::of(
+         [
+            NOTIFY_DMS,
+            "Notify me about dangerous DMs",
             "Notify me when someone sends me a dangerous file or a likely scam in DMs, even before I open the chat.",
-         ),
-         on(true),
+         ],
+         options::switch(true),
       ),
-      spec(
-         NOTIFY_SERVERS,
-         "Notify me about dangerous server messages",
-         Some("Also notify me when a message in a server looks like a scam."),
-         on(false),
+      OptionRow::of(
+         [
+            NOTIFY_SERVERS,
+            "Notify me about dangerous server messages",
+            "Also notify me when a message in a server looks like a scam.",
+         ],
+         options::switch(false),
       ),
-      spec(
-         TOKEN_GUARD,
-         "Stop me from sending my login token",
-         Some(
+      OptionRow::of(
+         [
+            TOKEN_GUARD,
+            "Stop me from sending my login token",
             "Hold back a message that contains your own Discord login token, so nobody can trick you into sharing it.",
-         ),
-         on(true),
+         ],
+         options::switch(true),
       ),
-      spec(
-         NEW_ACCOUNT_DAYS,
-         "New account age in days",
-         Some(
+      OptionRow::of(
+         [
+            NEW_ACCOUNT_DAYS,
+            "New account age in days",
             "Accounts younger than this many days count as new, which makes other warning signs stronger.",
-         ),
+         ],
          Control::Number(30.0),
       ),
-      spec(
-         INVITE_SHOW_ALL,
-         "Show the age of every invited server",
-         Some("Show how old every invited server is, not only when something looks wrong."),
-         on(true),
+      OptionRow::of(
+         [
+            INVITE_SHOW_ALL,
+            "Show the age of every invited server",
+            "Show how old every invited server is, not only when something looks wrong.",
+         ],
+         options::switch(true),
       ),
-      spec(
-         CHECK_FILES,
-         "Look inside files",
-         Some(
+      OptionRow::of(
+         [
+            CHECK_FILES,
+            "Look inside files",
             "Read documents and ZIP files from chats to find hidden programs, macros and fake file types. Nothing is run or uploaded.",
-         ),
-         on(true),
+         ],
+         options::switch(true),
       ),
-      spec(
-         SCAM_LIST,
-         "Use the scam site list",
-         Some(
+      OptionRow::of(
+         [
+            SCAM_LIST,
+            "Use the scam site list",
             "Warn about links to known scam and phishing sites. The list comes from phish.sinking.yachts, is refreshed every 12 hours and checked on your PC, so nobody learns which links you open.",
-         ),
-         on(true),
+         ],
+         options::switch(true),
       ),
-      spec(
-         WARN_GRABBERS,
-         "Warn about IP-logger links",
-         Some("Warn about links to known IP-logger / grabber services."),
-         on(true),
+      OptionRow::of(
+         [
+            WARN_GRABBERS,
+            "Warn about IP-logger links",
+            "Warn about links to known IP-logger / grabber services.",
+         ],
+         options::switch(true),
       ),
-      spec(
-         WARN_LOOKALIKES,
-         "Warn about lookalike links",
-         Some(
+      OptionRow::of(
+         [
+            WARN_LOOKALIKES,
+            "Warn about lookalike links",
             "Warn about links that imitate Discord, Steam, Epic Games or Roblox (lookalike letters, typos, fake Nitro/gift domains), or whose text shows a different site than they open.",
-         ),
-         on(true),
+         ],
+         options::switch(true),
       ),
-      spec(
-         GRABBER_LIST,
-         "IP-logger sites",
-         Some(
+      OptionRow::of(
+         [
+            GRABBER_LIST,
+            "IP-logger sites",
             "Known IP-logger hosts. Comma-separated; an entry without a dot matches one whole part of the domain (grabify catches grabify.link, not notgrabify.org).",
-         ),
+         ],
          Control::Line(DEFAULT_GRABBERS.to_owned()),
       ),
-      spec(
-         TRUSTED_SITES,
-         "Trusted sites",
-         Some(
+      OptionRow::of(
+         [
+            TRUSTED_SITES,
+            "Trusted sites",
             "Trusted hosts that are never flagged as lookalikes. Comma-separated (subdomains match automatically).",
-         ),
+         ],
          Control::Line(DEFAULT_TRUSTED.to_owned()),
       ),
-      spec(
-         OPEN_CENTER,
-         "Open the protection center",
-         Some("See what is active, what was checked and what was found."),
+      OptionRow::of(
+         [
+            OPEN_CENTER,
+            "Open the protection center",
+            "See what is active, what was checked and what was found.",
+         ],
          Control::Button(None),
       ),
-      spec(
-         UPDATE_LIST,
-         "Update the scam list now",
-         None,
+      OptionRow::of(
+         [UPDATE_LIST, "Update the scam list now", ""],
          Control::Button(None),
       ),
    ]);
@@ -707,12 +684,12 @@ fn me() -> u64 {
    app::me().unwrap_or(0)
 }
 
-fn now_ms() -> i64 {
+fn time_now() -> i64 {
    i64::try_from(app::clock()).unwrap_or(i64::MAX)
 }
 
 fn created_at(id: u64) -> i64 {
-   i64::try_from((id >> 22) + DISCORD_EPOCH_MS).unwrap_or(0)
+   i64::try_from(clock::made(id)).unwrap_or(0)
 }
 
 fn json_path(path: &str) -> String {
@@ -721,17 +698,6 @@ fn json_path(path: &str) -> String {
 
 fn plain_id(key: &str) -> Option<u64> {
    key.rsplit(':').next()?.trim().parse::<u64>().ok()
-}
-
-fn cell_text(rows: &Table, column: &str, row: usize) -> Option<String> {
-   let index = rows.columns.iter().position(|name| name == column)?;
-   match rows.rows.get(row)?.get(index)? {
-      past::Cell::Text(text) => Some(text.clone()),
-      past::Cell::Whole(value) => Some(value.to_string()),
-      past::Cell::Number(value) => Some(format!("{value}")),
-      past::Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      past::Cell::Nothing => None,
-   }
 }
 
 async fn load_friends() -> Option<Friends> {
@@ -746,7 +712,7 @@ async fn load_friends() -> Option<Friends> {
    .await
    .ok()?;
    let ids = (0..relationships.rows.len())
-      .filter_map(|row| cell_text(&relationships, "id", row).and_then(|id| plain_id(&id)))
+      .filter_map(|row| relationships.named(row, "id").and_then(|id| plain_id(&id)))
       .collect::<HashSet<_>>();
    let mut names = HashMap::new();
    if !ids.is_empty() {
@@ -761,14 +727,14 @@ async fn load_friends() -> Option<Friends> {
       .await
       .ok()?;
       for row in 0..users.rows.len() {
-         let Some(id) = cell_text(&users, "k", row).and_then(|key| plain_id(&key)) else {
+         let Some(id) = users.named(row, "k").and_then(|key| plain_id(&key)) else {
             continue;
          };
          if !ids.contains(&id) {
             continue;
          }
-         let username = cell_text(&users, "username", row).unwrap_or_default();
-         let global = cell_text(&users, "global_name", row).unwrap_or_default();
+         let username = users.named(row, "username").unwrap_or_default();
+         let global = users.named(row, "global_name").unwrap_or_default();
          let shown = if global.is_empty() {
             username.clone()
          } else {
@@ -804,8 +770,8 @@ async fn load_servers() -> Option<Vec<Server>> {
       (0..rows.rows.len())
          .filter_map(|row| {
             Some(Server {
-               id:   cell_text(&rows, "k", row).and_then(|key| plain_id(&key))?,
-               name: cell_text(&rows, "name", row)?,
+               id:   rows.named(row, "k").and_then(|key| plain_id(&key))?,
+               name: rows.named(row, "name")?,
             })
          })
          .collect(),
@@ -842,13 +808,13 @@ async fn place_of(channel: u64) -> Option<(Option<u64>, bool)> {
    )
    .await
    .ok()?;
-   let key = cell_text(&rows, "k", 0)?;
+   let key = rows.named(0, "k")?;
    let guild = key
       .split(':')
       .next()
       .and_then(|part| part.parse::<u64>().ok())
       .filter(|guild| *guild != 0);
-   let group = cell_text(&rows, "kind", 0).is_some_and(|kind| kind == GROUP_DM);
+   let group = rows.named(0, "kind").is_some_and(|kind| kind == GROUP_CHAT);
    STATE.with_borrow_mut(|state| state.places.insert(channel, (guild, group)));
    Some((guild, group))
 }
@@ -862,7 +828,8 @@ async fn mutual_servers(user: u64) -> usize {
    else {
       return 0;
    };
-   cell_text(&rows, "n", 0)
+   rows
+      .named(0, "n")
       .and_then(|count| count.parse::<usize>().ok())
       .unwrap_or(0)
 }
@@ -917,10 +884,10 @@ fn link_finding(verdict: &LinkVerdict, hidden: bool) -> Finding {
 }
 
 const FIRST_REAL_ID: u64 = 1 << 32;
-const GROUP_DM: &str = "3";
+const GROUP_CHAT: &str = "3";
 
 fn from_discord_itself(seen: &Seen) -> bool {
-   seen.author_id < FIRST_REAL_ID || seen.ephemeral
+   seen.id_of_author < FIRST_REAL_ID || seen.ephemeral
 }
 
 fn scam_analysis(
@@ -938,13 +905,13 @@ fn scam_analysis(
          username:     seen.username.clone(),
          display_name: seen.display_name.clone(),
          verified_bot: seen.verified_bot,
-         created_at:   created_at(seen.author_id),
+         created_at:   created_at(seen.id_of_author),
       },
       is_dm,
       is_group,
-      author_is_friend: state.friends.ids.contains(&seen.author_id),
+      author_is_friend: state.friends.ids.contains(&seen.id_of_author),
       friend_names: &state.friends.names,
-      now: now_ms(),
+      now: time_now(),
       new_account_days: options.new_account_days,
    };
    let base = analyze(&input);
@@ -995,9 +962,9 @@ fn scam_analysis(
       }
    }
    if let Some(finding) = spam_finding(state.spam.channels_for(
-      &seen.author_id.to_string(),
+      &seen.id_of_author.to_string(),
       &seen.content,
-      now_ms(),
+      time_now(),
    )) {
       extra.push(finding);
    }
@@ -1101,7 +1068,7 @@ async fn download(url: &str, range: Option<(u64, u64)>) -> Option<Vec<u8>> {
          None
       },
       Err(err) => {
-         log(&format!("download failed: {err:?}"));
+         log(&format!("couldn't download it: {err:?}"));
          None
       },
    }
@@ -1178,7 +1145,10 @@ fn office_hits(bytes: &[u8]) -> Vec<Hit> {
          continue;
       }
       if let Some(data) = read_entry(bytes, entry, MAX_PART) {
-         parts.push((entry.entry.name.clone(), extract_strings(&data, MAX_TEXT)));
+         parts.push((
+            entry.entry.name.clone(),
+            extract_strings(&data, TEXT_LETTERS),
+         ));
       }
    }
    if office {
@@ -1207,28 +1177,28 @@ fn document_hits(name: &str, bytes: &[u8]) -> Vec<Hit> {
          .unwrap_or_default();
    }
    if bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) {
-      return check_office_old(&extract_strings(bytes, MAX_TEXT));
+      return check_office_old(&extract_strings(bytes, TEXT_LETTERS));
    }
    if bytes.starts_with(b"%PDF") {
-      return check_pdf(&latin1(&bytes[..bytes.len().min(MAX_TEXT)]));
+      return check_pdf(&latin1(&bytes[..bytes.len().min(TEXT_LETTERS)]));
    }
    if bytes.starts_with(b"{\\rt") {
-      return check_rtf(&latin1(&bytes[..bytes.len().min(MAX_TEXT)]));
+      return check_rtf(&latin1(&bytes[..bytes.len().min(TEXT_LETTERS)]));
    }
    if ext == "one" {
-      return check_one_note(&extract_strings(bytes, MAX_TEXT));
+      return check_one_note(&extract_strings(bytes, TEXT_LETTERS));
    }
    if ext == "html" || ext == "htm" || ext == "svg" {
-      return check_html(&decode_text(bytes, MAX_TEXT), ext == "svg");
+      return check_html(&decode_text(bytes, TEXT_LETTERS), ext == "svg");
    }
    if MS_LINK.test(name) {
-      return check_windows_link(&decode_text(bytes, MAX_TEXT));
+      return check_windows_link(&decode_text(bytes, TEXT_LETTERS));
    }
    if ext == "iqy" || ext == "slk" {
-      return check_excel_query(&decode_text(bytes, MAX_TEXT), &ext);
+      return check_excel_query(&decode_text(bytes, TEXT_LETTERS), &ext);
    }
    if name.to_lowercase().ends_with("manifest.json") {
-      return check_extension_manifest(&decode_text(bytes, MAX_TEXT));
+      return check_extension_manifest(&decode_text(bytes, TEXT_LETTERS));
    }
    Vec::new()
 }
@@ -1362,9 +1332,9 @@ async fn invite_info(code: &str) -> Option<InviteInfo> {
          .and_then(|invite| invite.guild)
          .and_then(|guild| {
             Some(InviteInfo {
-               guild_id:   guild.id?,
-               guild_name: guild.name.unwrap_or_default(),
-               verified:   guild
+               guild_id:             guild.id?,
+               how_server_is_called: guild.name.unwrap_or_default(),
+               verified:             guild
                   .features
                   .iter()
                   .any(|feature| feature == "VERIFIED" || feature == "PARTNERED"),
@@ -1389,16 +1359,18 @@ async fn invite_notes(seen: &Seen, options: &Options) -> Vec<Note> {
          continue;
       };
       let mut assessment = assess_invite(&InviteInput {
-         guild_name:       &info.guild_name,
-         guild_created_at: created_at(info.guild_id),
-         message_sent_at:  seen.sent_at(),
-         verified:         info.verified,
-         now:              now_ms(),
+         how_server_is_called: &info.how_server_is_called,
+         guild_created_at:     created_at(info.guild_id),
+         message_sent_at:      seen.when_sent(),
+         verified:             info.verified,
+         now:                  time_now(),
       });
       let copied = if info.verified {
          None
       } else {
-         STATE.with_borrow(|state| copied_server(info.guild_id, &info.guild_name, &state.servers))
+         STATE.with_borrow(|state| {
+            copied_server(info.guild_id, &info.how_server_is_called, &state.servers)
+         })
       };
       let mut lines = Vec::new();
       if let Some(copied) = copied {
@@ -1431,7 +1403,7 @@ async fn invite_notes(seen: &Seen, options: &Options) -> Vec<Note> {
          text: format!(
             "{} {}: server created {}{verified}",
             tone.icon(),
-            info.guild_name,
+            info.how_server_is_called,
             assessment.age_text
          ),
       });
@@ -1480,7 +1452,7 @@ fn remember(text: String) {
 fn wanted(seen: &Seen, options: &Options) -> bool {
    let mine = me();
    !seen.system
-      && (mine == 0 || seen.author_id != mine)
+      && (mine == 0 || seen.id_of_author != mine)
       && (seen.guild.is_none() || options.scan_servers)
 }
 
@@ -1594,14 +1566,7 @@ fn render_scam(report: &Report) -> Option<Drawing> {
       text.push_str(&finding.text);
    }
    let color = if high { RED } else { AMBER };
-   Some(Drawing {
-      pieces: vec![Piece {
-         text,
-         color: Some(OPAQUE | color),
-         symbols: Vec::new(),
-      }],
-      wash:   high.then_some(OPAQUE | RED),
-   })
+   Some(Drawing::words(text, OPAQUE | color).washed(high.then_some(OPAQUE | RED)))
 }
 
 fn render_notes(notes: &[Note]) -> Option<Drawing> {
@@ -1611,14 +1576,10 @@ fn render_notes(notes: &[Note]) -> Option<Drawing> {
       .map(|note| note.text.as_str())
       .collect::<Vec<_>>()
       .join("\n");
-   Some(Drawing {
-      pieces: vec![Piece {
-         text,
-         color: tone.color().map(|color| OPAQUE | color),
-         symbols: Vec::new(),
-      }],
-      wash:   None,
-   })
+   Some(Drawing::words(
+      text,
+      tone.color().map(|color| OPAQUE | color),
+   ))
 }
 
 async fn refresh_scam_list(force: bool) -> Result<usize, String> {
@@ -1690,45 +1651,24 @@ async fn update_list_now() {
 }
 
 fn stack(gap: Gap) -> Stack {
-   Stack {
-      gap,
-      align: Align::Stretch,
-      wraps: false,
-   }
+   Stack::new(gap, Align::Stretch)
 }
 
 fn flow(gap: Gap) -> Stack {
-   Stack {
-      gap,
-      align: Align::Middle,
-      wraps: true,
-   }
+   Stack::new(gap, Align::Middle).wrapping()
 }
 
 fn line(root: &Node, value: String, style: Lettering, color: Option<u32>) -> Result<(), Trouble> {
    let node = Node::new(
       Hook::Dialog.into(),
-      &view::Part::Words(Words {
-         text: value,
-         lettering: style,
-         color,
-      }),
+      &view::Part::from(Words::new(value, style).tinted(color)),
    )?;
    root.put(&node, None);
    Ok(())
 }
 
 fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
-   Node::new(
-      tag.into(),
-      &view::Part::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         look:     style,
-         active:   false,
-         disabled: false,
-      }),
-   )
+   Node::new(tag.into(), &view::Part::from(Button::new(label, style)))
 }
 
 fn card(root: &Node, title: Option<&str>, accent: Option<u32>) -> Result<Node, Trouble> {
@@ -1791,11 +1731,7 @@ fn badge(root: &Node, value: &str, color: u32) -> Result<(), Trouble> {
    .or_else(|_| {
       Node::new(
          Hook::Dialog.into(),
-         &view::Part::Words(Words {
-            text:      value.to_owned(),
-            lettering: Lettering::Label,
-            color:     Some(color),
-         }),
+         &view::Part::from(Words::new(value, Lettering::Label).tinted(color)),
       )
    })?;
    root.put(&made, None);
@@ -1909,21 +1845,11 @@ fn age_of(at: u64) -> String {
 }
 
 fn clock_of(at: u64) -> String {
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0));
-   let local = i64::try_from(at / 1000).unwrap_or(0).saturating_add(offset);
-   let today = i64::try_from(app::clock() / 1000)
-      .unwrap_or(0)
-      .saturating_add(offset);
-   if local.div_euclid(86_400) == today.div_euclid(86_400) {
-      let seconds = local.rem_euclid(86_400);
-      format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60)
-   } else {
-      let ago = (today.div_euclid(86_400) - local.div_euclid(86_400)).max(1);
-      if ago == 1 {
-         "yesterday".to_owned()
-      } else {
-         format!("{ago} days ago")
-      }
+   let moment = clock::Moment::here(at);
+   match clock::today() - moment.day() {
+      ..=0 => moment.time(),
+      1 => "yesterday".to_owned(),
+      days => format!("{days} days ago"),
    }
 }
 
@@ -2002,11 +1928,7 @@ fn open_center() -> Result<(), Trouble> {
    for (at, entry) in recent {
       let row = Node::new(
          Hook::Dialog.into(),
-         &view::Part::Row(Stack {
-            gap:   Gap::Medium,
-            align: Align::Start,
-            wraps: false,
-         }),
+         &view::Part::Row(Stack::new(Gap::Medium, Align::Start)),
       )?;
       line(&row, clock_of(at), Lettering::Quiet, None)?;
       line(&row, entry, Lettering::Normal, None)?;
@@ -2067,7 +1989,7 @@ async fn check_friend_request(payload: &Heard) {
          created_at:     created_at(id),
          mutual_servers: mutual,
          friend_names:   &state.friends.names,
-         now:            now_ms(),
+         now:            time_now(),
       })
    });
    let Some(worst) = findings
@@ -2110,10 +2032,10 @@ async fn on_message_create(payload: &Heard) {
    if !seen.bot {
       STATE.with_borrow_mut(|state| {
          state.spam.add(
-            &seen.author_id.to_string(),
+            &seen.id_of_author.to_string(),
             &seen.channel.to_string(),
             &seen.content,
-            now_ms(),
+            time_now(),
          );
       });
    }
@@ -2152,7 +2074,7 @@ struct Shield;
 )]
 impl Plugin for Shield {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       let all = Only::ALL;
       let subscriptions = vec![
          events::listen(Hook::MessageCreate, events::Event::MessageCreate, all)?,
@@ -2176,16 +2098,11 @@ impl Plugin for Shield {
          marks::add(Hook::Files, content, 3)?,
       ];
       DECORATORS.set(decorators);
-      let action = menus::add(Hook::Why, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Why is this flagged?".to_owned(),
-            icon:   Some(Icon::Named("Shield".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })
+      let action = menus::add(
+         Hook::Why,
+         Menu::Message,
+         &Row::new("Why is this flagged?", "Shield").asking(),
+      )
       .ok();
       HELD.set(Some(Held {
          _subscriptions: subscriptions,

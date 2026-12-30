@@ -37,7 +37,7 @@ enum Input<'a> {
 }
 
 fn entry<'a>(ident: &'a Ident, attributes: &[Attribute]) -> syn::Result<Entry<'a>> {
-   let given = Given::read("json", &KNOWN, attributes, ident.span())?;
+   let given = Given::read("json", &KNOWN, attributes)?;
    let name = given.text("name")?;
    Ok(Entry {
       ident,

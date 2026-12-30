@@ -1,11 +1,12 @@
 use std::fmt;
 
 use crate::{
-   BadLink,
    Error,
-   NotAPlugin,
-   PluginInfo,
+   PluginFacts,
+   Refusal,
+   display::display_name,
    is_wasm,
+   shared::until,
 };
 
 const COMMON_FILES: [&str; 4] = ["bundle", "index", "main", "plugin"];
@@ -16,15 +17,6 @@ fn is_one_of(name: &str, known: &[&str]) -> bool {
    known.iter().any(|known| known.eq_ignore_ascii_case(name))
 }
 
-fn bad_link(url: &str, problem: BadLink) -> Error {
-   let url = url.to_owned();
-   Error::Link { url, problem }
-}
-
-fn unusable(url: &str) -> Error {
-   bad_link(url, BadLink::Unusable)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct Link {
    pub name: String,
@@ -32,12 +24,10 @@ pub struct Link {
 }
 
 pub fn parse(link: &str) -> Result<Link, Error> {
-   let address = link
-      .strip_prefix("https://")
-      .ok_or_else(|| unusable(link))?;
-   let address = address.split('#').next().unwrap_or(address);
-   let place = address.split('?').next().unwrap_or(address);
-   let mut steps = place.split('/');
+   let unusable = || Refusal::BadLink.of(link);
+   let address = link.strip_prefix("https://").ok_or_else(unusable)?;
+   let address = until(address, &['#']);
+   let mut steps = until(address, &['?']).split('/');
    let host = steps.next().unwrap_or_default().to_ascii_lowercase();
    let steps = steps.filter(|step| !step.is_empty()).collect::<Vec<_>>();
 
@@ -45,27 +35,28 @@ pub fn parse(link: &str) -> Result<Link, Error> {
       ("github.com", [owner, repo, "blob" | "raw", version, path @ ..]) if !path.is_empty() => {
          let file = path.join("/");
          return Ok(Link {
-            name: name_of(link, path, Some(repo))?,
+            name: label_for(path, Some(repo)).ok_or_else(unusable)?,
             url:  format!("https://{RAW_GITHUB}/{owner}/{repo}/{version}/{file}"),
          });
       },
-      ("github.com", _) => return Err(bad_link(link, BadLink::GitHubPage)),
+      ("github.com", _) => return Err(Refusal::GitHubPage.of(link)),
       (RAW_GITHUB, [_, repo, "refs", "heads" | "tags", _, path @ ..] | [_, repo, _, path @ ..]) => {
          (path, Some(*repo))
       },
       (_, steps) => (steps, None),
    };
    Ok(Link {
-      name: name_of(link, path, repo)?,
+      name: label_for(path, repo).ok_or_else(unusable)?,
       url:  format!("https://{address}"),
    })
 }
 
-pub fn name_of(link: &str, path: &[&str], repo: Option<&str>) -> Result<String, Error> {
-   let (&file, folders) = path.split_last().ok_or_else(|| unusable(link))?;
-   let (stem, ending) = file.rsplit_once('.').ok_or_else(|| unusable(link))?;
+#[must_use]
+pub fn label_for(path: &[&str], repo: Option<&str>) -> Option<String> {
+   let (&file, folders) = path.split_last()?;
+   let (stem, ending) = file.rsplit_once('.')?;
    if !ending.eq_ignore_ascii_case("wasm") {
-      return Err(unusable(link));
+      return None;
    }
    let telling = || {
       let mut nearest_first = folders.iter().rev().copied();
@@ -73,7 +64,7 @@ pub fn name_of(link: &str, path: &[&str], repo: Option<&str>) -> Result<String, 
       tidy(folder.or(repo)?)
    };
    let name = is_one_of(stem, &COMMON_FILES).then(telling).flatten();
-   name.or_else(|| tidy(stem)).ok_or_else(|| unusable(link))
+   name.or_else(|| tidy(stem))
 }
 
 fn tidy(name: &str) -> Option<String> {
@@ -88,13 +79,13 @@ pub fn check(name: &str, code: &[u8]) -> Result<(), Error> {
       return Ok(());
    }
    let start = code.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(code);
-   let problem = if start.trim_ascii_start().starts_with(b"<") {
-      NotAPlugin::WebPage
+   let shows_page = start.trim_ascii_start().starts_with(b"<");
+   let why = if shows_page {
+      Refusal::WebPage
    } else {
-      NotAPlugin::OtherFile
+      Refusal::OtherFile
    };
-   let name = name.to_owned();
-   Err(Error::NotAPlugin { name, problem })
+   Err(why.of(name))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -109,7 +100,7 @@ pub enum Exchanged {
 
 impl Exchanged {
    #[must_use]
-   pub fn of(before: Option<&PluginInfo>, to: Option<String>) -> Self {
+   pub fn of(before: Option<&PluginFacts>, to: Option<String>) -> Self {
       let Some(before) = before else {
          return Self::Nothing;
       };
@@ -129,14 +120,19 @@ pub struct Installed {
 
 impl fmt::Display for Installed {
    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      let name = &self.name;
+      let name = display_name(&self.name);
       let versions = match &self.replaced {
-         Exchanged::Nothing => return write!(f, "Installed {name}"),
-         Exchanged::Bundled => return write!(f, "Installed {name} over the bundled one"),
+         Exchanged::Nothing => return write!(f, "{name} is installed"),
+         Exchanged::Bundled => {
+            return write!(
+               f,
+               "{name} from your file replaces the one that came with Velacord"
+            );
+         },
          Exchanged::Installed { from, to } => from.as_ref().zip(to.as_ref()),
       };
       match versions {
-         Some((from, to)) if from == to => write!(f, "Reinstalled {name} {to}"),
+         Some((from, to)) if from == to => write!(f, "{name} {to} is installed again"),
          Some((from, to)) => write!(f, "Updated {name} {from} → {to}"),
          None => write!(f, "Updated {name}"),
       }
@@ -189,34 +185,41 @@ mod tests {
 
    #[test]
    fn other_links_are_refused() {
-      for link in [
-         "http://a.b/a.wasm",
-         "https://a.b",
-         "https://a.b/a",
-         "https://a.b/a.js",
-         "https://a.b/---.wasm",
-         "https://raw.githubusercontent.com/o/r/main",
-         "https://raw.githubusercontent.com/o/r/refs/heads/main",
-      ] {
-         assert_eq!(told(link), format!("{link}: {}", BadLink::Unusable));
-      }
-      for page in [
-         "https://github.com/o/r",
-         "https://github.com/o/r/tree/main/plugins/foo",
-      ] {
-         assert_eq!(told(page), format!("{page}: {}", BadLink::GitHubPage));
-      }
+      let refused = |why: Refusal, links: &str| {
+         for link in links.split(' ') {
+            assert_eq!(told(link), format!("{link}: {why}"));
+         }
+      };
+      refused(
+         Refusal::BadLink,
+         "ftp://files.example/pin.wasm http://files.example/pin.wasm https://files.example/ \
+          https://files.example/pin https://files.example/pin.wasm.zip https://files.example/(!).wasm",
+      );
+      refused(
+         Refusal::BadLink,
+         "https://raw.githubusercontent.com/ada/pins \
+          https://raw.githubusercontent.com/ada/pins/refs/tags/v2",
+      );
+      refused(
+         Refusal::GitHubPage,
+         "https://GitHub.com/ada https://github.com/ada/pins/releases \
+          https://github.com/ada/pins/blob/main",
+      );
    }
 
    #[test]
    fn only_components_are_plugins() {
       assert!(check("p", b"\0asm\x0d\0\x01\0").is_ok());
       for (code, expected) in [
-         (&b"\xEF\xBB\xBF <!DOCTYPE html>"[..], NotAPlugin::WebPage),
-         (b"phoenix.log('hi');", NotAPlugin::OtherFile),
-         (b"", NotAPlugin::OtherFile),
+         (&b"\xEF\xBB\xBF <!DOCTYPE html>"[..], Refusal::WebPage),
+         (b"phoenix.log('hi');", Refusal::OtherFile),
+         (b"", Refusal::OtherFile),
       ] {
-         let Err(Error::NotAPlugin { name, problem }) = check("p", code) else {
+         let Err(Error::Refused {
+            what: name,
+            why: problem,
+         }) = check("p", code)
+         else {
             panic!("{code:?} was taken");
          };
          assert_eq!((&*name, problem), ("p", expected));
@@ -228,13 +231,19 @@ mod tests {
       let version = |version: &str| Some(version.to_owned());
       let updated = |from, to| Exchanged::Installed { from, to };
       for (replaced, expected) in [
-         (Exchanged::Nothing, "Installed p"),
-         (Exchanged::Bundled, "Installed p over the bundled one"),
-         (updated(version("1"), version("2")), "Updated p 1 → 2"),
-         (updated(version("2"), version("2")), "Reinstalled p 2"),
-         (updated(None, version("2")), "Updated p"),
+         (Exchanged::Nothing, "DM Test is installed"),
+         (
+            Exchanged::Bundled,
+            "DM Test from your file replaces the one that came with Velacord",
+         ),
+         (updated(version("1"), version("2")), "Updated DM Test 1 → 2"),
+         (
+            updated(version("2"), version("2")),
+            "DM Test 2 is installed again",
+         ),
+         (updated(None, version("2")), "Updated DM Test"),
       ] {
-         let name = "p".to_owned();
+         let name = "dm-test".to_owned();
          assert_eq!(Installed { name, replaced }.to_string(), expected);
       }
    }

@@ -1,47 +1,35 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
    Spot,
    app,
-   desktop::{
-      self,
-      MemoryUse,
-   },
+   clock,
+   desktop,
+   desktop::MemoryUse,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
+   options,
    options::{
-      self,
-      Choice,
-      Control,
-      Offer,
       OptionRow,
-      Switch,
       Value,
    },
+   screen,
    screen::{
-      self,
-      Shown,
+      Fixed,
+      Fixture,
       Slot,
    },
    store,
+   view,
    view::{
-      self,
       Button,
       ButtonLook,
-      Node,
       Part,
    },
 };
 
-const SHOW_BUTTON: &str = "showButton";
+const PLACE_BUTTON: &str = "showButton";
 const BACKGROUND_MINUTES: &str = "backgroundMinutes";
 const RESTART_ABOVE_MB: &str = "restartAboveMb";
 const SHOW_TOASTS: &str = "showToasts";
@@ -52,8 +40,8 @@ const CHECK_EVERY_MS: u32 = 30_000;
 const BUTTON_EVERY_MS: u32 = 5_000;
 const REPEAT_IN_BACKGROUND_MS: u64 = 15 * 60_000;
 const RELOAD_COOLDOWN_MS: u64 = 60 * 60_000;
-const SETTLE_MS: u32 = 1_500;
-const MINUTE_MS: u64 = 60_000;
+const CALM_DOWN: u32 = 1_500;
+const ONE_MINUTE: u64 = 60_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -69,58 +57,14 @@ struct Cleaned {
    after:  MemoryUse,
 }
 
-struct RamButton {
-   node:     Node,
-   _mounted: Shown,
-}
-
-thread_local! {
-   static BUSY: Cell<bool> = const { Cell::new(false) };
-   static BACKGROUND_SINCE: Cell<Option<u64>> = const { Cell::new(None) };
-   static LAST_BACKGROUND_CLEANUP: Cell<u64> = const { Cell::new(0) };
-   static IN_CALL: Cell<Option<bool>> = const { Cell::new(None) };
-   static BUTTON: RefCell<Option<RamButton>> = const { RefCell::new(None) };
-   static BUTTON_ROUND: Cell<u64> = const { Cell::new(0) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static LAST_RESULT: RefCell<Option<(u64, String)>> = const { RefCell::new(None) };
-}
-
-fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Switch(Switch {
-         on:    default,
-         holds: None,
-      }),
-   }
-}
-
-fn select(
-   key: &str,
-   title: &str,
-   description: &str,
-   options: &[(&str, &str)],
-   default: &str,
-) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Choice(Choice {
-         offers: options
-            .iter()
-            .map(|(value, label)| {
-               Offer {
-                  value: (*value).to_owned(),
-                  label: (*label).to_owned(),
-               }
-            })
-            .collect(),
-         usual:  default.to_owned(),
-      }),
-   }
+velacord_sdk::memory! {
+   BUSY: Cell<bool>;
+   BACKGROUND_SINCE: Cell<Option<u64>>;
+   LAST_BACKGROUND_CLEANUP: Cell<u64>;
+   IN_CALL: Cell<Option<bool>>;
+   static BUTTON: Fixture = Fixture::new(Slot::ServerList, Hook::Button as u32);
+   BUTTON_ROUND: Cell<u64>;
+   LAST_RESULT: Option<(u64, String)>;
 }
 
 fn status() -> String {
@@ -130,71 +74,60 @@ fn status() -> String {
    );
    LAST_RESULT.with_borrow(|last| {
       if let Some((at, line)) = last {
-         text.push_str(&format!("\nLast cleanup {}: {line}", clock(*at)));
+         text.push_str(&format!("\nLast cleanup {}: {line}", clock::seconds(*at)));
       }
    });
    text
 }
 
-fn clock(at: u64) -> String {
-   let offset = app::utc_offset(at).map_or(0, i64::from);
-   let seconds = i64::try_from(at / 1000)
-      .unwrap_or(0)
-      .saturating_add(offset)
-      .rem_euclid(86_400);
-   format!(
-      "{:02}:{:02}:{:02}",
-      seconds / 3600,
-      seconds / 60 % 60,
-      seconds % 60
-   )
-}
-
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:     CLEAN_NOW.to_owned(),
-         title:   "Clean up now".to_owned(),
-         about:   Some(status()),
-         control: Control::Button(None),
-      },
-      switch(
-         SHOW_BUTTON,
-         "RAM button",
-         "Button above the server list: shows Discord's current RAM, click it to clean up right away.",
+      OptionRow::button([CLEAN_NOW, "Clean up now", &status()]),
+      OptionRow::switch(
+         [
+            PLACE_BUTTON,
+            "RAM button",
+            "Button above the server list: shows Discord's current RAM, click it to clean up right away.",
+         ],
          true,
       ),
-      select(
-         BACKGROUND_MINUTES,
-         "Clean up in the background",
-         "Clean up once Discord has been minimized or in the tray this many minutes, then again every 15 minutes.",
-         &[
-            ("1", "1"),
-            ("2", "2"),
-            ("3", "3"),
-            ("5", "5"),
-            ("10", "10"),
-            ("15", "15"),
+      OptionRow::one_of(
+         [
+            BACKGROUND_MINUTES,
+            "Clean up in the background",
+            "Clean up once Discord has been minimized or in the tray this many minutes, then again every 15 minutes.",
          ],
          "3",
-      ),
-      select(
-         RESTART_ABOVE_MB,
-         "Restart limit",
-         "If the Discord window still uses more than this many MB after a cleanup, Discord restarts quietly in the background (Windows only, it lands in the tray like at startup; at most once an hour, never during a voice call). Freshly started it uses about 500 MB. 0 = off.",
          &[
-            ("0", "0"),
-            ("800", "800"),
-            ("1000", "1000"),
-            ("1500", "1500"),
-            ("2000", "2000"),
+            ["1", "1"],
+            ["2", "2"],
+            ["3", "3"],
+            ["5", "5"],
+            ["10", "10"],
+            ["15", "15"],
+         ],
+      ),
+      OptionRow::one_of(
+         [
+            RESTART_ABOVE_MB,
+            "Restart limit",
+            "If the Discord window still uses more than this many MB after a cleanup, Discord restarts quietly in the background (Windows only, it lands in the tray like at startup; at most once an hour, never during a voice call). Freshly started it uses about 500 MB. 0 = off.",
          ],
          "1000",
+         &[
+            ["0", "0"],
+            ["800", "800"],
+            ["1000", "1000"],
+            ["1500", "1500"],
+            ["2000", "2000"],
+         ],
       ),
-      switch(
-         SHOW_TOASTS,
-         "Show the result",
-         "After an automatic cleanup, briefly show how much was freed.",
+      OptionRow::switch(
+         [
+            SHOW_TOASTS,
+            "Show the result",
+            "After an automatic cleanup, briefly show how much was freed.",
+         ],
          false,
       ),
    ]);
@@ -247,7 +180,7 @@ fn describe(result: &Cleaned) -> String {
    let tail = if saved > 0 {
       format!(" (−{})", mb(saved))
    } else {
-      " (nothing to free right now)".to_owned()
+      " (all of it is in use)".to_owned()
    };
    format!("Discord: {} → {}{tail}", mb(before), mb(after))
 }
@@ -261,7 +194,7 @@ async fn cleanup() -> Option<Cleaned> {
       if let Err(err) = desktop::trim_memory() {
          app::note(&format!("ram-saver: trim: {}", err.name()));
       }
-      app::sleep(SETTLE_MS).await;
+      app::sleep(CALM_DOWN).await;
       let after = desktop::memory()?;
       app::note(&format!(
          "ram-saver: window {} MB -> {} MB",
@@ -273,7 +206,7 @@ async fn cleanup() -> Option<Cleaned> {
    BUSY.set(false);
    if let Some(result) = &result {
       LAST_RESULT.set(Some((app::clock(), describe(result))));
-      define_settings();
+      set_up_settings();
    }
    result
 }
@@ -307,7 +240,7 @@ async fn check() {
    }
    let since = BACKGROUND_SINCE.get().unwrap_or(at);
    BACKGROUND_SINCE.set(Some(since));
-   if at.saturating_sub(since) < number(BACKGROUND_MINUTES, 3) * MINUTE_MS {
+   if at.saturating_sub(since) < number(BACKGROUND_MINUTES, 3) * ONE_MINUTE {
       return;
    }
    if at.saturating_sub(LAST_BACKGROUND_CLEANUP.get()) < REPEAT_IN_BACKGROUND_MS {
@@ -336,20 +269,14 @@ async fn check() {
    if let Err(err) = store::write(LAST_RELOAD, &app::clock().to_string()) {
       app::warn(&format!("ram-saver: saving {LAST_RELOAD}: {}", err.name()));
    }
-   app::sleep(SETTLE_MS).await;
+   app::sleep(CALM_DOWN).await;
    if let Err(err) = desktop::restart_hidden() {
       app::warn(&format!("ram-saver: restart: {}", err.name()));
    }
 }
 
 fn look(label: String) -> Part {
-   Part::Button(Button {
-      label,
-      icon: None,
-      look: ButtonLook::Second,
-      active: false,
-      disabled: false,
-   })
+   Part::from(Button::new(label, ButtonLook::Second))
 }
 
 fn usage_label(usage: Option<MemoryUse>) -> String {
@@ -357,43 +284,22 @@ fn usage_label(usage: Option<MemoryUse>) -> String {
 }
 
 fn show_usage(usage: MemoryUse) {
-   BUTTON.with_borrow(|button| {
-      if let Some(button) = button {
-         let _ = button.node.change(&look(usage_label(Some(usage))));
-      }
-   });
+   BUTTON.draw(|| look(usage_label(Some(usage))));
 }
 
-fn show_button() {
-   if !flag(SHOW_BUTTON, true) {
-      BUTTON.set(None);
-      BUTTON_ROUND.set(BUTTON_ROUND.get() + 1);
-      return;
-   }
-   if BUTTON.with_borrow(Option::is_some) {
-      return;
-   }
-   let made = Node::new(Hook::Button.into(), &look(usage_label(desktop::memory())))
-      .and_then(|node| Ok((screen::place(Slot::ServerList, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         BUTTON.set(Some(RamButton {
-            node,
-            _mounted: mounted,
-         }));
-         BUTTON_ROUND.set(BUTTON_ROUND.get() + 1);
-         app::later(Hook::ButtonClock, BUTTON_ROUND.get());
-      },
-      Err(err) => app::note(&format!("ram-saver: no server list button: {}", err.name())),
+fn place_button() {
+   let round = BUTTON_ROUND.get() + 1;
+   BUTTON_ROUND.set(round);
+   BUTTON.show(flag(PLACE_BUTTON, true), || {
+      look(usage_label(desktop::memory()))
+   });
+   if BUTTON.is_shown() {
+      app::later(Hook::ButtonClock, round);
    }
 }
 
 async fn press() {
-   BUTTON.with_borrow(|button| {
-      if let Some(button) = button {
-         let _ = button.node.change(&look("RAM …".to_owned()));
-      }
-   });
+   BUTTON.draw(|| look("RAM …".to_owned()));
    match cleanup().await {
       Some(result) => {
          show_usage(result.after);
@@ -436,20 +342,12 @@ struct RamSaver;
 )]
 impl Plugin for RamSaver {
    async fn start() -> Result<(), String> {
-      define_settings();
-      let anywhere = || Only::ALL;
-      let mut hooks = Vec::new();
-      for (tag, event) in [
+      set_up_settings();
+      events::watch([
          (Hook::Voice, Event::VoiceStateUpdate),
          (Hook::Ready, Event::Ready),
-      ] {
-         match events::listen(tag, event, anywhere()) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::note(&format!("ram-saver: no {}: {err:?}", event.name())),
-         }
-      }
-      HOOKS.set(hooks);
-      show_button();
+      ]);
+      place_button();
       app::later(Hook::Watch, 0);
       Ok(())
    }
@@ -465,7 +363,7 @@ impl Plugin for RamSaver {
          Hook::ButtonClock => {
             loop {
                app::sleep(BUTTON_EVERY_MS).await;
-               if BUTTON_ROUND.get() != round || BUTTON.with_borrow(Option::is_none) {
+               if BUTTON_ROUND.get() != round || !BUTTON.is_shown() {
                   return;
                }
                if !BUSY.get()
@@ -507,8 +405,8 @@ impl Plugin for RamSaver {
    }
 
    async fn changed(key: String, _value: Value) {
-      if key == SHOW_BUTTON {
-         show_button();
+      if key == PLACE_BUTTON {
+         place_button();
       }
    }
 }

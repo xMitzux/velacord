@@ -14,7 +14,7 @@ use super::{
    },
 };
 use crate::{
-   WASM_MAGIC,
+   WASM_START,
    fetch,
    repos::sha256,
    seal,
@@ -42,11 +42,11 @@ pub(crate) struct Site {
    #[serde(default)]
    pub(super) launcher_crcs:   Crcs,
    #[serde(default)]
-   pub(super) discord_loaders: BTreeMap<String, DiscordLoader>,
+   pub(super) discord_loaders: BTreeMap<String, CoreForDiscord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct DiscordLoader {
+pub struct CoreForDiscord {
    pub release: String,
    pub version: String,
 }
@@ -95,7 +95,7 @@ impl Asset {
 
    pub(super) fn download(&self) -> Result<Vec<u8>, String> {
       let bytes = get(&self.file, &asset_url(&self.file))?;
-      check_kind(&self.file, WASM_MAGIC, &bytes)?;
+      check_kind(&self.file, WASM_START, &bytes)?;
       check(&self.file, self.crc, &bytes)?;
       Ok(bytes)
    }
@@ -105,25 +105,25 @@ fn asset_url(file: &str) -> String {
    format!("{}plugins/{file}", channel().assets())
 }
 
-fn get(file: &str, url: &str) -> Result<Vec<u8>, String> {
+pub(super) fn get(file: &str, url: &str) -> Result<Vec<u8>, String> {
    fetch::get(url).map_err(|error| format!("download {file}: {error}"))
 }
 
 fn check_kind(file: &str, magic: &[u8], bytes: &[u8]) -> Result<(), String> {
-   let is_sealed_plugin = || magic == WASM_MAGIC && seal::is_sealed(bytes);
+   let is_sealed_plugin = || magic == WASM_START && seal::is_sealed(bytes);
    if bytes.starts_with(magic) || is_sealed_plugin() {
       return Ok(());
    }
-   Err(format!("the downloaded {file} is not what the site lists"))
+   Err(format!("{file} arrived different from what the site says"))
 }
 
-fn check(file: &str, crc: Option<u32>, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn check(file: &str, crc: Option<u32>, bytes: &[u8]) -> Result<(), String> {
    let actual = crc32fast::hash(bytes);
    if let Some(expected) = crc
       && expected != actual
    {
       return Err(format!(
-         "CRC mismatch for {file} (got {actual:#x}, expected {expected:#x})"
+         "{file} has the CRC {actual:#x}, it should be {expected:#x}"
       ));
    }
    let actual = sha256(bytes);
@@ -144,11 +144,11 @@ fn is_listed(file: &str, sha256: &str) -> Option<bool> {
    Some(listed.eq_ignore_ascii_case(sha256))
 }
 
-pub fn download_verified(file: &str, magic: &[u8], crc: u32) -> Result<Vec<u8>, String> {
+pub fn load_verified(file: &str, magic: &[u8], crc: u32) -> Result<Vec<u8>, String> {
    download_from(&asset_url(file), file, magic, crc)
 }
 
-pub fn download_released(file: &str, magic: &[u8], crc: u32) -> Result<Vec<u8>, String> {
+pub fn load_released(file: &str, magic: &[u8], crc: u32) -> Result<Vec<u8>, String> {
    download_from(&format!("{RELEASES}{file}"), file, magic, crc)
 }
 
@@ -167,7 +167,7 @@ pub fn download_core(
 ) -> Result<Vec<u8>, String> {
    let bytes = get(file, &asset_url(file))?;
    if !bytes.starts_with(magic) {
-      return Err(format!("the downloaded {file} is not a loader binary"));
+      return Err(format!("{file} arrived, but it isn't a loader"));
    }
    check_loader(file, version, &bytes, update)?;
    Ok(bytes)
@@ -177,15 +177,15 @@ fn check_loader(file: &str, version: &str, bytes: &[u8], update: &Update) -> Res
    let marker = format!("phoenix-version:{version};");
    let mut places = bytes.windows(marker.len());
    if !places.any(|place| place == marker.as_bytes()) {
-      return Err(format!("missing version marker for {version}"));
+      return Err(format!("{version} has no version mark inside"));
    }
    let crc = update.core_sums.get(file);
-   let crc = crc.ok_or_else(|| format!("missing CRC-32 for {file} in version.json"))?;
+   let crc = crc.ok_or_else(|| format!("{file} has no CRC-32 in version.json"))?;
    check(file, Some(*crc), bytes)
 }
 
 pub(super) fn is_wanted(loader: &str, running: &str, channel: Channel) -> bool {
-   let switches = Channel::of_version(running) != channel;
+   let switches = Channel::belonging_to_version(running) != channel;
    loader > running || (switches && loader != running)
 }
 
@@ -289,7 +289,7 @@ mod tests {
       let plain = b"\0asm\x0d\0\x01\0a plugin body long enough to span a block".to_vec();
       let sealed = seal::seal(&plain, [3; 16]);
       let crc = list("p.wasm", &sealed);
-      assert!(check_kind("p.wasm", WASM_MAGIC, &sealed).is_ok());
+      assert!(check_kind("p.wasm", WASM_START, &sealed).is_ok());
       assert!(check("p.wasm", crc, &sealed).is_ok());
       assert!(check("p.wasm", crc, &plain).is_err());
       assert!(check_kind("p.dll", b"MZ", &sealed).is_err());

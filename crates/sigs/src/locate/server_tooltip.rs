@@ -6,7 +6,7 @@ use crate::{
       Step,
       flow,
    },
-   locate::entry_hookable,
+   locate::check_entry_for_hook,
    pick::Pick,
 };
 
@@ -25,7 +25,7 @@ pub fn tooltip(ix: &CodeMap<'_>) -> Found<Tooltip> {
       .ok_or_else(|| format!("{PENDING_KEY} at {site:#x} belongs to no function"))?;
    render.callers().one("the tooltip's caller")?;
 
-   let steps = render.flat_steps();
+   let steps = render.plain_steps();
    let (mut at, mut fields) = (0, Vec::new());
    flow::follow(
       ix.isa,
@@ -44,7 +44,7 @@ pub fn tooltip(ix: &CodeMap<'_>) -> Found<Tooltip> {
       },
    );
    let guild = fields.into_iter().agreed("field the tooltip passes on")?;
-   entry_hookable(ix, render.start)?;
+   check_entry_for_hook(ix, render.start)?;
    Ok(Tooltip {
       render: render.start,
       guild,

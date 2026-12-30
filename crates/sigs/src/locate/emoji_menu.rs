@@ -5,6 +5,7 @@ use crate::{
       CodeMap,
       Func,
       Op,
+      Place,
       Reg,
       Step,
       Value,
@@ -15,6 +16,7 @@ use crate::{
    },
    locate::gif_menu::GifMenu,
    only,
+   pick::Pick,
 };
 
 const COPY_ID: &[u8] = b"COPY_ID_EMOJI";
@@ -45,18 +47,18 @@ pub struct EmojiMenu {
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PickerMenu {
-   pub rows:           usize,
-   pub emoji_picked:   usize,
-   pub sticker_picked: usize,
-   pub icon:           usize,
-   pub sticker:        usize,
-   pub sticker_id:     usize,
+   pub rows:          usize,
+   pub took_emoji:    usize,
+   pub took_sticker:  usize,
+   pub icon:          usize,
+   pub sticker:       usize,
+   pub id_of_sticker: usize,
 }
 
 fn arg(ix: &CodeMap<'_>, index: usize) -> Found<Reg> {
    ix.isa
       .arg(index)
-      .ok_or_else(|| format!("no argument registers for {:?}", ix.isa))
+      .ok_or_else(|| format!("{:?} takes no arguments in registers", ix.isa))
 }
 
 fn field(regs: &HeldRegs, base: Reg, disp: isize, seed: isize) -> Option<isize> {
@@ -87,22 +89,15 @@ fn reads(steps: &[Step], regs: &[HeldRegs], seed: isize, size: u8) -> Vec<usize>
 
 pub fn emoji_shape(ix: &CodeMap<'_>) -> Found<EmojiShape> {
    let second = arg(ix, 1)?;
-   let shapes = ix
-      .literal(EMOJI_TEXT)
+   let builders = ix.literal(EMOJI_TEXT);
+   let shapes = builders
       .iter()
-      .filter_map(|func| shape_of(ix, func, second))
-      .collect::<Vec<EmojiShape>>();
-   let &[shape] = &shapes[..] else {
-      return Err(format!(
-         "custom emoji text builder matched {} times",
-         shapes.len()
-      ));
-   };
-   Ok(shape)
+      .filter_map(|func| shape_of(ix, func, second));
+   shapes.single("custom emoji text builder")
 }
 
 fn shape_of(ix: &CodeMap<'_>, func: &Func<'_>, second: Reg) -> Option<EmojiShape> {
-   let Body { steps, regs, .. } = Body::given(ix, func.flat_steps(), &[(second, CONTEXT)]);
+   let Body { steps, regs, .. } = Body::given(ix, func.plain_steps(), &[(second, CONTEXT)]);
    let &[tag, id, unicode, ..] = &reads(&steps, &regs, CONTEXT, 8)[..] else {
       return None;
    };
@@ -161,12 +156,12 @@ pub fn picker_menu(ix: &CodeMap<'_>, item_new: usize, item_size: usize) -> Found
       .map(|func| func.start)
       .collect::<Vec<usize>>();
    let rows = ix.func(only(builders, "emoji picker menu rows")?)?;
-   let Body { steps, regs, .. } = Body::given(ix, rows.flat_steps(), &[(second, CONTEXT)]);
+   let Body { steps, regs, .. } = Body::given(ix, rows.plain_steps(), &[(second, CONTEXT)]);
    let icon = icon_field(&steps, &regs, out, item_new, item_size)?;
    let &[sticker, ..] = &reads(&steps, &regs, CONTEXT, 1)[..] else {
       return Err("emoji picker menu rows read no flag".to_owned());
    };
-   let sticker_id = sticker_id(ix, sticker)?;
+   let id_of_sticker = id_of_sticker(ix, sticker)?;
    let picked = |view: &[u8], what: &str| {
       ix.holding(&PICKED)
          .and(&ix.literal(view))
@@ -175,11 +170,11 @@ pub fn picker_menu(ix: &CodeMap<'_>, item_new: usize, item_size: usize) -> Found
    };
    Ok(PickerMenu {
       rows: rows.start,
-      emoji_picked: picked(EMOJI_VIEW, "emoji picker menu click handler")?,
-      sticker_picked: picked(STICKER_VIEW, "sticker picker menu click handler")?,
+      took_emoji: picked(EMOJI_VIEW, "emoji picker menu click handler")?,
+      took_sticker: picked(STICKER_VIEW, "sticker picker menu click handler")?,
       icon,
       sticker,
-      sticker_id,
+      id_of_sticker,
    })
 }
 
@@ -190,41 +185,29 @@ fn icon_field(
    item_new: usize,
    item_size: usize,
 ) -> Found<usize> {
-   let item = steps
-      .iter()
-      .zip(regs)
-      .find_map(|(step, regs)| {
-         match (step.op, regs[usize::from(out)]) {
-            (Op::Call(callee), Val::Stack(item)) if callee == item_new => Some(item),
-            _ => None,
-         }
-      })
-      .ok_or("emoji picker menu rows: no item on the stack")?;
-   let icons = steps
-      .iter()
-      .zip(regs)
-      .filter_map(|(step, regs)| {
-         let Op::Store {
-            value: Value::Imm(_),
-            base,
-            disp,
-            size: 2,
-         } = step.op
-         else {
-            return None;
-         };
-         let Val::Stack(at) = regs[usize::from(base)] else {
-            return None;
-         };
-         usize::try_from(at + disp - item)
-            .ok()
-            .filter(|&field| (8..item_size).contains(&field))
-      })
-      .collect::<Vec<usize>>();
-   only(icons, "emoji picker menu icon field")
+   let lines = steps.iter().zip(regs);
+   let mut items = lines.clone().filter_map(|(step, regs)| {
+      match regs[usize::from(out)] {
+         Val::Stack(item) if step.op == Op::Call(item_new) => Some(item),
+         _ => None,
+      }
+   });
+   let item = items.next();
+   let item = item.ok_or("emoji picker menu rows: no item on the stack")?;
+   let icons = lines.filter_map(|(step, regs)| {
+      let (Value::Imm(_), into @ Place { size: 2, .. }) = step.op.store()? else {
+         return None;
+      };
+      let Val::Stack(at) = regs[usize::from(into.base)] else {
+         return None;
+      };
+      let field = usize::try_from(at + into.disp - item).ok()?;
+      (8..item_size).contains(&field).then_some(field)
+   });
+   icons.agreed("emoji picker menu icon field")
 }
 
-fn sticker_id(ix: &CodeMap<'_>, flag: usize) -> Found<usize> {
+fn id_of_sticker(ix: &CodeMap<'_>, flag: usize) -> Found<usize> {
    let mut found = Vec::new();
    for func in ix.source(STICKER_SOURCE).iter() {
       for callee in func.calls() {
@@ -233,7 +216,7 @@ fn sticker_id(ix: &CodeMap<'_>, flag: usize) -> Found<usize> {
          };
          for inner in callee.calls() {
             if let Ok(inner) = ix.func(inner)
-               && let Some(at) = stores_id(ix, &inner, flag)
+               && let Some(at) = where_id_is_kept(ix, &inner, flag)
             {
                found.push(at);
             }
@@ -243,10 +226,10 @@ fn sticker_id(ix: &CodeMap<'_>, flag: usize) -> Found<usize> {
    only(found, "sticker menu state id field")
 }
 
-fn stores_id(ix: &CodeMap<'_>, func: &Func<'_>, flag: usize) -> Option<usize> {
+fn where_id_is_kept(ix: &CodeMap<'_>, func: &Func<'_>, flag: usize) -> Option<usize> {
    let (out, third) = (arg(ix, 0).ok()?, arg(ix, 2).ok()?);
    let given = [(out, CONTEXT), (third, THIRD)];
-   let Body { steps, regs, .. } = Body::given(ix, func.flat_steps(), &given);
+   let Body { steps, regs, .. } = Body::given(ix, func.plain_steps(), &given);
    let flag = isize::try_from(flag).ok()?;
    let mut marked = false;
    let mut ids = Vec::new();

@@ -20,7 +20,7 @@ use crate::{
    one,
 };
 
-const STORE_KEY: &[u8] = b"guilds_bar.expanded_folders";
+const KEY_IN_STORE: &[u8] = b"guilds_bar.expanded_folders";
 const LEAST_FIELD: isize = 0x100;
 const NEAR_INSNS: usize = 5;
 const FOLDER_INSNS: usize = 8;
@@ -102,7 +102,7 @@ fn calls(ix: &CodeMap<'_>, func: usize) -> Vec<usize> {
       |_| Vec::new(),
       |func| {
          func
-            .calls_at()
+            .calls_near()
             .into_iter()
             .map(|(_, callee)| callee)
             .collect()
@@ -134,15 +134,15 @@ fn tests_single(insn: &Instruction) -> Option<Register> {
 
 fn store(ix: &CodeMap<'_>) -> Found<Store> {
    let mut users = ix
-      .text(STORE_KEY)
+      .text(KEY_IN_STORE)
       .into_iter()
       .flat_map(|at| {
-         ix.strs_over(at)
-            .filter(move |slot| slot.ptr == at && slot.len == STORE_KEY.len())
+         ix.words_above(at)
+            .filter(move |slot| slot.ptr == at && slot.len == KEY_IN_STORE.len())
             .map(|slot| slot.slot)
             .collect::<Vec<_>>()
       })
-      .flat_map(|slot| ix.loads_of(slot..slot + 1))
+      .flat_map(|slot| ix.reads_of(slot..slot + 1))
       .filter_map(|(site, _)| ix.function(site).map(|func| func.start))
       .collect::<Vec<_>>();
    crate::distinct(&mut users);
@@ -268,7 +268,7 @@ fn reload(ix: &CodeMap<'_>, store: &Store) -> Found<Reload> {
       .filter(|&disp| disp >= LEAST_FIELD)
       .collect::<Vec<_>>();
    crate::distinct(&mut offsets);
-   let expanded = one("the open folders in the server list", &offsets)?;
+   let expanded = one("which folders in the server list are open", &offsets)?;
    Ok(Reload {
       scope,
       client,

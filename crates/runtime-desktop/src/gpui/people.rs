@@ -12,7 +12,10 @@ use std::{
 
 use phoenix_runtime::IdKind;
 
-#[allow(dead_code, reason = "Developer and Team are ready for people who join the team")]
+#[allow(
+   dead_code,
+   reason = "Developer and Team are ready for people who join the team"
+)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
    Owner,
@@ -82,11 +85,13 @@ struct Found {
 
 static FOUND: LazyLock<Mutex<HashMap<(Table, u64), Option<Found>>>> =
    LazyLock::new(|| Mutex::new(HashMap::new()));
-static ASKED: LazyLock<Mutex<HashSet<(Table, u64)>>> =
-   LazyLock::new(|| Mutex::new(HashSet::new()));
+static ASKED: LazyLock<Mutex<HashSet<(Table, u64)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-fn default_avatar(id: u64) -> String {
-   format!("https://cdn.discordapp.com/embed/avatars/{}.png", (id >> 22) % 6)
+fn stock_avatar(id: u64) -> String {
+   format!(
+      "https://cdn.discordapp.com/embed/avatars/{}.png",
+      (id >> 22) % 6
+   )
 }
 
 #[must_use]
@@ -100,12 +105,16 @@ pub(crate) fn profile(member: &Member, then: impl Fn() + Send + 'static) -> Prof
       handle: found.as_ref().and_then(|found| found.handle.clone()),
       avatar: found
          .and_then(|found| found.avatar)
-         .unwrap_or_else(|| default_avatar(member.id)),
+         .unwrap_or_else(|| stock_avatar(member.id)),
    }
 }
 
 #[must_use]
-pub(crate) fn id_name(kind: IdKind, id: &str, then: impl Fn() + Clone + Send + 'static) -> Option<String> {
+pub(crate) fn id_name(
+   kind: IdKind,
+   id: &str,
+   then: impl Fn() + Clone + Send + 'static,
+) -> Option<String> {
    let id: u64 = id.parse().ok()?;
    let tables: &[Table] = match kind {
       IdKind::Users => &[Table::User],
@@ -137,7 +146,7 @@ fn known(table: Table, id: u64, then: impl Fn() + Send + 'static) -> Option<Opti
       .insert((table, id))
    {
       std::thread::spawn(move || {
-         let found = look_up(table, id);
+         let found = search_person(table, id);
          FOUND
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -149,7 +158,7 @@ fn known(table: Table, id: u64, then: impl Fn() + Send + 'static) -> Option<Opti
 }
 
 fn row(table: &str, sql_key: &str, key: String) -> Option<serde_json::Value> {
-   let files = phoenix_runtime::state()?.files_dir();
+   let files = phoenix_runtime::state()?.folder_for_files();
    let database = phoenix_runtime::store::database(&files).ok()?;
    let rows = phoenix_runtime::store::query(
       &database,
@@ -190,7 +199,7 @@ fn text(value: &serde_json::Value, key: &str) -> Option<String> {
       .map(str::to_owned)
 }
 
-fn look_up(table: Table, id: u64) -> Option<Found> {
+fn search_person(table: Table, id: u64) -> Option<Found> {
    match table {
       Table::User => {
          let user = row("users", "=", format!("{id:020}"))
@@ -224,7 +233,7 @@ fn look_up(table: Table, id: u64) -> Option<Found> {
                .as_str()?
                .parse::<u64>()
                .ok()?;
-            let user = look_up(Table::User, recipient)?;
+            let user = search_person(Table::User, recipient)?;
             Some(format!("DM with {}", user.name?))
          });
          Some(Found {

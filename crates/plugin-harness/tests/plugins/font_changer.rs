@@ -7,7 +7,7 @@ use plugin_harness::{
 fn fonts(app: &App) -> [String; 2] {
    match app.looks().pop() {
       Some(Look::Fonts { main, mono }) if app.looks().len() == 1 => [main, mono],
-      _ => panic!("one pair of fonts is on, not {:?}", app.looks()),
+      _ => panic!("two pairs of fonts at once: {:?}", app.looks()),
    }
 }
 

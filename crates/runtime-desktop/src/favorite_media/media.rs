@@ -11,8 +11,8 @@ use std::{
 
 use phoenix_sigs::locate::favorite_media::{
    FavoriteMedia,
-   GIF_CAP,
-   GifLayout,
+   GIF_SPACE,
+   ShapeOfGif,
 };
 
 use crate::{
@@ -21,11 +21,12 @@ use crate::{
    host::{
       Heap,
       Parts,
-      text_at,
+      words_at,
    },
 };
 
-type CopyTextFn = unsafe extern "C" fn(copy: *mut Parts, text: *const u8, len: usize) -> *mut Parts;
+type CopyTextCall =
+   unsafe extern "C" fn(copy: *mut Parts, text: *const u8, len: usize) -> *mut Parts;
 
 pub const NONE: usize = usize::MAX;
 
@@ -78,7 +79,7 @@ pub unsafe fn http_text<'a>(field: *const u8) -> Option<&'a str> {
    if held.len > held.cap.min(LONGEST) {
       return None;
    }
-   let text = unsafe { text_at(held.start(), held.len) }?;
+   let text = unsafe { words_at(held.start(), held.len) }?;
    let is_link = text.starts_with("https://") || text.starts_with("http://");
    is_link.then_some(text)
 }
@@ -127,7 +128,7 @@ impl<'a> Favorite<'a> {
       }
    }
 
-   pub unsafe fn read(place: *const u8, layout: &GifLayout) -> Option<Self> {
+   pub unsafe fn read(place: *const u8, layout: &ShapeOfGif) -> Option<Self> {
       let favorite = unsafe {
          Self {
             link:     Cow::Borrowed(http_text(place.add(layout.url))?),
@@ -152,7 +153,7 @@ impl<'a> Favorite<'a> {
       &self.src
    }
 
-   fn texts(&self, layout: &GifLayout) -> impl Iterator<Item = (usize, &str)> {
+   fn texts(&self, layout: &ShapeOfGif) -> impl Iterator<Item = (usize, &str)> {
       let fields = [
          (Some(layout.url), &self.link),
          (Some(layout.src), &self.src),
@@ -166,7 +167,7 @@ impl<'a> Favorite<'a> {
    unsafe fn fill(
       &self,
       place: *mut u8,
-      layout: &GifLayout,
+      layout: &ShapeOfGif,
       texts: impl IntoIterator<Item = (usize, Parts)>,
    ) {
       unsafe {
@@ -180,7 +181,7 @@ impl<'a> Favorite<'a> {
       }
    }
 
-   pub fn lent(&self, layout: &GifLayout) -> Scratch<GIF_CAP> {
+   pub fn lent(&self, layout: &ShapeOfGif) -> Scratch<GIF_SPACE> {
       let lend = |(field, text): (usize, &str)| {
          let parts = Parts {
             cap: text.len(),
@@ -212,7 +213,7 @@ unsafe fn copied(text: &str, copy: Option<usize>) -> Option<Parts> {
       return Heap::discord()?.text(text);
    };
    let mut copied = Parts::empty(1);
-   unsafe { function_at::<CopyTextFn>(copy)(&raw mut copied, text.as_ptr(), text.len()) };
+   unsafe { function_at::<CopyTextCall>(copy)(&raw mut copied, text.as_ptr(), text.len()) };
    Some(copied)
 }
 
@@ -220,7 +221,7 @@ unsafe fn copied(text: &str, copy: Option<usize>) -> Option<Parts> {
 mod tests {
    use super::*;
 
-   const LAYOUT: GifLayout = GifLayout {
+   const LAYOUT: ShapeOfGif = ShapeOfGif {
       bytes:   88,
       url:     0,
       src:     24,

@@ -85,15 +85,15 @@ mod tests {
       let cause = || Err::<(), _>(io::Error::other("HTTP 404"));
       let trouble = cause()
          .explain(|| "fetching version.json".to_owned())
-         .explain(|| "Velacord couldn't download its files.".to_owned())
+         .explain(|| "Velacord's files couldn't be downloaded.".to_owned())
          .unwrap_err();
       assert_eq!(
          trouble.for_people(),
-         "Velacord couldn't download its files.\n\nDetails: fetching version.json: HTTP 404"
+         "Velacord's files couldn't be downloaded.\n\nDetails: fetching version.json: HTTP 404"
       );
       assert_eq!(
          trouble.to_string(),
-         "Velacord couldn't download its files.: fetching version.json: HTTP 404"
+         "Velacord's files couldn't be downloaded.: fetching version.json: HTTP 404"
       );
       assert_eq!(Trouble::from("one line").for_people(), "one line");
       assert_eq!(trouble.cause(), "HTTP 404");

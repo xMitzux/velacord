@@ -19,7 +19,7 @@ use phoenix_sigs::locate::{
    header::{
       self,
       Badges,
-      HeaderSite,
+      SpotInHeader,
    },
 };
 
@@ -33,12 +33,12 @@ use super::{
    },
    people::{
       self,
-      NameColor,
+      ColorForName,
    },
 };
 use crate::{
    accessories::{
-      RenderedAccessory,
+      DrawnExtra,
       Side,
    },
    detour::{
@@ -48,20 +48,21 @@ use crate::{
    },
    host::{
       WORD,
+      nth_word,
       put_word,
-      word_at,
    },
    located::{
       self,
       LazyMap,
+      OrWarn,
    },
 };
 
-const SITES: usize = header::MAX_HEADER_BUILDERS;
+const SITES: usize = header::BUILDER_LIMIT;
 
 pub struct Located {
    nodes:  Nodes,
-   sites:  Vec<HeaderSite>,
+   sites:  Vec<SpotInHeader>,
    frame:  Frame,
    badges: Option<Badges>,
    names:  Vec<usize>,
@@ -81,20 +82,22 @@ pub fn nodes() -> Option<&'static Nodes> {
 pub fn locate(image: &Image<'_>, ix: &LazyMap<'_>) -> Result<Located, String> {
    let found = located::HEADER.get(ix)?;
    if found.sites.len() > SITES {
-      return Err(format!("{} header name calls", found.sites.len()));
+      return Err(format!("{} calls draw a header name", found.sites.len()));
    }
    if found.svg.leaf.size > SVG_BYTES {
       return Err(format!(
-         "the node SVG leaf is {:#x} bytes",
+         "an SVG node takes {:#x} bytes",
          found.svg.leaf.size
       ));
    }
    let nodes = Nodes::new(crate::detour::function_at(found.add_child), found.svg).with_text(ix);
    #[cfg(x86_desktop)]
    let nodes = nodes.with_pictures(ix).with_tips(ix);
-   let names = located::get("header::name_color", || header::name_color(ix, &found));
+   let names = located::get("header::color_for_name", || {
+      header::color_for_name(ix, &found)
+   });
    let names = names.inspect_err(|err| {
-      log::warn!("desktop headers: {err}, names keep their color");
+      log::warn!("names in messages: {err}, colors stay");
    });
    Ok(Located {
       nodes,
@@ -106,12 +109,8 @@ pub fn locate(image: &Image<'_>, ix: &LazyMap<'_>) -> Result<Located, String> {
 }
 
 pub fn install(image: &Image<'static>, found: Result<Located, String>) {
-   let found = match found {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("desktop headers: {err}, skipping");
-         return;
-      },
+   let Some(found) = found.or_warn("desktop headers", "skipping") else {
+      return;
    };
    let Located {
       nodes,
@@ -125,7 +124,7 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
    if HEADER.set(Header { nodes, slots }).is_err() {
       return;
    }
-   hook_names(image, &sites, frame, add_child);
+   watch_names(image, &sites, frame, add_child);
    hook_extras(image, &sites);
    hook_badges(image, badges, sites.len());
    hook_colors(image, &names);
@@ -133,17 +132,17 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
 
 type AddName = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8) -> *mut c_void;
 
-fn hook_names(image: &Image<'static>, sites: &[HeaderSite], frame: Frame, add_child: usize) {
+fn watch_names(image: &Image<'static>, sites: &[SpotInHeader], frame: Frame, add_child: usize) {
    let detours: [AddName; SITES] = [add_name::<0>, add_name::<1>, add_name::<2>];
    let frame = frame.island(Abi::of(image).arg(2));
    for (site, detour) in sites.iter().zip(detours) {
       let call = site.add_name;
-      match unsafe { image.hook_call(call, &frame, address_of(detour)) } {
+      match unsafe { image.redirect_call(call, &frame, address_of(detour)) } {
          Ok(called) if called == add_child => {
-            log::info!("desktop headers: hooked the header name @ {call:#x}");
+            log::info!("names in messages: following the name at {call:#x}");
          },
-         Ok(called) => log::warn!("desktop headers: {call:#x} called {called:#x}"),
-         Err(err) => log::warn!("desktop headers: header name hook failed: {err}"),
+         Ok(called) => log::warn!("names in messages: {call:#x} went to {called:#x}"),
+         Err(err) => log::warn!("names in messages: can't follow the name: {err}"),
       }
    }
 }
@@ -161,7 +160,7 @@ unsafe extern "C" fn add_name<const SITE: usize>(
    if node.is_null() || frame.is_null() || !people::active() {
       return node;
    }
-   let message = unsafe { word_at(frame, slot) } as u64;
+   let message = unsafe { nth_word(frame, slot) } as u64;
    let mut items = guarded(|| people::items(message)).unwrap_or_default();
    if EXTRAS[SITE].is_hooked() {
       let roles = items.extract_if(.., |item| item.side == Side::End);
@@ -196,12 +195,12 @@ type AddExtras = unsafe extern "C" fn(*mut c_void, *mut Extras) -> *mut c_void;
 static EXTRAS: [Original<AddExtras>; SITES] = [const { Original::new() }; SITES];
 
 thread_local! {
-   static ROLES: Cell<Option<(u64, Vec<RenderedAccessory>)>> = const { Cell::new(None) };
-   static ROLE_ICON: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+   static ROLES: Cell<Option<(u64, Vec<DrawnExtra>)>> = const { Cell::new(None) };
+   static ICON_OF_ROLE: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
 }
 
-fn hook_extras(image: &Image<'static>, sites: &[HeaderSite]) {
-   const WHAT: &str = "desktop headers: header badges hook failed";
+fn hook_extras(image: &Image<'static>, sites: &[SpotInHeader]) {
+   const WHAT: &str = "names in messages: can't follow badges";
 
    let detours: [AddExtras; SITES] = [add_extras::<0>, add_extras::<1>, add_extras::<2>];
    for ((site, detour), original) in sites.iter().zip(detours).zip(&EXTRAS) {
@@ -210,7 +209,7 @@ fn hook_extras(image: &Image<'static>, sites: &[HeaderSite]) {
          continue;
       };
       if unsafe { original.at_call(image, call, detour, WHAT) } {
-         log::info!("desktop headers: hooked the header badges @ {call:#x}");
+         log::info!("names in messages: following badges at {call:#x}");
       }
    }
 }
@@ -220,7 +219,7 @@ unsafe extern "C" fn add_extras<const SITE: usize>(
    extras: *mut Extras,
 ) -> *mut c_void {
    let original = EXTRAS[SITE].function();
-   let icon = ROLE_ICON.replace(ptr::null_mut());
+   let icon = ICON_OF_ROLE.replace(ptr::null_mut());
    let roles = ROLES.take();
    let is_ours = roles.is_some() || !icon.is_null();
    let node = match (HEADER.get(), unsafe { extras.as_mut() }) {
@@ -236,7 +235,7 @@ unsafe extern "C" fn add_extras<const SITE: usize>(
 fn in_order(
    nodes: &Nodes,
    node: *mut c_void,
-   roles: Option<(u64, Vec<RenderedAccessory>)>,
+   roles: Option<(u64, Vec<DrawnExtra>)>,
    icon: *mut c_void,
    tag: *mut c_void,
 ) -> *mut c_void {
@@ -288,15 +287,15 @@ unsafe extern "C" fn build_badges(item: *const u8, flag: usize) -> *mut c_void {
    if item.is_null() || !wasm_decorates(Decoration::AuthorRole) {
       return unsafe { original(item, flag) };
    }
-   if unsafe { word_at(item, found.icon) } == 0 {
-      ROLE_ICON.set(ptr::null_mut());
+   if unsafe { nth_word(item, found.icon) } == 0 {
+      ICON_OF_ROLE.set(ptr::null_mut());
       return unsafe { original(item, flag) };
    }
    let without = |field| {
       let item = unsafe { copy_without(item, found.size, field) };
       unsafe { original(item.as_ptr().cast(), flag) }
    };
-   ROLE_ICON.set(without(found.tag));
+   ICON_OF_ROLE.set(without(found.tag));
    without(found.icon)
 }
 
@@ -318,7 +317,7 @@ type BuildName = unsafe extern "C" fn(
    usize,
    usize,
    usize,
-   *const NameColor,
+   *const ColorForName,
    usize,
    usize,
    usize,
@@ -334,12 +333,12 @@ type BuildName = unsafe extern "C" fn(
 static BUILD_NAME: [Original<BuildName>; SITES] = [const { Original::new() }; SITES];
 
 fn hook_colors(image: &Image<'static>, names: &[usize]) {
-   const WHAT: &str = "desktop headers: name color hook failed";
+   const WHAT: &str = "names in messages: can't follow colors";
 
    let detours: [BuildName; SITES] = [build_name::<0>, build_name::<1>, build_name::<2>];
    for ((&name, detour), original) in names.iter().zip(detours).zip(&BUILD_NAME) {
       if unsafe { original.at_entry(image, name, detour, WHAT) } {
-         log::info!("desktop headers: hooked the name color @ {name:#x}");
+         log::info!("names in messages: following colors at {name:#x}");
       }
    }
 }
@@ -348,7 +347,7 @@ unsafe extern "C" fn build_name<const NAME: usize>(
    a0: usize,
    a1: usize,
    a2: usize,
-   color: *const NameColor,
+   color: *const ColorForName,
    a4: usize,
    a5: usize,
    s0: usize,
@@ -360,7 +359,7 @@ unsafe extern "C" fn build_name<const NAME: usize>(
    s6: usize,
    s7: usize,
 ) -> *mut c_void {
-   let ours = guarded(people::name_color).flatten();
+   let ours = guarded(people::color_for_name).flatten();
    let color = ours.as_ref().map_or(color, ptr::from_ref);
    unsafe { BUILD_NAME[NAME].function()(a0, a1, a2, color, a4, a5, s0, s1, s2, s3, s4, s5, s6, s7) }
 }
@@ -401,9 +400,9 @@ mod tests {
    #[test]
    fn a_role_stands_between_the_name_and_the_tag() {
       let nodes = nodes();
-      let role = RenderedAccessory {
+      let role = DrawnExtra {
          text: "Mod".into(),
-         ..RenderedAccessory::default()
+         ..DrawnExtra::default()
       };
       in_order(&nodes, node(1), Some((5, vec![role])), node(2), node(3));
       assert_eq!(calls(), [

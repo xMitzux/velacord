@@ -16,22 +16,22 @@ use super::{
    trouble::Trouble,
 };
 use crate::gateway::{
+   SendByPlugin,
    SendVerdict,
-   WasmSend,
 };
 
 pub struct Watch(u64);
 
 impl Drop for Watch {
    fn drop(&mut self) {
-      crate::gateway::unregister_send_hook(self.0);
+      crate::gateway::unwatch_sends(self.0);
    }
 }
 
 impl Host for Guest {
    fn follow(&mut self, tag: u32, op: u32) -> Result<Resource<Watch>, Trouble> {
       let session = self.session.clone();
-      let id = crate::gateway::register_send_hook(&self.plugin.name, op, session, tag);
+      let id = crate::gateway::watch_sends(&self.plugin.name, op, session, tag);
       self.keep(Watch(id.ok_or(Trouble::NotAllowed)?))
    }
 
@@ -52,20 +52,19 @@ impl Host for Guest {
 
 impl HostWatch for Guest {
    fn drop(&mut self, watch: Resource<Watch>) -> wasmtime::Result<()> {
-      self.table.delete(watch)?;
-      Ok(())
+      self.release(watch)
    }
 }
 
 #[must_use]
-pub(crate) fn rewrite_send(hooks: &[WasmSend], op: u32, frame: &str) -> SendVerdict {
+pub(crate) fn rewrite_send(hooks: &[SendByPlugin], op: u32, frame: &str) -> SendVerdict {
    let Ok(mut fields) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(frame) else {
       return SendVerdict::Pass;
    };
    let mut changed = false;
    let listening = hooks.iter().filter_map(|hook| {
       let session = hook.session.upgrade()?;
-      crate::gateway::send_hook_registered(hook.id).then_some((hook, session))
+      crate::gateway::watches_sends(hook.id).then_some((hook, session))
    });
    for (hook, session) in listening {
       let data = fields.get("d").map_or("null", |data| data.get()).to_owned();
@@ -82,7 +81,7 @@ pub(crate) fn rewrite_send(hooks: &[WasmSend], op: u32, frame: &str) -> SendVerd
       };
       let Ok(new) = RawValue::from_string(new) else {
          log::warn!(
-            "[{}] a gateway send hook's `d` is not JSON, frame kept",
+            "[{}] the `d` it wants to send isn't JSON, so it's sent unchanged",
             hook.plugin
          );
          continue;

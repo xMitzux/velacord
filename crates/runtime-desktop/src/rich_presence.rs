@@ -26,7 +26,7 @@ use serde_json::{
 };
 
 const SLOTS: u32 = 10;
-const ANSWER_WAIT: Duration = Duration::from_secs(10);
+const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 const SOON: Duration = Duration::from_secs(2);
 const CHECK: Duration = Duration::from_secs(5);
 const GAME_GONE: Duration = Duration::from_secs(20);
@@ -155,7 +155,7 @@ fn connect(application: u64) -> Result<Link, PresenceRefusal> {
       return Err(PresenceRefusal::NoRichPresence);
    }
    let answer = pipe
-      .answer(None, Instant::now() + ANSWER_WAIT)
+      .answer(None, Instant::now() + ANSWER_LIMIT)
       .ok_or(PresenceRefusal::Failed)?;
    if refused(&answer) || answer["evt"].as_str() != Some("READY") {
       log::warn!("rich presence: Discord turned down application {application}: {answer}");
@@ -177,7 +177,7 @@ fn set_activity(link: &Link, activity: &Json) -> Result<(), PresenceRefusal> {
    }
    let answer = link
       .pipe
-      .answer(Some(&nonce), Instant::now() + ANSWER_WAIT)
+      .answer(Some(&nonce), Instant::now() + ANSWER_LIMIT)
       .ok_or(PresenceRefusal::Failed)?;
    if refused(&answer) {
       log::warn!("rich presence: Discord refused the activity: {answer}");
@@ -295,7 +295,7 @@ impl Shown {
    }
 
    fn restore(&mut self) -> bool {
-      self.follow_account(crate::front_account::user());
+      self.follow_account(crate::account_in_front::user());
       let mut all = true;
       for plugin in self.missing() {
          self.links.remove(&plugin);

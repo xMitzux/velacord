@@ -22,7 +22,7 @@ const CLICKED: &std::ffi::CStr = c"velacordTray:";
 extern "C" fn clicked(_this: Id, _name: Sel, item: Id) {
    let number = unsafe { tell!(item, c"tag"; isize) };
    if let Ok(at) = usize::try_from(number) {
-      crate::in_background("velacord-tray", move || tray::choose(at));
+      crate::run_beside("velacord-tray", move || tray::choose(at));
    }
 }
 
@@ -31,7 +31,7 @@ pub fn start() {
       let bar = tell!(class(c"NSStatusBar"), c"systemStatusBar"; Id);
       let listener = object_with(c"VelacordTrayTarget", CLICKED, clicked);
       if bar.is_null() || listener.is_null() {
-         log::info!("tray: AppKit is not available");
+         log::info!("tray: macOS has no AppKit here");
          return;
       }
       let place = tell!(bar, c"statusItemWithLength:", AS_WIDE_AS_NEEDED => f64; Id);

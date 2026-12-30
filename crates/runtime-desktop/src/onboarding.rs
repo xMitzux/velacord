@@ -65,11 +65,11 @@ pub fn start() {
 }
 
 fn wait_for_a_window() {
-   while !discord::signed_in() {
+   while !discord::has_login() {
       thread::sleep(LOOK_EVERY);
    }
-   let signed_in = Instant::now();
-   while signed_in.elapsed() < FOR_A_WINDOW && !modal::window_seen() {
+   let has_login = Instant::now();
+   while has_login.elapsed() < FOR_A_WINDOW && !modal::saw_window() {
       thread::sleep(LOOK_EVERY);
    }
 }
@@ -102,7 +102,10 @@ fn welcome() {
       Outcome::Missing => {
          log::warn!("onboarding: {frames} frames drawn without the welcome page");
          close();
-         health::critical("modal", Err("hook installed but did not render".to_owned()));
+         health::critical(
+            "modal",
+            Err("the hook is in, but nothing was drawn".to_owned()),
+         );
          recovery::start();
       },
    }
@@ -110,19 +113,19 @@ fn welcome() {
 
 fn show() {
    WELCOME.store(
-      modal::open_page_closing(page(), Some(Arc::new(answered))),
+      modal::open_page_instead_of(page(), Some(Arc::new(answered))),
       Ordering::Release,
    );
 }
 
 fn close() {
-   modal::close_page(WELCOME.load(Ordering::Acquire));
+   modal::take_page_down(WELCOME.load(Ordering::Acquire));
 }
 
 fn answered() {
    ANSWERED.turn(true);
    config::update(|config| config.welcomed = true);
-   config::save_or_report();
+   config::store_or_warn();
 }
 
 fn switch(
@@ -133,7 +136,7 @@ fn switch(
 ) -> DialogSection {
    let on_toggle = move |on| {
       config::update(|config| set(config, on));
-      if !modal::replace_page(WELCOME.load(Ordering::Acquire), page()) {
+      if !modal::swap_page(WELCOME.load(Ordering::Acquire), page()) {
          close();
          show();
       }
@@ -149,8 +152,8 @@ fn switch(
 
 fn page() -> PageDialogSpec {
    let now = config::load();
-   let intro = "Velacord is running inside Discord. Choose how it starts; you can change this any \
-                time in Discord's settings under Velacord.";
+   let intro = "Velacord runs inside your Discord now. Pick how it starts. Discord's settings \
+                have all of this under Velacord.";
    let done = DialogButton {
       on_press: Arc::new(|| {
          close();
@@ -168,8 +171,8 @@ fn page() -> PageDialogSpec {
       switch(
          "auto-start",
          [
-            "Start Velacord on login",
-            "Open Discord with Velacord when you sign in to your computer.",
+            "Open with your computer",
+            "Discord and Velacord start as soon as you sign in.",
          ],
          now.auto_start,
          |config, on| config.auto_start = on,
@@ -177,8 +180,8 @@ fn page() -> PageDialogSpec {
       switch(
          "auto-update",
          [
-            "Auto-update Velacord on launch",
-            "Download the newest Velacord loader each time the launcher starts Discord.",
+            "Keep Velacord up to date",
+            "The launcher looks for a new Velacord every time it opens Discord.",
          ],
          now.auto_update,
          |config, on| config.auto_update = on,
@@ -189,7 +192,7 @@ fn page() -> PageDialogSpec {
       },
    ];
    PageDialogSpec {
-      title: "Welcome to Velacord".to_owned(),
+      title: "Hello from Velacord".to_owned(),
       sections,
    }
 }

@@ -1,14 +1,8 @@
-use std::cell::RefCell;
-
-use velacord_sdk::tweaks::{
-   self,
-   Kept,
-   Tweak,
+use velacord_sdk::{
+   Hold,
+   tweaks,
+   tweaks::Tweak,
 };
-
-thread_local! {
-   static STILL: RefCell<Option<Kept>> = const { RefCell::new(None) };
-}
 
 struct NoHaptics;
 
@@ -21,13 +15,7 @@ struct NoHaptics;
 )]
 impl Plugin for NoHaptics {
    async fn start() -> Result<(), String> {
-      let still = tweaks::take(Tweak::NoHaptics).map_err(|err| {
-         format!(
-            "Discord's vibration can't be switched off here: {}",
-            err.name()
-         )
-      })?;
-      STILL.set(Some(still));
+      tweaks::take(Tweak::NoHaptics).needed("Discord's vibration can't be switched off here")?;
       Ok(())
    }
 }

@@ -1,9 +1,8 @@
 mod swaps;
 
-use std::cell::RefCell;
-
 use swaps::Swap;
 use velacord_sdk::{
+   Hold,
    Spot,
    Verdict,
    typing::{
@@ -15,128 +14,72 @@ use velacord_sdk::{
 const OUTGOING: u32 = 1;
 const SCHEMES: [&str; 2] = ["https://", "http://"];
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum XSite {
-   #[offer(value = "fixupx.com", label = "fixupx.com")]
-   Fixupx,
-   #[offer(value = "fxtwitter.com", label = "fxtwitter.com")]
-   Fxtwitter,
-   #[offer(value = "vxtwitter.com", label = "vxtwitter.com")]
-   Vxtwitter,
-   #[offer(value = "custom", label = "custom")]
-   Custom,
-}
+velacord_sdk::options! {
+   twitter = switch(on),
+      "X / Twitter",
+      "Change links to x.com and twitter.com when you send them";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum InstagramSite {
-   #[offer(value = "kkinstagram.com", label = "kkinstagram.com")]
-   Kk,
-   #[offer(value = "kirkstagram.com", label = "kirkstagram.com")]
-   Kirk,
-   #[offer(value = "eeinstagram.com", label = "eeinstagram.com")]
-   Ee,
-   #[offer(value = "vxinstagram.com", label = "vxinstagram.com")]
-   Vx,
-   #[offer(value = "instagramez.com", label = "instagramez.com")]
-   Ez,
-   #[offer(value = "custom", label = "custom")]
-   Custom,
-}
+   twitter_domain = one_of XSite {
+      *Fixupx as "fixupx.com" "fixupx.com",
+      Fxtwitter as "fxtwitter.com" "fxtwitter.com",
+      Vxtwitter as "vxtwitter.com" "vxtwitter.com",
+      Custom "custom",
+   },
+      "Mirror for X and Twitter",
+      "The site the changed link points to. Pick another one when previews stop working";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum TiktokSite {
-   #[offer(value = "tnktok.com", label = "tnktok.com")]
-   Tnktok,
-   #[offer(value = "vxtiktok.com", label = "vxtiktok.com")]
-   Vxtiktok,
-   #[offer(value = "tfxktok.com", label = "tfxktok.com")]
-   Tfxktok,
-   #[offer(value = "custom", label = "custom")]
-   Custom,
-}
+   custom_twitter_domain = line,
+      "Your own domain for X and Twitter",
+      "Your own site for X links, like fixupx.com. It is used instead of the one picked above";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "twitter",
-      title = "X / Twitter",
-      about = "Change links to x.com and twitter.com when you send them",
-      usual = true
-   )]
-   twitter:                 bool,
-   #[option(
-      key = "twitterDomain",
-      title = "X / Twitter mirror",
-      about = "The site the changed link points to. Pick another one when previews stop working",
-      usual = XSite::Fixupx
-   )]
-   twitter_domain:          XSite,
-   #[option(
-      key = "customTwitterDomain",
-      title = "Custom X / Twitter domain",
-      about = "Your own site for X links, like fixupx.com. It is used instead of the one picked above",
-      usual = ""
-   )]
-   custom_twitter_domain:   String,
-   #[option(
-      key = "instagram",
-      title = "Instagram",
-      about = "Change links to instagram.com when you send them",
-      usual = true
-   )]
-   instagram:               bool,
-   #[option(
-      key = "instagramDomain",
-      title = "Instagram mirror",
-      about = "The site the changed link points to. Pick another one when previews stop working",
-      usual = InstagramSite::Kk
-   )]
-   instagram_domain:        InstagramSite,
-   #[option(
-      key = "customInstagramDomain",
-      title = "Custom Instagram domain",
-      about = "Your own site for Instagram links. It is used instead of the one picked above",
-      usual = ""
-   )]
-   custom_instagram_domain: String,
-   #[option(
-      key = "tiktok",
-      title = "TikTok",
-      about = "Change links to tiktok.com when you send them",
-      usual = true
-   )]
-   tiktok:                  bool,
-   #[option(
-      key = "tiktokDomain",
-      title = "TikTok mirror",
-      about = "The site the changed link points to. Pick another one when previews stop working",
-      usual = TiktokSite::Tnktok
-   )]
-   tiktok_domain:           TiktokSite,
-   #[option(
-      key = "customTiktokDomain",
-      title = "Custom TikTok domain",
-      about = "Your own site for TikTok links. It is used instead of the one picked above",
-      usual = ""
-   )]
-   custom_tiktok_domain:    String,
-   #[option(
-      key = "customRules",
-      title = "Custom domain rewrites",
-      about = "Other sites to change, as old=new with commas between them, like reddit.com=rxddit.com, bsky.app=bskx.app",
-      usual = ""
-   )]
-   custom_rules:            String,
+   instagram = switch(on),
+      "Instagram",
+      "Change links to instagram.com when you send them";
+
+   instagram_domain = one_of InstagramSite {
+      *Kk as "kkinstagram.com" "kkinstagram.com",
+      Kirk as "kirkstagram.com" "kirkstagram.com",
+      Ee as "eeinstagram.com" "eeinstagram.com",
+      Vx as "vxinstagram.com" "vxinstagram.com",
+      Ez as "instagramez.com" "instagramez.com",
+      Custom "custom",
+   },
+      "Instagram mirror",
+      "The site the changed link points to. Pick another one when previews stop working";
+
+   custom_instagram_domain = line,
+      "Your own domain for Instagram",
+      "Your own site for Instagram links. It is used instead of the one picked above";
+
+   tiktok = switch(on),
+      "TikTok",
+      "Change links to tiktok.com when you send them";
+
+   tiktok_domain = one_of TiktokSite {
+      *Tnktok as "tnktok.com" "tnktok.com",
+      Vxtiktok as "vxtiktok.com" "vxtiktok.com",
+      Tfxktok as "tfxktok.com" "tfxktok.com",
+      Custom "custom",
+   },
+      "TikTok mirror",
+      "The site the changed link points to. Pick another one when previews stop working";
+
+   custom_tiktok_domain = line,
+      "Your own domain for TikTok",
+      "Your own site for TikTok links. It is used instead of the one picked above";
+
+   custom_rules = line,
+      "Your own swaps of domains",
+      "Other sites to change, as old=new with commas between them, like reddit.com=rxddit.com, bsky.app=bskx.app";
 }
 
 #[derive(Default)]
 struct State {
    swaps: Vec<Swap>,
-   hook:  Option<typing::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn scheme_length(text: &str) -> Option<usize> {
@@ -200,10 +143,9 @@ struct FixEmbeds;
 )]
 impl Plugin for FixEmbeds {
    async fn start() -> Result<(), String> {
-      let hook = typing::follow(OUTGOING, Moment::Send)?;
+      typing::follow(OUTGOING, Moment::Send).hold()?;
       STATE.with_borrow_mut(|state| {
          state.swaps = swaps::from_options(&Options::load());
-         state.hook = Some(hook);
       });
       Ok(())
    }

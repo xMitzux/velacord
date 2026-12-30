@@ -26,9 +26,10 @@ use phoenix_runtime::{
 use serde::Deserialize;
 
 use crate::{
+   gpui::chrome::faded,
    mana_theme::{
-      color_to_hsla,
-      read_token,
+      color_as_hsla,
+      token_value,
       velacord_palette,
    },
    switches::locked,
@@ -37,17 +38,17 @@ use crate::{
 type Hsla = [f32; 4];
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct ReadyText {
+pub struct ReadyWords {
    pub markup: Markup,
    pub names:  KnownNames,
 }
 
-pub fn prepare(text: &str, message_id: u64) -> Option<Arc<ReadyText>> {
+pub fn prepare(text: &str, message_id: u64) -> Option<Arc<ReadyWords>> {
    (!text.trim().is_empty()).then(|| {
       let markup = markup::parse(text);
       let server = server_of(message_id).unwrap_or(Server::Unknown);
-      let names = markup::names_for(&markup, message_id, server);
-      Arc::new(ReadyText { markup, names })
+      let names = markup::names_around(&markup, message_id, server);
+      Arc::new(ReadyWords { markup, names })
    })
 }
 
@@ -75,9 +76,9 @@ fn server_of(message: u64) -> Option<Server> {
       Place::Server(id) => return Some(Server::In(id)),
       Place::Channel(id) => id,
    };
-   let files = phoenix_runtime::state()?.files_dir();
+   let files = phoenix_runtime::state()?.folder_for_files();
    let database = store::database(&files).ok()?;
-   let server = markup::channel_guild(&database, channel);
+   let server = markup::server_of_channel(&database, channel);
    Some(server.map_or(Server::Direct, Server::In))
 }
 
@@ -135,10 +136,6 @@ pub struct Palette {
    pub spoiler_revealed: Hsla,
 }
 
-const fn faded([hue, saturation, light, _]: Hsla, alpha: f32) -> Hsla {
-   [hue, saturation, light, alpha]
-}
-
 impl Palette {
    fn current() -> Self {
       let own = velacord_palette();
@@ -149,8 +146,8 @@ impl Palette {
          own.code_back,
          own.border,
       ]
-      .map(|color| color_to_hsla(color, None));
-      let themed = |token| read_token(token).map(|color| color_to_hsla(color, None));
+      .map(color_as_hsla);
+      let themed = |token| token_value(token).map(color_as_hsla);
       Self {
          text,
          muted,

@@ -15,7 +15,7 @@ use phoenix_runtime::update::{
 };
 
 use crate::{
-   detour::X86_CODE,
+   detour::X86_STUB,
    managed::{
       self,
       Loader,
@@ -31,12 +31,12 @@ struct Files {
 
 const FILES: Files = if cfg!(windows) {
    Files {
-      launcher: if X86_CODE {
+      launcher: if X86_STUB {
          "velacord-windows-x86_64.exe"
       } else {
          "velacord-windows-aarch64.exe"
       },
-      loader:   if X86_CODE {
+      loader:   if X86_STUB {
          "phoenix-windows-x86_64.dll"
       } else {
          "phoenix-windows-aarch64.dll"
@@ -46,7 +46,7 @@ const FILES: Files = if cfg!(windows) {
 } else if cfg!(target_os = "linux") {
    Files {
       launcher: "velacord-linux.sh",
-      loader:   if X86_CODE {
+      loader:   if X86_STUB {
          "libphoenix-linux-x86_64.so"
       } else {
          "libphoenix-linux-aarch64.so"
@@ -56,7 +56,7 @@ const FILES: Files = if cfg!(windows) {
 } else {
    Files {
       launcher: "velacord-macos.sh",
-      loader:   if X86_CODE {
+      loader:   if X86_STUB {
          "libphoenix-macos-x86_64.dylib"
       } else {
          "libphoenix-macos-arm64.dylib"
@@ -65,19 +65,19 @@ const FILES: Files = if cfg!(windows) {
    }
 };
 
-pub fn installs_loader() -> bool {
+pub fn does_place_loader() -> bool {
    managed::managed().is_some()
 }
 
-pub fn install_loader(version: &str, update: &Update) -> Result<(), String> {
+pub fn place_loader(version: &str, update: &Update) -> Result<(), String> {
    let loader = match managed::loader() {
       Loader::Managed(loader) => loader,
       Loader::Development(None) => {
-         return Err("this loader was not installed by the Velacord launcher".to_owned());
+         return Err("Velacord's launcher didn't install this loader".to_owned());
       },
       Loader::Development(Some(path)) => {
          return Err(format!(
-            "{} was not installed by the Velacord launcher, so it is left alone",
+            "Velacord's launcher didn't put {} there, so it stays as it is",
             path.display()
          ));
       },
@@ -86,47 +86,44 @@ pub fn install_loader(version: &str, update: &Update) -> Result<(), String> {
    put(loader, &bytes)?;
    let stamp = loader.with_file_name(managed::STAMP);
    fs::write(&stamp, format!("{version}\n")).map_err(|err| failed("write", &stamp, err))?;
-   managed::record_installed(loader, version);
+   managed::note_installed(loader, version);
    Ok(())
 }
 
-pub fn refresh_launcher() {
-   match update_launcher() {
-      Ok(true) => log::info!("launcher: replaced with the site's"),
+pub fn renew_launcher() {
+   static TAKE_TURNS: Mutex<()> = Mutex::new(());
+
+   let listed = update::launcher_crcs();
+   let Some((&crc, loader)) = listed.get(FILES.launcher).zip(managed::managed()) else {
+      return;
+   };
+   let _updating = locked(&TAKE_TURNS);
+   let launcher = phoenix_ui_desktop::launcher();
+   let launcher = launcher.ok_or_else(|| "there's no Velacord launcher here".to_owned());
+   match launcher.and_then(|launcher| swap_launcher(loader, &launcher, crc)) {
+      Ok(true) => log::info!("launcher: now the one from the site"),
       Ok(false) => {},
       Err(err) => log::warn!("launcher: {err}"),
    }
 }
 
-fn update_launcher() -> Result<bool, String> {
-   static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-   let listed = update::launcher_crcs();
-   let (Some(&crc), Some(loader)) = (listed.get(FILES.launcher), managed::managed()) else {
-      return Ok(false);
-   };
-   let home = loader
-      .parent()
-      .ok_or("the loader path has no parent directory")?;
-   let launcher = phoenix_ui_desktop::launcher().ok_or("the Velacord launcher is not installed")?;
-   let _updating = locked(&ONE_AT_A_TIME);
-   replace_launcher(home, &launcher, crc)
-}
-
 #[cfg(windows)]
-fn replace_launcher(_home: &Path, launcher: &Path, crc: u32) -> Result<bool, String> {
+fn swap_launcher(_loader: &Path, launcher: &Path, crc: u32) -> Result<bool, String> {
    let installed = fs::read(launcher).map_err(|err| failed("read", launcher, err))?;
    if crc32fast::hash(&installed) == crc {
       return Ok(false);
    }
-   let bytes = update::download_released(FILES.launcher, FILES.marked, crc)?;
+   let bytes = update::load_released(FILES.launcher, FILES.marked, crc)?;
    put(launcher, &bytes)?;
    remove(&beside(launcher, "old"));
    Ok(true)
 }
 
 #[cfg(unix)]
-fn replace_launcher(home: &Path, launcher: &Path, crc: u32) -> Result<bool, String> {
+fn swap_launcher(loader: &Path, launcher: &Path, crc: u32) -> Result<bool, String> {
+   let home = loader
+      .parent()
+      .ok_or("the loader's path ends without a folder")?;
    let installed = fs::read_to_string(home.join("installer.crc"));
    if installed.is_ok_and(|installed| installed.trim().parse() == Ok(crc)) {
       return Ok(false);
@@ -143,22 +140,22 @@ fn replace_launcher(home: &Path, launcher: &Path, crc: u32) -> Result<bool, Stri
       return Ok(false);
    }
    let text = fs::read_to_string(&script).map_err(|err| failed("read", &script, err))?;
-   let discord = script_value(&text, "discord")
-      .ok_or_else(|| format!("{} names no Discord", script.display()))?;
+   let discord = value_in_script(&text, "discord")
+      .ok_or_else(|| format!("no Discord named in {}", script.display()))?;
 
-   let bytes = update::download_verified(FILES.launcher, b"#!/bin/sh", crc)?;
+   let bytes = update::load_verified(FILES.launcher, b"#!/bin/sh", crc)?;
    let installer = home.join(format!("installer.{}.sh", process::id()));
    fs::write(&installer, bytes).map_err(|err| failed("write", &installer, err))?;
    let mut command = crate::restart::shell();
    command.arg(&installer).args(["--launcher-only", &discord]);
-   if let Some(site) = script_value(&text, "site") {
+   if let Some(site) = value_in_script(&text, "site") {
       command.env("VELACORD_SITE", site);
    }
    let ended = command.status();
    remove(&installer);
-   match ended.map_err(|err| format!("run the launcher installer: {err}"))? {
+   match ended.map_err(|err| format!("the installer of the launcher didn't start: {err}"))? {
       status if status.success() => Ok(true),
-      status => Err(format!("the launcher installer failed ({status})")),
+      status => Err(format!("the installer of the launcher gave up ({status})")),
    }
 }
 
@@ -174,7 +171,7 @@ fn is_writable(folder: &Path) -> bool {
 }
 
 #[cfg(any(unix, test))]
-pub fn script_value(script: &str, name: &str) -> Option<String> {
+pub fn value_in_script(script: &str, name: &str) -> Option<String> {
    let mut values = script.lines().filter_map(|line| line.split_once('='));
    let (_, mut quoted) = values.find(|(key, _)| *key == name)?;
    let mut value = String::new();
@@ -207,10 +204,10 @@ fn put(file: &Path, bytes: &[u8]) -> Result<(), String> {
 fn swap(draft: &Path, file: &Path) -> Result<(), String> {
    let old = beside(file, "old");
    remove(&old);
-   fs::rename(file, &old).map_err(|err| format!("move {} aside: {err}", file.display()))?;
+   fs::rename(file, &old).map_err(|err| format!("couldn't put {} aside: {err}", file.display()))?;
    fs::rename(draft, file).map_err(|err| {
       let back = fs::rename(&old, file);
-      let note = back.map_or(" (the old loader is at .old)", |()| "");
+      let note = back.map_or(" (.old is the loader from before)", |()| "");
       failed("replace", file, err) + note
    })
 }
@@ -271,7 +268,7 @@ mod tests {
       let linux = "#!/bin/sh\nhome='/home/a/.local/share/velacord'\n\
                    site='https://assets.velacord.dev'\nfetch() { curl; }\n\
                    discord='/home/a/Apps/it'\\''s Discord.AppImage'\npids= velacord=\n";
-      let value = |name| script_value(linux, name);
+      let value = |name| value_in_script(linux, name);
       assert_eq!(
          value("discord").as_deref(),
          Some("/home/a/Apps/it's Discord.AppImage")
@@ -284,12 +281,15 @@ mod tests {
       let mac = "#!/bin/sh\ndiscord='/Applications/Discord \
                  Phoenix.app'\ncopy=\"$home/Velacord.app\"\n      source=$discord\n";
       assert_eq!(
-         script_value(mac, "discord").as_deref(),
+         value_in_script(mac, "discord").as_deref(),
          Some("/Applications/Discord Phoenix.app")
       );
-      assert_eq!(script_value(mac, "source"), None);
-      assert_eq!(script_value("discord=$(q \"$discord\")\n", "discord"), None);
-      assert_eq!(script_value("discord='open\n", "discord"), None);
+      assert_eq!(value_in_script(mac, "source"), None);
+      assert_eq!(
+         value_in_script("discord=$(q \"$discord\")\n", "discord"),
+         None
+      );
+      assert_eq!(value_in_script("discord='open\n", "discord"), None);
    }
 
    #[test]

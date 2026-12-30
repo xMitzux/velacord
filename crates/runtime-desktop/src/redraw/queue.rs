@@ -11,12 +11,12 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
-pub struct EntityId {
+pub struct EntityNumber {
    generation: u32,
    idx:        u32,
 }
 
-impl EntityId {
+impl EntityNumber {
    pub const fn new(generation: u32, idx: u32) -> Self {
       Self { generation, idx }
    }
@@ -111,8 +111,8 @@ pub enum Asked {
 
 #[derive(Default)]
 pub struct Queue {
-   shown: Vec<(Target, EntityId)>,
-   stale: HashSet<EntityId>,
+   shown: Vec<(Target, EntityNumber)>,
+   stale: HashSet<EntityNumber>,
    woken: bool,
    known: HashMap<Discriminant<Target>, bool>,
 }
@@ -133,18 +133,18 @@ impl Queue {
       !target.can_be_missed() && self.known.get(&target.kind()) == Some(&true)
    }
 
-   pub fn register(&mut self, target: Target, entity: EntityId) {
+   pub fn register(&mut self, target: Target, entity: EntityNumber) {
       self.known.insert(target.kind(), true);
-      let same = |&(before, id): &(Target, EntityId)| id == entity && target.takes_over(before);
+      let same = |&(before, id): &(Target, EntityNumber)| id == entity && target.takes_over(before);
       if let Some(at) = self.shown.iter().position(same) {
          self.shown[at].0 = target;
          return;
       }
-      self.make_room(target);
+      self.free_a_slot(target);
       self.shown.push((target, entity));
    }
 
-   fn make_room(&mut self, target: Target) {
+   fn free_a_slot(&mut self, target: Target) {
       let most = target.most();
       let mut places = (0..self.shown.len()).filter(|&at| self.shown[at].0 == target);
       let oldest = places.next();
@@ -209,7 +209,7 @@ impl Queue {
    }
 
    #[cfg(x86_desktop)]
-   pub fn add(&mut self, entities: impl IntoIterator<Item = EntityId>) {
+   pub fn add(&mut self, entities: impl IntoIterator<Item = EntityNumber>) {
       self.stale.extend(entities);
    }
 
@@ -218,16 +218,16 @@ impl Queue {
       self.woken
    }
 
-   pub fn take(&mut self) -> HashSet<EntityId> {
+   pub fn take(&mut self) -> HashSet<EntityNumber> {
       mem::take(&mut self.stale)
    }
 
-   pub fn give_up(&mut self) {
+   pub fn stop_trying(&mut self) {
       self.stale.clear();
       self.woken = false;
    }
 
-   pub fn forget(&mut self, dead: &HashSet<EntityId>) {
+   pub fn forget(&mut self, dead: &HashSet<EntityNumber>) {
       self.shown.retain(|(_, id)| !dead.contains(id));
       self.stale.retain(|id| !dead.contains(id));
    }
@@ -237,30 +237,28 @@ impl Queue {
 mod tests {
    use super::*;
 
-   const HERE: Target = Target::Composer {
-      client:  1,
-      channel: 2,
-   };
-   const THERE: Target = Target::Composer {
-      client:  1,
-      channel: 3,
-   };
+   const HERE: Target = composer(2);
+   const THERE: Target = composer(3);
 
-   const fn entity(idx: u32) -> EntityId {
-      EntityId::new(1, idx)
+   const fn composer(channel: u64) -> Target {
+      Target::Composer { client: 1, channel }
    }
 
-   fn entities<const N: usize>(ids: [u32; N]) -> HashSet<EntityId> {
+   const fn entity(idx: u32) -> EntityNumber {
+      EntityNumber::new(1, idx)
+   }
+
+   fn entities<const N: usize>(ids: [u32; N]) -> HashSet<EntityNumber> {
       ids.map(entity).into()
    }
 
    #[test]
    fn an_entity_is_one_number_for_the_plugins() {
-      let entity = EntityId::new(7, 9);
+      let entity = EntityNumber::new(7, 9);
       assert_eq!(entity.to_id(), 0x9_0000_0007);
-      assert_eq!(EntityId::from_id(entity.to_id()), entity);
-      let largest = EntityId::new(u32::MAX, u32::MAX - 1);
-      assert_eq!(EntityId::from_id(largest.to_id()), largest);
+      assert_eq!(EntityNumber::from_id(entity.to_id()), entity);
+      let largest = EntityNumber::new(u32::MAX, u32::MAX - 1);
+      assert_eq!(EntityNumber::from_id(largest.to_id()), largest);
    }
 
    #[test]
@@ -419,7 +417,7 @@ mod tests {
       let mut queue = Queue::default();
       queue.register(HERE, entity(1));
       assert_eq!(queue.ask(&[HERE]), Asked::Wake);
-      queue.give_up();
+      queue.stop_trying();
       assert!(queue.take().is_empty());
       assert_eq!(queue.ask(&[HERE]), Asked::Wake);
       assert!(!queue.wake());

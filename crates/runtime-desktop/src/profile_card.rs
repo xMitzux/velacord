@@ -60,11 +60,11 @@ struct Env {
    card:      OpenCard,
    window:    *mut c_void,
    workspace: Workspace,
-   open:      OpenFn,
+   open:      OpenCall,
 }
 
-type OpenFn = unsafe extern "C" fn(*mut c_void, *mut OpenCard, *mut c_void, *mut Context);
-type UpdateFn = unsafe extern "C" fn(
+type OpenCall = unsafe extern "C" fn(*mut c_void, *mut OpenCard, *mut c_void, *mut Context);
+type UpdateCall = unsafe extern "C" fn(
    *mut c_void,
    *const Workspace,
    *const u8,
@@ -74,18 +74,14 @@ type UpdateFn = unsafe extern "C" fn(
 );
 
 struct Calls {
-   open:        OpenFn,
-   update:      UpdateFn,
+   open:        OpenCall,
+   update:      UpdateCall,
    window_kind: [u64; 2],
 }
 
 static CALLS: OnceLock<Calls> = OnceLock::new();
 static COUNTS: AtomicUsize = AtomicUsize::new(0);
-static OPEN_VTBL: ClosureTable = ClosureTable::sized(
-   open_in as *const c_void,
-   size_of::<Env>(),
-   align_of::<Env>(),
-);
+static OPEN_VTBL: ClosureTable = ClosureTable::holding::<Env>(open_in as *const c_void);
 
 pub fn install(ix: &crate::located::LazyMap<'_>) {
    let found = crate::located::get("profile_card::profile_card", || {
@@ -96,8 +92,8 @@ pub fn install(ix: &crate::located::LazyMap<'_>) {
       Ok((ProfileCard { open, window_kind }, update)) => {
          let calls = unsafe {
             Calls {
-               open: std::mem::transmute::<usize, OpenFn>(open),
-               update: std::mem::transmute::<usize, UpdateFn>(update),
+               open: std::mem::transmute::<usize, OpenCall>(open),
+               update: std::mem::transmute::<usize, UpdateCall>(update),
                window_kind,
             }
          };
@@ -110,7 +106,7 @@ pub fn install(ix: &crate::located::LazyMap<'_>) {
 }
 
 pub fn ready() -> bool {
-   CALLS.get().is_some() && crate::edge_scroll::knows_bounds() && crate::redraw::knows_entities()
+   CALLS.get().is_some() && crate::border_scroll::knows_bounds() && crate::redraw::knows_entities()
 }
 
 pub unsafe fn remember(context: *const c_void) {

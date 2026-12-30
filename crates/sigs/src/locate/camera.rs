@@ -19,7 +19,10 @@ pub fn picture_decoder(ix: &CodeMap<'_>) -> Found<usize> {
       .literal(TASK)
       .and(&ix.literal(TASK_TOO))
       .one("camera background task")?;
-   let wide_arg = ix.isa.arg(3).ok_or("no fourth argument register")?;
+   let wide_arg = ix
+      .isa
+      .arg(3)
+      .ok_or("the fourth argument isn't in a register")?;
    let steps = task.steps();
    let mut found = steps
       .iter()

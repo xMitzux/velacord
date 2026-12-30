@@ -62,18 +62,21 @@ fn find_text(text: &str, wanted: &[char], whole_words: bool) -> Option<String> {
    })
 }
 
+const FLAGS: [(char, Mode); 5] = [
+   ('g', Mode::EVERY),
+   ('i', Mode::ANY_CASE),
+   ('m', Mode::BY_LINE),
+   ('s', Mode::DOT_IS_ALL),
+   ('u', Mode::UNICODE),
+];
+
 fn flags_in(letters: &str) -> Result<Mode, String> {
-   letters.chars().try_fold(Mode::empty(), |flags, letter| {
-      let flag = match letter {
-         'g' => Mode::EVERY,
-         'i' => Mode::ANY_CASE,
-         'm' => Mode::BY_LINE,
-         's' => Mode::DOT_IS_ALL,
-         'u' => Mode::UNICODE,
-         _ => return Err(format!("unknown flag {letter}")),
-      };
-      Ok(flags | flag)
-   })
+   let mut chosen = Mode::empty();
+   for letter in letters.chars() {
+      let known = FLAGS.iter().find(|(flag, _)| *flag == letter);
+      chosen |= known.ok_or_else(|| format!("unknown flag {letter}"))?.1;
+   }
+   Ok(chosen)
 }
 
 fn regex_parts(line: &str) -> Option<(&str, &str)> {

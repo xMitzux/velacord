@@ -8,11 +8,11 @@ pub trait Pick: Iterator + Sized {
 
    fn single(mut self, what: &str) -> Found<Self::Item> {
       let Some(first) = self.next() else {
-         return Err(format!("{what} matched 0 times"));
+         return Err(format!("{what} fits 0 times"));
       };
       match self.count() {
          0 => Ok(first),
-         more => Err(format!("{what} matched {} times", more + 1)),
+         more => Err(format!("{what} fits {} times", more + 1)),
       }
    }
 
@@ -39,7 +39,7 @@ pub trait Pick: Iterator + Sized {
       if self.all(|other| other == first) {
          return Ok(first);
       }
-      Err(format!("{what} is ambiguous"))
+      Err(format!("{what} fits more than once"))
    }
 
    fn settled(self) -> Vec<Self::Item>
@@ -63,6 +63,16 @@ pub trait Pick: Iterator + Sized {
       counts
    }
 
+   fn modes(self) -> Vec<Self::Item>
+   where
+      Self::Item: Ord + Copy,
+   {
+      let mut counts = self.tally();
+      let most = counts.first().map_or(0, |&(count, _)| count);
+      counts.retain(|&(count, _)| count == most);
+      counts.into_iter().map(|(_, item)| item).collect()
+   }
+
    fn commonest(self, least: usize) -> Option<Self::Item>
    where
       Self::Item: Ord + Copy,
@@ -82,7 +92,12 @@ pub trait Pick: Iterator + Sized {
          {
             Ok(leader)
          },
-         _ => Err(format!("{what} has no clear winner among {}", counts.len())),
+         _ => {
+            Err(format!(
+               "{} candidates for {what}, and none stands out",
+               counts.len()
+            ))
+         },
       }
    }
 
@@ -114,15 +129,22 @@ mod tests {
    use super::*;
 
    #[test]
+   fn modes_are_all_the_most_frequent() {
+      assert_eq!([9, 5, 3, 5, 3].into_iter().modes(), [3, 5]);
+      assert_eq!([2, 8, 2].into_iter().modes(), [2]);
+      assert_eq!([0; 0].into_iter().modes(), []);
+   }
+
+   #[test]
    fn a_single_pick_counts_what_it_saw() {
       assert_eq!([7].into_iter().single("seven"), Ok(7));
       assert_eq!(
          [7, 7].into_iter().single("seven"),
-         Err("seven matched 2 times".to_owned())
+         Err("seven fits 2 times".to_owned())
       );
       assert_eq!(
          [0; 0].into_iter().single("seven"),
-         Err("seven matched 0 times".to_owned())
+         Err("seven fits 0 times".to_owned())
       );
    }
 
@@ -142,7 +164,7 @@ mod tests {
       );
       assert_eq!(
          [2, 3, 4].into_iter().decoded("even", even),
-         Err("even matched 2 times".to_owned())
+         Err("even fits 2 times".to_owned())
       );
    }
 

@@ -7,12 +7,12 @@ use std::{
 
 use phoenix_hook::image::{
    Image,
-   sret_caller,
+   calls_by_place,
 };
 use phoenix_sigs::locate::header::{
    self,
    NodeLeaf,
-   NodeSvg,
+   SvgInNode,
 };
 
 use super::{
@@ -77,36 +77,38 @@ pub fn nodes() -> Option<&'static Nodes> {
    NODES.get()
 }
 
-pub fn clear_last_name_node() {
+pub fn forget_name_node() {
    LAST_NAME.set(ptr::null_mut());
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if let Err(err) = try_install(image, ix) {
-      log::warn!("desktop headers: {err}, skipping");
+      log::warn!("names in messages: {err}, left alone");
    }
 }
 
 fn try_install(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), String> {
-   const NAME: &str = "desktop headers: name producer hook failed";
-   const CHILD: &str = "desktop headers: child_node hook failed";
+   const NAME: &str = "names in messages: can't follow where they come from";
+   const CHILD: &str = "names in messages: can't follow child_node";
 
    let found = located::HEADER.get(ix)?;
-   let name = found.shared_producer().ok_or("no header name calls")?;
+   let name = found.common_source().ok_or("nothing draws a header name")?;
    if found.svg.leaf.size > SVG_BYTES {
       return Err(format!(
-         "the node SVG leaf is {:#x} bytes",
+         "an SVG node takes {:#x} bytes",
          found.svg.leaf.size
       ));
    }
-   let colors = located::get("header::name_color", || header::name_color(ix, &found));
+   let colors = located::get("header::color_for_name", || {
+      header::color_for_name(ix, &found)
+   });
    let colors = colors.inspect_err(|err| {
-      log::warn!("desktop headers: {err}, names keep their color");
+      log::warn!("names in messages: {err}, colors stay");
    });
    HAS_COLORS.get_or_init(|| colors.is_ok_and(|colors| colors.contains(&name)));
-   let svg = NodeSvg {
+   let svg = SvgInNode {
       leaf: NodeLeaf {
-         new: sret_caller(found.svg.leaf.new).ok_or("no memory for svg_new thunk")?,
+         new: calls_by_place(found.svg.leaf.new).ok_or("the svg_new bridge got no memory")?,
          ..found.svg.leaf
       },
       ..found.svg
@@ -121,7 +123,7 @@ fn try_install(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), String> {
       let nodes = nodes.with_text(ix);
       NODES.get_or_init(|| nodes);
       log::info!(
-         "desktop headers: hooked name @ {name:#x} and child_node @ {:#x}",
+         "names in messages: following them at {name:#x} and child_node at {:#x}",
          found.add_child
       );
    }
@@ -155,7 +157,9 @@ unsafe extern "C" fn build_name(
    s7: usize,
 ) -> *mut c_void {
    let has_colors = HAS_COLORS.get() == Some(&true);
-   let ours = has_colors.then(|| guarded(people::name_color)).flatten();
+   let ours = has_colors
+      .then(|| guarded(people::color_for_name))
+      .flatten();
    let ours = ours.flatten();
    let color = ours
       .as_ref()
@@ -177,11 +181,11 @@ unsafe extern "C" fn add_child(node: *mut c_void, child: *mut c_void) -> *mut c_
    if child.is_null() || LAST_NAME.get() != child {
       return node;
    }
-   clear_last_name_node();
+   forget_name_node();
    let Some(nodes) = NODES.get().filter(|_| !node.is_null() && people::active()) else {
       return node;
    };
-   let message = accessories::current_rendering_message_id();
+   let message = accessories::message_being_drawn();
    let mut row = Row::new(nodes, node, ICON_SIZE, 0);
    for item in guarded(|| people::items(message)).unwrap_or_default() {
       row.icons(&item.icons);

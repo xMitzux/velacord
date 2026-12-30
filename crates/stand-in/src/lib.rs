@@ -12,9 +12,9 @@ use std::{
 };
 
 use phoenix_sigs::{
-   GatewayHandler,
-   HandlerResult,
-   REST_WORDS,
+   EventHandler,
+   HandlerAnswer,
+   REST_SPACE,
    RawEvent,
    RawText,
 };
@@ -26,7 +26,7 @@ const ACCEPTED: usize = usize::MAX - 1;
 #[repr(C)]
 struct Record {
    name:    RawText,
-   handler: GatewayHandler,
+   handler: EventHandler,
 }
 
 struct Gateway {
@@ -60,11 +60,11 @@ extern "C" fn accept(
    _store: *mut c_void,
    event: *const RawEvent,
    _ctx: *mut c_void,
-) -> HandlerResult {
+) -> HandlerAnswer {
    match str::from_utf8(unsafe { bytes((*event).data) }) {
       Ok(data) if !data.is_empty() => {
          gateway().taken.push_back(data.to_owned());
-         HandlerResult::ok(ACCEPTED)
+         HandlerAnswer::ok(ACCEPTED)
       },
       _ => refuse(),
    }
@@ -72,8 +72,8 @@ extern "C" fn accept(
 
 #[cold]
 #[inline(never)]
-extern "C" fn refuse() -> HandlerResult {
-   let mut answer = HandlerResult::ok(0);
+extern "C" fn refuse() -> HandlerAnswer {
+   let mut answer = HandlerAnswer::ok(0);
    answer.0[1] = 1;
    answer
 }
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn stand_in_gateway_receive(frame: *const u8, len: usize) 
    let event = RawEvent {
       name: raw(frame.name),
       data: raw(frame.data.get()),
-      rest: [0; REST_WORDS],
+      rest: [0; REST_SPACE],
    };
    let answer = unsafe {
       let handler = (&raw const record.handler).read_volatile();

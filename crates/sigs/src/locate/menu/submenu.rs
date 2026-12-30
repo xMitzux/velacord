@@ -8,6 +8,7 @@ use crate::{
       Reg,
       Step,
       Value,
+      newest_write,
    },
    locate::parts::{
       Boxed,
@@ -19,7 +20,7 @@ use crate::{
 #[derive(
    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
-pub struct SubmenuLayout {
+pub struct SubmenuShape {
    pub tag:   u64,
    pub open:  usize,
    pub mode:  Tag<u64>,
@@ -48,7 +49,7 @@ impl Written {
    }
 }
 
-pub fn submenu(ix: &CodeMap<'_>) -> Found<SubmenuLayout> {
+pub fn submenu(ix: &CodeMap<'_>) -> Found<SubmenuShape> {
    const HEAD: usize = 40;
    const STUB: usize = 4;
    let sp = ix.isa.sp();
@@ -69,7 +70,7 @@ pub fn submenu(ix: &CodeMap<'_>) -> Found<SubmenuLayout> {
       return Ok(layout);
    }
    let menus = ix.text(b"DESKTOP_ADD_TO_FRIEND_GROUP").into_iter();
-   let menus = menus.flat_map(|key| ix.flat_loaders(key..key + 1).starts());
+   let menus = menus.flat_map(|key| ix.plain_loaders(key..key + 1).starts());
    let menus = ix.funcs(menus);
    let known = menus.iter().flat_map(Func::calls).collect::<Vec<_>>();
    let named = found.iter().filter(|(func, _)| known.contains(func));
@@ -79,33 +80,31 @@ pub fn submenu(ix: &CodeMap<'_>) -> Found<SubmenuLayout> {
       .map_err(|err| format!("{err}, among {layouts:x?}"))
 }
 
-fn written(head: &[Step]) -> Vec<Written> {
-   let mut regs = [Word::Other; 32];
-   let mut written = Vec::new();
-   for (at, step) in head.iter().enumerate() {
-      let words = step.op.stores().filter(|(_, place)| place.size == 8);
-      written.extend(words.map(|(value, place)| {
-         let word = match value {
-            Value::Imm(number) => Word::Number(number),
-            Value::Reg(reg) => regs[usize::from(reg)],
-         };
-         Written { at, place, word }
-      }));
-      for (reg, word) in regs.iter_mut().enumerate() {
-         if step.writes & 1 << reg != 0 {
-            *word = Word::Other;
-         }
-      }
-      match step.op {
-         Op::Imm { reg, value } => regs[usize::from(reg)] = Word::Number(value),
-         Op::Addr { reg, .. } => regs[usize::from(reg)] = Word::Address,
-         _ => {},
-      }
+fn word(before: &[Step], value: Value) -> Word {
+   let reg = match value {
+      Value::Imm(number) => return Word::Number(number),
+      Value::Reg(reg) => reg,
+   };
+   match newest_write(before, reg).map(|at| before[at].op) {
+      Some(Op::Imm { reg: set, value }) if set == reg => Word::Number(value),
+      Some(Op::Addr { reg: set, .. }) if set == reg => Word::Address,
+      _ => Word::Other,
    }
-   written
 }
 
-fn shape(head: &[Step], sp: Reg, copied: impl Fn(usize) -> Option<u64>) -> Option<SubmenuLayout> {
+fn written(head: &[Step]) -> Vec<Written> {
+   let steps = head.iter().enumerate();
+   let words = steps.flat_map(|(at, step)| {
+      let words = step.op.stores().filter(|(_, place)| place.size == 8);
+      words.map(move |(value, place)| {
+         let word = word(&head[..at], value);
+         Written { at, place, word }
+      })
+   });
+   words.collect()
+}
+
+fn shape(head: &[Step], sp: Reg, copied: impl Fn(usize) -> Option<u64>) -> Option<SubmenuShape> {
    let mut written = written(head);
    let mut starts = written
       .iter()
@@ -136,7 +135,7 @@ fn shape(head: &[Step], sp: Reg, copied: impl Fn(usize) -> Option<u64>) -> Optio
       let number = step.op.constant().map(|(_, value)| Some(value));
       number.or_else(|| step.op.goes_to().map(&copied))
    })??;
-   Some(SubmenuLayout {
+   Some(SubmenuShape {
       tag,
       open: usize::try_from(builder).ok()?,
       mode: Tag {

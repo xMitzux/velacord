@@ -1,19 +1,14 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
+   clock,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
    screen,
 };
-
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
 const STYLES: [(&str, &str); 5] = [
    ("Copy as date and time", "f"),
@@ -23,20 +18,8 @@ const STYLES: [(&str, &str); 5] = [
    ("Copy as long date and time", "F"),
 ];
 
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-}
-
 fn sent_seconds(id: u64) -> u64 {
-   ((id >> 22) + DISCORD_EPOCH_MS) / 1000
-}
-
-fn choice(label: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   None,
-      danger: false,
-   }
+   clock::made(id) / clock::SECOND
 }
 
 struct CopyMessageTimestamp;
@@ -48,18 +31,16 @@ struct CopyMessageTimestamp;
 )]
 impl Plugin for CopyMessageTimestamp {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Copy timestamp".to_owned(),
-            icon:   Some(Icon::Named("Clock".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   STYLES.iter().map(|(label, _)| choice(label)).collect(),
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      menus::keep(
+         0u32,
+         Menu::Message,
+         Row::new("Copy timestamp", "Clock").with(
+            STYLES
+               .iter()
+               .map(|(label, _)| Choice::new(*label))
+               .collect(),
+         ),
+      )?;
       Ok(())
    }
 

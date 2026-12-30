@@ -12,7 +12,7 @@ use phoenix_runtime::{
    calendar::Moment,
    discord::{
       RequestVerdict,
-      api_path,
+      path_in_api,
       watch_request,
    },
    gateway,
@@ -51,7 +51,7 @@ fn sent_to(method: &str, path: &str) -> Option<String> {
    (method.eq_ignore_ascii_case("POST") && rest == "messages").then(|| channel.to_owned())
 }
 
-fn writes_message(method: &str, path: &str) -> bool {
+fn changes_a_message(method: &str, path: &str) -> bool {
    let edits = || {
       let message = in_channel(path)?.1.strip_prefix("messages/")?;
       Some(method.eq_ignore_ascii_case("PATCH") && is_number(message))
@@ -70,7 +70,7 @@ pub fn decide(sent: &Sent<'_>) -> RequestVerdict {
    if let Some(cleaned) = image_metadata::cleaned(method, url, body) {
       return RequestVerdict::Replace(cleaned);
    }
-   let channel = api_path(url).and_then(|path| sent_to(method, path));
+   let channel = path_in_api(url).and_then(|path| sent_to(method, path));
    let changed = match channel.map(|channel| sends::intercept(&channel, body)) {
       None | Some(RequestVerdict::Pass) => None,
       Some(RequestVerdict::Replace(body)) => Some(body),
@@ -94,7 +94,7 @@ pub fn respond(request: &mut Request<'_>, status: u16, body: Vec<u8>) {
    if answer(request, status, body) {
       return;
    }
-   log::error!("discord onRequest: no local listener, dropping the request");
+   log::error!("requests: nobody listens locally, this one is dropped");
    let sent = unsafe { request.read() };
    if !fails(request, &sent) {
       request.send_nowhere();
@@ -106,14 +106,14 @@ fn answer(request: &mut Request<'_>, status: u16, body: Vec<u8>) -> bool {
 }
 
 fn fails(request: &mut Request<'_>, sent: &Sent<'_>) -> bool {
-   api_path(&sent.url).is_some_and(|path| writes_message(&sent.method, path))
+   path_in_api(&sent.url).is_some_and(|path| changes_a_message(&sent.method, path))
       && local::missing().is_some_and(|url| request.send_to(&url))
 }
 
 fn looks_sent(request: &mut Request<'_>, sent: &Sent<'_>) -> bool {
    let placeholder = || {
-      let channel = sent_to(&sent.method, api_path(&sent.url)?)?;
-      let author = account::current_user()?;
+      let channel = sent_to(&sent.method, path_in_api(&sent.url)?)?;
+      let author = account::person_signed_in()?;
       let deleted = gateway::event("MESSAGE_DELETE")?;
       Some((deleted, Placeholder::new(channel, author, sent.body)?))
    };
@@ -232,7 +232,7 @@ mod tests {
          ("GET", "/users/@me", false, false),
       ] {
          assert_eq!(sent_to(method, path).is_some(), sends, "{method} {path}");
-         assert_eq!(writes_message(method, path), writes, "{method} {path}");
+         assert_eq!(changes_a_message(method, path), writes, "{method} {path}");
       }
       let channel = sent_to("POST", "/channels/42/messages#x");
       assert_eq!(channel.as_deref(), Some("42"));

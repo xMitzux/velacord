@@ -20,9 +20,9 @@ pub use names::{
    KnownNames,
    Role,
    Server,
-   channel_guild,
-   message_place,
-   names_for,
+   names_around,
+   place_of_message,
+   server_of_channel,
 };
 pub use reader::parse;
 
@@ -108,7 +108,7 @@ pub struct Span {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LineKind {
+pub enum KindOfLine {
    #[default]
    Text,
    Subtext,
@@ -117,7 +117,7 @@ pub enum LineKind {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Line {
-   pub kind:   LineKind,
+   pub kind:   KindOfLine,
    pub quote:  bool,
    pub bullet: u8,
    pub spans:  Vec<Span>,

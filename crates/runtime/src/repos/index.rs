@@ -1,9 +1,8 @@
-use super::{
-   Download,
-   RepoError,
-};
+use super::Download;
 use crate::{
+   Error,
    PluginSystems,
+   shared::until,
    update::CatalogPlugin,
 };
 
@@ -27,21 +26,24 @@ fn on_github<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
    (is_name(owner) && is_name(repo)).then(|| format!("{site}{owner}/{repo}{file}"))
 }
 
-pub fn index_url(input: &str) -> Result<String, RepoError> {
+pub fn link_to_index(input: &str) -> Result<String, Error> {
    let input = input.trim();
    let found = match input.strip_prefix("https://") {
       _ if input.contains(char::is_whitespace) => None,
       None => on_github(input.split('/')),
       Some(address) => {
          let (host, path) = address.split_once('/').unwrap_or((address, ""));
-         let path = path.split(['?', '#']).next().unwrap_or(path);
+         let path = until(path, &['?', '#']);
          let names = path.split('/').filter(|name| !name.is_empty());
          let is_github = host.eq_ignore_ascii_case("github.com");
          let release = is_github.then(|| on_github(names)).flatten();
          release.or_else(|| (!host.is_empty()).then(|| input.to_owned()))
       },
    };
-   found.ok_or_else(|| RepoError::Address(input.to_owned()))
+   found.ok_or_else(|| {
+      let wanted = "use an https:// link to a list of plugins, or owner/repo from GitHub";
+      format!("{input}: {wanted}").into()
+   })
 }
 
 #[must_use]
@@ -63,13 +65,14 @@ struct Entry {
    #[serde(default)]
    platform:    PluginSystems,
    warning:     Option<String>,
+   risk:        Option<String>,
    #[serde(default)]
    description: String,
 }
 
 fn names_a_script(url: &str) -> bool {
-   let file = url.split(['?', '#']).next().unwrap_or(url);
-   let ending = file.rsplit_once('.').map(|(_, ending)| ending);
+   let ending = until(url, &['?', '#']).rsplit_once('.');
+   let ending = ending.map(|(_, ending)| ending);
    ending.is_some_and(|ending| ending.eq_ignore_ascii_case("js"))
 }
 
@@ -78,24 +81,24 @@ impl Entry {
       let Self { name, url, .. } = self;
       let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_".contains(&byte);
       if !(1..=64).contains(&name.len()) || !name.bytes().all(plain) {
-         return Err(format!("{name:?} is not a plugin name"));
+         return Err(format!("{name:?} can't be the name of a plugin"));
       }
       let url = url.as_deref().map(str::trim);
       let is_script =
          self.format.is_some_and(|format| format != "wasm") || url.is_some_and(names_a_script);
       if is_script {
-         return Err(format!("{name} is not a .wasm plugin"));
+         return Err(format!("{name} doesn't come as a .wasm file"));
       }
       let file = url.map_or_else(|| format!("{name}.wasm"), str::to_owned);
       let url = crate::fetch::resolve(index, &file);
       if !url.starts_with("https://") {
-         return Err(format!("{name}: {url} is not an https:// link"));
+         return Err(format!("{name} has a link without https://: {url}"));
       }
       let sha256 = self.sha256.map(|hash| hash.trim().to_ascii_lowercase());
       let is_hash =
          |hash: &str| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
       if let Some(hash) = sha256.as_deref().filter(|hash| !is_hash(hash)) {
-         return Err(format!("{name}: {hash:?} is not a SHA-256"));
+         return Err(format!("{name} has a SHA-256 that isn't one: {hash:?}"));
       }
       Ok(CatalogPlugin {
          name,
@@ -103,6 +106,7 @@ impl Entry {
          download: Some(Download { url, sha256 }),
          repo: Some(index.to_owned()),
          warning: self.warning.filter(|warning| !warning.is_empty()),
+         risk: self.risk.filter(|risk| !risk.trim().is_empty()),
          description: self.description,
       })
    }
@@ -110,10 +114,10 @@ impl Entry {
 
 pub fn parse_index(index: &str, body: &[u8]) -> Result<Vec<CatalogPlugin>, String> {
    if body.len() > LIMIT_KIB << 10 {
-      return Err(format!("the index is over {LIMIT_KIB} KiB"));
+      return Err(format!("the list is bigger than {LIMIT_KIB} KiB"));
    }
-   let entries: Vec<Entry> =
-      serde_json::from_slice(body).map_err(|error| format!("not a plugin index: {error}"))?;
+   let entries: Vec<Entry> = serde_json::from_slice(body)
+      .map_err(|error| format!("this isn't a list of plugins: {error}"))?;
    let mut found: Vec<CatalogPlugin> = Vec::with_capacity(entries.len());
    for entry in entries {
       let problem = match entry.listed_in(index) {
@@ -121,10 +125,10 @@ pub fn parse_index(index: &str, body: &[u8]) -> Result<Vec<CatalogPlugin>, Strin
             found.push(plugin);
             continue;
          },
-         Ok(plugin) => format!("{} is listed twice", plugin.name),
+         Ok(plugin) => format!("{} is in there more than once", plugin.name),
          Err(problem) => problem,
       };
-      log::info!("plugin repo {index}: {problem}");
+      log::info!("trouble with plugin list {index}: {problem}");
    }
    Ok(found)
 }
@@ -152,14 +156,14 @@ mod tests {
          "https://GitHub.com//some-one/my.plugins.git/?tab=readme#top",
          release,
       ] {
-         assert_eq!(index_url(input).unwrap(), release, "{input}");
+         assert_eq!(link_to_index(input).unwrap(), release, "{input}");
       }
       for link in [
          INDEX,
          "https://github.com/some-one",
          "https://github.com/a/b/raw/c.json",
       ] {
-         assert_eq!(index_url(link).unwrap(), link);
+         assert_eq!(link_to_index(link).unwrap(), link);
          assert_eq!(label(link), link);
       }
       assert_eq!(label(release), "some-one/my.plugins");
@@ -175,8 +179,11 @@ mod tests {
          "https://",
          "https:///a",
       ] {
-         let error = index_url(bad).unwrap_err().to_string();
-         assert!(error.starts_with(&format!("{bad}: give")), "{error}");
+         let error = link_to_index(bad).unwrap_err().to_string();
+         assert!(
+            error.starts_with(&format!("{bad}: use an https://")),
+            "{error}"
+         );
       }
    }
 
@@ -185,7 +192,7 @@ mod tests {
       let hash = "0aF".repeat(22)[..64].to_owned();
       let body = serde_json::json!([
          { "name": "one", "description": "First", "warning": "" },
-         { "name": "two", "format": "wasm", "warning": "Loud", "platform": ["windows"] },
+         { "name": "two", "format": "wasm", "warning": "Loud", "risk": "Loud too", "platform": ["windows"] },
          { "name": "three", "url": "files/three.WASM?raw=1", "sha256": format!(" {hash} ") },
          { "name": "four", "url": "https://cdn.example.org/4", "sha256": null },
       ]);
@@ -209,6 +216,10 @@ mod tests {
       assert_eq!([&found[0].warning, &found[1].warning], [
          &None,
          &Some("Loud".to_owned())
+      ]);
+      assert_eq!([&found[0].risk, &found[1].risk], [
+         &None,
+         &Some("Loud too".to_owned())
       ]);
       assert!(found[0].platform.unrestricted() && !found[1].platform.unrestricted());
    }

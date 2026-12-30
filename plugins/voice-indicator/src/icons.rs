@@ -3,7 +3,6 @@ use base64::{
    prelude::BASE64_STANDARD,
 };
 use velacord_sdk::marks::{
-   Art,
    Piece,
    Symbol,
 };
@@ -64,15 +63,9 @@ impl Drawing {
    }
 
    fn piece(&self) -> Piece {
-      Piece {
-         text:    self.text.to_owned(),
-         color:   Some(self.color),
-         symbols: vec![Symbol {
-            art:   Art::Still(self.svg.to_owned()),
-            color: Some(self.color),
-            link:  Some(self.png.clone()),
-         }],
-      }
+      Piece::words(self.text)
+         .tinted(self.color)
+         .with([Symbol::svg(self.svg, self.color).linked(self.png.clone())])
    }
 }
 
@@ -86,13 +79,13 @@ impl Drawings {
    pub fn new() -> Self {
       Self {
          open:     Drawing::new(SPEAKER, GREEN, SPEAKER_SVG, SPEAKER_PNG, "In voice"),
-         muted:    Drawing::new(STRUCK, RED, MUTED_SVG, MUTED_PNG, "In voice, muted"),
+         muted:    Drawing::new(STRUCK, RED, MUTED_SVG, MUTED_PNG, "In a call but muted"),
          deafened: Drawing::new(
             STRUCK,
             RED,
             DEAFENED_SVG,
             DEAFENED_PNG,
-            "In voice, deafened",
+            "In a call but deafened",
          ),
       }
    }

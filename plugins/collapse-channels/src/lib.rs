@@ -1,26 +1,23 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Spot,
    Trouble,
    app,
+   screen,
    screen::{
-      self,
-      Keys,
+      Fixed,
+      Fixture,
       Shown,
       Slot,
    },
    store,
+   tweaks,
    tweaks::{
-      self,
       Kept,
       Tweak,
    },
    view::{
       Button,
       ButtonLook,
-      Node,
       Part,
       Touch,
    },
@@ -29,71 +26,37 @@ use velacord_sdk::{
 const SAVED: &str = "collapsed";
 const TOGGLE: u32 = 1;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "button",
-      title = "Button in the channel header",
-      about = "A button next to the member list button that hides or shows the channel list",
-      usual = true
-   )]
-   button:   bool,
-   #[option(
-      key = "shortcut",
-      title = "Toggle with Ctrl+Shift+B",
-      about = "The keys hide or show the channel list while the Discord window is in front",
-      usual = true
-   )]
-   shortcut: bool,
-   #[option(
-      key = "remember",
-      title = "Stay collapsed after a restart",
-      about = "Discord opens with the channel list the way you left it",
-      usual = true
-   )]
-   remember: bool,
+velacord_sdk::options! {
+   button = switch(on),
+      "Button above the chat",
+      "A button next to the member list button that hides or shows the channel list";
+
+   shortcut = switch(on),
+      "Ctrl+Shift+B folds and unfolds",
+      "The keys hide or show the channel list while the Discord window is in front";
+
+   remember = switch(on),
+      "Remember it for the next start",
+      "Discord opens with the channel list the way you left it";
 }
 
-struct HeaderButton {
-   node:     Node,
-   _mounted: Shown,
-}
-
-impl HeaderButton {
-   fn place(collapsed: bool) -> Result<Self, Trouble> {
-      let node = Node::new(TOGGLE, &face(collapsed))?;
-      let mounted = screen::place(Slot::HeaderActions, &node)?;
-      Ok(Self {
-         node,
-         _mounted: mounted,
-      })
-   }
-}
-
-#[derive(Default)]
-struct State {
-   collapsed: Option<Kept>,
-   button:    Option<HeaderButton>,
-   keys:      Option<Shown>,
-}
-
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   static BUTTON: Fixture = Fixture::new(Slot::HeaderActions, TOGGLE);
+   KEYS: Option<Shown>;
+   COLLAPSED: Option<Kept>;
 }
 
 fn face(collapsed: bool) -> Part {
    let (label, icon) = if collapsed {
-      ("Show Channel List", "ChannelListPlus")
+      ("Open the Channel List", "ChannelListPlus")
    } else {
-      ("Hide Channel List", "ChannelListMinus")
+      ("Close the Channel List", "ChannelListMinus")
    };
-   Part::Button(Button {
-      label:    label.to_owned(),
-      icon:     Some(Icon::Named(icon.to_owned())),
-      look:     ButtonLook::Symbol,
-      active:   collapsed,
-      disabled: false,
-   })
+   Part::from(
+      Button::new(label, ButtonLook::Symbol)
+         .named(icon)
+         .lit(collapsed),
+   )
 }
 
 fn warn(what: &str, err: Trouble) {
@@ -105,7 +68,7 @@ fn save(remember: bool) {
       store::forget(SAVED);
       return;
    }
-   let collapsed = STATE.with_borrow(|state| state.collapsed.is_some());
+   let collapsed = COLLAPSED.with_borrow(Option::is_some);
    if let Err(err) = store::write(SAVED, if collapsed { "true" } else { "false" }) {
       app::warn(&format!(
          "the channel list's state can't be saved: {}",
@@ -115,47 +78,17 @@ fn save(remember: bool) {
 }
 
 fn collapse(on: bool) -> Result<(), Trouble> {
-   let held = if on {
-      Some(tweaks::take(Tweak::CollapseChannels)?)
-   } else {
-      None
-   };
-   STATE.with_borrow_mut(|state| {
-      state.collapsed = held;
-      if let Some(button) = &state.button
-         && let Err(err) = button.node.change(&face(on))
-      {
-         warn("the header button can't change", err);
-      }
-   });
+   let held = on.then(|| tweaks::take(Tweak::CollapseChannels));
+   COLLAPSED.set(held.transpose()?);
+   BUTTON.draw(|| face(on));
    Ok(())
 }
 
 fn place_controls(options: &Options) {
-   STATE.with_borrow_mut(|state| {
-      if !options.button {
-         state.button = None;
-      } else if state.button.is_none() {
-         match HeaderButton::place(state.collapsed.is_some()) {
-            Ok(button) => state.button = Some(button),
-            Err(err) => warn("the header button can't be shown", err),
-         }
-      }
-      if !options.shortcut {
-         state.keys = None;
-      } else if state.keys.is_none() {
-         let keys = screen::shortcut(TOGGLE, &Keys {
-            key:   "b".to_owned(),
-            ctrl:  true,
-            shift: true,
-            alt:   false,
-         });
-         match keys {
-            Ok(keys) => state.keys = Some(keys),
-            Err(err) => warn("Ctrl+Shift+B can't be used", err),
-         }
-      }
+   BUTTON.show(options.button, || {
+      face(COLLAPSED.with_borrow(Option::is_some))
    });
+   screen::hold_shortcut(&KEYS, options.shortcut, TOGGLE, "Ctrl+Shift+B");
 }
 
 struct CollapseChannels;
@@ -186,7 +119,7 @@ impl Plugin for CollapseChannels {
       if !matches!(event, Touch::Pressed) {
          return;
       }
-      let on = STATE.with_borrow(|state| state.collapsed.is_none());
+      let on = COLLAPSED.with_borrow(Option::is_none);
       if let Err(err) = collapse(on) {
          warn("the channel list can't be hidden", err);
          screen::toast("The channel list can't be hidden in this Discord version");

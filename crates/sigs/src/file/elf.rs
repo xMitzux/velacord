@@ -17,8 +17,8 @@ use phoenix_hook::image::{
 };
 
 use super::{
-   Binary,
    Fault,
+   Loaded,
    Machine,
    filled_up,
 };
@@ -28,7 +28,7 @@ struct Relocation {
    value: u64,
 }
 
-pub(super) fn read<'a>(path: &str, data: &'a [u8]) -> Result<Binary<'a>, Fault> {
+pub(super) fn read<'a>(path: &str, data: &'a [u8]) -> Loaded<'a> {
    const CLASS_AT: usize = 4;
    match data.get(CLASS_AT).copied().map(elf::FileClass) {
       Some(elf::ELFCLASS32) => load::<elf::FileHeader32<Endianness>>(path, data),
@@ -37,7 +37,7 @@ pub(super) fn read<'a>(path: &str, data: &'a [u8]) -> Result<Binary<'a>, Fault> 
    }
 }
 
-fn load<'a, Elf>(path: &str, data: &'a [u8]) -> Result<Binary<'a>, Fault>
+fn load<'a, Elf>(path: &str, data: &'a [u8]) -> Loaded<'a>
 where
    Elf: FileHeader<Endian = Endianness>,
 {
@@ -63,7 +63,7 @@ where
             });
          },
          elf::PT_GNU_EH_FRAME => image.table = FunctionTable::Unwind(Unwind::new(addr)),
-         elf::PT_NOTE if image.build_id.is_none() => image.build_id = BuildId::from_notes(bytes),
+         elf::PT_NOTE if image.build_id.is_none() => image.build_id = BuildId::out_of_notes(bytes),
          _ => {},
       }
    }
@@ -79,7 +79,7 @@ where
          }
       }
    }
-   Ok(Binary { image, machine })
+   Ok((image, machine))
 }
 
 fn apply(image: &mut Image<'_>, relocation: &Relocation) -> Result<(), Fault> {

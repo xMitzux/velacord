@@ -41,27 +41,27 @@ pub fn pending_delete(ix: &CodeMap<'_>) -> Found<PendingDelete> {
 
 fn record<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    let saves = ix.literal(b"pending message actions");
-   let (save, load) = key_users(ix)
+   let (save, load) = who_uses_key(ix)
       .into_iter()
       .partition::<Vec<_>, _>(|func| saves.starts_with(func.start));
    let save = save.into_iter().single("save of the pending actions")?;
    let load = load.into_iter().single("load of the pending actions")?;
-   let both = load.flat_callers().and(&save.flat_callers());
+   let both = load.plain_callers().and(&save.plain_callers());
    let starts = both.starts();
    let routed = ix.source("http/src/endpoints.rs");
    let records = both.filter(|func| {
-      let callers = func.flat_callers().starts();
+      let callers = func.plain_callers().starts();
       let nested = func.calls().into_iter().chain(callers.iter().copied());
       callers.iter().any(|&caller| routed.starts_with(caller))
          && !nested.into_iter().any(|other| starts.contains(&other))
    });
-   records.one("pending action record")
+   records.one("keeping an action that waits")
 }
 
-fn key_users<'ix>(ix: &'ix CodeMap<'ix>) -> FuncList<'ix> {
+fn who_uses_key<'ix>(ix: &'ix CodeMap<'ix>) -> FuncList<'ix> {
    const KEY: &[u8] = b"libdiscord.pending_message_actions";
    let sites = ix.text(KEY).into_iter().flat_map(|text| {
-      let slots = ix.strs_over(text);
+      let slots = ix.words_above(text);
       let slots = slots.filter(move |slot| (slot.ptr, slot.len) == (text, KEY.len()));
       let slots = slots.map(|slot| slot.slot);
       std::iter::once(text)
@@ -83,8 +83,8 @@ impl<'ix> Removals<'ix> {
    fn beside(ix: &'ix CodeMap<'ix>, record: &Func<'_>) -> Found<Self> {
       let replay = ix
          .literal(b"a pending message edit or delete was refused")
-         .one("pending action replay")?;
-      let recorders = record.flat_callers();
+         .one("running an action that waited")?;
+      let recorders = record.plain_callers();
       Ok(Self {
          ix,
          replay: replay.start,
@@ -97,7 +97,9 @@ impl<'ix> Removals<'ix> {
    fn locate(&self) -> Found<(Option<usize>, Option<Announced>)> {
       let shared = self.shared().settled();
       if !shared.is_empty() {
-         let remove = shared.into_iter().single("pending delete removal")?;
+         let remove = shared
+            .into_iter()
+            .single("taking out a deletion that waited")?;
          return Ok((Some(remove), None));
       }
       let copied = self.copied();

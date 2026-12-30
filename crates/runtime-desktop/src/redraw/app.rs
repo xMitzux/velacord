@@ -11,12 +11,12 @@ use std::{
 
 use phoenix_sigs::locate::gpui::{
    AfterUpdate,
-   AppBorrow,
-   EntitySlots,
-   ViewNotify,
+   BorrowOfApp,
+   NoticeToView,
+   SlotsOfEntities,
 };
 
-use super::queue::EntityId;
+use super::queue::EntityNumber;
 use crate::{
    detour::function_at,
    host::WORD,
@@ -24,31 +24,31 @@ use crate::{
 
 type Notify = unsafe extern "C" fn(*mut c_void, u32, u32);
 type Finish = unsafe extern "C" fn(*mut c_void);
-type LetGo = unsafe extern "C" fn(*const *mut c_void);
+type ReleaseHold = unsafe extern "C" fn(*const *mut c_void);
 
 pub struct Places {
-   pub view:     ViewNotify,
-   pub app:      AppBorrow,
+   pub view:     NoticeToView,
+   pub app:      BorrowOfApp,
    notify:       Notify,
    after_change: Finish,
    after_update: Finish,
-   let_go:       LetGo,
+   release_hold: ReleaseHold,
 }
 
 impl Places {
-   pub const fn new(view: ViewNotify, app: AppBorrow) -> Self {
+   pub const fn new(view: NoticeToView, app: BorrowOfApp) -> Self {
       let (AfterUpdate::App(after) | AfterUpdate::Itself(after)) = app.after;
       Self {
          notify: function_at(view.notify),
          after_change: function_at(app.finish),
          after_update: function_at(after),
-         let_go: function_at(app.let_go),
+         release_hold: function_at(app.release_hold),
          view,
          app,
       }
    }
 
-   pub fn boxed_entities(&self) -> Option<&EntitySlots> {
+   pub fn boxed_entities(&self) -> Option<&SlotsOfEntities> {
       let slots = &self.app.entities;
       let head = slots.free.at < WORD && slots.generation + size_of::<u32>() <= WORD;
       let is_a_box = slots.stride == WORD + size_of::<[usize; 2]>();
@@ -66,7 +66,7 @@ const unsafe fn is_used(counted: *const usize) -> bool {
 }
 
 impl App {
-   pub unsafe fn seen(app: *mut c_void, places: &AppBorrow) -> Option<Self> {
+   pub unsafe fn seen(app: *mut c_void, places: &BorrowOfApp) -> Option<Self> {
       if app.is_null() {
          return None;
       }
@@ -100,7 +100,7 @@ impl App {
       self.thread == thread::current().id()
    }
 
-   pub fn pointer(&self, places: &AppBorrow) -> Option<*mut c_void> {
+   pub fn pointer(&self, places: &BorrowOfApp) -> Option<*mut c_void> {
       let counted = self.counted();
       let open = self.is_on_this_thread() && unsafe { is_used(counted) };
       open.then(|| unsafe { counted.byte_add(places.cell.app).cast() })
@@ -176,9 +176,9 @@ impl Borrowed {
       true
    }
 
-   pub fn redraw(&self, stale: HashSet<EntityId>) -> (bool, HashSet<EntityId>) {
+   pub fn redraw(&self, stale: HashSet<EntityNumber>) -> (bool, HashSet<EntityNumber>) {
       let (places, app) = (self.places, self.app());
-      let is_there = |id: &EntityId| unsafe { is_live(app, &places.app.entities, *id) };
+      let is_there = |id: &EntityNumber| unsafe { is_still_up(app, &places.app.entities, *id) };
       let (live, dead) = stale
          .into_iter()
          .partition::<HashSet<_>, _>(|id| is_there(id));
@@ -197,13 +197,13 @@ impl Drop for Borrowed {
       unsafe {
          self.mark(0);
          if self.count(-1) == 0 {
-            (self.places.let_go)(&raw const self.cell);
+            (self.places.release_hold)(&raw const self.cell);
          }
       }
    }
 }
 
-unsafe fn slots(app: *mut c_void, places: &EntitySlots) -> Option<(*const u8, usize)> {
+unsafe fn slots(app: *mut c_void, places: &SlotsOfEntities) -> Option<(*const u8, usize)> {
    let map = unsafe { app.byte_add(places.map) };
    let (first, len) = unsafe {
       (
@@ -217,7 +217,7 @@ unsafe fn slots(app: *mut c_void, places: &EntitySlots) -> Option<(*const u8, us
    (fits && !first.is_null()).then_some((first, len))
 }
 
-unsafe fn generation(slot: *const u8, places: &EntitySlots) -> Option<u32> {
+unsafe fn generation(slot: *const u8, places: &SlotsOfEntities) -> Option<u32> {
    unsafe {
       let is_free = slot.add(places.free.at).read() & places.free.mask != 0;
       let generation = slot.add(places.generation).cast::<[u8; 4]>();
@@ -225,7 +225,7 @@ unsafe fn generation(slot: *const u8, places: &EntitySlots) -> Option<u32> {
    }
 }
 
-pub unsafe fn is_live(app: *mut c_void, places: &EntitySlots, id: EntityId) -> bool {
+pub unsafe fn is_still_up(app: *mut c_void, places: &SlotsOfEntities, id: EntityNumber) -> bool {
    let Some((first, len)) = (unsafe { slots(app, places) }) else {
       return false;
    };
@@ -244,7 +244,7 @@ type KindOf = unsafe extern "C" fn(*const c_void) -> Kind;
 
 pub unsafe fn of_kind(
    app: *mut c_void,
-   places: &EntitySlots,
+   places: &SlotsOfEntities,
    wanted: [u64; 2],
 ) -> Vec<(u64, [u64; 2])> {
    const KIND_OF: usize = 3;
@@ -262,7 +262,7 @@ pub unsafe fn of_kind(
          return None;
       }
       let kind_of = methods.cast::<Option<KindOf>>().add(KIND_OF).read()?;
-      let id = EntityId::new(generation, u32::try_from(idx).ok()?);
+      let id = EntityNumber::new(generation, u32::try_from(idx).ok()?);
       Some((id.to_id(), kind_of(value).id))
    };
    let is_wanted = |[first, second]: [u64; 2]| wanted == [first.min(second), first.max(second)];

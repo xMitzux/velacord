@@ -1,51 +1,39 @@
-mod clock;
-use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
-   Icon,
    Spot,
    ToJson,
    Tree,
    app,
    build,
+   clock,
+   clock::Moment,
    data,
+   events,
    events::{
-      self,
       Heard,
       Listener,
       Only,
    },
+   menus,
    menus::{
-      self,
-      Choice,
       Entry,
       On,
       Row,
    },
+   options,
    options::{
-      self,
-      Control,
       IdKind,
       IdRow,
       OptionRow,
    },
-   past::{
-      self,
-      Cell,
-   },
-   screen::{
-      self,
-      Shown,
-   },
+   past,
+   past::Record,
+   screen,
+   screen::Shown,
    store,
    view::{
       Gap,
@@ -118,13 +106,13 @@ struct Held {
    _action: Option<Entry>,
 }
 
-thread_local! {
-   static SKIPPED: RefCell<Option<HashSet<u64>>> = const { RefCell::new(None) };
-   static ACTIVITY: RefCell<HashMap<u64, Activity>> = RefCell::default();
-   static DIRTY: RefCell<HashSet<u64>> = RefCell::default();
-   static SAVING: Flag<bool> = const { Flag::new(false) };
-   static PAGE: RefCell<Option<(Shown, Node)>> = const { RefCell::new(None) };
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   SKIPPED: Option<HashSet<u64>>;
+   ACTIVITY: HashMap<u64, Activity>;
+   DIRTY: HashSet<u64>;
+   SAVING: Cell<bool>;
+   PAGE: Option<(Shown, Node)>;
+   HELD: Option<Held>;
 }
 
 fn load_skipped() -> HashSet<u64> {
@@ -143,20 +131,17 @@ fn skipped(guild: u64) -> bool {
    SKIPPED.with_borrow_mut(|skipped| skipped.get_or_insert_with(load_skipped).contains(&guild))
 }
 
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key:     "servers".to_owned(),
-         title:   "Servers to skip".to_owned(),
-         about:   Some("Messages in these servers are not counted".to_owned()),
-         control: Control::Line(String::new()),
-      },
-      OptionRow {
-         key:     "wipe".to_owned(),
-         title:   "Delete all activity data".to_owned(),
-         about:   None,
-         control: Control::Button(None),
-      },
+      OptionRow::line(
+         [
+            "servers",
+            "Servers to skip",
+            "Messages in these servers are not counted",
+         ],
+         "",
+      ),
+      OptionRow::button(["wipe", "Delete all activity data", ""]),
    ]);
    options::show_ids(&[IdRow {
       key:  "servers".to_owned(),
@@ -212,11 +197,12 @@ fn prune(activity: &mut Activity, today: i64) {
 
 fn count(guild: u64, channel: u64, author: u64) {
    let at = app::clock();
-   let today = clock::day(at);
+   let moment = Moment::here(at);
+   let today = moment.day();
    with_activity(guild, |activity| {
       bump(&mut activity.channels, channel);
-      activity.hours[clock::hour(at).min(23)] += 1;
-      activity.weekdays[clock::weekday(at).min(6)] += 1;
+      activity.hours[moment.hour()] += 1;
+      activity.weekdays[moment.weekday()] += 1;
       match activity.authors.iter_mut().find(|entry| entry.id == author) {
          Some(entry) => {
             entry.n += 1;
@@ -269,23 +255,13 @@ fn on_message(json: &Tree) {
    {
       return;
    }
-   let (Some(channel), Some(author)) = (json.id("channel_id"), json.id("author/id")) else {
+   let (Some(channel), Some(author)) = (json.channel(), json.author()) else {
       return;
    };
    count(guild, channel, author);
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-   .filter(|text| !text.trim().is_empty())
-}
-
-async fn first_row(query: &str, key: String) -> Vec<Cell> {
+async fn first_row(query: &str, key: String) -> Record {
    past::ask(query.to_owned(), vec![key])
       .await
       .ok()
@@ -300,30 +276,30 @@ async fn server_name(guild: u64) -> String {
       format!("{guild:020}"),
    )
    .await;
-   cell_text(row.first())
-      .or_else(|| cell_text(row.get(1)))
+   row.text(0)
+      .or_else(|| row.text(1))
       .unwrap_or_else(|| "this server".to_owned())
 }
 
-async fn channel_name(guild: u64, channel: u64) -> String {
+async fn name_of_channel(guild: u64, channel: u64) -> String {
    let row = first_row(
       "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k = ? LIMIT 1",
       format!("{guild:020}:{channel:020}"),
    )
    .await;
-   cell_text(row.first()).map_or_else(
+   row.text(0).map_or_else(
       || "A channel that isn't loaded".to_owned(),
       |name| format!("#{name}"),
    )
 }
 
-async fn person_name(guild: u64, user: u64) -> String {
+async fn name_of_person(guild: u64, user: u64) -> String {
    let nick = first_row(
       "SELECT json_extract(CAST(v AS TEXT), '$.nick') FROM members WHERE k = ? LIMIT 1",
       format!("{guild:020}:{user:020}"),
    )
    .await;
-   if let Some(nick) = cell_text(nick.first()) {
+   if let Some(nick) = nick.text(0) {
       return nick;
    }
    let row = first_row(
@@ -332,8 +308,8 @@ async fn person_name(guild: u64, user: u64) -> String {
       format!("{user:020}"),
    )
    .await;
-   cell_text(row.first())
-      .or_else(|| cell_text(row.get(1)))
+   row.text(0)
+      .or_else(|| row.text(1))
       .unwrap_or_else(|| "Someone who isn't loaded".to_owned())
 }
 
@@ -363,7 +339,10 @@ fn add_bar(card: &Node, label: &str, count: u64, most: u64) {
 fn ranked_card(title: &str, accent: u32, rows: &[(String, u64)]) -> Option<Node> {
    let card = build::card(Some(title), Some(accent))?;
    if rows.is_empty() {
-      build::add(&card, build::text("Nothing counted yet.", Lettering::Quiet));
+      build::add(
+         &card,
+         build::text("There's nothing to count so far.", Lettering::Quiet),
+      );
    }
    let most = rows.iter().map(|(_, count)| *count).max().unwrap_or(0);
    for (label, count) in rows {
@@ -372,7 +351,7 @@ fn ranked_card(title: &str, accent: u32, rows: &[(String, u64)]) -> Option<Node>
    Some(card)
 }
 
-async fn page_content(guild: u64, server: &str) -> Option<Node> {
+async fn inside_of_page(guild: u64, server: &str) -> Option<Node> {
    let column = build::column(0, Gap::Medium)?;
    let has_data = ACTIVITY.with_borrow(|all| all.contains_key(&guild))
       || store::read(&storage_key(guild)).is_some();
@@ -418,7 +397,7 @@ async fn page_content(guild: u64, server: &str) -> Option<Node> {
    let mut intro = format!(
       "Counting started {} when the plugin was turned on. Only messages that arrive while \
        Discord is open are counted.",
-      clock::date(activity.started)
+      clock::short_date(activity.started)
    );
    if skipped(guild) {
       intro.push_str(" This server is in the servers to skip, so counting is paused.");
@@ -480,7 +459,7 @@ async fn page_content(guild: u64, server: &str) -> Option<Node> {
    channels.sort_by(|left, right| right.n.cmp(&left.n));
    let mut channel_rows = Vec::new();
    for entry in channels.iter().take(TOP_LIMIT) {
-      channel_rows.push((channel_name(guild, entry.id).await, entry.n));
+      channel_rows.push((name_of_channel(guild, entry.id).await, entry.n));
    }
    build::add(
       &column,
@@ -491,7 +470,7 @@ async fn page_content(guild: u64, server: &str) -> Option<Node> {
    authors.sort_by(|left, right| right.n.cmp(&left.n));
    let mut people_rows = Vec::new();
    for author in authors.iter().take(TOP_LIMIT) {
-      people_rows.push((person_name(guild, author.id).await, author.n));
+      people_rows.push((name_of_person(guild, author.id).await, author.n));
    }
    build::add(
       &column,
@@ -518,8 +497,8 @@ async fn page_content(guild: u64, server: &str) -> Option<Node> {
 async fn open(guild: u64) {
    PAGE.set(None);
    let server = server_name(guild).await;
-   let Some(content) = page_content(guild, &server).await else {
-      screen::toast("Couldn't open server activity");
+   let Some(content) = inside_of_page(guild, &server).await else {
+      screen::toast("The activity of the server didn't open");
       return;
    };
    let opened = (|| {
@@ -532,7 +511,7 @@ async fn open(guild: u64) {
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => screen::toast("Couldn't open server activity"),
+      None => screen::toast("The activity of the server didn't open"),
    }
 }
 
@@ -544,7 +523,7 @@ async fn wipe() {
    )
    .await;
    if picked != Some(0) {
-      screen::toast("Nothing was deleted");
+      screen::toast("All of it is still there");
       return;
    }
    ACTIVITY.with_borrow_mut(HashMap::clear);
@@ -569,21 +548,12 @@ struct ServerActivity;
 )]
 impl Plugin for ServerActivity {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       SKIPPED.set(Some(load_skipped()));
       let hook = events::listen(HOOK_MESSAGE, events::Event::MessageCreate, Only::ALL)?;
-      let action = menus::add(MENU, On::Guild, &Row {
-         face:       Choice {
-            label:  "Server activity".to_owned(),
-            icon:   Some(Icon::Named("Analytics".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      })
-      .inspect_err(|err| app::note(&format!("server-activity: no menu row: {}", err.name())))
-      .ok();
+      let action = menus::add(MENU, On::Guild, &Row::new("Server activity", "Analytics"))
+         .inspect_err(|err| app::note(&format!("server-activity: no menu row: {}", err.name())))
+         .ok();
       HELD.set(Some(Held {
          _hooks:  vec![hook],
          _action: action,

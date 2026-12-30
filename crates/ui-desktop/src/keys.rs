@@ -6,11 +6,6 @@ use std::sync::{
    },
 };
 
-#[cfg(target_os = "macos")]
-pub const DEVTOOLS_SHORTCUT: &str = "Cmd+Shift+X";
-#[cfg(not(target_os = "macos"))]
-pub const DEVTOOLS_SHORTCUT: &str = "Ctrl+Shift+X";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Shortcut {
    pub alt:   bool,
@@ -22,16 +17,16 @@ pub struct Shortcut {
 static HANDLER: OnceLock<fn(Shortcut) -> bool> = OnceLock::new();
 static F1_IS_OURS: AtomicBool = AtomicBool::new(false);
 
-pub fn set_shortcut_handler(handler: fn(Shortcut) -> bool) {
+pub fn on_shortcut(handler: fn(Shortcut) -> bool) {
    HANDLER.get_or_init(|| handler);
 }
 
-pub fn take_f1(on: bool) {
+pub fn claim_f1(on: bool) {
    F1_IS_OURS.store(on, Relaxed);
 }
 
 #[must_use]
-pub fn f1_taken() -> bool {
+pub fn is_f1_ours() -> bool {
    F1_IS_OURS.load(Relaxed)
 }
 

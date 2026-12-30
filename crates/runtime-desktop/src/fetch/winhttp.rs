@@ -10,7 +10,7 @@ use phoenix_runtime::fetch::{
    LIMIT,
    Request,
    Response,
-   TIMEOUT_MS,
+   WAIT_LIMIT_MS,
 };
 use windows_sys::Win32::{
    Networking::WinHttp::{
@@ -186,7 +186,13 @@ pub fn exchange(request: &Request) -> Result<Response, Trouble> {
       WinHttpOpen(agent.as_ptr(), proxy, ptr::null(), ptr::null(), 0)
    })?;
    done("WinHttpSetTimeouts", unsafe {
-      WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS)
+      WinHttpSetTimeouts(
+         session.0,
+         WAIT_LIMIT_MS,
+         WAIT_LIMIT_MS,
+         WAIT_LIMIT_MS,
+         WAIT_LIMIT_MS,
+      )
    })?;
    if session.option(WINHTTP_OPTION_IPV6_FAST_FALLBACK, 1) == 0 {
       log::debug!("fetch: this Windows tries IPv6 and IPv4 one after the other");

@@ -24,14 +24,14 @@ pub struct Click {
    pub app:    *mut c_void,
 }
 
-pub type OnClick = Arc<dyn Fn(Click) + Send + Sync>;
+pub type CalledOnClick = Arc<dyn Fn(Click) + Send + Sync>;
 pub type OnTurn = Arc<dyn Fn(bool) + Send + Sync>;
 
-pub(super) fn click(run: impl Fn() + Send + Sync + 'static) -> OnClick {
+pub(super) fn click(run: impl Fn() + Send + Sync + 'static) -> CalledOnClick {
    Arc::new(move |_| run())
 }
 
-pub(super) fn click_apart(run: impl Fn() + Clone + Send + Sync + 'static) -> OnClick {
+pub(super) fn click_apart(run: impl Fn() + Clone + Send + Sync + 'static) -> CalledOnClick {
    click(move || {
       std::thread::spawn(run.clone());
    })
@@ -39,9 +39,9 @@ pub(super) fn click_apart(run: impl Fn() + Clone + Send + Sync + 'static) -> OnC
 
 #[derive(Clone)]
 pub(super) enum Action {
-   Click(OnClick),
+   Click(CalledOnClick),
    Turn(OnTurn),
-   Choose(Arc<[OnClick]>),
+   Choose(Arc<[CalledOnClick]>),
 }
 
 pub struct Kept<T>(Mutex<Vec<T>>);
@@ -121,7 +121,7 @@ unsafe fn pressed(
    app: *mut u8,
 ) {
    guarded(|| {
-      if phase == modal::PHASE_BUBBLE
+      if phase == modal::BUBBLING
          && modal::hovered(hit_area, window)
          && let Some(Action::Click(run)) = ACTIONS.numbered(number.addr() as u64)
       {
@@ -134,11 +134,11 @@ unsafe fn pressed(
    });
 }
 
-impl super::raw::RawDiv {
-   pub(super) fn clickable(mut self, run: OnClick) -> Self {
+impl super::raw::BareBox {
+   pub(super) fn clickable(mut self, run: CalledOnClick) -> Self {
       super::div::pointing(&mut self);
       let number = usize::try_from(ACTIONS.keep(Action::Click(run))).unwrap_or(0);
-      modal::listen_mouse_down(&mut self, ptr::without_provenance_mut(number), &PRESSED);
+      modal::on_mouse_press(&mut self, ptr::without_provenance_mut(number), &PRESSED);
       self
    }
 }

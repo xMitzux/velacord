@@ -1,38 +1,32 @@
 mod notes;
 mod window;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    Spot,
+   commands,
    commands::{
-      self,
       Call,
       Command,
       Field,
-      Form,
       Given,
-      Takes,
+      Slash,
    },
+   events,
    events::{
-      self,
       Event,
       Heard,
       Listener,
       Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
+   menus,
    menus::{
-      self,
-      Choice,
       Entry,
       Menu,
       Row,
@@ -41,34 +35,22 @@ use velacord_sdk::{
    view::Touch,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-#[repr(u32)]
-enum Tint {
-   #[offer(value = "yellow", label = "Yellow")]
-   Yellow = 0xFFF0_B232,
-   #[offer(value = "green", label = "Green")]
-   Green  = 0xFF43_B581,
-}
+velacord_sdk::options! {
+   show_text = switch(on),
+      "Show the note, not only its label";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "showText",
-      title = "Show the note, not only its label",
-      usual = true
-   )]
-   show_text: bool,
-   #[option(key = "label", title = "Label in front of every note", usual = "Note:")]
-   label:     String,
-   #[option(
-      key = "length",
-      title = "Letters to show",
-      about = "From 10 to 150",
-      usual = 60.0
-   )]
-   length:    f64,
-   #[option(key = "tint", title = "Color of the notes", usual = Tint::Yellow)]
-   tint:      Tint,
+   label = line("Note:"),
+      "Label in front of every note";
+
+   length = number(60.0),
+      "Letters to show",
+      "From 10 to 150";
+
+   tint = one_of Tint {
+      *Yellow "Yellow",
+      Green "Green",
+   },
+      "Color of the notes";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -85,8 +67,8 @@ enum Hook {
 
 type Parts = (Marker, Entry, Listener, Command);
 
-thread_local! {
-   static PARTS: RefCell<Option<Parts>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PARTS: Option<Parts>;
 }
 
 fn redraw(message: Option<u64>) {
@@ -111,35 +93,16 @@ struct Example;
 )]
 impl Plugin for Example {
    async fn start() -> Result<(), String> {
-      let menu_row = Row {
-         face:       Choice {
-            label:  "Write a note".to_owned(),
-            icon:   Some(Icon::Named("Pencil".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: false,
-         children:   Vec::new(),
-      };
-      let search = Form::Fields(vec![Field {
-         name: "search".to_owned(),
-         about: "Only notes with this word in them".to_owned(),
-         takes: Takes::Text,
-         ..Default::default()
-      }]);
+      let row_for_menu = Row::new("Write a note", "Pencil");
       let everywhere = Only::ALL;
       PARTS.set(Some((
          marks::add(Hook::NoteLine, Place::MessageContent, 0)?,
-         menus::add(Hook::MenuRow, Menu::Message, &menu_row)?,
+         menus::add(Hook::MenuRow, Menu::Message, &row_for_menu)?,
          events::listen(Hook::MessageDeleted, Event::MessageDelete, everywhere)?,
-         commands::add(
-            Hook::ListCommand,
-            "mynotes",
-            "Shows your notes",
-            None,
-            &search,
-         )
-         .map_err(|err| format!("/mynotes could not be added: {err:?}"))?,
+         Slash::new("mynotes", "Shows your notes")
+            .asks([Field::text("search", "Only notes with this word in them")])
+            .add(Hook::ListCommand)
+            .map_err(|err| format!("/mynotes could not be added: {err:?}"))?,
       )));
       Ok(())
    }
@@ -153,14 +116,13 @@ impl Plugin for Example {
          0
       };
       let start = note.chars().take(most).collect::<String>();
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    format!("{} {start}", options.label),
-            color:   Some(options.tint as u32),
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(
+         format!("{} {start}", options.label),
+         match options.tint {
+            Tint::Yellow => 0xFFF0_B232,
+            Tint::Green => 0xFF43_B581,
+         },
+      ))
    }
 
    async fn message_chosen(_tag: Hook, _child: Option<u32>, message: &Message) {

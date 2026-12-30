@@ -29,7 +29,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct ScaleFadeLayout {
+pub struct FadeShape {
    pub bytes:     usize,
    pub child:     usize,
    pub opacity:   usize,
@@ -47,7 +47,7 @@ pub struct ScaleFadeLayout {
 pub struct ScaleFade {
    pub finish: usize,
    pub caller: Option<usize>,
-   pub layout: ScaleFadeLayout,
+   pub layout: FadeShape,
 }
 
 const KEY: &[u8] = b"modal-scale";
@@ -68,16 +68,16 @@ pub fn scale_fade(ix: &CodeMap<'_>) -> Found<ScaleFade> {
 
    let call = layer
       .line(call_at)
-      .ok_or("the ScaleFade call does not decode")?;
+      .ok_or("the call of ScaleFade can't be read")?;
    let Val::Stack(start) = call.arg(0) else {
-      return Err("ScaleFade stack base (x0) not found".to_owned());
+      return Err("where the stack of ScaleFade starts (x0) is unknown".to_owned());
    };
    let mut near = layer.steps[call_at.saturating_sub(NEAR)..call_at]
       .iter()
       .rev();
    let caller_loc = near.find_map(|step| page_pair(step).filter(|&(reg, _)| reg == 1));
-   if caller_loc.is_none() && reads_second(&into_any.flat_steps()) {
-      return Err("ScaleFade caller_loc (x1) not found".to_owned());
+   if caller_loc.is_none() && reads_second(&into_any.plain_steps()) {
+      return Err("the caller_loc (x1) of ScaleFade is missing".to_owned());
    }
    let built = Built {
       fields: start..start + size(&into_any)?,
@@ -101,7 +101,7 @@ fn keyed_call(steps: &[Step], key: usize, callee: usize) -> Found<(usize, usize)
       let key = before.rposition(|step| page_pair(step).is_some_and(|(_, at)| at == key))?;
       Some((from + key, call))
    });
-   found.ok_or_else(|| "ScaleFade call after modal-scale not found".to_owned())
+   found.ok_or_else(|| "after modal-scale, ScaleFade is never called".to_owned())
 }
 
 fn page_pair(step: &Step) -> Option<(Reg, usize)> {
@@ -148,7 +148,7 @@ fn size(into_any: &Func<'_>) -> Found<isize> {
       })
    };
    let size = read.max().or_else(copied).filter(|&size| size > 0);
-   size.ok_or_else(|| "ScaleFade size not found in into_any".to_owned())
+   size.ok_or_else(|| "into_any doesn't tell how big a ScaleFade is".to_owned())
 }
 
 fn bytes(line: &Line<'_>, size: u8) -> Vec<(isize, u8)> {
@@ -283,19 +283,19 @@ impl Built {
          .filter(|_| inside)
    }
 
-   fn layout(&self) -> Found<ScaleFadeLayout> {
-      const SHARED_STR: u8 = 0x18;
+   fn layout(&self) -> Found<FadeShape> {
+      const SHARED_WORDS: u8 = 0x18;
       const VECTORS: isize = 32;
-      let ptr = self.key.ok_or("modal-scale ptr slot not found")?;
+      let ptr = self.key.ok_or("modal-scale has no slot for its pointer")?;
       let string = ptr - 8;
-      let is_shared = self.bytes.contains(&(string, SHARED_STR));
+      let is_shared = self.bytes.contains(&(string, SHARED_WORDS));
       if !is_shared || !self.words.contains(&(ptr + 8, Some(KEY.len() as u64))) {
-         return Err("modal-scale SharedString shape changed".to_owned());
+         return Err("modal-scale isn't the usual SharedString".to_owned());
       }
       let copied = |from: &dyn Fn(isize) -> bool, what: &str| {
          let mut copies = self.copies.iter().filter(|&&(source, _)| from(source));
          let found = copies.find_map(|&(source, to)| Some((source, self.field(to)?)));
-         found.ok_or_else(|| format!("ScaleFade {what} copy not found"))
+         found.ok_or_else(|| format!("nothing copies the {what} of a ScaleFade"))
       };
       let holds_string = |source: isize| (source..source + VECTORS).contains(&string);
       let (id, id_at) = copied(&holds_string, "element_id")?;
@@ -305,10 +305,12 @@ impl Built {
       };
       let mut tags = self.bytes.iter().filter(|&&(at, _)| at != string);
       let tag = tags.find_map(|&(at, tag)| Some((in_id(at)?, tag)));
-      let (at, value) = tag.ok_or("ScaleFade ElementId tag not found")?;
+      let (at, value) = tag.ok_or("the ElementId of a ScaleFade has no tag")?;
       let mut keys = self.words.iter().map(|&(at, _)| at);
       let key = keys.find_map(|at| in_id(at).filter(|_| at != ptr && at != ptr + 8));
-      let child = self.child.ok_or("ScaleFade child sret slot not found")?;
+      let child = self
+         .child
+         .ok_or("the child of a ScaleFade has no sret slot")?;
 
       let [(first, first_at), (second, second_at)] = self
          .floats
@@ -322,7 +324,7 @@ impl Built {
       let (progress, smallest) = match (is_clamped(first), is_clamped(second)) {
          (true, false) => (first_at, second_at),
          (false, true) => (second_at, first_at),
-         _ => return Err("ScaleFade progress/scale_from ambiguous".to_owned()),
+         _ => return Err("progress and scale_from of ScaleFade fit more than once".to_owned()),
       };
       let set_to = |wanted: u8| {
          let set = self.bytes.iter().filter(move |&&(_, byte)| byte == wanted);
@@ -330,25 +332,27 @@ impl Built {
       };
       let last = |slots: &[isize]| slots.iter().rev().find_map(|&at| self.field(at));
       let mut flags = set_to(1).rev();
-      Ok(ScaleFadeLayout {
+      Ok(FadeShape {
          bytes: self.fields.len(),
          child: copied(&|source| source == child, "child")?.1,
-         opacity: last(&self.ranges).ok_or("ScaleFade opacity_range not found")?,
+         opacity: last(&self.ranges).ok_or("a ScaleFade without opacity_range")?,
          unlabeled: set_to(0xFF)
             .next()
-            .ok_or("ScaleFade label_none not found")?,
+            .ok_or("a ScaleFade without label_none")?,
          id_at,
          named: NamedId {
             id:   ElementId {
                kind: Tag { at, value },
-               key:  key.ok_or("ScaleFade ElementId key slot not found")?,
+               key:  key.ok_or("the ElementId of a ScaleFade has no slot for its key")?,
             },
-            name: in_id(string).ok_or("ScaleFade ElementId string not found")?,
+            name: in_id(string).ok_or("the ElementId of a ScaleFade has no string")?,
          },
          progress,
          smallest,
-         origin: last(&self.zeros).ok_or("ScaleFade origin not found")?,
-         fades: flags.next().ok_or("ScaleFade fade flag not found")?,
+         origin: last(&self.zeros).ok_or("a ScaleFade without an origin")?,
+         fades: flags
+            .next()
+            .ok_or("a ScaleFade without the flag for fading")?,
          whole: flags.next(),
       })
    }
@@ -366,17 +370,17 @@ fn apart(what: &str, size: usize, mut spans: Vec<(usize, usize)>) -> Found<()> {
       free = at.saturating_add(len);
       if free > size {
          return Err(format!(
-            "{what} field +{at:#x}..+{len:#x} exceeds {size:#x}"
+            "{what}: +{at:#x}..+{len:#x} is outside of {size:#x}"
          ));
       }
    }
    Ok(())
 }
 
-fn validated(layout: ScaleFadeLayout) -> Found<ScaleFadeLayout> {
+fn validated(layout: FadeShape) -> Found<FadeShape> {
    const SMALLEST: usize = 0x40;
-   if !(SMALLEST..=layout::SCALE_FADE_CAP).contains(&layout.bytes) {
-      return Err(format!("ScaleFade size {:#x} out of bounds", layout.bytes));
+   if !(SMALLEST..=layout::FADE_SPACE).contains(&layout.bytes) {
+      return Err(format!("a ScaleFade can't be {:#x} bytes", layout.bytes));
    }
    let id_size = ELEMENT_ID.unsigned_abs();
    let NamedId { id, name } = layout.named;
@@ -388,7 +392,7 @@ fn validated(layout: ScaleFadeLayout) -> Found<ScaleFadeLayout> {
    let flags = [Some(layout.unlabeled), Some(layout.fades), layout.whole];
    let floats = [layout.progress, layout.smallest, layout.origin];
    let mut spans = vec![
-      (layout.child, layout::ANY_ELEMENT),
+      (layout.child, layout::ELEMENT_SPACE),
       (layout.opacity, 8),
       (layout.id_at, id_size),
    ];

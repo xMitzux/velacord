@@ -52,7 +52,8 @@ impl Steps {
    unsafe fn new(found: &ForgetSteps) -> Option<Self> {
       let table = match found.empty_set {
          Some(at) => {
-            let bytes = phoenix_hook::x86::read_memory(at, 32).filter(|bytes| bytes.len() == 32)?;
+            let bytes =
+               phoenix_hook::x86::copy_from_process(at, 32).filter(|bytes| bytes.len() == 32)?;
             let mut words = bytes
                .chunks_exact(8)
                .map(|word| word.try_into().map_or(0, usize::from_le_bytes));

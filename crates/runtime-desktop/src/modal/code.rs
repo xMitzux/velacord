@@ -2,7 +2,7 @@ use std::iter;
 
 use phoenix_runtime::highlight::{
    self,
-   JsonKind,
+   JsonPart,
    Kind,
 };
 
@@ -16,16 +16,16 @@ use super::parts::{
 };
 use crate::{
    gpui::{
-      RawDiv,
+      BareBox,
       RawElement,
+      append_any,
       chrome::{
          Hsla,
          faded,
       },
-      push_any,
       style::{
-         ALIGN_START,
          NO_WRAP_TEXT,
+         STARTING_ITEMS,
       },
    },
    mana_theme::velacord_palette,
@@ -63,16 +63,16 @@ impl Ink {
    }
 }
 
-impl From<JsonKind> for Ink {
-   fn from(kind: JsonKind) -> Self {
+impl From<JsonPart> for Ink {
+   fn from(kind: JsonPart) -> Self {
       match kind {
-         JsonKind::Bool => Self::Truth,
-         JsonKind::Key => Self::Key,
-         JsonKind::Null => Self::Word,
-         JsonKind::Number => Self::Number,
-         JsonKind::Plain => Self::Plain,
-         JsonKind::Punctuation => Self::Quiet,
-         JsonKind::String => Self::Text,
+         JsonPart::Bool => Self::Truth,
+         JsonPart::Key => Self::Key,
+         JsonPart::Null => Self::Word,
+         JsonPart::Number => Self::Number,
+         JsonPart::Plain => Self::Plain,
+         JsonPart::Punctuation => Self::Quiet,
+         JsonPart::String => Self::Text,
       }
    }
 }
@@ -90,21 +90,16 @@ impl From<Kind> for Ink {
 }
 
 fn joined<'a, K: Into<Ink>>(tokens: impl IntoIterator<Item = (K, &'a str)>) -> Vec<(Ink, String)> {
-   let mut pieces: Vec<(Ink, String)> = Vec::new();
+   let mut pieces = Vec::<(Ink, String)>::new();
    for (ink, token) in tokens {
-      let ink = ink.into();
-      let is_blank = |text: &str| text.trim().is_empty();
-      let fitting = pieces
-         .last_mut()
-         .filter(|(last, text)| *last == ink || is_blank(token) || is_blank(text));
-      match fitting {
-         Some((last, text)) => {
-            if !is_blank(token) {
-               *last = ink;
-            }
+      let (ink, is_blank) = (ink.into(), token.trim().is_empty());
+      match pieces.last_mut() {
+         Some((_, text)) if is_blank => text.push_str(token),
+         Some((last, text)) if *last == ink || text.trim().is_empty() => {
+            *last = ink;
             text.push_str(token);
          },
-         None => pieces.push((ink, token.to_owned())),
+         _ => pieces.push((ink, token.to_owned())),
       }
    }
    pieces
@@ -133,7 +128,7 @@ impl Writer<'_> {
       selectable::text(text, self.key)
    }
 
-   fn piece(&mut self, text: &str, ink: Ink) -> Option<RawDiv> {
+   fn piece(&mut self, text: &str, ink: Ink) -> Option<BareBox> {
       let text = self.text(text)?;
       let color = ink.color(self.plain, self.is_light);
       let piece = self.canvas.div().styled(|s| {
@@ -144,7 +139,7 @@ impl Writer<'_> {
       piece.holding(text)
    }
 
-   fn pieces(&mut self, line: &str, is_json: bool) -> RawDiv {
+   fn pieces(&mut self, line: &str, is_json: bool) -> BareBox {
       let pieces = if is_json {
          joined(highlight::json(line))
       } else {
@@ -161,20 +156,20 @@ impl Writer<'_> {
       )
    }
 
-   fn plain(&mut self, line: &str) -> Option<RawDiv> {
+   fn plain(&mut self, line: &str) -> Option<BareBox> {
       let text = self.text(line)?;
       self.canvas.line(text, Some(self.plain), 13.0, None)
    }
 }
 
 impl Canvas {
-   fn code_frame(&self, code: &Code<'_>) -> RawDiv {
+   fn frame_for_code(&self, code: &Code<'_>) -> BareBox {
       let colors = &self.ui.colors;
       let frame = self.windows.identified(self.ui.stack(1.0), code.id);
       frame.styled(|s| {
          plate(s, faded(colors.line, 0.35), faded(colors.field, 1.0));
          s.pad(12.0);
-         s.set(s.at.flex.align, ALIGN_START);
+         s.set(s.at.flex.align, STARTING_ITEMS);
          s.set(s.at.overflow.x, SCROLL);
          if let Some(restrict) = s.at.overflow.one_axis {
             s.set(restrict, 1);
@@ -185,16 +180,16 @@ impl Canvas {
       })
    }
 
-   fn code_lines(&self, code: &Code<'_>) -> RawDiv {
+   fn lines_of_code(&self, code: &Code<'_>) -> BareBox {
       const LONGEST: usize = 600;
       const LIGHT: f32 = 0.35;
       let mut writer = Writer {
          canvas:   self,
          plain:    self.ui.colors.text,
-         is_light: velacord_palette().code_back.relative_luminance() > LIGHT,
+         is_light: velacord_palette().code_back.how_bright() > LIGHT,
          key:      0,
       };
-      let is_json = code.highlight && highlight::looks_like_json(code.text);
+      let is_json = code.highlight && highlight::seems_json(code.text);
       let inked = iter::repeat_n(code.highlight, LONGEST).chain(iter::repeat(false));
       let lines = code
          .text
@@ -208,16 +203,16 @@ impl Canvas {
                line => writer.plain(line),
             }
          });
-      self.code_frame(code).with_all(lines)
+      self.frame_for_code(code).with_all(lines)
    }
 
-   pub fn code(&self, mut around: RawDiv, code: &Code<'_>, page: u64, key: u64) -> RawDiv {
-      let lines = self.code_lines(code);
+   pub fn code(&self, mut around: BareBox, code: &Code<'_>, page: u64, key: u64) -> BareBox {
+      let lines = self.lines_of_code(code);
       if !selectable::ready() {
          return around.with(lines);
       }
-      let mut region = selectable::code_box(lines, code.id, page, key);
-      push_any(&mut around, &mut region);
+      let mut region = selectable::box_for_code(lines, code.id, page, key);
+      append_any(&mut around, &mut region);
       around
    }
 }

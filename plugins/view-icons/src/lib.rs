@@ -1,14 +1,8 @@
-use std::cell::RefCell;
-
-use velacord_sdk::tweaks::{
-   self,
-   Kept,
-   Tweak,
+use velacord_sdk::{
+   Hold,
+   tweaks,
+   tweaks::Tweak,
 };
-
-thread_local! {
-   static AVATAR_BUTTONS: RefCell<Option<Kept>> = const { RefCell::new(None) };
-}
 
 struct ViewIcons;
 
@@ -21,13 +15,8 @@ struct ViewIcons;
 )]
 impl Plugin for ViewIcons {
    async fn start() -> Result<(), String> {
-      let avatar_buttons = tweaks::take(Tweak::SaveAvatars).map_err(|err| {
-         format!(
-            "Copying and saving profile pictures isn't possible in this Discord version: {}",
-            err.name()
-         )
-      })?;
-      AVATAR_BUTTONS.set(Some(avatar_buttons));
+      tweaks::take(Tweak::SaveAvatars)
+         .needed("Copying and saving profile pictures isn't possible in this Discord version")?;
       Ok(())
    }
 }

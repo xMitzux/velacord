@@ -1,25 +1,14 @@
-mod words;
-
-use std::cell::{
-   Cell as Counter,
-   RefCell,
-};
-
 use velacord_sdk::{
-   app,
+   chance::Dice,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
       Field,
-      Form,
       Given,
-      Takes,
+      Slash,
    },
    screen,
 };
-
-use crate::words::Dice;
 
 const MOST_DICE: u64 = 50;
 const MOST_SIDES: u64 = 1000;
@@ -53,29 +42,13 @@ const ANSWERS: [&str; 20] = [
    "No.",
 ];
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "share",
-      title = "Share results in chat",
-      about = "Send the result as a message so everyone sees it. When off, only you see it",
-      usual = true
-   )]
-   share: bool,
+velacord_sdk::options! {
+   share = switch(on),
+      "Share results in chat",
+      "Send the result as a message so everyone sees it. When off, only you see it";
 }
 
-thread_local! {
-   static COMMANDS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
-   static STIR: Counter<u64> = const { Counter::new(0) };
-}
-
-fn dice() -> Dice {
-   let stir = STIR.get().wrapping_add(0x5851_F42D_4C95_7F2D);
-   STIR.set(stir);
-   Dice::new(app::clock() ^ stir.rotate_left(17))
-}
-
-fn text_of(invocation: &Call, name: &str) -> Option<String> {
+fn its_text(invocation: &Call, name: &str) -> Option<String> {
    invocation.given.iter().find_map(|argument| {
       match &argument.1 {
          Given::Text(text) if argument.0 == name => Some(text.trim().to_owned()),
@@ -85,14 +58,9 @@ fn text_of(invocation: &Call, name: &str) -> Option<String> {
 }
 
 fn text_option(name: &str, description: &str, required: bool) -> Field {
-   Field {
-      name: name.to_owned(),
-      about: description.to_owned(),
-      takes: Takes::Text,
-      needed: required,
-      longest: Some(300),
-      ..Default::default()
-   }
+   Field::text(name, description)
+      .needed_if(required)
+      .up_to(300)
 }
 
 struct Throw {
@@ -152,7 +120,7 @@ fn roll(text: &str) -> Result<String, &'static str> {
    if throw.bonus.abs() > 10_000 {
       return Err("That bonus is a bit much");
    }
-   let mut dice = dice();
+   let mut dice = Dice::default();
    let rolls: Vec<u64> = (0..throw.count)
       .map(|_| dice.below(throw.sides) + 1)
       .collect();
@@ -197,7 +165,7 @@ fn choose(text: &str) -> Result<String, &'static str> {
    if options.len() < 2 {
       return Err("Give at least two options, separated by commas");
    }
-   let picked = options[usize::try_from(dice().below(options.len() as u64)).unwrap_or(0)];
+   let picked = options[Dice::default().place_in(&options)];
    Ok(format!(
       "🤔 Out of {}, I pick **{picked}**",
       options.join(", ")
@@ -205,7 +173,7 @@ fn choose(text: &str) -> Result<String, &'static str> {
 }
 
 fn eight_ball(question: &str) -> String {
-   let answer = ANSWERS[usize::try_from(dice().below(ANSWERS.len() as u64)).unwrap_or(0)];
+   let answer = ANSWERS[Dice::default().place_in(&ANSWERS)];
    if question.is_empty() {
       format!("🎱 **{answer}**")
    } else {
@@ -257,24 +225,19 @@ impl Plugin for DiceAndCoins {
             vec![text_option("question", "Your yes or no question", false)],
          ),
       ];
-      let mut held = Vec::new();
-      for (tag, name, description, options) in commands {
-         match commands::add(tag, name, description, None, &Form::Fields(options)) {
-            Ok(command) => held.push(command),
-            Err(err) => app::warn(&format!("/{name} was not added: {err:?}")),
-         }
-      }
-      if held.is_empty() {
+      let added = commands.map(|(tag, name, description, options)| {
+         Slash::new(name, description).asks(options).offer(tag)
+      });
+      if !added.contains(&true) {
          return Err("none of the commands could be added".to_owned());
       }
-      COMMANDS.set(held);
       Ok(())
    }
 
    async fn run(tag: u32, invocation: Call) -> commands::Answer {
       match tag {
          ROLL => {
-            match roll(&text_of(&invocation, "dice").unwrap_or_default()) {
+            match roll(&its_text(&invocation, "dice").unwrap_or_default()) {
                Ok(text) => deliver(text),
                Err(reason) => {
                   screen::toast(reason);
@@ -283,7 +246,7 @@ impl Plugin for DiceAndCoins {
             }
          },
          FLIP => {
-            let side = if dice().below(2) == 0 {
+            let side = if Dice::default().one_in(2) {
                "Heads"
             } else {
                "Tails"
@@ -291,7 +254,7 @@ impl Plugin for DiceAndCoins {
             deliver(format!("🪙 The coin landed on **{side}**"))
          },
          CHOOSE => {
-            match choose(&text_of(&invocation, "options").unwrap_or_default()) {
+            match choose(&its_text(&invocation, "options").unwrap_or_default()) {
                Ok(text) => deliver(text),
                Err(reason) => {
                   screen::toast(reason);
@@ -301,7 +264,7 @@ impl Plugin for DiceAndCoins {
          },
          EIGHT_BALL => {
             deliver(eight_ball(
-               &text_of(&invocation, "question").unwrap_or_default(),
+               &its_text(&invocation, "question").unwrap_or_default(),
             ))
          },
          _ => commands::Answer::Nothing,

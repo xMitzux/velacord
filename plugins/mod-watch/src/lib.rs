@@ -1,80 +1,55 @@
-use std::{
-   cell::RefCell,
-   collections::HashMap,
-};
+use std::collections::HashMap;
 
 use velacord_sdk::{
+   Hold,
    Tree,
    Verdict,
    app,
+   clock,
    data::Kind,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
-      Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   rest,
    rest::{
-      self,
       Method,
       Request,
       Route,
       Target,
    },
-   screen::{
-      self,
-      Note,
-   },
-   wire::{
-      self,
-      Op,
-   },
+   screen,
+   screen::Note,
+   stay,
+   wire,
+   wire::Op,
 };
 
 const OWN_CHANGE_MS: u64 = 60_000;
 const OWN_VOICE_MS: u64 = 8_000;
-const SETTLE_MS: u32 = 2_500;
-const NOT_READY_RETRY_MS: u32 = 10_000;
-const DAY_MS: i64 = 86_400_000;
-const MONTHS: [&str; 12] = [
-   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
+const CALM_DOWN: u32 = 2_500;
+const UNTIL_ACCOUNT_IS_THERE: u32 = 10_000;
+velacord_sdk::options! {
+   timeouts = switch(on),
+      "Timeouts",
+      "Tell you when a server times you out and when the timeout is lifted early";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "timeouts",
-      title = "Timeouts",
-      about = "Tell you when a server times you out and when the timeout is lifted early",
-      usual = true
-   )]
-   timeouts:  bool,
-   #[option(
-      key = "nicknames",
-      title = "Nickname changes",
-      about = "Tell you when someone else changes your nickname in a server",
-      usual = true
-   )]
-   nicknames: bool,
-   #[option(
-      key = "voice",
-      title = "Voice actions",
-      about = "Tell you when a moderator mutes, deafens, moves or disconnects you in voice",
-      usual = true
-   )]
-   voice:     bool,
+   nicknames = switch(on),
+      "Nickname changes",
+      "Tell you when someone else changes your nickname in a server";
+
+   voice = switch(on),
+      "Voice actions",
+      "Tell you when a moderator mutes, deafens, moves or disconnects you in voice";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
    Learn,
    MemberUpdate,
-   VoiceState,
+   StateOfVoice,
    OwnNick,
    OwnVoice,
 }
@@ -101,104 +76,10 @@ struct State {
    voice:     Option<Voice>,
    own_nick:  HashMap<u64, u64>,
    own_voice: u64,
-   hooks:     Vec<Listener>,
-   observer:  Option<rest::Watch>,
-   sender:    Option<wire::Watch>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-fn number(value: &Tree) -> Option<u64> {
-   value
-      .as_id()
-      .or_else(|| value.as_text()?.trim().parse().ok())
-}
-
-fn text_of(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Whole(number) => Some(number.to_string()),
-      _ => None,
-   }
-}
-
-fn digits(text: &str) -> Option<i64> {
-   if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-      return None;
-   }
-   text.parse().ok()
-}
-
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let before = usize::try_from(month - 1).unwrap_or(0);
-   new_year(year) + month_lengths(year).iter().take(before).sum::<i64>() + day - 1
-}
-
-fn civil_from_days(days: i64) -> (i64, usize, i64) {
-   let guess = 1970 + (days * 400).div_euclid(146_097);
-   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
-   let mut left = days - new_year(year);
-   let mut month = 0;
-   for length in month_lengths(year) {
-      if left < length {
-         break;
-      }
-      left -= length;
-      month += 1;
-   }
-   (year, month, left + 1)
-}
-
-fn parse_time(text: &str) -> Option<u64> {
-   let (date, rest) = text.split_once('T')?;
-   let mut date_parts = date.split('-');
-   let year = digits(date_parts.next()?)?;
-   let month = digits(date_parts.next()?)?;
-   let day = digits(date_parts.next()?)?;
-   let clock_end = rest.find(['+', '-', 'Z']).unwrap_or(rest.len());
-   let (clock, zone) = rest.split_at(clock_end);
-   let clock = clock.split('.').next()?;
-   let mut clock_parts = clock.split(':');
-   let hour = digits(clock_parts.next()?)?;
-   let minute = digits(clock_parts.next()?)?;
-   let second = clock_parts.next().and_then(digits).unwrap_or(0);
-   let zone_minutes = match zone.as_bytes().first() {
-      Some(b'+' | b'-') => {
-         let sign = if zone.starts_with('-') { -1 } else { 1 };
-         let (hours, minutes) = zone[1..].split_once(':').unwrap_or((&zone[1..], "0"));
-         sign * (digits(hours)? * 60 + digits(minutes)?)
-      },
-      _ => 0,
-   };
-   let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second
-      - zone_minutes * 60;
-   u64::try_from(seconds).ok().map(|seconds| seconds * 1000)
-}
-
-fn stamp(at: u64) -> String {
-   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
-   let local = i64::try_from(at).unwrap_or(0) + offset;
-   let (year, month, day) = civil_from_days(local.div_euclid(DAY_MS));
-   let month_name = MONTHS.get(month).copied().unwrap_or("");
-   let ms = local.rem_euclid(DAY_MS);
-   format!(
-      "{day} {month_name} {year}, {:02}:{:02}",
-      ms / 3_600_000,
-      ms / 60_000 % 60
-   )
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn membership_of(member: &Tree) -> Membership {
@@ -209,7 +90,7 @@ fn membership_of(member: &Tree) -> Membership {
       .filter(|nick| !nick.is_empty());
    let timeout_until = member
       .text("communication_disabled_until")
-      .and_then(|until| parse_time(&until));
+      .and_then(|until| clock::read(&until));
    Membership {
       nick,
       timeout_until,
@@ -221,7 +102,7 @@ async fn learn_everything() {
       if let Some(me) = app::me() {
          break me;
       }
-      app::sleep(NOT_READY_RETRY_MS).await;
+      app::sleep(UNTIL_ACCOUNT_IS_THERE).await;
    };
    match past::ask(
       "SELECT k, CAST(v AS TEXT) FROM members WHERE k LIKE ?".to_owned(),
@@ -234,9 +115,9 @@ async fn learn_everything() {
             .rows
             .iter()
             .filter_map(|row| {
-               let key = text_of(row.first())?;
+               let key = row.any_text(0)?;
                let guild = key.split(':').next()?.trim().parse::<u64>().ok()?;
-               let member = Tree::parse(&text_of(row.get(1))?)?;
+               let member = row.tree(1)?;
                Some((guild, membership_of(&member)))
             })
             .collect::<Vec<_>>();
@@ -253,7 +134,7 @@ async fn learn_everything() {
 
 async fn lookup(query: &str, key: String) -> Option<String> {
    let rows = past::ask(query.to_owned(), vec![key]).await.ok()?;
-   text_of(rows.rows.first()?.first()).filter(|text| !text.is_empty())
+   rows.rows.first()?.text(0)
 }
 
 async fn server_name(guild: u64) -> String {
@@ -265,7 +146,7 @@ async fn server_name(guild: u64) -> String {
    .unwrap_or_else(|| "a server".to_owned())
 }
 
-async fn channel_name(channel: u64) -> Option<String> {
+async fn name_of_channel(channel: u64) -> Option<String> {
    lookup(
       "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1",
       format!("%:{channel:020}"),
@@ -281,10 +162,10 @@ async fn member_updated(json: &Tree) {
    let Some(me) = app::me() else {
       return;
    };
-   if json.at("user").and_then(|user| number(&user.at("id")?)) != Some(me) {
+   if json.id("user/id") != Some(me) {
       return;
    }
-   let Some(guild) = json.at("guild_id").and_then(|id| number(&id)) else {
+   let Some(guild) = json.guild() else {
       return;
    };
    let fresh = membership_of(&json);
@@ -311,7 +192,7 @@ async fn member_updated(json: &Tree) {
             &format!("You were timed out in {name}"),
             &format!(
                "You can't send messages, react or talk there until {}.",
-               stamp(until)
+               clock::short_stamp(until)
             ),
          ));
       } else if was_active && !is_active {
@@ -323,7 +204,7 @@ async fn member_updated(json: &Tree) {
       }
    }
    if options.nicknames && before.nick != fresh.nick {
-      app::sleep(SETTLE_MS).await;
+      app::sleep(CALM_DOWN).await;
       let own = STATE.with_borrow(|state| {
          state
             .own_nick
@@ -347,8 +228,8 @@ async fn member_updated(json: &Tree) {
 fn voice_of(json: &Tree) -> Option<Voice> {
    Some(Voice {
       session: json.text("session_id")?,
-      channel: json.at("channel_id").and_then(|id| number(&id)),
-      guild:   json.at("guild_id").and_then(|id| number(&id)),
+      channel: json.channel(),
+      guild:   json.guild(),
       mute:    json.truth("mute").unwrap_or(false),
       deaf:    json.truth("deaf").unwrap_or(false),
    })
@@ -356,7 +237,7 @@ fn voice_of(json: &Tree) -> Option<Voice> {
 
 async fn place_name(voice: &Voice) -> String {
    let channel = match voice.channel {
-      Some(channel) => channel_name(channel).await,
+      Some(channel) => name_of_channel(channel).await,
       None => None,
    };
    match (channel, voice.guild) {
@@ -371,7 +252,7 @@ async fn voice_updated(json: &Tree) {
    let Some(me) = app::me() else {
       return;
    };
-   if json.at("user_id").and_then(|id| number(&id)) != Some(me) {
+   if json.id("user_id") != Some(me) {
       return;
    }
    let Some(fresh) = voice_of(&json) else {
@@ -411,7 +292,7 @@ async fn voice_updated(json: &Tree) {
       }
       return;
    }
-   app::sleep(SETTLE_MS).await;
+   app::sleep(CALM_DOWN).await;
    let own = STATE.with_borrow(|state| app::clock().saturating_sub(state.own_voice) < OWN_VOICE_MS);
    if own {
       return;
@@ -452,29 +333,14 @@ struct ModWatch;
 )]
 impl Plugin for ModWatch {
    async fn start() -> Result<(), String> {
-      let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for (hook, event) in [
+      if !events::watch([
          (Hook::MemberUpdate, Event::GuildMemberUpdate),
-         (Hook::VoiceState, Event::VoiceStateUpdate),
-      ] {
-         match events::listen(hook, event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("mod-watch: no {}: {err:?}", event.name())),
-         }
-      }
-      if hooks.is_empty() {
+         (Hook::StateOfVoice, Event::VoiceStateUpdate),
+      ]) {
          return Err("no server events".to_owned());
       }
-      let sender = wire::follow(Hook::OwnVoice, Op::Voice)
-         .inspect_err(|err| app::note(&format!("mod-watch: own voice changes unseen: {err:?}")))
-         .ok();
-      let observer = rest::follow(Hook::OwnNick, &nick_route());
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.observer = Some(observer);
-         state.sender = sender;
-      });
+      wire::follow(Hook::OwnVoice, Op::Voice).offer("own voice changes unseen");
+      stay(rest::follow(Hook::OwnNick, &nick_route()));
       app::later(Hook::Learn, 0);
       Ok(())
    }
@@ -486,11 +352,10 @@ impl Plugin for ModWatch {
    }
 
    async fn heard(tag: Hook, payload: &Heard) {
-      let json = payload;
-      match tag {
-         Hook::MemberUpdate => member_updated(json).await,
-         Hook::VoiceState => voice_updated(json).await,
-         _ => {},
+      if tag == Hook::MemberUpdate {
+         member_updated(payload).await;
+      } else {
+         voice_updated(payload).await;
       }
    }
 

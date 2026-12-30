@@ -1,11 +1,12 @@
 use velacord_sdk::{
    Tree,
+   clock,
    data::Kind,
 };
 
-const MINUTE_MS: u64 = 60_000;
-const HOUR_MS: u64 = 60 * MINUTE_MS;
-const DAY_MS: u64 = 24 * HOUR_MS;
+const ONE_MINUTE: u64 = 60_000;
+const HOUR_MS: u64 = 60 * ONE_MINUTE;
+const ONE_DAY: u64 = 24 * HOUR_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -57,44 +58,10 @@ fn count(value: &Tree, path: &[&str]) -> Option<u64> {
       .map(|number| number.max(0.0) as u64)
 }
 
-fn new_year(year: i64) -> i64 {
-   let whole = year - 1;
-   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
-}
-
-fn month_lengths(year: i64) -> [i64; 12] {
-   let february = new_year(year + 1) - new_year(year) - 337;
-   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let before = usize::try_from(month - 1).unwrap_or(0);
-   new_year(year) + month_lengths(year).iter().take(before).sum::<i64>() + day - 1
-}
-
-pub fn time(text: &str) -> Option<u64> {
-   let part = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
-   let days = days_from_civil(part(0, 4)?, part(5, 7)?, part(8, 10)?);
-   let seconds = days * 86_400 + part(11, 13)? * 3_600 + part(14, 16)? * 60 + part(17, 19)?;
-   let offset = text
-      .get(19..)
-      .and_then(|rest| rest.rfind(['+', '-']).map(|at| &rest[at..]))
-      .and_then(|zone| {
-         let hours = zone.get(1..3)?.parse::<i64>().ok()?;
-         let minutes = zone.get(4..6)?.parse::<i64>().ok()?;
-         let distance = hours * 3_600 + minutes * 60;
-         Some(if zone.starts_with('-') {
-            -distance
-         } else {
-            distance
-         })
-      })
-      .unwrap_or(0);
-   u64::try_from((seconds - offset) * 1_000).ok()
-}
-
 fn time_at(value: &Tree, path: &[&str]) -> u64 {
-   text(value, path).and_then(|text| time(&text)).unwrap_or(0)
+   text(value, path)
+      .and_then(|text| clock::read(&text))
+      .unwrap_or(0)
 }
 
 fn task_name(key: &str) -> &'static str {
@@ -114,13 +81,11 @@ fn task_name(key: &str) -> &'static str {
 }
 
 fn rewards(quest: &Tree) -> String {
-   field(quest, &["config", "rewards_config", "rewards"])
-      .map(|rewards| rewards.items())
-      .unwrap_or_default()
+   let rewards = quest.list("config/rewards_config/rewards");
+   let names = rewards
       .iter()
-      .filter_map(|reward| text(reward, &["messages", "name"]))
-      .collect::<Vec<_>>()
-      .join(", ")
+      .filter_map(|reward| text(reward, &["messages", "name"]));
+   names.collect::<Vec<_>>().join(", ")
 }
 
 fn tasks(quest: &Tree) -> Vec<(String, u64)> {
@@ -225,12 +190,12 @@ impl Quest {
 
 pub fn left(until: u64, now: u64) -> String {
    let left = until.saturating_sub(now);
-   let (amount, unit) = if left >= 2 * DAY_MS {
-      (left / DAY_MS, "day")
+   let (amount, unit) = if left >= 2 * ONE_DAY {
+      (left / ONE_DAY, "day")
    } else if left >= HOUR_MS {
       (left / HOUR_MS, "hour")
    } else {
-      ((left / MINUTE_MS).max(1), "minute")
+      ((left / ONE_MINUTE).max(1), "minute")
    };
    if amount == 1 {
       format!("1 {unit}")

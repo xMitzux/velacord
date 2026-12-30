@@ -57,15 +57,15 @@ pub fn health(shell: Shell<'_>) -> Result<Report> {
 
    let mut report = Report::default();
    let Health { patches } = shell.get("/health")?;
-   report.note(format!("{} hooks recorded", patches.len()));
+   report.note(format!("the plugin set {} hooks", patches.len()));
    for Patch { name, error } in patches {
       if let Some(error) = error {
-         report.fail(format!("hook {name} did not land: {error}"));
+         report.fail(format!("{name} can't be followed: {error}"));
       }
    }
    for plugin in shell.plugins()?.into_iter().filter(|plugin| plugin.enabled) {
       if let Some(error) = plugin.error {
-         report.fail(format!("plugin {} did not start: {error}", plugin.name));
+         report.fail(format!("{} doesn't run: {error}", plugin.name));
       }
    }
    commands_fit(shell, &mut report)?;
@@ -76,7 +76,7 @@ fn commands_fit(shell: Shell<'_>, report: &mut Report) -> Result<()> {
    let guilds = shell.command(&json!({ "type": "list_guilds" }))?;
    let first = commands::guild_ids(&guilds).and_then(|ids| ids.into_iter().next());
    if first.is_none() {
-      report.fail("the account is in no server, so the client is signed out");
+      report.fail("this account is on no server, so nobody is signed in");
    }
    for command in commands::CHECKED {
       let answer = match (command, &first) {
@@ -92,14 +92,14 @@ fn commands_fit(shell: Shell<'_>, report: &mut Report) -> Result<()> {
       };
       match commands::check(command, &answer) {
          Ok(more) if more.len() > FEW => {
-            report.note(format!("{command} also sends {} other fields", more.len()));
+            report.note(format!("{command} sends {} fields more", more.len()));
          },
          Ok(more) => {
             for field in more {
                report.note(format!("{command} also sends {field}"));
             }
          },
-         Err(wrong) => report.fail(format!("{command} no longer fits: {wrong}")),
+         Err(wrong) => report.fail(format!("{command} changed: {wrong}")),
       }
    }
    Ok(())
@@ -121,7 +121,7 @@ fn canary_said(log: &str) -> Report {
    for line in &said {
       match line.strip_prefix("refused ") {
          Some(place) if place.ends_with("not-on-this-platform") => {
-            report.note(format!("this platform has no {place}"));
+            report.note(format!("{place} doesn't exist on this system"));
          },
          Some(_) => report.fail(*line),
          None => report.note(*line),
@@ -143,7 +143,7 @@ pub fn buttons(shell: Shell<'_>) -> Result<Report> {
    let own = |id: &String| id.parse::<u64>().is_ok_and(|id| id <= LARGEST_OWN_ID);
    if let Some(server) = guilds.iter().find(|id| !own(id)) {
       bail!(
-         "buttons are pressed only on the harness's account, and this one is in server {server}"
+         "only the account of the harness gets its buttons pressed, this one is on server {server}"
       );
    }
 
@@ -154,11 +154,11 @@ pub fn buttons(shell: Shell<'_>) -> Result<Report> {
       for slot in shell.get::<Vec<ButtonSpot>>(&path)? {
          pressed += 1;
          if let Err(err) = shell.post(&path, &json!({ "slot": slot })) {
-            report.fail(format!("{} did not take a press: {err}", plugin.name));
+            report.fail(format!("{} ignored the press: {err}", plugin.name));
          }
       }
    }
-   report.note(format!("{pressed} buttons pressed"));
+   report.note(format!("pressed {pressed} buttons"));
    thread::sleep(SETTLES_IN);
    report.failures.extend(health(shell)?.failures);
    Ok(report)
@@ -181,7 +181,7 @@ mod tests {
       );
       assert_eq!(report.notes, [
          "got a",
-         "this platform has no tab not-on-this-platform"
+         "tab not-on-this-platform doesn't exist on this system"
       ]);
       assert_eq!(report.failures.len(), 2);
       assert_eq!(canary_said("").failures.len(), 1);

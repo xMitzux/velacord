@@ -3,9 +3,9 @@ use std::sync::Mutex;
 use phoenix_themes::{
    Color,
    FinalPalette,
-   ThemeMode,
-   ThemeSpec,
-   spec::LOWEST_BACKGROUND,
+   LightOrDark,
+   ThemePlan,
+   spec::DARKEST_GROUND,
 };
 
 use super::raw::Table;
@@ -61,10 +61,7 @@ impl Shown {
                ["background-surface-high", "background-base-lower"],
                plain.raised_back,
             ),
-            code_back:   first_of(
-               [LOWEST_BACKGROUND, "background-base-lower"],
-               plain.code_back,
-            ),
+            code_back:   first_of([DARKEST_GROUND, "background-base-lower"], plain.code_back),
             border:      first_of(["border-subtle", "border-normal"], plain.border),
             text:        first_of(["text-default", "text-normal"], plain.text),
             quiet_text:  first_of(["text-muted", "text-subtle"], plain.quiet_text),
@@ -74,7 +71,7 @@ impl Shown {
             icon:        first_of(["icon-default", "interactive-icon-default"], plain.icon),
          },
          pages:   [
-            LOWEST_BACKGROUND,
+            DARKEST_GROUND,
             "background-base-lower",
             "background-base-low",
          ]
@@ -111,14 +108,9 @@ pub fn card_colors() -> [u32; 2] {
 }
 
 #[must_use]
-pub fn color_to_hsla(color: Color, alpha: Option<f32>) -> [f32; 4] {
-   let color = color.to_hsla();
-   [color.h, color.s, color.l, alpha.unwrap_or(color.a)]
-}
-
-#[must_use]
-pub const fn color_to_argb(color: Color) -> u32 {
-   color.to_argb_u32()
+pub fn color_as_hsla(color: Color) -> [f32; 4] {
+   let color = color.into_hsla();
+   [color.h, color.s, color.l, color.a]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,35 +156,35 @@ pub struct Look {
 }
 
 impl Look {
-   pub fn of(spec: &ThemeSpec) -> Option<Self> {
-      let [dark, light] = [ThemeMode::Dark, ThemeMode::Light].map(|mode| spec.resolve(mode));
+   pub fn of(spec: &ThemePlan) -> Option<Self> {
+      let [dark, light] = [LightOrDark::Dark, LightOrDark::Light].map(|mode| spec.resolve(mode));
       (dark.is_active() || light.is_active()).then(|| {
          Self {
             dark,
             light,
             shader: spec.has_shader,
-            params: spec.reads_params(),
+            params: spec.understands_params(),
          }
       })
    }
 
-   const fn seen(&self, mode: ThemeMode) -> &FinalPalette {
+   const fn seen(&self, mode: LightOrDark) -> &FinalPalette {
       match mode {
-         ThemeMode::Light => &self.light,
-         ThemeMode::Dark => &self.dark,
+         LightOrDark::Light => &self.light,
+         LightOrDark::Dark => &self.dark,
       }
    }
 
-   pub const fn radius(&self, mode: ThemeMode) -> Option<f32> {
+   pub const fn radius(&self, mode: LightOrDark) -> Option<f32> {
       self.seen(mode).radius_scale
    }
 
-   fn argb(&self, mode: ThemeMode, token: &str) -> Option<u32> {
+   fn argb(&self, mode: LightOrDark, token: &str) -> Option<u32> {
       let color = self.seen(mode).tokens.get(token)?;
       Some(color.to_argb_u32())
    }
 
-   pub fn over_gradient(&self, mode: ThemeMode) -> Option<OverGradient> {
+   pub fn over_gradient(&self, mode: LightOrDark) -> Option<OverGradient> {
       let wanted = !self.shader && self.argb(mode, "velacord-over-gradient").is_some();
       wanted.then(|| {
          OverGradient {
@@ -206,12 +198,12 @@ impl Look {
 
 pub struct Painted {
    pub table:  Table,
-   pub mode:   ThemeMode,
+   pub mode:   LightOrDark,
    pub own:    bool,
    pub radius: Option<f32>,
 }
 
-pub fn paint(look: Option<&Look>, base: &Table, mode: ThemeMode) -> Painted {
+pub fn paint(look: Option<&Look>, base: &Table, mode: LightOrDark) -> Painted {
    let mut painted = Painted {
       table: base.clone(),
       mode,
@@ -224,7 +216,7 @@ pub fn paint(look: Option<&Look>, base: &Table, mode: ThemeMode) -> Painted {
    let solid;
    let mut palette = look.seen(mode);
    if look.shader {
-      let behind = base.color(LOWEST_BACKGROUND);
+      let behind = base.color(DARKEST_GROUND);
       solid = palette.opaque(behind.unwrap_or(Color::rgb(0, 0, 0)));
       palette = &solid;
    }
@@ -238,7 +230,7 @@ pub fn paint(look: Option<&Look>, base: &Table, mode: ThemeMode) -> Painted {
    painted
 }
 
-pub fn keep_gradient(look: Option<&Look>, mode: ThemeMode, gradient: Option<u8>) -> Option<u8> {
+pub fn keep_gradient(look: Option<&Look>, mode: LightOrDark, gradient: Option<u8>) -> Option<u8> {
    let over = look
       .filter(|_| gradient.is_some())
       .and_then(|look| look.over_gradient(mode));
@@ -246,7 +238,7 @@ pub fn keep_gradient(look: Option<&Look>, mode: ThemeMode, gradient: Option<u8>)
    gradient.filter(|_| over.is_some())
 }
 
-pub fn remember_extras(look: Option<&Look>, mode: ThemeMode) -> bool {
+pub fn remember_extras(look: Option<&Look>, mode: LightOrDark) -> bool {
    const FAINTEST: u32 = 0x0100_0000;
    let color = |token| look?.argb(mode, token);
    let extras = Extras {
@@ -264,14 +256,14 @@ pub fn remember_extras(look: Option<&Look>, mode: ThemeMode) -> bool {
    changed
 }
 
-pub fn mode_of(table: &Table) -> ThemeMode {
-   let brightness = |token| Some(table.color(token)?.relative_luminance());
+pub fn mode_of(table: &Table) -> LightOrDark {
+   let brightness = |token| Some(table.color(token)?.how_bright());
    let Some(behind) = brightness("background-base-low") else {
-      return ThemeMode::Dark;
+      return LightOrDark::Dark;
    };
    if behind > brightness("text-default").unwrap_or(0.35) {
-      ThemeMode::Light
+      LightOrDark::Light
    } else {
-      ThemeMode::Dark
+      LightOrDark::Dark
    }
 }

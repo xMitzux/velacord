@@ -21,7 +21,7 @@ use crate::{
 const READ_FAILED: &[u8] = b"X11: Failed to read from clipboard (clipboard)";
 const WRITE_FAILED: &[u8] = b"X11: Failed to write to clipboard (clipboard)";
 const WORD: usize = 8;
-const VTABLE_SIZE: usize = WORD;
+
 const VTABLE_ALIGN: usize = 2 * WORD;
 const VTABLE_METHODS: usize = 3 * WORD;
 const MOST_PLATFORM_BYTES: usize = 0x1_0000;
@@ -263,35 +263,27 @@ fn drops_entries(code: &[u8], start: usize, stride: usize) -> bool {
 }
 
 fn heads_platform(ix: &CodeMap<'_>, vtable: usize) -> bool {
-   let image = ix.image;
-   let (Some(drop), Some(size), Some(align)) = (
-      image.read_usize(vtable),
-      image.read_usize(vtable + VTABLE_SIZE),
-      image.read_usize(vtable + VTABLE_ALIGN),
-   ) else {
-      return false;
-   };
-   (drop == 0 || image.is_function(drop))
-      && (WORD..=MOST_PLATFORM_BYTES).contains(&size)
-      && matches!(align, 8 | 16)
-      && size.is_multiple_of(align)
+   ix.vtable(vtable).is_some_and(|table| {
+      let drops = table.drop == 0 || ix.image.is_function(table.drop);
+      drops
+         && (WORD..=MOST_PLATFORM_BYTES).contains(&table.size)
+         && matches!(table.align, 8 | 16)
+         && table.size.is_multiple_of(table.align)
+   })
 }
 
 pub fn clipboard(ix: &CodeMap<'_>) -> Found<Clipboard> {
-   if ix.image.format != Format::Elf || !matches!(ix.isa, Isa::X86_64 { win64: false }) {
-      return Err("requires Linux x86-64".to_owned());
+   if (ix.image.format, ix.isa) != (Format::Elf, Isa::X86_64 { win64: false }) {
+      return Err("only for Linux on x86-64".to_owned());
    }
-   let read = ix
-      .literal(READ_FAILED)
-      .one("platform read_from_clipboard")?;
-   let write = ix
-      .literal(WRITE_FAILED)
-      .one("platform write_to_clipboard")?;
+   let logging = |failure: &[u8], what: &str| ix.literal(failure).one(what);
+   let read = logging(READ_FAILED, "platform read_from_clipboard")?;
+   let write = logging(WRITE_FAILED, "platform write_to_clipboard")?;
    let slots = ix
       .image
-      .pointers_to(read.start)
+      .words_leading_to(read.start)
       .into_iter()
-      .filter(|at| ix.image.read_usize(at + WORD) == Some(write.start))
+      .filter(|at| ix.image.one_word_from(at + WORD) == Some(write.start))
       .collect::<Vec<_>>();
    let slot = one("platform clipboard slots", &slots)?;
 

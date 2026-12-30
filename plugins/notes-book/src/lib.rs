@@ -1,20 +1,17 @@
-mod rest;
 mod shared;
-use std::cell::RefCell;
 
 use velacord_sdk::{
    Spot,
    build,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   screen::{
-      self,
-      Shown,
-   },
+   names,
+   rest,
+   screen,
+   screen::Shown,
    view::{
       ButtonLook,
       Gap,
@@ -24,14 +21,10 @@ use velacord_sdk::{
    },
 };
 
-use crate::{
-   rest::fetch,
-   shared::{
-      LIST_CAP,
-      more_line,
-      plural,
-      user_name,
-   },
+use crate::shared::{
+   LIST_CAP,
+   more_line,
+   plural,
 };
 
 const COMMAND: u32 = 1;
@@ -62,9 +55,8 @@ struct Page {
    shown:    Vec<String>,
 }
 
-thread_local! {
-   static REGISTERED: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 fn note_node(note: &Note, index: u32) -> Option<Node> {
@@ -129,7 +121,7 @@ fn redraw() {
 }
 
 async fn load_notes() -> Result<Vec<Note>, String> {
-   let found = fetch("/users/@me/notes", "your notes").await?;
+   let found = rest::load("/users/@me/notes", "your notes").await?;
    let mut notes = Vec::new();
    for (key, value) in found.entries() {
       let Ok(user) = key.parse::<u64>() else {
@@ -138,7 +130,7 @@ async fn load_notes() -> Result<Vec<Note>, String> {
       let Some(text) = value.as_text().filter(|text| !text.trim().is_empty()) else {
          continue;
       };
-      let name = user_name(user)
+      let name = names::find_person(user)
          .await
          .unwrap_or_else(|| format!("User {user}"));
       notes.push(Note { user, name, text });
@@ -229,15 +221,7 @@ struct NotesBook;
 )]
 impl Plugin for NotesBook {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         COMMAND,
-         "notes",
-         "Show all the notes you wrote about people",
-         None,
-         &Form::Words,
-      )
-      .map_err(|err| format!("no /notes: {}", err.name()))?;
-      REGISTERED.set(Some(command));
+      Slash::new("notes", "Show all the notes you wrote about people").needed(COMMAND)?;
       Ok(())
    }
 

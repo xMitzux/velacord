@@ -1,3 +1,5 @@
+use velacord_sdk::coding;
+
 use crate::{
    account::{
       email_in,
@@ -52,7 +54,7 @@ impl Secret {
          Self::Slack => "a Slack token",
          Self::Stripe => "a Stripe secret key",
          Self::Aws => "an AWS access key",
-         Self::Google => "a Google API key",
+         Self::Google => "a key for Google's API",
          Self::Jwt => "a login token (JWT)",
          Self::PrivateKey => "a private key",
          Self::Password => "a password",
@@ -124,32 +126,6 @@ fn is_base64url(text: &str) -> bool {
          .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'/'))
 }
 
-fn sextet(byte: u8) -> Option<u32> {
-   match byte {
-      b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-      b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-      b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-      b'-' | b'+' => Some(62),
-      b'_' | b'/' => Some(63),
-      _ => None,
-   }
-}
-
-fn decode_base64url(text: &str) -> Option<Vec<u8>> {
-   let mut out = Vec::with_capacity(text.len() * 3 / 4);
-   let mut buffer = 0u32;
-   let mut bits = 0u32;
-   for byte in text.trim_end_matches('=').bytes() {
-      buffer = (buffer << 6) | sextet(byte)?;
-      bits += 6;
-      if bits >= 8 {
-         bits -= 8;
-         out.push(u8::try_from((buffer >> bits) & 0xFF).ok()?);
-      }
-   }
-   Some(out)
-}
-
 fn is_discord_token(token: &str) -> bool {
    if let Some(rest) = token.strip_prefix("mfa.") {
       return rest.len() >= 80 && is_base64url(rest);
@@ -167,7 +143,7 @@ fn is_discord_token(token: &str) -> bool {
    {
       return false;
    }
-   decode_base64url(user).is_some_and(|decoded| {
+   coding::from_base64(user).is_some_and(|decoded| {
       (17..=20).contains(&decoded.len()) && decoded.iter().all(u8::is_ascii_digit)
    })
 }

@@ -1,28 +1,21 @@
-mod cache;
-mod clock;
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
 };
 
 use velacord_sdk::{
    Spot,
    app,
    build,
+   clock,
+   commands,
    commands::{
-      self,
       Call,
-      Command,
-      Form,
+      Slash,
    },
-   past::Cell,
-   screen::{
-      self,
-      Shown,
-   },
+   past,
+   screen,
+   screen::Shown,
    travel,
    view::{
       ButtonLook,
@@ -34,22 +27,10 @@ use velacord_sdk::{
    wording,
 };
 
-use crate::{
-   cache::{
-      cell_text,
-      rows,
-   },
-   clock::{
-      date,
-      snowflake_ms,
-      span,
-   },
-};
-
 const PAGE_ROOT: u32 = 10;
 const OPEN: u32 = 1000;
 const QUIET_DAYS: u64 = 90;
-const DAY_MS: u64 = 86_400_000;
+const ONE_DAY: u64 = 86_400_000;
 const ORANGE: u32 = 0xF0_8A32;
 const GREY: u32 = 0x9499_A0;
 
@@ -69,20 +50,12 @@ struct Page {
    targets:  Vec<(u64, u64)>,
 }
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-}
-
-fn id_cell(cell: Option<&Cell>) -> Option<u64> {
-   match cell? {
-      Cell::Whole(number) => u64::try_from(*number).ok(),
-      other => cell_text(Some(other))?.trim().parse().ok(),
-   }
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
 }
 
 async fn last_reads() -> HashMap<u64, (u64, u64)> {
-   rows(
+   past::rows(
       "SELECT substr(c.k, 1, 20) AS g, \
        MAX(CAST(json_extract(CAST(r.v AS TEXT), '$.ack_message_id') AS INTEGER)), substr(c.k, 22) \
        FROM read_states r JOIN channels c ON substr(c.k, 22) = r.k \
@@ -91,46 +64,38 @@ async fn last_reads() -> HashMap<u64, (u64, u64)> {
    )
    .await
    .iter()
-   .filter_map(|row| {
-      Some((
-         id_cell(row.first())?,
-         (id_cell(row.get(1))?, id_cell(row.get(2))?),
-      ))
-   })
+   .filter_map(|row| Some((row.id(0)?, (row.id(1)?, row.id(2)?))))
    .filter(|(_, (ack, _))| *ack > 0)
    .collect()
 }
 
 async fn muted() -> HashSet<u64> {
-   rows(
+   past::rows(
       "SELECT k FROM user_guild_settings WHERE json_extract(CAST(v AS TEXT), '$.muted') = 1",
       Vec::new(),
    )
    .await
    .iter()
-   .filter_map(|row| id_cell(row.first()))
+   .filter_map(|row| row.id(0))
    .collect()
 }
 
 async fn gather() -> Vec<Server> {
    let reads = last_reads().await;
    let muted = muted().await;
-   let mut servers: Vec<Server> = rows(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.member_count'), \
-       json_extract(CAST(v AS TEXT), '$.joined_at_ms') FROM guilds",
-      Vec::new(),
-   )
+   let mut servers: Vec<Server> = past::rows("SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.member_count'), \
+       json_extract(CAST(v AS TEXT), '$.joined_at_ms') FROM guilds", Vec::new())
    .await
    .iter()
    .filter_map(|row| {
-      let guild = id_cell(row.first())?;
+      let guild = row.id(0)?;
       let read = reads.get(&guild).copied();
       Some(Server {
          guild,
-         name: cell_text(row.get(1)).unwrap_or_else(|| "A server".to_owned()),
-         members: id_cell(row.get(2)).unwrap_or(0),
-         joined: id_cell(row.get(3)).filter(|at| *at > 0),
-         read: read.map(|(ack, _)| snowflake_ms(ack)),
+         name: row.text(1).unwrap_or_else(|| "A server".to_owned()),
+         members: row.id(2).unwrap_or(0),
+         joined: row.id(3).filter(|at| *at > 0),
+         read: read.map(|(ack, _)| clock::made(ack)),
          channel: read.map(|(_, channel)| channel),
          muted: muted.contains(&guild),
       })
@@ -145,8 +110,8 @@ fn quiet_line(server: &Server, at: u64) -> String {
       Some(read) => {
          format!(
             "Last read something {} ago, on {}",
-            span(at.saturating_sub(read)),
-            date(read)
+            clock::words(at.saturating_sub(read)),
+            clock::long_date(read)
          )
       },
       None => "Nothing read here on this device".to_owned(),
@@ -161,7 +126,7 @@ fn show(servers: &[Server]) {
       .filter(|server| {
          server
             .read
-            .is_none_or(|read| at.saturating_sub(read) > QUIET_DAYS * DAY_MS)
+            .is_none_or(|read| at.saturating_sub(read) > QUIET_DAYS * ONE_DAY)
       })
       .count();
    let mut targets = Vec::new();
@@ -207,7 +172,7 @@ fn show(servers: &[Server]) {
       for server in servers {
          let stale = server
             .read
-            .is_none_or(|read| at.saturating_sub(read) > QUIET_DAYS * DAY_MS);
+            .is_none_or(|read| at.saturating_sub(read) > QUIET_DAYS * ONE_DAY);
          let card = build::card(Some(&server.name), stale.then_some(ORANGE))?;
          build::add(
             &card,
@@ -215,7 +180,7 @@ fn show(servers: &[Server]) {
          );
          let mut facts = Vec::new();
          if let Some(joined) = server.joined {
-            facts.push(format!("joined {}", date(joined)));
+            facts.push(format!("joined {}", clock::long_date(joined)));
          }
          if server.members > 0 {
             facts.push(wording::count(server.members as usize, "member", "members"));
@@ -260,15 +225,12 @@ struct ServerCleanup;
 )]
 impl Plugin for ServerCleanup {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
+      Slash::new(
          "servercleanup",
          "Find servers you haven't looked at in a long time",
-         None,
-         &Form::Fields(Vec::new()),
       )
-      .map_err(|err| format!("no /servercleanup: {err:?}"))?;
-      COMMAND.set(Some(command));
+      .asks([])
+      .needed(0u32)?;
       Ok(())
    }
 
@@ -296,7 +258,7 @@ impl Plugin for ServerCleanup {
             if let Some((guild, channel)) = target
                && travel::to_channel(Some(guild), channel).is_err()
             {
-               screen::toast("Couldn't open that server");
+               screen::toast("This server didn't open");
             }
          },
          _ => {},

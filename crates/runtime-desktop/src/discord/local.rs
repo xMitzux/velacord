@@ -23,9 +23,12 @@ use std::{
    },
 };
 
-use phoenix_runtime::remote::random_token;
+use phoenix_runtime::remote::fresh_token;
 
-use crate::switches::locked;
+use crate::{
+   switches::locked,
+   threads,
+};
 
 const PATIENCE: Duration = Duration::from_secs(2);
 const KEPT_FOR: Duration = Duration::from_secs(60);
@@ -51,14 +54,11 @@ impl Answer {
 
 static ANSWERS: LazyLock<Mutex<HashMap<String, Answer>>> = LazyLock::new(Mutex::default);
 
-fn port() -> Option<u16> {
-   static PORT: LazyLock<Option<u16>> = LazyLock::new(|| {
-      open()
-         .inspect_err(|err| log::error!("commands: no local 404 listener: {err}"))
-         .ok()
-   });
-   *PORT
-}
+static PORT: LazyLock<Option<u16>> = LazyLock::new(|| {
+   open()
+      .inspect_err(|err| log::error!("commands: the local answer for 404s is missing: {err}"))
+      .ok()
+});
 
 fn open() -> io::Result<u16> {
    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -72,14 +72,12 @@ fn open() -> io::Result<u16> {
          });
       }
    };
-   thread::Builder::new()
-      .name("velacord-404".to_owned())
-      .spawn(serve)?;
+   threads::spawn("velacord-404", serve)?;
    Ok(port)
 }
 
 pub fn missing() -> Option<String> {
-   Some(format!("http://127.0.0.1:{}/0", port()?))
+   Some(format!("http://127.0.0.1:{}/0", (*PORT)?))
 }
 
 pub fn answering<T>(
@@ -87,12 +85,12 @@ pub fn answering<T>(
    body: Vec<u8>,
    send_to: impl FnOnce(&str) -> Option<T>,
 ) -> Option<T> {
-   let token = random_token();
-   let url = format!("http://127.0.0.1:{}/s/{token}", port()?);
+   let token = fresh_token();
+   let url = format!("http://127.0.0.1:{}/s/{token}", (*PORT)?);
    let mut answers = locked(&ANSWERS);
    answers.retain(|_, answer| answer.since.elapsed() < KEPT_FOR);
    if answers.len() >= MOST_KEPT {
-      log::error!("discord onRequest: {MOST_KEPT} synthetic responses already wait");
+      log::error!("requests: {MOST_KEPT} made-up answers are still waiting");
       return None;
    }
    answers.insert(token.clone(), Answer::new(status, body));

@@ -4,15 +4,14 @@ mod origin;
 
 use std::{
    collections::BTreeMap,
-   io,
    path::PathBuf,
    sync::Mutex,
    thread,
 };
 
 pub use index::{
-   index_url,
    label,
+   link_to_index,
    parse_index,
 };
 pub(crate) use origin::record;
@@ -22,41 +21,15 @@ pub use origin::{
 };
 use sha2::Digest as _;
 
+pub use crate::update::Catalog as Fetch;
 use crate::{
+   Error,
    installer::Installed,
    shared::held,
    update::CatalogPlugin,
 };
 
 const FILE: &str = "repos.json";
-
-#[derive(Debug, flub::Error)]
-pub enum RepoError {
-   #[error("{0}: give an https:// link to a plugin index, or a GitHub owner/repo")]
-   Address(String),
-   #[error("{0} is already added")]
-   Duplicate(String),
-   #[error("{0} lists no plugins Velacord can install")]
-   Empty(String),
-   #[error("{0}")]
-   Fetch(String),
-   #[error("{path}: {source}")]
-   Io {
-      path:   PathBuf,
-      #[source]
-      source: io::Error,
-   },
-   #[error("the runtime has not started")]
-   NotStarted,
-}
-
-#[derive(Clone)]
-pub enum Fetch {
-   Unasked,
-   Loading,
-   Loaded(Vec<CatalogPlugin>),
-   Failed(String),
-}
 
 #[derive(Clone)]
 pub struct PluginRepo {
@@ -83,11 +56,10 @@ impl Added {
       let mut urls: Vec<String> = disk::read(&file);
       urls.retain(|url| url.starts_with("https://"));
       urls.dedup();
-      let state = Fetch::Unasked;
       let repos = urls.into_iter().map(|url| {
          PluginRepo {
             url,
-            state: state.clone(),
+            state: Fetch::Unasked,
          }
       });
       Self {
@@ -100,18 +72,18 @@ impl Added {
       self.repos.iter().map(|repo| repo.url.as_str())
    }
 
-   fn save(&self, urls: &[&str]) -> Result<(), RepoError> {
+   fn save(&self, urls: &[&str]) -> Result<(), Error> {
       disk::write(&self.file, &urls)
    }
 
-   fn refuse_twice(&self, url: &str) -> Result<(), RepoError> {
+   fn refuse_twice(&self, url: &str) -> Result<(), Error> {
       match self.urls().any(|added| added == url) {
-         true => Err(RepoError::Duplicate(label(url))),
+         true => Err(format!("You already have {}", label(url)).into()),
          false => Ok(()),
       }
    }
 
-   fn add(&mut self, url: &str, plugins: Vec<CatalogPlugin>) -> Result<(), RepoError> {
+   fn add(&mut self, url: &str, plugins: Vec<CatalogPlugin>) -> Result<(), Error> {
       self.refuse_twice(url)?;
       self.save(&self.urls().chain([url]).collect::<Vec<_>>())?;
       self.repos.push(PluginRepo {
@@ -121,7 +93,7 @@ impl Added {
       Ok(())
    }
 
-   fn remove(&mut self, url: &str) -> Result<(), RepoError> {
+   fn remove(&mut self, url: &str) -> Result<(), Error> {
       self.save(
          &self
             .urls()
@@ -154,12 +126,12 @@ impl Added {
    }
 }
 
-fn with<T>(run: impl FnOnce(&mut Added) -> T) -> Option<T> {
+fn with<T>(run: impl FnOnce(&mut Added) -> T) -> Result<T, Error> {
    let mut added = held(&ADDED);
    if added.is_none() {
       *added = disk::in_home(FILE).map(Added::load);
    }
-   added.as_mut().map(run)
+   added.as_mut().map(run).ok_or(Error::NotStarted)
 }
 
 #[must_use]
@@ -167,43 +139,44 @@ pub fn list() -> Vec<PluginRepo> {
    with(|added| added.repos.clone()).unwrap_or_default()
 }
 
-pub fn add(input: &str) -> Result<String, RepoError> {
-   let url = index_url(input)?;
-   with(|added| added.refuse_twice(&url)).ok_or(RepoError::NotStarted)??;
-   let plugins = index::fetch(&url).map_err(RepoError::Fetch)?;
+pub fn add(input: &str) -> Result<String, Error> {
+   let url = link_to_index(input)?;
+   with(|added| added.refuse_twice(&url))??;
+   let plugins = index::fetch(&url)?;
    if plugins.is_empty() {
-      return Err(RepoError::Empty(label(&url)));
+      return Err(format!("{} has no plugins for Velacord", label(&url)).into());
    }
-   with(|added| added.add(&url, plugins)).ok_or(RepoError::NotStarted)??;
-   log::info!("added plugin repo {url}");
-   crate::refresh_settings();
+   with(|added| added.add(&url, plugins))??;
+   log::info!("plugin list added: {url}");
+   crate::redraw_settings();
    Ok(url)
 }
 
-pub fn remove(url: &str) -> Result<(), RepoError> {
-   with(|added| added.remove(url)).ok_or(RepoError::NotStarted)??;
-   log::info!("removed plugin repo {url}");
-   crate::refresh_settings();
+pub fn remove(url: &str) -> Result<(), Error> {
+   with(|added| added.remove(url))??;
+   log::info!("plugin list removed: {url}");
+   crate::redraw_settings();
    Ok(())
 }
 
-pub fn fetch_all(again: bool) {
+pub fn load_each(again: bool) {
    let due = with(|added| added.start_fetching(again)).unwrap_or_default();
    if due.is_empty() {
       return;
    }
-   crate::refresh_settings();
+   crate::redraw_settings();
    for url in due {
       thread::spawn(move || {
          let state = index::fetch(&url).map_or_else(
             |error| {
-               log::info!("plugin repo {url}: {error}");
+               log::info!("trouble with plugin list {url}: {error}");
                Fetch::Failed(error)
             },
             Fetch::Loaded,
          );
-         with(|added| added.finish_fetching(&url, state));
-         crate::refresh_settings();
+         if with(|added| added.finish_fetching(&url, state)).is_ok() {
+            crate::redraw_settings();
+         }
       });
    }
 }
@@ -217,7 +190,7 @@ pub fn find(repo: &str, name: &str) -> Option<CatalogPlugin> {
       };
       plugins.iter().find(|plugin| plugin.name == name).cloned()
    });
-   found.flatten()
+   found.ok()?
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,22 +204,24 @@ pub fn sha256(bytes: &[u8]) -> String {
    crate::hex(&sha2::Sha256::digest(bytes))
 }
 
-pub fn fetch_checked(download: &Download) -> Result<Vec<u8>, crate::Error> {
-   let bytes = crate::fetch::get(&download.url)?;
-   let actual = sha256(&bytes);
-   match &download.sha256 {
-      Some(expected) if *expected != actual => {
-         Err(crate::Error::HashMismatch {
-            url: download.url.clone(),
-            expected: expected.clone(),
-            actual,
-         })
-      },
-      _ => Ok(bytes),
+pub fn fetch_checked(
+   Download {
+      url,
+      sha256: listed,
+   }: &Download,
+) -> Result<Vec<u8>, Error> {
+   let bytes = crate::fetch::get(url)?;
+   if let Some(expected) = listed {
+      let actual = sha256(&bytes);
+      if actual != *expected {
+         let problem = format!("{url} has the SHA-256 {actual}, its list says {expected}");
+         return Err(problem.into());
+      }
    }
+   Ok(bytes)
 }
 
-pub fn install(repo: &str, name: &str, download: &Download) -> Result<Installed, crate::Error> {
+pub fn install(repo: &str, name: &str, download: &Download) -> Result<Installed, Error> {
    let code = fetch_checked(download)?;
    crate::add(name.to_owned(), code, &download.url, Some(repo))
 }
@@ -257,26 +232,21 @@ pub(crate) struct Newer {
    pub crc:      u32,
 }
 
-fn newer(name: &str, plugins: &[CatalogPlugin]) -> Result<Option<Newer>, crate::Error> {
-   let listed = plugins.iter().find(|plugin| plugin.name == name);
-   let Some(download) = listed.and_then(|plugin| plugin.download.as_ref()) else {
-      return Ok(None);
-   };
-   if download.sha256.is_some() && download.sha256 == crate::code_sha256(name) {
+fn newer(name: &str, mut download: Download) -> Result<Option<Newer>, Error> {
+   if download.sha256.is_some() && download.sha256 == crate::sha256_of_code(name) {
       return Ok(None);
    }
-   let code = fetch_checked(download)?;
+   let code = fetch_checked(&download)?;
    let crc = crc32fast::hash(&code);
-   let runs_another = crate::installed_crc(name).is_some_and(|installed| installed != crc);
-   Ok(runs_another.then(|| {
-      Newer {
-         name: name.to_owned(),
-         download: Download {
-            url:    download.url.clone(),
-            sha256: Some(sha256(&code)),
-         },
-         crc,
-      }
+   if crate::installed_crc(name).is_none_or(|installed| installed == crc) {
+      return Ok(None);
+   }
+   download.sha256.get_or_insert_with(|| sha256(&code));
+   let name = name.to_owned();
+   Ok(Some(Newer {
+      name,
+      download,
+      crc,
    }))
 }
 
@@ -288,17 +258,17 @@ pub(crate) fn updates(installed: &[(String, String)]) -> Vec<Newer> {
    }
    let mut found = Vec::new();
    for (repo, names) in wanted {
-      let plugins = match index::fetch(repo) {
-         Ok(plugins) => plugins,
-         Err(error) => {
-            log::info!("update check: plugin repo {repo}: {error}");
-            continue;
-         },
-      };
+      let mut plugins = index::fetch(repo).unwrap_or_else(|error| {
+         log::info!("updates: the plugin list {repo} can't be read: {error}");
+         Vec::new()
+      });
       for name in names {
-         match newer(name, &plugins) {
-            Ok(update) => found.extend(update),
-            Err(error) => log::info!("update check: {name} from {repo}: {error}"),
+         let listed = plugins.iter_mut().find(|plugin| plugin.name == name);
+         let download = listed.and_then(|plugin| plugin.download.take());
+         match download.map(|download| newer(name, download)) {
+            Some(Ok(update)) => found.extend(update),
+            Some(Err(error)) => log::info!("updates: {name} from {repo} can't be read: {error}"),
+            None => {},
          }
       }
    }
@@ -321,7 +291,7 @@ mod tests {
       added.add(FIRST, Vec::new()).unwrap();
       added.add(SECOND, Vec::new()).unwrap();
       let twice = added.add(SECOND, Vec::new()).unwrap_err().to_string();
-      assert_eq!(twice, "some/one is already added");
+      assert_eq!(twice, "You already have some/one");
       assert_eq!(Vec::from_iter(Added::load(file.clone()).urls()), [
          FIRST, SECOND
       ]);

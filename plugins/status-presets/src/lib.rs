@@ -1,45 +1,34 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
+use std::mem;
 
 use velacord_sdk::{
    app,
+   commands,
    commands::{
-      self,
       Branch,
       Call,
-      Command,
-      Form,
+      Field,
       Given,
       Hint,
-      Step,
-      Takes,
+      Slash,
+      step,
    },
-   rest::{
-      self,
-      Method,
+   proto,
+   proto::{
+      Draft,
+      Proto,
    },
    screen,
+   status,
    status::{
-      Field,
-      TRIES,
-      bytes_of,
-      change,
-      custom_in,
-      fields,
-      number_of,
-      push_bytes,
-      push_fixed64,
-      retry_after,
-      status_in,
+      Custom,
+      Moment,
+      Outcome,
    },
    store,
 };
 
-const SETTINGS_PATH: &str = "/users/@me/settings-proto/1";
 const PRESETS_KEY: &str = "presets";
-const LONGEST_NAME: usize = 32;
+const LETTERS_PER_NAME: usize = 32;
 const MOST_SUGGESTIONS: usize = 25;
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -51,75 +40,44 @@ struct Preset {
    emoji_name: Option<String>,
 }
 
-thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static LOADS: Cell<u32> = const { Cell::new(0) };
+velacord_sdk::memory! {
+   LOADS: Cell<u32>;
 }
 
-fn text_of(list: &[Field<'_>], wanted: u64) -> Option<String> {
-   bytes_of(list, wanted)
-      .map(|body| String::from_utf8_lossy(body).into_owned())
-      .filter(|text| !text.is_empty())
-}
-
-struct Current {
-   status:     String,
-   text:       Option<String>,
-   emoji_id:   Option<String>,
-   emoji_name: Option<String>,
-}
-
-fn read_current(settings: &str) -> Option<Current> {
-   let status = status_in(settings)?.unwrap_or_else(|| "online".to_owned());
-   let custom = custom_in(settings)?;
-   let custom = fields(&custom)?;
-   let expires = number_of(&custom, 4).unwrap_or(0);
-   let expired = expires != 0 && expires <= app::clock();
-   let (text, emoji_id, emoji_name) = if expired {
-      (None, None, None)
-   } else {
-      (
-         text_of(&custom, 1),
-         number_of(&custom, 2)
-            .filter(|id| *id != 0)
-            .map(|id| id.to_string()),
-         text_of(&custom, 3),
-      )
-   };
-   Some(Current {
-      status,
-      text,
-      emoji_id,
-      emoji_name,
+fn preset_from(settings: &str, name: &str) -> Option<Preset> {
+   let custom = status::custom_of(settings)?;
+   let mut custom = Proto::read(&custom)?;
+   if custom
+      .number(4)
+      .is_some_and(|end| end != 0 && end <= app::clock())
+   {
+      custom = Proto::default();
+   }
+   let text = |field| custom.text(field).filter(|text| !text.is_empty());
+   Some(Preset {
+      name:       name.to_owned(),
+      status:     status::of(settings)?,
+      text:       text(1),
+      emoji_id:   custom
+         .number(2)
+         .filter(|id| *id != 0)
+         .map(|id| id.to_string()),
+      emoji_name: text(3),
    })
 }
 
 fn custom_of(preset: &Preset) -> Vec<u8> {
-   let mut custom = Vec::new();
+   let mut custom = Draft::default();
    if let Some(text) = &preset.text {
-      push_bytes(&mut custom, 1, text.as_bytes());
+      custom = custom.bytes(1, text);
    }
-   if let Some(id) = preset
-      .emoji_id
-      .as_ref()
-      .and_then(|id| id.parse::<u64>().ok())
-   {
-      push_fixed64(&mut custom, 2, id);
+   if let Some(id) = preset.emoji_id.as_ref().and_then(|id| id.parse().ok()) {
+      custom = custom.fixed(2, id);
    }
    if let Some(name) = &preset.emoji_name {
-      push_bytes(&mut custom, 3, name.as_bytes());
+      custom = custom.bytes(3, name);
    }
-   custom
-}
-
-fn label(status: &str) -> &str {
-   match status {
-      "dnd" => "Do Not Disturb",
-      "idle" => "Idle",
-      "invisible" => "Invisible",
-      "online" => "Online",
-      other => other,
-   }
+   custom.done()
 }
 
 fn summary(preset: &Preset) -> String {
@@ -136,9 +94,9 @@ fn summary(preset: &Preset) -> String {
       .collect::<Vec<_>>()
       .join(" ");
    if custom.is_empty() {
-      label(&preset.status).to_owned()
+      status::label(&preset.status).to_owned()
    } else {
-      format!("{} · {custom}", label(&preset.status))
+      format!("{} · {custom}", status::label(&preset.status))
    }
 }
 
@@ -146,48 +104,24 @@ fn load_presets() -> Vec<Preset> {
    store::load(PRESETS_KEY).unwrap_or_default()
 }
 
-fn save_presets(presets: &[Preset]) -> bool {
-   match store::save(PRESETS_KEY, &presets.to_vec()) {
-      Ok(()) => true,
-      Err(err) => {
-         app::warn(&format!("status-presets: not saved: {err:?}"));
-         false
-      },
-   }
-}
-
 fn same_name(left: &str, right: &str) -> bool {
    left.trim().eq_ignore_ascii_case(right.trim())
 }
 
-async fn fetch_settings() -> Option<String> {
-   let response = rest::get(SETTINGS_PATH.to_owned()).await.ok()?;
-   if !(200..300).contains(&response.status) {
-      app::warn(&format!(
-         "status-presets: settings returned {}",
-         response.status
-      ));
-      return None;
-   }
-   response.body.tree()?.text("settings")
-}
-
 async fn save(name: String) {
-   let name = name.trim().chars().take(LONGEST_NAME).collect::<String>();
+   let name = name
+      .trim()
+      .chars()
+      .take(LETTERS_PER_NAME)
+      .collect::<String>();
    if name.is_empty() {
       screen::toast("Give the preset a name");
       return;
    }
-   let Some(current) = fetch_settings().await.as_deref().and_then(read_current) else {
+   let settings = proto::my_settings_text().await;
+   let Some(preset) = settings.and_then(|settings| preset_from(&settings, &name)) else {
       screen::toast("Couldn't read your current status. Try again in a moment.");
       return;
-   };
-   let preset = Preset {
-      name:       name.clone(),
-      status:     current.status,
-      text:       current.text,
-      emoji_id:   current.emoji_id,
-      emoji_name: current.emoji_name,
    };
    let mut presets = load_presets();
    let replaced = presets.iter().any(|old| same_name(&old.name, &name));
@@ -195,8 +129,8 @@ async fn save(name: String) {
    let shown = summary(&preset);
    presets.push(preset);
    presets.sort_by_key(|preset| preset.name.to_lowercase());
-   if !save_presets(&presets) {
-      screen::toast("Couldn't save the preset");
+   if !store::keep(PRESETS_KEY, &presets) {
+      screen::toast("Your preset wasn't saved");
    } else if replaced {
       screen::toast(&format!("Updated \"{name}\": {shown}"));
    } else {
@@ -212,53 +146,30 @@ async fn apply(name: String) {
       screen::toast("There is no preset with that name");
       return;
    };
-   let account = app::me();
    let load = LOADS.get().wrapping_add(1);
    LOADS.set(load);
-   for attempt in 0..TRIES {
-      let changed = fetch_settings().await.and_then(|settings| {
-         change(
-            &settings,
-            &preset.status,
-            Some(&custom_of(&preset)),
-            app::clock(),
-         )
-      });
-      if LOADS.get() != load || app::me() != account {
-         return;
-      }
-      let Some(body) = changed else {
-         screen::toast("Couldn't read your current status. Try again in a moment.");
-         return;
-      };
-      let result = rest::send(Method::Patch, SETTINGS_PATH.to_owned(), Some(body)).await;
-      match result {
-         Ok(response) if (200..300).contains(&response.status) => {
-            screen::toast(&format!(
-               "Status set to \"{}\": {}",
-               preset.name,
-               summary(&preset)
-            ));
-            return;
-         },
-         Ok(response) if response.status == 429 => {
-            if attempt == 0 {
-               screen::toast("Discord wants a short break. Your status changes in a moment.");
-            }
-            app::sleep(retry_after(&response.body.text())).await;
-         },
-         Ok(response) => {
-            app::warn(&format!("status-presets: HTTP {}", response.status));
-            break;
-         },
-         Err(err) => {
-            app::warn(&format!("status-presets: {err:?}"));
-            screen::toast("Couldn't reach Discord to change your status");
-            return;
-         },
-      }
+   let mut has_waited = false;
+   let outcome = status::set(
+      &preset.status,
+      |_| Custom::Put(custom_of(&preset)),
+      |moment| {
+         if moment == Moment::Waiting && !mem::replace(&mut has_waited, true) {
+            screen::toast("Discord wants a short break. Your status changes in a moment.");
+         }
+         LOADS.get() == load
+      },
+   )
+   .await;
+   if LOADS.get() != load {
+      return;
    }
-   screen::toast("Discord didn't accept that status. Try again in a moment.");
+   screen::toast(&match outcome {
+      Outcome::Set => format!("Status set to \"{}\": {}", preset.name, summary(&preset)),
+      Outcome::Stopped => return,
+      Outcome::Unread => "Couldn't read your current status. Try again in a moment.".to_owned(),
+      Outcome::Offline => "Couldn't reach Discord to change your status".to_owned(),
+      Outcome::Refused => "Discord didn't accept that status. Try again in a moment.".to_owned(),
+   });
 }
 
 fn delete(name: &str) {
@@ -267,7 +178,7 @@ fn delete(name: &str) {
    presets.retain(|preset| !same_name(&preset.name, name));
    if presets.len() == before {
       screen::toast("There is no preset with that name");
-   } else if save_presets(&presets) {
+   } else if store::keep(PRESETS_KEY, &presets) {
       screen::toast(&format!("Deleted \"{}\"", name.trim()));
    } else {
       screen::toast("Couldn't delete the preset");
@@ -291,26 +202,17 @@ fn list() -> commands::Answer {
 }
 
 fn name_option(description: &str, autocomplete: bool) -> commands::Field {
-   commands::Field {
-      name: "name".to_owned(),
-      about: description.to_owned(),
-      takes: Takes::Text,
-      needed: true,
-      longest: Some(LONGEST_NAME as u32),
-      hints: autocomplete,
-      ..Default::default()
-   }
+   Field::text("name", description)
+      .needed()
+      .up_to(LETTERS_PER_NAME as u32)
+      .hinted_if(autocomplete)
 }
 
-fn shape() -> Form {
+fn shape() -> Vec<Branch> {
    let leaf = |name: &str, description: &str, options: Vec<commands::Field>| {
-      Branch::Step(Step {
-         name:   name.to_owned(),
-         about:  description.to_owned(),
-         fields: options,
-      })
+      step(name, description, options)
    };
-   Form::Branches(vec![
+   vec![
       leaf(
          "save",
          "Saves your current status and custom status as a preset",
@@ -320,11 +222,11 @@ fn shape() -> Form {
          name_option("The preset to use", true),
       ]),
       leaf("delete", "Deletes a saved preset", vec![name_option(
-         "The preset to delete",
+         "Which preset to remove",
          true,
       )]),
       leaf("list", "Lists your saved presets", Vec::new()),
-   ])
+   ]
 }
 
 fn name_argument(invocation: &Call) -> String {
@@ -349,15 +251,9 @@ struct StatusPresets;
 )]
 impl Plugin for StatusPresets {
    async fn start() -> Result<(), String> {
-      let command = commands::add(
-         0u32,
-         "statuspreset",
-         "Saves and loads status presets",
-         None,
-         &shape(),
-      )
-      .map_err(|_| "The /statuspreset command could not be added".to_owned())?;
-      COMMAND.set(Some(command));
+      Slash::new("statuspreset", "Saves and loads status presets")
+         .splits(shape())
+         .needed(0u32)?;
       Ok(())
    }
 

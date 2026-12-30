@@ -12,10 +12,7 @@ mod saved;
 mod versions;
 
 use std::{
-   cell::{
-      Cell as Flag,
-      RefCell,
-   },
+   cell::RefCell,
    collections::BTreeSet,
    thread::LocalKey,
 };
@@ -23,211 +20,137 @@ use std::{
 use memory::{
    Entry,
    State,
-   has_history,
+   keeps_history,
 };
 use names::{
-   InGuild,
    NAMES,
+   WhileOnServer,
 };
 use saved::{
    Row,
    Saved,
 };
 use velacord_sdk::{
-   Icon,
+   Hold,
    Id,
    Message,
    Tree,
    Trouble,
    app,
-   commands::{
-      self,
-      Call,
-   },
+   commands,
+   commands::Call,
    events::{
       Event,
       Heard,
-      Listener,
       Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
+   menus,
    menus::{
-      self,
       Choice,
       Menu,
       On,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Route,
    },
    screen,
+   stay,
    store,
    view::Touch,
+   wording,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, velacord_sdk::Offers)]
-enum Look {
-   #[offer(value = "background", label = "Color the background")]
-   Background,
-   #[offer(value = "text", label = "Color only the text")]
-   Text,
-}
+velacord_sdk::options! {
+   open_style = button,
+      "Style and preview",
+      "Change how deleted and edited messages look and see it right away. You can also right-click such a message and pick Message Logger Style";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, velacord_sdk::Offers)]
-enum Spot {
-   #[offer(value = "below", label = "Below the message")]
-   Below,
-   #[offer(value = "above", label = "Above the message")]
-   Above,
-}
+   keep_deleted = switch(on),
+      "Messages that were deleted stay",
+      "Deleted messages stay in the chat and are marked as deleted";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "openStyle",
-      title = "Style and preview",
-      about = "Change how deleted and edited messages look and see it right away. You can also right-click such a message and pick Message Logger Style"
-   )]
-   #[expect(dead_code, reason = "a button holds no value")]
-   open_style:           (),
-   #[option(
-      key = "keepDeleted",
-      title = "Keep deleted messages",
-      about = "Deleted messages stay in the chat and are marked as deleted",
-      usual = true
-   )]
-   keep_deleted:         bool,
-   #[option(
-      key = "deletedLook",
-      title = "Deleted message style",
-      about = "Color the whole message like before, or only its text",
-      usual = Look::Background
-   )]
-   deleted_look:         Look,
-   #[option(
-      key = "deletedColor",
-      title = "Color of deleted messages",
-      about = "A color code like #f23f43",
-      usual = "#f23f43"
-   )]
-   deleted_color:        String,
-   #[option(
-      key = "deletedTime",
-      title = "Show when it was deleted",
-      about = "A line with the time under the deleted message. Without text, like a picture, it always shows if you color only the text",
-      usual = true
-   )]
-   deleted_time:         bool,
-   #[option(
-      key = "keepEdits",
-      title = "Show earlier versions in the chat",
-      about = "Right-click the message and pick Edit History to see each version on its own",
-      usual = true
-   )]
-   keep_edits:           bool,
-   #[option(
-      key = "earlierPlace",
-      title = "Where earlier versions show",
-      about = "Below the message like before, or above it, so the newest version is at the bottom",
-      usual = Spot::Below
-   )]
-   earlier_place:        Spot,
-   #[option(
-      key = "editedColor",
-      title = "Color of earlier versions",
-      about = "A color code like #4e9bf5. Empty keeps them gray",
-      usual = ""
-   )]
-   edited_color:         String,
-   #[option(
-      key = "keepAttachments",
-      title = "Keep removed attachments",
-      about = "When an edit takes a file off a message, you still see it",
-      usual = true
-   )]
-   keep_attachments:     bool,
-   #[option(
-      key = "ignoreBots",
-      title = "Ignore bots",
-      about = "Nothing from bots is kept",
-      usual = true
-   )]
-   ignore_bots:          bool,
-   #[option(
-      key = "ignoreSelf",
-      title = "Ignore my messages",
-      about = "Your own edits and deletions are not kept",
-      usual = false
-   )]
-   ignore_self:          bool,
-   #[option(
-      key = "ignoreUsers",
-      title = "Ignored users",
-      about = "Messages from these people are not kept",
-      usual = "",
-      ids = "people"
-   )]
-   ignore_users:         String,
-   #[option(
-      key = "ignoreChannels",
-      title = "Ignored channels",
-      about = "Messages in these channels are not kept",
-      usual = "",
-      ids = "channels"
-   )]
-   ignore_channels:      String,
-   #[option(
-      key = "ignoreGuilds",
-      title = "Ignored servers",
-      about = "Messages in these servers are not kept",
-      usual = "",
-      ids = "servers"
-   )]
-   ignore_guilds:        String,
-   #[option(
-      key = "keepAcrossRestarts",
-      title = "Keep history across restarts",
-      about = "Deleted messages and earlier versions are saved on this PC. If you turn it off, everything saved is deleted",
-      usual = false
-   )]
-   keep_across_restarts: bool,
-   #[option(
-      key = "daysToKeep",
-      title = "Days to keep saved history",
-      about = "Older entries are not saved anymore. With 0 only newer ones take their place",
-      usual = 30.0
-   )]
-   days_to_keep:         f64,
-   #[option(
-      key = "ghostPings",
-      title = "Ghost ping alerts",
-      about = "Notify you when someone deletes a message that mentioned you",
-      usual = true
-   )]
-   ghost_pings:          bool,
-   #[option(
-      key = "openLogs",
-      title = "Open message logs",
-      about = "See every deleted message, edit and ghost ping in one place. You can also type /messagelogs"
-   )]
-   #[expect(dead_code, reason = "a button holds no value")]
-   open_logs:            (),
-   #[option(
-      key = "clearSaved",
-      title = "Clear saved history",
-      about = "Delete the deleted messages and edits saved on this device."
-   )]
-   #[expect(dead_code, reason = "a button holds no value")]
-   clear_saved:          (),
+   deleted_look = one_of Look {
+      *Background "Color the background",
+      Text "Color only the text",
+   },
+      "How deleted messages look",
+      "Color the whole message like before, or only its text";
+
+   deleted_color = line("#f23f43"),
+      "Color of deleted messages",
+      "A color code like #f23f43";
+
+   deleted_time = switch(on),
+      "Show when it was deleted",
+      "A line with the time under the deleted message. Without text, like a picture, it always shows if you color only the text";
+
+   keep_edits = switch(on),
+      "Show earlier versions in the chat",
+      "Right-click the message and pick Edit History to see each version on its own";
+
+   earlier_place = one_of Spot {
+      *Below "Below the message",
+      Above "Above the message",
+   },
+      "Where earlier versions show",
+      "Below the message like before, or above it, so the newest version is at the bottom";
+
+   edited_color = line,
+      "Color of earlier versions",
+      "A color code like #4e9bf5. Empty keeps them gray";
+
+   keep_attachments = switch(on),
+      "Files of deleted messages stay",
+      "When an edit takes a file off a message, you still see it";
+
+   ignore_bots = switch(on),
+      "Ignore bots",
+      "Nothing from bots is kept";
+
+   ignore_self = switch(off),
+      "Skip your own messages",
+      "Your own edits and deletions are not kept";
+
+   ignore_users = people,
+      "Ignored users",
+      "Messages from these people are not kept";
+
+   ignore_channels = channels,
+      "Ignored channels",
+      "Messages in these channels are not kept";
+
+   ignore_guilds = servers,
+      "Ignored servers",
+      "Messages in these servers are not kept";
+
+   keep_across_restarts = switch(off),
+      "Remember it after a restart",
+      "Deleted messages and earlier versions are saved on this PC. If you turn it off, everything saved is deleted";
+
+   days_to_keep = number(30.0),
+      "Days until it's forgotten",
+      "Older entries are not saved anymore. With 0 only newer ones take their place";
+
+   ghost_pings = switch(on),
+      "Ghost ping alerts",
+      "Notify you when someone deletes a message that mentioned you";
+
+   open_logs = button,
+      "Open message logs",
+      "See every deleted message, edit and ghost ping in one place. You can also type /messagelogs";
+
+   clear_saved = button,
+      "Delete the Saved History",
+      "Delete the deleted messages and edits saved on this device.";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -282,16 +205,13 @@ enum Hook {
 
 const CACHE_WAIT_MS: u64 = 2_000;
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-   static INTERCEPTORS: RefCell<Vec<rest::Watch>> = const { RefCell::new(Vec::new()) };
-   static SUBSCRIPTIONS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   static HISTORY: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static DELETED: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static DELETED_TEXT: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static MENU: RefCell<Vec<menus::Entry>> = const { RefCell::new(Vec::new()) };
-   static HOST_MARKUP: Flag<bool> = const { Flag::new(false) };
-   static SHOWN_ABOVE: Flag<bool> = const { Flag::new(false) };
+velacord_sdk::memory! {
+   STATE: State;
+   HISTORY: Option<Marker>;
+   DELETED: Option<Marker>;
+   DELETED_TEXT: Option<Marker>;
+   HOST_MARKUP: Cell<bool>;
+   SHOWN_ABOVE: Cell<bool>;
 }
 
 const MARKUP: &str = "message-content-markup";
@@ -347,16 +267,12 @@ fn move_history(wanted: Spot) {
    }
 }
 
-fn excluded_entry(options: &Options, entry: &Entry, account: Option<u64>) -> bool {
-   (options.ignore_self && (account.is_none() || entry.author == account))
-      || excluded(options, entry.bot, entry.author, entry.channel, entry.guild)
-}
-
-fn lists(ids: &str, wanted: Option<u64>) -> bool {
-   wanted.is_some_and(|wanted| {
-      ids.split(|sign: char| sign == ',' || sign.is_whitespace())
-         .any(|id| id.parse() == Ok(wanted))
-   })
+fn entry_left_out(options: &Options, entry: &Entry, account: Option<u64>) -> bool {
+   let others = account.is_some() && entry.author != account;
+   if options.ignore_self && !others {
+      return true;
+   }
+   excluded(options, entry.bot, entry.author, entry.channel, entry.guild)
 }
 
 fn excluded(
@@ -366,14 +282,20 @@ fn excluded(
    channel: Option<u64>,
    guild: Option<u64>,
 ) -> bool {
-   (options.ignore_bots && bot == Some(true))
-      || lists(&options.ignore_users, author)
-      || lists(&options.ignore_channels, channel)
-      || lists(&options.ignore_guilds, guild)
-      || extras::menu_ignored(author, channel, guild)
+   let lists = [
+      (&options.ignore_users, author),
+      (&options.ignore_channels, channel),
+      (&options.ignore_guilds, guild),
+   ];
+   let named = lists.into_iter().any(|(list, id)| {
+      let ids: Vec<u64> = wording::ids(list);
+      id.is_some_and(|id| ids.contains(&id))
+   });
+   let is_bot = bot == Some(true);
+   named || (is_bot && options.ignore_bots) || extras::menu_ignored(author, channel, guild)
 }
 
-fn read_account() {
+fn account_from() {
    if let Some(user) = app::me() {
       show_account(user);
    }
@@ -390,7 +312,7 @@ fn show_account(user: u64) {
 }
 
 fn read_saved() {
-   read_account();
+   account_from();
    let options = Options::load();
    if STATE.with_borrow_mut(|state| state.read_saved(&Saved(&options))) {
       redraw_all();
@@ -398,7 +320,7 @@ fn read_saved() {
 }
 
 fn save() {
-   read_account();
+   account_from();
    let options = Options::load();
    STATE.with_borrow_mut(|state| state.save(&Saved(&options)));
 }
@@ -425,7 +347,7 @@ fn clear_saved() -> bool {
    let cleared = store::write(&saved::key(account), "[]");
    if let Err(err) = &cleared {
       app::warn(&format!("clearing the saved history: {}", err.name()));
-      screen::toast("Couldn't clear the saved history");
+      screen::toast("The saved history couldn't be deleted");
    }
    cleared.is_ok()
 }
@@ -435,7 +357,7 @@ fn logged_channel_ids() -> BTreeSet<u64> {
       state
          .seen
          .values()
-         .filter(|entry| has_history(entry))
+         .filter(|entry| keeps_history(entry))
          .filter_map(|entry| entry.channel)
          .collect()
    })
@@ -449,7 +371,7 @@ fn clear_channel_logs(channels: &BTreeSet<u64>) {
       state
          .seen
          .iter()
-         .filter(|(_, entry)| has_history(entry) && logged_there(entry.channel))
+         .filter(|(_, entry)| keeps_history(entry) && logged_there(entry.channel))
          .map(|(id, _)| *id)
          .collect::<Vec<_>>()
    });
@@ -495,37 +417,18 @@ async fn confirm_clear() -> bool {
    cleared
 }
 
-fn add_menu_row(tag: Hook, label: &str, icon: &str, danger: bool) -> Option<menus::Entry> {
-   menus::add(tag, Menu::Message, &menus::Row {
-      face:       Choice {
-         label: label.to_owned(),
-         icon: Some(Icon::Named(icon.to_owned())),
-         danger,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   })
-   .inspect_err(|err| app::warn(&format!("message menu is unavailable ({err:?})")))
+fn append_to_menu(tag: Hook, label: &str, icon: &str, danger: bool) -> Option<menus::Entry> {
+   menus::add(
+      tag,
+      Menu::Message,
+      &menus::Row::new(label, icon).risky_if(danger).asking(),
+   )
+   .inspect_err(|err| app::warn(&format!("the menu of messages can't be used ({err:?})")))
    .ok()
 }
 
 fn drawn(text: String, color: Option<u32>, tint: Option<u32>) -> Drawing {
-   Drawing {
-      pieces: vec![Piece {
-         text,
-         color,
-         symbols: Vec::new(),
-      }],
-      wash:   tint,
-   }
-}
-
-const fn only_tint(tint: u32) -> Drawing {
-   Drawing {
-      pieces: Vec::new(),
-      wash:   Some(tint),
-   }
+   Drawing::words(text, color).washed(tint)
 }
 
 fn draw_earlier(id: u64, entry: &Entry, options: &Options) -> Option<Drawing> {
@@ -548,7 +451,7 @@ fn draw_earlier(id: u64, entry: &Entry, options: &Options) -> Option<Drawing> {
       {
          app::later(Hook::Names, id);
       }
-      let names = InGuild {
+      let names = WhileOnServer {
          names,
          guild: entry.guild,
       };
@@ -559,7 +462,7 @@ fn draw_earlier(id: u64, entry: &Entry, options: &Options) -> Option<Drawing> {
 
 fn draw_deleted_text(entry: &Entry, options: &Options) -> Option<Drawing> {
    entry.deleted_at?;
-   (look::look(options) == Look::Text).then(|| only_tint(look::deleted_color(options)))
+   (look::look(options) == Look::Text).then(|| Drawing::wash(look::deleted_color(options)))
 }
 
 fn draw_deleted(entry: &Entry, options: &Options) -> Option<Drawing> {
@@ -572,7 +475,7 @@ fn draw_deleted(entry: &Entry, options: &Options) -> Option<Drawing> {
       style,
       !entry.content.trim().is_empty(),
    ) {
-      return tint.map(only_tint);
+      return tint.map(Drawing::wash);
    }
    let text = if HOST_MARKUP.get() {
       lines::deleted_marked(at)
@@ -599,21 +502,18 @@ impl Plugin for MessageLogger {
          saved::erase(None);
       }
       let all = Only::ALL;
-      let subscriptions = vec![
-         velacord_sdk::events::listen_first(Hook::Create, Event::MessageCreate, all)?,
-         velacord_sdk::events::listen_first(Hook::Update, Event::MessageUpdate, all)?,
-         velacord_sdk::events::listen_first(Hook::Delete, Event::MessageDelete, all)?,
-         velacord_sdk::events::listen_first(Hook::Bulk, Event::MessageDeleteBulk, all)?,
-         velacord_sdk::events::listen(Hook::Ready, Event::Ready, all)?,
-         velacord_sdk::events::listen(Hook::Channels, Event::ChannelCreate, all)?,
-      ];
-      SUBSCRIPTIONS.set(subscriptions);
+      velacord_sdk::events::listen_first(Hook::Create, Event::MessageCreate, all).hold()?;
+      velacord_sdk::events::listen_first(Hook::Update, Event::MessageUpdate, all).hold()?;
+      velacord_sdk::events::listen_first(Hook::Delete, Event::MessageDelete, all).hold()?;
+      velacord_sdk::events::listen_first(Hook::Bulk, Event::MessageDeleteBulk, all).hold()?;
+      velacord_sdk::events::listen(Hook::Ready, Event::Ready, all).hold()?;
+      velacord_sdk::events::listen(Hook::Channels, Event::ChannelCreate, all).hold()?;
       let answers = [
          (Hook::MessagesGet, Method::Get, Endpoint::Messages),
          (Hook::DeleteConfirm, Method::Delete, Endpoint::Message),
       ]
       .map(|(hook, method, api)| rest::hold_answers(hook, &Route::to(api).only(method)));
-      INTERCEPTORS.set(answers.into());
+      stay(answers);
       let deleted = match marks::add(Hook::Deleted, MARKUP, PRIORITY) {
          Ok(deleted) => {
             HOST_MARKUP.set(true);
@@ -635,18 +535,17 @@ impl Plugin for MessageLogger {
          })
          .ok();
       DELETED_TEXT.set(deleted_text);
-      let menu = [
-         add_menu_row(Hook::EditHistory, "Edit History", "Clock", false),
-         add_menu_row(
+      stay([
+         append_to_menu(Hook::EditHistory, "Edit History", "Clock", false),
+         append_to_menu(
             Hook::StyleMenu,
-            "Message Logger Style",
+            "The Look of Message Logger",
             "PaintPalette",
             false,
          ),
-         add_menu_row(Hook::RemoveDeleted, "Remove Deleted Message", "Trash", true),
-         add_menu_row(Hook::ClearLogs, "Clear Message Logs", "Trash", true),
-      ];
-      MENU.set(menu.into_iter().flatten().collect());
+         append_to_menu(Hook::RemoveDeleted, "Remove It From the Log", "Trash", true),
+         append_to_menu(Hook::ClearLogs, "Clear Message Logs", "Trash", true),
+      ]);
 
       extras::start();
       read_saved();
@@ -668,7 +567,7 @@ impl Plugin for MessageLogger {
    fn passes(tag: Hook, payload: &Heard) -> bool {
       let kept = match tag {
          Hook::Create => {
-            read_account();
+            account_from();
             if let Some(message) = payload.message() {
                events::remember(&message, &Options::load());
             }
@@ -699,17 +598,17 @@ impl Plugin for MessageLogger {
       if let (Hook::DeleteConfirm, Some(channel), Some(id)) =
          (tag, request.channel, request.message)
       {
-         events::confirm_delete(channel, id, status).await;
+         events::ask_before_delete(channel, id, status).await;
       }
       None
    }
 
    fn draw(tag: Hook, id: Id) -> Option<Drawing> {
-      read_account();
+      account_from();
       STATE.with_borrow(|state| {
-         let entry = state.seen.get(&id).filter(|entry| has_history(entry))?;
+         let entry = state.seen.get(&id).filter(|entry| keeps_history(entry))?;
          let options = Options::load();
-         if excluded_entry(&options, entry, state.account) {
+         if entry_left_out(&options, entry, state.account) {
             return None;
          }
          match tag {
@@ -724,9 +623,9 @@ impl Plugin for MessageLogger {
    async fn later(tag: Hook, id: u64) {
       match tag {
          Hook::GhostPing => extras::ghost_ping(id).await,
-         Hook::Names => names::resolve_names(id).await,
+         Hook::Names => names::find_names(id).await,
          Hook::Dms => extras::load_dms(id).await,
-         Hook::Fill => events::look_up(id).await,
+         Hook::Fill => events::search_for(id).await,
          Hook::Restore => events::restore(id).await,
          Hook::ReadSaved => read_saved(),
          _ => {},
@@ -772,7 +671,7 @@ impl Plugin for MessageLogger {
    async fn pressed(key: String) {
       if key == "clearSaved" {
          if clear_saved() {
-            screen::toast("Saved history cleared");
+            screen::toast("The saved history is deleted");
          }
       } else if key == "openLogs" {
          extras::open_logs().await;
@@ -784,7 +683,7 @@ impl Plugin for MessageLogger {
    async fn touched(tag: Hook, event: Touch, _place: velacord_sdk::Spot) {
       match tag {
          Hook::VersionsRoot | Hook::VersionsTab | Hook::VersionsCopy | Hook::VersionsInChat => {
-            versions::ui_event(tag, event);
+            versions::when_clicked_on(tag, event);
          },
          Hook::LookRoot
          | Hook::LookBackground
@@ -797,8 +696,8 @@ impl Plugin for MessageLogger {
          | Hook::LookDeletedCode
          | Hook::LookEditedColor
          | Hook::LookEditedCode
-         | Hook::LookReset => look::ui_event(tag, event),
-         _ => extras::ui_event(tag, event).await,
+         | Hook::LookReset => look::when_clicked_on(tag, event),
+         _ => extras::when_clicked_on(tag, event).await,
       }
    }
 
@@ -808,28 +707,28 @@ impl Plugin for MessageLogger {
    }
 
    fn row_children(_tag: Hook, target: On, id: u64) -> Vec<Choice> {
-      extras::menu_children(target, id)
+      extras::rows_inside_menu(target, id)
    }
 
    async fn row_chosen(_tag: Hook, child: Option<u32>, target: On, id: u64) {
-      extras::menu_action(child, target, id).await;
+      extras::action_in_menu(child, target, id).await;
    }
 
    fn message_fits(tag: Hook, message: &Message) -> bool {
-      let shown: fn(&Entry) -> bool = match tag {
-         Hook::EditHistory => |entry| !entry.changes.is_empty(),
-         Hook::RemoveDeleted => |entry| entry.deleted_at.is_some(),
-         Hook::ClearLogs | Hook::StyleMenu => has_history,
-         _ => return false,
+      account_from();
+      let Some(id) = message.id("id") else {
+         return false;
       };
-      read_account();
       let options = Options::load();
-      message.id("id").is_some_and(|id| {
-         STATE.with_borrow(|state| {
-            state
-               .seen
-               .get(&id)
-               .is_some_and(|entry| shown(entry) && !excluded_entry(&options, entry, state.account))
+      STATE.with_borrow(|state| {
+         let entry = state.seen.get(&id);
+         let shown = entry.filter(|entry| !entry_left_out(&options, entry, state.account));
+         shown.is_some_and(|entry| {
+            match tag {
+               Hook::EditHistory => !entry.changes.is_empty(),
+               Hook::RemoveDeleted => entry.deleted_at.is_some(),
+               _ => matches!(tag, Hook::ClearLogs | Hook::StyleMenu) && keeps_history(entry),
+            }
          })
       })
    }
@@ -861,7 +760,6 @@ mod tests {
 
    fn options() -> Options {
       Options {
-         open_style:           (),
          keep_deleted:         true,
          deleted_look:         Look::Background,
          deleted_color:        String::new(),
@@ -878,8 +776,6 @@ mod tests {
          keep_across_restarts: false,
          days_to_keep:         30.0,
          ghost_pings:          true,
-         open_logs:            (),
-         clear_saved:          (),
       }
    }
 
@@ -910,11 +806,11 @@ mod tests {
             ..Entry::default()
          }
       };
-      assert!(excluded_entry(&options, &by(Some(7)), Some(7)));
-      assert!(excluded_entry(&options, &by(Some(8)), None));
-      assert!(!excluded_entry(&options, &by(Some(8)), Some(7)));
-      assert!(!excluded_entry(&options, &by(None), Some(7)));
+      assert!(entry_left_out(&options, &by(Some(7)), Some(7)));
+      assert!(entry_left_out(&options, &by(Some(8)), None));
+      assert!(!entry_left_out(&options, &by(Some(8)), Some(7)));
+      assert!(!entry_left_out(&options, &by(None), Some(7)));
       options.ignore_self = false;
-      assert!(!excluded_entry(&options, &by(Some(7)), Some(7)));
+      assert!(!entry_left_out(&options, &by(Some(7)), Some(7)));
    }
 }

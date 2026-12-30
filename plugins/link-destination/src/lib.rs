@@ -1,32 +1,22 @@
-mod links;
-
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Message,
    app,
+   links,
+   menus,
    menus::{
-      self,
       Choice,
-      Entry,
       Menu,
       Row,
    },
    screen,
-   web::{
-      self,
-      WebTrouble,
-   },
+   sites,
+   web,
+   web::WebTrouble,
 };
 
-const MOST_HOPS: usize = 8;
+const HOPS_AT_MOST: usize = 8;
 const MOST_LINKS: usize = 4;
 const AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
-
-thread_local! {
-   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
-}
 
 enum End {
    Arrived,
@@ -64,8 +54,8 @@ async fn step(url: &str, method: web::Method) -> Result<(u16, Option<String>), W
 async fn follow(start: &str) -> Trace {
    let mut hops = vec![start.to_owned()];
    let mut url = start.to_owned();
-   for _ in 0..MOST_HOPS {
-      if links::under_any(&links::host_of(&url), links::GRABBERS) {
+   for _ in 0..HOPS_AT_MOST {
+      if sites::logs_visitors(&links::host(&url)) {
          return Trace {
             hops,
             end: End::Logger,
@@ -80,7 +70,7 @@ async fn follow(start: &str) -> Trace {
       }
       match answer {
          Ok((status, Some(location))) if (300..400).contains(&status) => {
-            url = links::resolve(&url, &location);
+            url = resolve(&url, &location);
             hops.push(url.clone());
          },
          Ok(_) => {
@@ -122,6 +112,26 @@ async fn follow(start: &str) -> Trace {
    }
 }
 
+fn resolve(from: &str, location: &str) -> String {
+   let location = location.trim();
+   if let Some((scheme, _)) = location.split_once("://")
+      && !scheme.contains(['/', '?', '#'])
+   {
+      return location.to_owned();
+   }
+   let page = &from[..from.find(['?', '#']).unwrap_or(from.len())];
+   let name = page.find("://").map_or(0, |at| at + 3);
+   let root = page[name..].find('/').map_or(page.len(), |at| name + at);
+   if location.starts_with("//") {
+      return format!("{}{location}", &page[..name.saturating_sub(2)]);
+   }
+   if location.starts_with('/') {
+      return format!("{}{location}", &page[..root]);
+   }
+   let folder = page[root..].rfind('/').map_or(root, |at| root + at);
+   format!("{}/{location}", &page[..folder])
+}
+
 fn short(url: &str) -> String {
    if url.chars().count() <= 90 {
       return url.to_owned();
@@ -138,12 +148,12 @@ fn describe(trace: &Trace) -> String {
       End::Logger => {
          lines.push(format!(
             "Stopped at {}: this is an IP logger, so it was not contacted",
-            links::host_of(&last)
+            links::host(&last)
          ))
       },
       End::TooMany => {
          lines.push(format!(
-            "Still redirecting after {MOST_HOPS} steps, last seen {}",
+            "Still redirecting after {HOPS_AT_MOST} steps, last seen {}",
             short(&last)
          ))
       },
@@ -163,11 +173,11 @@ fn describe(trace: &Trace) -> String {
          lines.push(format!("Ends at {} after {jumps} {plural}", short(&last)));
       },
    }
-   let host = links::host_of(&last);
-   if links::host_of(&first) != host {
-      if let Some(brand) = links::imitates(&host) {
+   let host = links::host(&last);
+   if links::host(&first) != host {
+      if let Some(brand) = sites::pretends_to_be(&host) {
          lines.push(format!("Warning: {host} pretends to be {brand}"));
-      } else if links::under_any(&host, links::GRABBERS) {
+      } else if sites::logs_visitors(&host) {
          lines.push(format!("Warning: {host} logs your IP address"));
       }
    }
@@ -175,22 +185,9 @@ fn describe(trace: &Trace) -> String {
 }
 
 fn wanted(message: &Message) -> Vec<String> {
-   let mut seen = Vec::new();
-   for link in links::links_in(&message.content().unwrap_or_default()) {
-      if !seen.contains(&link.url) {
-         seen.push(link.url);
-      }
-   }
-   seen.truncate(MOST_LINKS);
-   seen
-}
-
-fn option(label: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   None,
-      danger: false,
-   }
+   let mut links = links::addresses(&message.content().unwrap_or_default());
+   links.truncate(MOST_LINKS);
+   links
 }
 
 struct LinkDestination;
@@ -204,17 +201,11 @@ struct LinkDestination;
 )]
 impl Plugin for LinkDestination {
    async fn start() -> Result<(), String> {
-      let action = menus::add(0u32, Menu::Message, &Row {
-         face:       Choice {
-            label:  "Where does this lead?".to_owned(),
-            icon:   Some(Icon::Named("Link".to_owned())),
-            danger: false,
-         },
-         order:      0,
-         asks_first: true,
-         children:   Vec::new(),
-      })?;
-      ACTION.set(Some(action));
+      menus::keep(
+         0u32,
+         Menu::Message,
+         Row::new("Where does this lead?", "Link").asking(),
+      )?;
       Ok(())
    }
 
@@ -236,7 +227,7 @@ impl Plugin for LinkDestination {
              can't know all of them."
                .to_owned(),
          ),
-         vec![option("Check the links"), option("Cancel")],
+         vec![Choice::new("Check the links"), Choice::new("Cancel")],
       )
       .await;
       if asked != Some(0) {
@@ -255,7 +246,7 @@ impl Plugin for LinkDestination {
       let picked = screen::ask(
          Some("Where the links lead".to_owned()),
          Some(parts.join("\n\n")),
-         vec![option("Copy the final links"), option("Done")],
+         vec![Choice::new("Copy the final links"), Choice::new("Done")],
       )
       .await;
       if picked == Some(0) {

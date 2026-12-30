@@ -30,8 +30,8 @@ const fn counts_for(account: Option<u64>) -> Duration {
 }
 
 fn ask(store: *mut c_void) -> Option<u64> {
-   let signed_in = crate::store::accounts(&crate::state()?.files_dir());
-   crate::platform()?.store_owner(store, &signed_in)
+   let has_login = crate::store::accounts(&crate::state()?.folder_for_files());
+   crate::platform()?.store_owner(store, &has_login)
 }
 
 pub(super) fn of(store: *mut c_void) -> Option<u64> {
@@ -62,7 +62,7 @@ fn wanted(event: &str, seen: Option<u64>, me: impl FnOnce() -> Option<u64>) -> O
 
 pub(super) fn on_screen(store: *mut c_void, event: &str) -> bool {
    let seen = crate::platform().and_then(|platform| platform.session_account());
-   let front = wanted(event, seen, crate::account::current_user);
+   let front = wanted(event, seen, crate::account::person_signed_in);
    front.is_none() || meant_for(front, of(store))
 }
 

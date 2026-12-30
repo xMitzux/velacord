@@ -1,29 +1,19 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
-
 use velacord_sdk::{
-   Icon,
    Spot,
    Trouble,
-   app::{
-      self,
-      Os,
-   },
-   desktop::{
-      self,
-      Shade,
-   },
+   app,
+   app::Os,
+   desktop,
+   desktop::Shade,
+   options,
    options::{
-      self,
-      Control,
       OptionRow,
-      Switch,
       Value,
    },
+   screen,
    screen::{
-      self,
+      Fixed,
+      Fixture,
       Keys,
       Shown,
       Slot,
@@ -31,7 +21,6 @@ use velacord_sdk::{
    view::{
       Button,
       ButtonLook,
-      Node,
       Part,
       Touch,
    },
@@ -53,63 +42,62 @@ enum Hook {
    Reapply,
 }
 
-struct Indicator {
-   _node:    Node,
-   _mounted: Shown,
+velacord_sdk::memory! {
+   ACTIVE: Cell<bool>;
+   SHIELD: Option<Shade>;
+   ROUND: Cell<u64>;
+   KEYS: Option<Shown>;
+   static INDICATOR: Fixture = Fixture::new(Slot::HeaderActions, Hook::Indicator as u32);
 }
 
-thread_local! {
-   static ACTIVE: Cell<bool> = const { Cell::new(false) };
-   static SHIELD: RefCell<Option<Shade>> = const { RefCell::new(None) };
-   static ROUND: Cell<u64> = const { Cell::new(0) };
-   static KEYS: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static INDICATOR: RefCell<Option<Indicator>> = const { RefCell::new(None) };
-}
-
-fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
-   OptionRow {
-      key:     key.to_owned(),
-      title:   title.to_owned(),
-      about:   Some(description.to_owned()),
-      control: Control::Switch(Switch {
-         on:    default,
-         holds: None,
-      }),
-   }
-}
-
-fn define_settings() {
+fn set_up_settings() {
    options::show(&[
-      OptionRow {
-         key: HOTKEY.to_owned(),
-         title: "Toggle Hotkey".to_owned(),
-         about: Some(
+      OptionRow::line(
+         [
+            HOTKEY,
+            "Toggle Hotkey",
             "Press this combo to make Discord visible/invisible to screen capture. Type it like F7 or \
-             Ctrl+Shift+P, or leave it empty to turn the hotkey off."
-               .to_owned(),
-         ),
-         control: Control::Line(DEFAULT_HOTKEY.to_owned()),
-      },
-      switch(ENABLE_ON_START, "Enable On Start", "Automatically enable on Discord start", false),
-      switch(
-         REAPPLY,
-         "Reapply On Show",
-         "Re-apply protection on window show/restore/focus (recommended ON)",
+             Ctrl+Shift+P, or leave it empty to turn the hotkey off.",
+         ],
+         DEFAULT_HOTKEY,
+      ),
+      OptionRow::switch(
+         [
+            ENABLE_ON_START,
+            "Enable On Start",
+            "Automatically enable on Discord start",
+         ],
+         false,
+      ),
+      OptionRow::switch(
+         [
+            REAPPLY,
+            "Reapply On Show",
+            "Re-apply protection on window show/restore/focus (recommended ON)",
+         ],
          true,
       ),
-      switch(
-         SHOW_INDICATOR,
-         "Show Indicator",
-         "Show a small 'STREAM-PROOF' indicator in the top-right corner while active",
+      OptionRow::switch(
+         [
+            SHOW_INDICATOR,
+            "Show Indicator",
+            "Show a small 'STREAM-PROOF' indicator in the top-right corner while active",
+         ],
          true,
       ),
-      switch(SHOW_TOAST, "Show Toast On Toggle", "Show a toast notification when toggled on/off", true),
-      OptionRow {
-         key: TOGGLE.to_owned(),
-         title: "Toggle Stream-Proof".to_owned(),
-         about: Some("Turn StreamProof on or off right now.".to_owned()),
-         control: Control::Button(None),
-      },
+      OptionRow::switch(
+         [
+            SHOW_TOAST,
+            "Show Toast On Toggle",
+            "Show a toast notification when toggled on/off",
+         ],
+         true,
+      ),
+      OptionRow::button([
+         TOGGLE,
+         "Toggle Stream-Proof",
+         "Turn StreamProof on or off right now.",
+      ]),
    ]);
 }
 
@@ -127,99 +115,28 @@ fn hotkey_text() -> String {
    }
 }
 
-fn is_function_key(key: &str) -> bool {
-   key.strip_prefix('f')
-      .filter(|number| !number.starts_with('0'))
-      .and_then(|number| number.parse::<u8>().ok())
-      .is_some_and(|number| (1..=24).contains(&number))
-}
-
-fn parse_hotkey(text: &str) -> Option<Keys> {
-   let mut shortcut = Keys {
-      key:   String::new(),
-      ctrl:  false,
-      shift: false,
-      alt:   false,
-   };
-   for part in text
-      .split('+')
-      .map(str::trim)
-      .filter(|part| !part.is_empty())
-   {
-      match part.to_ascii_lowercase().as_str() {
-         "ctrl" | "control" => shortcut.ctrl = true,
-         "shift" => shortcut.shift = true,
-         "alt" => shortcut.alt = true,
-         key if shortcut.key.is_empty() => shortcut.key = key.to_owned(),
-         _ => return None,
-      }
-   }
-   let usable = shortcut.ctrl || shortcut.alt || is_function_key(&shortcut.key);
-   (!shortcut.key.is_empty() && usable).then_some(shortcut)
-}
-
 fn bind_hotkey(announce: bool) {
-   KEYS.set(None);
    let text = hotkey_text();
-   if text.trim().is_empty() {
-      if announce {
-         screen::toast("StreamProof hotkey is off");
-      }
-      return;
-   }
-   let Some(shortcut) = parse_hotkey(&text) else {
-      screen::toast(
-         "That StreamProof hotkey does not work. Use a function key like F7, or Ctrl or Alt plus a key",
-      );
-      return;
-   };
-   match screen::shortcut(Hook::Hotkey, &shortcut) {
-      Ok(held) => {
-         KEYS.set(Some(held));
-         if announce {
-            screen::toast(&format!("StreamProof hotkey is now {}", text.trim()));
-         }
-      },
-      Err(err) => {
-         app::note(&format!("no hotkey: {}", err.name()));
-         screen::toast("Could not set the StreamProof hotkey. Try another key");
-      },
-   }
+   let hint = "Use a function key like F7, or Ctrl or Alt plus a key";
+   screen::bind(&KEYS, &text, Keys::is_rarely_typed, |keys| {
+      screen::shortcut(Hook::Hotkey, keys)
+   })
+   .tell("StreamProof hotkey", &text, hint, announce);
 }
 
 fn indicator_look() -> Part {
-   Part::Button(Button {
-      label:    "STREAM-PROOF".to_owned(),
-      icon:     Some(Icon::Named("EyeSlash".to_owned())),
-      look:     ButtonLook::Pill,
-      active:   true,
-      disabled: false,
-   })
+   Part::from(
+      Button::new("STREAM-PROOF", ButtonLook::Pill)
+         .named("EyeSlash")
+         .lit(true),
+   )
 }
 
 fn show_indicator() {
-   let wanted = ACTIVE.get() && flag(SHOW_INDICATOR, true);
-   if !wanted {
-      INDICATOR.set(None);
-      return;
-   }
-   if INDICATOR.with_borrow(Option::is_some) {
-      return;
-   }
-   let made = Node::new(Hook::Indicator.into(), &indicator_look())
-      .and_then(|node| Ok((screen::place(Slot::HeaderActions, &node)?, node)));
-   match made {
-      Ok((mounted, node)) => {
-         INDICATOR.set(Some(Indicator {
-            _node:    node,
-            _mounted: mounted,
-         }));
-      },
-      Err(err) => app::note(&format!("no indicator: {}", err.name())),
-   }
+   INDICATOR.show(ACTIVE.get() && flag(SHOW_INDICATOR, true), indicator_look);
 }
 
-fn set_active(next: bool) {
+fn make_active(next: bool) {
    if next == ACTIVE.get() {
       return;
    }
@@ -284,7 +201,7 @@ struct StreamProof;
 )]
 impl Plugin for StreamProof {
    async fn start() -> Result<(), String> {
-      define_settings();
+      set_up_settings();
       bind_hotkey(false);
       match app::system() {
          Os::Macos => screen::toast("StreamProof only works on Windows"),
@@ -292,7 +209,7 @@ impl Plugin for StreamProof {
          _ => {},
       }
       if flag(ENABLE_ON_START, false) {
-         set_active(true);
+         make_active(true);
       }
       Ok(())
    }
@@ -305,13 +222,13 @@ impl Plugin for StreamProof {
 
    async fn touched(tag: Hook, event: Touch, _place: Spot) {
       if tag == Hook::Hotkey && matches!(event, Touch::Pressed) {
-         set_active(!ACTIVE.get());
+         make_active(!ACTIVE.get());
       }
    }
 
    async fn pressed(key: String) {
       if key == TOGGLE {
-         set_active(!ACTIVE.get());
+         make_active(!ACTIVE.get());
       }
    }
 

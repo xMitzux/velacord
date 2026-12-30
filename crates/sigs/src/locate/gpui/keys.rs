@@ -11,33 +11,33 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct KeystrokeDispatch {
+pub struct DispatchOfKeys {
    pub handler:    usize,
    pub drop_event: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct KeyDown {
+pub struct KeyPressed {
    pub tag:     u32,
    pub name:    usize,
    pub typed:   usize,
-   pub with:    HeldKeys,
+   pub with:    KeysThatAreHeld,
    pub repeats: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct HeldKeys {
+pub struct KeysThatAreHeld {
    pub ctrl:   usize,
    pub alt:    usize,
    pub shift:  usize,
    pub system: usize,
 }
 
-pub const KEY_DOWN: KeyDown = KeyDown {
+pub const KEY_PRESSED: KeyPressed = KeyPressed {
    tag:     7,
    name:    8,
    typed:   32,
-   with:    HeldKeys {
+   with:    KeysThatAreHeld {
       ctrl:   56,
       alt:    57,
       shift:  58,
@@ -190,53 +190,57 @@ impl Shape {
          .iter()
          .all(|&(at, bytes)| ix.image.read(body + at, bytes.len()) == Some(bytes))
    }
-
-   fn dispatched_beside_arena(&self, ix: &CodeMap<'_>) -> Found<(usize, usize)> {
-      let arena = ix.text_users(b"ArenaClearNeeded::clear called with a different ");
-      let calls = arena.iter().flat_map(|caller| {
-         let calls = caller.calls_at().into_iter();
-         calls.filter(|&(call, _)| self.builds_key(ix, caller, call))
-      });
-      let drops = calls.flat_map(|(_, dispatch)| {
-         let func = ix.func(dispatch);
-         let callees = func.map_or_else(|_| Vec::new(), |func| func.calls());
-         let drops = callees
-            .into_iter()
-            .filter(|&callee| self.drops_event(ix, callee));
-         drops.map(move |drop_event| (dispatch, drop_event))
-      });
-      drops.agreed("keystroke dispatcher and its event")
-   }
 }
 
-pub fn keystroke_dispatch(ix: &CodeMap<'_>) -> Found<KeystrokeDispatch> {
-   let (handler, drop_event) = match (ix.isa, ix.image.format) {
-      (Isa::X86_64 { win64: true }, Format::Pe) => windows_dispatch(ix),
-      (Isa::X86_64 { win64: false }, Format::Elf) => LINUX.dispatched_beside_arena(ix),
-      (Isa::X86_64 { win64: false }, Format::MachO) => MACOS_X86.dispatched_beside_arena(ix),
-      (Isa::Aarch64, Format::MachO) => MACOS_ARM64.dispatched_beside_arena(ix),
-      _ => Err("GPUI shortcuts have no locator for this platform".to_owned()),
-   }?;
-   Ok(KeystrokeDispatch {
+const ARENA: &[u8] = b"ArenaClearNeeded::clear called with a different ";
+
+pub fn dispatch_of_keys(ix: &CodeMap<'_>) -> Found<DispatchOfKeys> {
+   let shape = match (ix.isa, ix.image.format) {
+      (Isa::X86_64 { win64: true }, Format::Pe) => return windows_dispatch(ix),
+      (Isa::X86_64 { win64: false }, Format::Elf) => LINUX,
+      (Isa::X86_64 { win64: false }, Format::MachO) => MACOS_X86,
+      (Isa::Aarch64, Format::MachO) => MACOS_ARM64,
+      _ => return Err("on this system nobody looked up GPUI's shortcuts yet".to_owned()),
+   };
+   let mut found = Vec::new();
+   for caller in ix.text_users(ARENA).iter() {
+      for (call, handler) in caller.calls_near() {
+         if shape.builds_key(ix, caller, call)
+            && let Ok(func) = ix.func(handler)
+         {
+            let mut callees = func.calls();
+            callees.retain(|&callee| shape.drops_event(ix, callee));
+            found.extend(callees.into_iter().map(|drop_event| (handler, drop_event)));
+         }
+      }
+   }
+   let found = found.into_iter();
+   let (handler, drop_event) = found.agreed("keystroke dispatcher and its event")?;
+   Ok(DispatchOfKeys {
       handler,
       drop_event,
    })
 }
 
-fn windows_dispatch(ix: &CodeMap<'_>) -> Found<(usize, usize)> {
-   let names = ix.text(b"shiftcontrolaltplatformfunction").into_iter();
-   let names = names.single("list of GPUI modifier names")?;
+fn windows_dispatch(ix: &CodeMap<'_>) -> Found<DispatchOfKeys> {
+   let names = ix.only_text(
+      b"shiftcontrolaltplatformfunction",
+      "list of GPUI modifier names",
+   )?;
    let dispatch = ix.funcs(ix.uses(names)).one("keystroke dispatcher")?;
    let callees = dispatch.calls().into_iter();
    let drop_event = callees
       .filter(|&callee| WINDOWS.drops_event(ix, callee))
       .agreed("PlatformInput destructor")?;
    let hands_key = |caller: &Func<'_>| {
-      let mut calls = caller.calls_at().into_iter();
+      let mut calls = caller.calls_near().into_iter();
       calls.any(|(call, callee)| callee == dispatch.start && WINDOWS.builds_key(ix, caller, call))
    };
    if dispatch.callers().iter().any(hands_key) {
-      return Ok((dispatch.start, drop_event));
+      return Ok(DispatchOfKeys {
+         handler: dispatch.start,
+         drop_event,
+      });
    }
    Err("no caller builds a key-down event the known way".to_owned())
 }

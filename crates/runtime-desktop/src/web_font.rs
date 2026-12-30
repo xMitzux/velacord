@@ -6,8 +6,8 @@ use std::{
 const MOST: usize = 8 << 20;
 const GOOGLE_CSS: &str = "https://fonts.googleapis.com/css?family=";
 const GOOGLE_FILES: &str = "https://fonts.gstatic.com/";
-const HOW: &str =
-   "Paste a Google Fonts link or a font name, like Ubuntu. A link to a .ttf or .otf file works too.";
+const HOW: &str = "Paste a Google Fonts link or a font name, like Ubuntu. A link to a .ttf or \
+                   .otf file works too.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Source {
@@ -43,7 +43,11 @@ pub fn add(into: &Path, link: &str) -> Result<String, String> {
       }
       register(&name, &path)?;
    }
-   log::info!("fonts: added {family} ({} styles) from {}", fonts.len(), link.trim());
+   log::info!(
+      "fonts: added {family} ({} styles) from {}",
+      fonts.len(),
+      link.trim()
+   );
    Ok(family)
 }
 
@@ -92,32 +96,21 @@ fn source(link: &str) -> Result<Source, String> {
 
 fn query(path: &str, key: &str) -> Option<String> {
    let (_, query) = path.split_once('?')?;
-   let query = query.split('#').next().unwrap_or_default();
-   query
-      .split('&')
-      .filter_map(|pair| pair.split_once('='))
-      .find(|(name, _)| *name == key)
-      .map(|(_, value)| decode(value))
+   let mut pairs = query.split('#').next()?.split('&');
+   let value = pairs.find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))?;
+   Some(decode(value))
 }
 
 fn decode(text: &str) -> String {
-   let bytes = text.as_bytes();
-   let mut out = Vec::with_capacity(bytes.len());
-   let mut i = 0;
-   while i < bytes.len() {
-      let hex = (bytes[i] == b'%')
-         .then(|| text.get(i + 1..i + 3))
-         .flatten()
+   let spaced = text.replace('+', " ");
+   let mut parts = spaced.split('%');
+   let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
+   for part in parts {
+      let byte = part
+         .get(..2)
          .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-      match (bytes[i], hex) {
-         (_, Some(byte)) => {
-            out.push(byte);
-            i += 2;
-         },
-         (b'+', None) => out.push(b' '),
-         (byte, None) => out.push(byte),
-      }
-      i += 1;
+      out.push(byte.unwrap_or(b'%'));
+      out.extend_from_slice(byte.map_or(part, |_| &part[2..]).as_bytes());
    }
    String::from_utf8_lossy(&out).into_owned()
 }
@@ -177,9 +170,11 @@ fn file(url: &str) -> Result<Font, String> {
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
-   let bytes =
-      phoenix_runtime::fetch::get_with(url, vec![("User-Agent".to_owned(), "Velacord".to_owned())])
-         .map_err(|err| err.to_string())?;
+   let bytes = phoenix_runtime::fetch::get_using(url, vec![(
+      "User-Agent".to_owned(),
+      "Velacord".to_owned(),
+   )])
+   .map_err(|err| err.to_string())?;
    if bytes.len() > MOST {
       return Err(format!("{url}: the font is larger than 8 MB"));
    }
@@ -194,7 +189,11 @@ fn check(bytes: &[u8]) -> Result<(), String> {
 }
 
 fn extension(bytes: &[u8]) -> &'static str {
-   if bytes.starts_with(b"OTTO") { "otf" } else { "ttf" }
+   if bytes.starts_with(b"OTTO") {
+      "otf"
+   } else {
+      "ttf"
+   }
 }
 
 fn file_name(name: &str) -> String {
@@ -252,7 +251,11 @@ fn faces(css: &str) -> Vec<Face> {
 }
 
 fn names(data: &[u8]) -> Option<(String, String)> {
-   let u16_at = |at: usize| data.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+   let u16_at = |at: usize| {
+      data
+         .get(at..at + 2)
+         .map(|b| u16::from_be_bytes([b[0], b[1]]))
+   };
    let u32_at = |at: usize| {
       data
          .get(at..at + 4)
@@ -281,7 +284,10 @@ fn names(data: &[u8]) -> Option<(String, String)> {
                .chunks_exact(2)
                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
                .collect();
-            (if language == 0x409 { 0 } else { 1 }, String::from_utf16_lossy(&units))
+            (
+               if language == 0x409 { 0 } else { 1 },
+               String::from_utf16_lossy(&units),
+            )
          },
          1 => (2, raw.iter().map(|&b| char::from(b)).collect()),
          _ => continue,
@@ -300,7 +306,10 @@ fn names(data: &[u8]) -> Option<(String, String)> {
             .map(|(.., text)| text.clone())
       })
    };
-   Some((best([16, 1])?, best([17, 2]).unwrap_or_else(|| "Regular".to_owned())))
+   Some((
+      best([16, 1])?,
+      best([17, 2]).unwrap_or_else(|| "Regular".to_owned()),
+   ))
 }
 
 #[cfg(test)]
@@ -312,7 +321,10 @@ mod tests {
       let google = |name: &str| Ok(Source::Google(name.to_owned()));
       assert_eq!(source("Ubuntu"), google("Ubuntu"));
       assert_eq!(source("  ubuntu   mono "), google("ubuntu mono"));
-      assert_eq!(source("https://fonts.google.com/specimen/Ubuntu+Mono"), google("Ubuntu Mono"));
+      assert_eq!(
+         source("https://fonts.google.com/specimen/Ubuntu+Mono"),
+         google("Ubuntu Mono")
+      );
       assert_eq!(
          source("https://fonts.google.com/specimen/Ubuntu+Mono?query=ubuntu#about"),
          google("Ubuntu Mono")
@@ -321,8 +333,14 @@ mod tests {
          source("https://fonts.googleapis.com/css2?family=Ubuntu+Mono:wght@400;700&display=swap"),
          google("Ubuntu Mono")
       );
-      assert_eq!(source("https://fonts.googleapis.com/css?family=Open%20Sans"), google("Open Sans"));
-      assert_eq!(source("https://fonts.google.com/?query=Inter"), google("Inter"));
+      assert_eq!(
+         source("https://fonts.googleapis.com/css?family=Open%20Sans"),
+         google("Open Sans")
+      );
+      assert_eq!(
+         source("https://fonts.google.com/?query=Inter"),
+         google("Inter")
+      );
       assert_eq!(
          source("https://example.com/f/My.TTF"),
          Ok(Source::File("https://example.com/f/My.TTF".to_owned()))
@@ -335,20 +353,48 @@ mod tests {
    }
 
    #[test]
-   fn takes_only_truetype_files_from_google() {
-      let css = "@font-face {\n  font-family: 'Ubuntu';\n  font-style: italic;\n  font-weight: 400;\n  src: url(https://fonts.gstatic.com/s/ubuntu/a.ttf) format('truetype');\n}\n@font-face {\n  font-family: 'Ubuntu';\n  font-style: normal;\n  font-weight: 700;\n  src: url(https://fonts.gstatic.com/s/ubuntu/b.ttf) format('truetype');\n}\n@font-face {\n  font-family: 'Ubuntu';\n  font-style: normal;\n  font-weight: 400;\n  src: url(https://fonts.gstatic.com/s/ubuntu/c.woff2) format('woff2');\n}\n@font-face {\n  font-family: 'Ubuntu';\n  font-style: normal;\n  font-weight: 400;\n  src: url(https://evil.example/c.ttf) format('truetype');\n}\n";
-      assert_eq!(faces(css), vec![
-         Face {
-            family: "Ubuntu".to_owned(),
-            style:  "Italic".to_owned(),
-            url:    "https://fonts.gstatic.com/s/ubuntu/a.ttf".to_owned(),
-         },
-         Face {
-            family: "Ubuntu".to_owned(),
-            style:  "Bold".to_owned(),
-            url:    "https://fonts.gstatic.com/s/ubuntu/b.ttf".to_owned(),
-         },
-      ]);
+   fn a_broken_escape_stays_as_it_is_written() {
+      for (written, read) in [
+         ("Fira%20Code", "Fira Code"),
+         ("Fira+Code", "Fira Code"),
+         ("C%2B%2B", "C++"),
+         ("100%", "100%"),
+         ("%4%41", "%4A"),
+         ("%%41", "%A"),
+         ("%C3%A4", "\u{e4}"),
+         ("%\u{e4}", "%\u{e4}"),
+      ] {
+         assert_eq!(decode(written), read, "{written}");
+      }
+   }
+
+   #[test]
+   fn each_style_of_a_family_comes_once_and_only_from_google() {
+      let google = |file: &str| format!("https://fonts.gstatic.com/s/lora/{file}");
+      let css = |style: &str, weight: &str, url: &str, format: &str| {
+         format!(
+            "@font-face {{\n  font-family: \"Lora\";\n  font-style: {style};\n  font-weight: \
+             {weight};\n  src: url({url}) format('{format}');\n}}\n"
+         )
+      };
+      let sheet = [
+         css("normal", "400", "https://fonts.example/1.ttf", "truetype"),
+         css("normal", "400", &google("2.woff2"), "woff2"),
+         css("normal", "400", &google("3.ttf"), "truetype"),
+         css("normal", "400", &google("4.ttf"), "truetype"),
+         css("italic", "700", &google("5.otf"), "opentype"),
+         css("normal", "550", &google("6.ttf"), "truetype"),
+      ];
+      let found = faces(&sheet.concat());
+      assert!(found.iter().all(|face| face.family == "Lora"));
+      let found = found.into_iter().map(|face| (face.style, face.url));
+      let expected = [
+         ("Regular", "3.ttf"),
+         ("Bold Italic", "5.otf"),
+         ("W550", "6.ttf"),
+      ];
+      let expected = expected.map(|(style, file)| (style.to_owned(), google(file)));
+      assert_eq!(found.collect::<Vec<_>>(), expected);
    }
 
    #[test]
@@ -366,7 +412,10 @@ mod tests {
       let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
       let bytes = fs::read(Path::new(&windir).join(r"Fonts\arial.ttf")).unwrap();
       assert!(check(&bytes).is_ok());
-      assert_eq!(names(&bytes), Some(("Arial".to_owned(), "Regular".to_owned())));
+      assert_eq!(
+         names(&bytes),
+         Some(("Arial".to_owned(), "Regular".to_owned()))
+      );
       let bold = fs::read(Path::new(&windir).join(r"Fonts\arialbd.ttf")).unwrap();
       assert_eq!(names(&bold), Some(("Arial".to_owned(), "Bold".to_owned())));
    }

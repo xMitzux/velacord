@@ -13,7 +13,7 @@ use crate::{
 };
 
 const MOST_ROWS: usize = 1024;
-const LONGEST_NAME: usize = 256;
+const LETTERS_PER_NAME: usize = 256;
 const LONGEST_INSERT: usize = 2048;
 
 fn checked(rows: Vec<chat::Completion>) -> Result<Vec<Completion>, Trouble> {
@@ -21,7 +21,7 @@ fn checked(rows: Vec<chat::Completion>) -> Result<Vec<Completion>, Trouble> {
       return Err(Trouble::NotAllowed);
    }
    let rows = rows.into_iter().map(|chat::Completion { name, writes }| {
-      let fits = (1..=LONGEST_NAME).contains(&name.len()) && writes.len() <= LONGEST_INSERT;
+      let fits = (1..=LETTERS_PER_NAME).contains(&name.len()) && writes.len() <= LONGEST_INSERT;
       fits
          .then_some(Completion {
             name,

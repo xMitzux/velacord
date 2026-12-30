@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    ToJson as _,
    app,
@@ -40,7 +38,7 @@ use super::{
    },
    codes::{
       Look,
-      NameStyle,
+      LooksOfName,
       Nameplate,
       is_picture,
       visible,
@@ -120,9 +118,9 @@ struct Draft {
    shown:       Vec<u64>,
 }
 
-thread_local! {
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static DRAFT: RefCell<Draft> = RefCell::new(Draft::default());
+velacord_sdk::memory! {
+   PAGE: Option<Page>;
+   DRAFT: Draft;
 }
 
 pub fn color(text: &str) -> Option<u32> {
@@ -159,7 +157,7 @@ fn pair(main: Option<u32>, second: Option<u32>) -> Option<(u32, u32)> {
    Some((first, second.unwrap_or(first)))
 }
 
-fn name_style(font: Option<u32>, effect: Option<u32>, colors: &[u32]) -> Option<NameStyle> {
+fn looks_of_name(font: Option<u32>, effect: Option<u32>, colors: &[u32]) -> Option<LooksOfName> {
    let font = font?;
    let effect = effect.unwrap_or(EFFECTS[0].0);
    let most = EFFECTS
@@ -169,7 +167,7 @@ fn name_style(font: Option<u32>, effect: Option<u32>, colors: &[u32]) -> Option<
    let mut colors = colors.iter().copied().take(most).collect::<Vec<_>>();
    let last = colors.last().copied().unwrap_or(WHITE);
    colors.resize(colors.len().max(most.min(2)), last);
-   Some(NameStyle {
+   Some(LooksOfName {
       font,
       effect,
       colors,
@@ -220,7 +218,7 @@ impl Draft {
 
    fn settle(&mut self) {
       self.look.colors = pair(self.main, self.second);
-      self.look.name_style = name_style(self.font, self.effect, &self.name_colors);
+      self.look.looks_of_name = looks_of_name(self.font, self.effect, &self.name_colors);
    }
 
    fn new_bio(&self) -> String {
@@ -315,7 +313,7 @@ fn summary_lines(draft: &Draft) -> Vec<(String, Vec<u32>)> {
          Some((main, second)) => ("Profile colors:".to_owned(), vec![main, second]),
          None => (format!("Profile colors: {none}"), Vec::new()),
       },
-      match &draft.look.name_style {
+      match &draft.look.looks_of_name {
          Some(style) => {
             let font = FONTS
                .iter()
@@ -605,13 +603,10 @@ fn build(draft: &Draft) -> Option<Page> {
 }
 
 async fn own_bio() -> Option<String> {
-   let me = app::me()?;
-   let response = rest::get(format!("/users/{me}/profile")).await.ok()?;
-   if !(200..300).contains(&response.status) {
-      return None;
-   }
-   let profile = response.body.tree()?.at("user_profile")?;
-   Some(profile.text("bio").unwrap_or_default())
+   let path = format!("/users/{}/profile", app::me()?);
+   let profile = rest::load(path, "your profile").await.ok()?;
+   let own = profile.at("user_profile")?;
+   Some(own.text("bio").unwrap_or_default())
 }
 
 pub async fn open() {
@@ -622,7 +617,7 @@ pub async fn open() {
    let look = Look::read(&[&bio]);
    DRAFT.with_borrow_mut(|draft| {
       let entries = draft.entries.take();
-      let style = look.name_style.clone();
+      let style = look.looks_of_name.clone();
       *draft = Draft {
          main: look.colors.map(|(main, _)| main),
          second: look.colors.map(|(_, second)| second),
@@ -691,14 +686,6 @@ async fn put(bio: String) -> bool {
    }
 }
 
-fn row(label: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   None,
-      danger: false,
-   }
-}
-
 async fn save(remove: bool) {
    let Some(bio) = own_bio().await else {
       screen::toast("Couldn't read your profile. Try again in a moment.");
@@ -733,7 +720,7 @@ async fn save(remove: bool) {
             "This adds invisible characters to the end of your real bio. Your text stays the same, and you can remove them here at any time."
                .to_owned(),
          ),
-         vec![row("Save"), row("Cancel")],
+         vec![Choice::new("Save"), Choice::new("Cancel")],
       )
       .await;
       if picked != Some(0) {
@@ -832,7 +819,7 @@ mod tests {
       Look,
       color,
       colors_in,
-      name_style,
+      looks_of_name,
       pair,
       picture_id,
       summary_lines,
@@ -852,24 +839,18 @@ mod tests {
 
    #[test]
    fn only_links_to_one_imgur_picture_count() {
-      for link in [
-         "https://i.imgur.com/bYGGXnq.gif",
-         " http://imgur.com/bYGGXnq ",
-         "i.imgur.com/bYGGXnq.png?1",
-         "https://www.imgur.com/bYGGXnq",
-      ] {
-         assert_eq!(picture_id(link).as_deref(), Some("bYGGXnq"), "{link}");
-      }
-      for link in [
-         "",
-         "bYGGXnq",
-         "https://imgur.com/a/bYGGXnq",
-         "https://imgur.com/gallery/bYGGXnq",
-         "https://example.com/i.imgur.com/bYGGXnq.gif",
-         "https://i.imgur.com.example.com/bYGGXnq.gif",
-      ] {
-         assert_eq!(picture_id(link), None, "{link}");
-      }
+      let of = |start: &str, end: &str| picture_id(&format!("{start}bYGGXnq{end}"));
+      let id = Some("bYGGXnq".to_owned());
+      assert_eq!(of("https://i.imgur.com/", ".gif"), id);
+      assert_eq!(of(" http://imgur.com/", " "), id);
+      assert_eq!(of("i.imgur.com/", ".png?1"), id);
+      assert_eq!(of("https://www.imgur.com/", ""), id);
+      assert_eq!(picture_id(""), None);
+      assert_eq!(of("", ""), None);
+      assert_eq!(of("https://imgur.com/a/", ""), None);
+      assert_eq!(of("https://imgur.com/gallery/", ""), None);
+      assert_eq!(of("https://example.com/i.imgur.com/", ".gif"), None);
+      assert_eq!(of("https://i.imgur.com.example.com/", ".gif"), None);
    }
 
    #[test]
@@ -881,16 +862,18 @@ mod tests {
 
    #[test]
    fn a_name_style_gets_the_colors_its_effect_needs() {
-      assert_eq!(name_style(None, Some(2), &[1]), None);
-      assert_eq!(name_style(Some(7), None, &[1, 2]).unwrap().colors, vec![1]);
-      assert_eq!(name_style(Some(7), Some(2), &[1]).unwrap().colors, vec![
+      assert_eq!(looks_of_name(None, Some(2), &[1]), None);
+      assert_eq!(looks_of_name(Some(7), None, &[1, 2]).unwrap().colors, vec![
+         1
+      ]);
+      assert_eq!(looks_of_name(Some(7), Some(2), &[1]).unwrap().colors, vec![
          1, 1
       ]);
       assert_eq!(
-         name_style(Some(7), Some(7), &[1, 2, 3]).unwrap().colors,
+         looks_of_name(Some(7), Some(7), &[1, 2, 3]).unwrap().colors,
          vec![1, 2, 3]
       );
-      assert_eq!(name_style(Some(7), Some(1), &[]).unwrap().colors, vec![
+      assert_eq!(looks_of_name(Some(7), Some(1), &[]).unwrap().colors, vec![
          0xFF_FFFF
       ]);
    }

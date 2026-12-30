@@ -12,14 +12,20 @@ use crate::{
       alive,
       live_clients,
    },
+   detour::function_at,
    discord::{
       VecParts,
-      host_allocator,
+      allocator_of_discord,
+   },
+   located::{
+      self,
+      LazyMap,
+      OrWarn as _,
    },
 };
 
-type StartFn = unsafe extern "C" fn(*mut u8, *const usize, *mut VecParts) -> *mut u8;
-type StopFn = unsafe extern "C" fn(*const usize, *const u8, usize);
+type StartCall = unsafe extern "C" fn(*mut u8, *const usize, *mut VecParts) -> *mut u8;
+type StopCall = unsafe extern "C" fn(*const usize, *const u8, usize);
 
 const STARTED: u32 = u32::MAX;
 const MOST_KEY: usize = 128;
@@ -31,39 +37,30 @@ const MESSAGE: u32 = 7;
 struct Answer([u8; 0x100]);
 
 struct Calls {
-   start: StartFn,
-   stop:  StopFn,
+   start: StartCall,
+   stop:  StopCall,
 }
 
 static CALLS: OnceLock<Calls> = OnceLock::new();
 static TURN: Mutex<()> = Mutex::new(());
 static CLIENT: Mutex<Option<usize>> = Mutex::new(None);
 
-pub fn install(ix: &crate::located::LazyMap<'_>) {
-   let found = match crate::located::get("go_live::start_and_end", || go_live::go_live(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("go live: {err}, plugins can't start streams");
-         return;
-      },
-   };
-   let calls = unsafe {
-      Calls {
-         start: std::mem::transmute::<usize, StartFn>(found.start),
-         stop:  std::mem::transmute::<usize, StopFn>(found.stop),
-      }
-   };
-   if CALLS.set(calls).is_ok() {
-      log::info!(
-         "go live: start @ {:#x}, stop @ {:#x}",
-         found.start,
-         found.stop
-      );
+pub fn install(ix: &LazyMap<'_>) {
+   let found = located::get("go_live::start_and_end", || go_live::go_live(ix));
+   if let Some(found) = found.or_warn("go live", "plugins can't start streams") {
+      let (start, stop) = (found.start, found.stop);
+      CALLS.get_or_init(|| {
+         log::info!("streams: begin at {start:#x}, end at {stop:#x}");
+         Calls {
+            start: function_at(start),
+            stop:  function_at(stop),
+         }
+      });
    }
 }
 
 pub fn ready() -> bool {
-   CALLS.get().is_some() && host_allocator().0.is_some()
+   CALLS.get().is_some() && allocator_of_discord().0.is_some()
 }
 
 fn word(answer: &Answer, at: usize) -> usize {
@@ -77,7 +74,7 @@ fn reason(answer: &Answer) -> String {
    if ptr == 0 || len == 0 || len > cap || len > MOST_REASON {
       return "no reason given".to_owned();
    }
-   phoenix_hook::x86::read_memory(ptr, len)
+   phoenix_hook::x86::copy_from_process(ptr, len)
       .filter(|bytes| bytes.len() == len)
       .map_or_else(
          || "no reason given".to_owned(),
@@ -94,7 +91,7 @@ fn variant(tag: u32) -> &'static str {
 
 pub fn start(source: &str) -> Result<(), StreamRefusal> {
    let calls = CALLS.get().ok_or(StreamRefusal::Unavailable)?;
-   let (Some(alloc), _) = host_allocator() else {
+   let (Some(alloc), _) = allocator_of_discord() else {
       return Err(StreamRefusal::Unavailable);
    };
    let clients = live_clients();
@@ -175,16 +172,26 @@ pub fn stop(key: &str) {
 
 #[cfg(test)]
 mod tests {
-   use super::plain_key;
+   use super::{
+      MOST_KEY,
+      plain_key,
+   };
 
    #[test]
-   fn only_stream_keys_reach_discord() {
-      assert!(plain_key("guild:1:2:3"));
-      assert!(plain_key("call:2:3"));
-      assert!(!plain_key(""));
-      assert!(!plain_key("guild"));
-      assert!(!plain_key("guild:1:2:3\0"));
-      assert!(!plain_key("Guild:1"));
-      assert!(!plain_key(&format!("call:{}", "1".repeat(200))));
+   fn a_key_is_words_and_numbers_with_colons() {
+      let of = |len: usize| format!("call:{}", "7".repeat(len - 5));
+      let (longest, too_long) = (of(MOST_KEY), of(MOST_KEY + 1));
+      let good = ["call:305:9", "guild:81:642:9", &longest];
+      let bad = [
+         "",
+         "call",
+         "CALL:5",
+         "call:5\0",
+         "call:3 5",
+         "guild:\u{e9}:1",
+         &too_long,
+      ];
+      assert_eq!(good.into_iter().find(|key| !plain_key(key)), None);
+      assert_eq!(bad.into_iter().find(|key| plain_key(key)), None);
    }
 }

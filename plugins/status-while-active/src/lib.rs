@@ -1,54 +1,35 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   rest::{
-      self,
-      Method,
-   },
    screen,
+   status,
    status::{
-      TRIES,
-      change,
-      retry_after,
-      status_in,
+      Custom,
+      Moment,
+      Outcome,
    },
    store,
 };
 
-const SETTINGS_PATH: &str = "/users/@me/settings-proto/1";
 const SAVED_KEY: &str = "statusBeforeVoice";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Target {
-   #[offer(value = "dnd", label = "Do Not Disturb")]
-   Dnd,
-   #[offer(value = "idle", label = "Idle")]
-   Idle,
-   #[offer(value = "online", label = "Online")]
-   Online,
-   #[offer(value = "invisible", label = "Invisible")]
-   Invisible,
-}
-
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "statusInVoice",
-      title = "Status while in voice",
-      about = "The status you get while you are in a voice channel or call. If you are \
-                     Invisible, you stay Invisible",
-      usual = Target::Dnd
-   )]
-   status_in_voice: Target,
+velacord_sdk::options! {
+   status_in_voice = one_of Target {
+      *Dnd "Do Not Disturb",
+      Idle "Idle",
+      Online "Online",
+      Invisible "Invisible",
+   },
+      "Status while in voice",
+      "The status you get while you are in a voice channel or call. If you are \
+                     Invisible, you stay Invisible";
 }
 
 #[derive(Clone, Copy, velacord_sdk::Tag)]
@@ -60,28 +41,17 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   hooks:    Vec<Listener>,
    status:   Option<String>,
    voice:    Option<Option<u64>>,
    expected: Option<String>,
    target:   Option<Target>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
+velacord_sdk::memory! {
+   STATE: State;
 }
 
-fn label(status: &str) -> &str {
-   match status {
-      "dnd" => "Do Not Disturb",
-      "idle" => "Idle",
-      "invisible" => "Invisible",
-      "online" => "Online",
-      other => other,
-   }
-}
-
-fn in_voice() -> bool {
+fn is_on_a_call() -> bool {
    STATE.with_borrow(|state| matches!(state.voice, Some(Some(_))))
 }
 
@@ -112,44 +82,26 @@ fn remember_saved(status: Option<&str>) {
    }
 }
 
-async fn set_status(status: &str, still: impl Fn() -> bool) -> bool {
-   let account = app::me();
-   for _ in 0..TRIES {
-      let Some(body) = current_settings()
-         .await
-         .and_then(|settings| change(&settings, status, None, app::clock()))
-      else {
-         app::warn(
-            "status-while-active: the current settings could not be read, status left alone",
-         );
-         return false;
-      };
-      if !still() || app::me() != account {
-         return false;
-      }
-      STATE.with_borrow_mut(|state| state.expected = Some(status.to_owned()));
-      let result = rest::send(Method::Patch, SETTINGS_PATH.to_owned(), Some(body)).await;
-      match result {
-         Ok(response) if (200..300).contains(&response.status) => {
-            STATE.with_borrow_mut(|state| state.status = Some(status.to_owned()));
-            return true;
-         },
-         Ok(response) if response.status == 429 => {
-            STATE.with_borrow_mut(|state| state.expected = None);
-            app::sleep(retry_after(&response.body.text())).await;
-         },
-         Ok(response) => {
-            app::warn(&format!("status-while-active: HTTP {}", response.status));
+async fn use_status(status: &str, still: impl Fn() -> bool) -> bool {
+   let outcome = status::set(
+      status,
+      |_| Custom::Keep,
+      |moment| {
+         let sends = moment == Moment::Sending;
+         if sends && !still() {
             return false;
-         },
-         Err(err) => {
-            app::warn(&format!("status-while-active: {err:?}"));
-            return false;
-         },
-      }
+         }
+         let expected = sends.then(|| status.to_owned());
+         STATE.with_borrow_mut(|state| state.expected = expected);
+         true
+      },
+   )
+   .await;
+   let is_set = outcome == Outcome::Set;
+   if is_set {
+      STATE.with_borrow_mut(|state| state.status = Some(status.to_owned()));
    }
-   app::warn("status-while-active: Discord kept asking to wait");
-   false
+   is_set
 }
 
 fn heard_status(status: String) {
@@ -166,17 +118,8 @@ fn heard_status(status: String) {
    });
 }
 
-async fn current_settings() -> Option<String> {
-   match rest::get(SETTINGS_PATH.to_owned()).await {
-      Ok(response) if (200..300).contains(&response.status) => {
-         response.body.tree()?.at("settings")?.as_text()
-      },
-      _ => None,
-   }
-}
-
 async fn current_status() -> Option<String> {
-   let status = status_in(&current_settings().await?)?.unwrap_or_else(|| "online".to_owned());
+   let status = status::current().await?;
    STATE.with_borrow_mut(|state| state.status = Some(status.clone()));
    Some(status)
 }
@@ -190,9 +133,12 @@ async fn joined() {
       return;
    }
    remember_saved(Some(&current));
-   if set_status(wanted, in_voice).await {
-      screen::toast(&format!("In voice: status set to {}", label(wanted)));
-   } else if in_voice() {
+   if use_status(wanted, is_on_a_call).await {
+      screen::toast(&format!(
+         "In voice: status set to {}",
+         status::label(wanted)
+      ));
+   } else if is_on_a_call() {
       remember_saved(None);
       screen::toast("Couldn't change your status for voice");
    }
@@ -202,7 +148,7 @@ async fn left() {
    let Some(saved) = saved_status() else {
       return;
    };
-   let still = || !in_voice() && saved_status().is_some();
+   let still = || !is_on_a_call() && saved_status().is_some();
    let Some(current) = current_status().await else {
       remember_saved(None);
       screen::toast("Couldn't set your status back after voice");
@@ -212,9 +158,12 @@ async fn left() {
       remember_saved(None);
       return;
    }
-   if set_status(&saved, still).await {
+   if use_status(&saved, still).await {
       remember_saved(None);
-      screen::toast(&format!("Left voice: status set back to {}", label(&saved)));
+      screen::toast(&format!(
+         "Left voice: status set back to {}",
+         status::label(&saved)
+      ));
    } else if still() {
       remember_saved(None);
       screen::toast("Couldn't set your status back after voice");
@@ -227,7 +176,7 @@ fn own_voice_in_ready(json: &Tree, me: u64) -> Option<u64> {
       .iter()
       .flat_map(|guild| guild.list("voice_states"))
       .find(|state| state.id("user_id") == Some(me))
-      .and_then(|state| state.id("channel_id"))
+      .and_then(|state| state.channel())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,19 +217,13 @@ struct StatusWhileActive;
 impl Plugin for StatusWhileActive {
    async fn start() -> Result<(), String> {
       let all = || Only::ALL;
-      let voice = events::listen(Hook::Voice, Event::VoiceStateUpdate, all())
-         .map_err(|_| "This Discord version doesn't tell plugins when you join voice".to_owned())?;
-      let mut hooks = vec![voice];
-      for (hook, event) in [
+      events::listen(Hook::Voice, Event::VoiceStateUpdate, all())
+         .needed("This Discord version doesn't tell plugins when you join voice")?;
+
+      events::watch([
          (Hook::Ready, Event::Ready),
          (Hook::Settings, Event::UserSettingsProtoUpdate),
-      ] {
-         match events::listen(hook, event, all()) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => app::note(&format!("{} is not followed: {err:?}", event.name())),
-         }
-      }
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
+      ]);
       Ok(())
    }
 
@@ -292,10 +235,7 @@ impl Plugin for StatusWhileActive {
             if account != app::me() {
                return;
             }
-            let status = json
-               .text("user_settings_proto")
-               .and_then(|proto| status_in(&proto))
-               .map(|found| found.unwrap_or_else(|| "online".to_owned()));
+            let status = status::at_start(&json);
             let voice = app::me().and_then(|me| own_voice_in_ready(&json, me));
             STATE.with_borrow_mut(|state| {
                state.status = status;
@@ -310,24 +250,12 @@ impl Plugin for StatusWhileActive {
             if json.id("user_id") != Some(me) {
                return;
             }
-            let channel = json.id("channel_id");
+            let channel = json.channel();
             follow_voice(channel).await;
          },
          Hook::Settings => {
-            let Some(settings) = json.at("settings") else {
-               return;
-            };
-            if settings.id("type") != Some(1) {
-               return;
-            }
-            let partial = json.truth("partial").unwrap_or(false);
-            let Some(found) = settings.text("proto").and_then(|proto| status_in(&proto)) else {
-               return;
-            };
-            match found {
-               Some(status) => heard_status(status),
-               None if !partial => heard_status("online".to_owned()),
-               None => {},
+            if let Some(status) = status::after_change(&json) {
+               heard_status(status);
             }
          },
       }
@@ -338,7 +266,7 @@ impl Plugin for StatusWhileActive {
       STATE.with_borrow_mut(|state| state.target = Some(picked));
       screen::toast(&format!(
          "Saved. In voice you will show as {}",
-         label(picked.name())
+         status::label(picked.name())
       ));
    }
 }

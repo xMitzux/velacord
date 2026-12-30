@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
    Message,
    Trouble,
@@ -11,17 +9,7 @@ use velacord_sdk::{
    },
 };
 
-const DOUBLE_TAP: u32 = 1;
-
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Modifier {
-   #[offer(value = "none", label = "None")]
-   None,
-   #[offer(value = "ctrl", label = "Ctrl")]
-   Ctrl,
-   #[offer(value = "shift", label = "Shift")]
-   Shift,
-}
+const TAPPED_TWICE: u32 = 1;
 
 impl Modifier {
    const fn tap(self) -> Tap {
@@ -33,39 +21,32 @@ impl Modifier {
    }
 }
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "reply",
-      title = "Double-tap to reply",
-      about = "A double-tap on a message starts a reply to it",
-      usual = true
-   )]
-   reply:    bool,
-   #[option(
-      key = "editOwn",
-      title = "Edit own messages",
-      about = "A double-tap on a message you wrote opens the editor. When off, it starts a reply like on any other message",
-      usual = true
-   )]
-   edit_own: bool,
-   #[option(
-      key = "modifier",
-      title = "Required modifier",
-      about = "Only react while this key is held down during the double-click. Works on computers, and on a Mac Ctrl means Command",
-      usual = Modifier::None
-   )]
-   modifier: Modifier,
+velacord_sdk::options! {
+   reply = switch(on),
+      "Reply with a double-tap",
+      "A double-tap on a message starts a reply to it";
+
+   edit_own = switch(on),
+      "Change your own messages",
+      "A double-tap on a message you wrote opens the editor. When off, it starts a reply like on any other message";
+
+   modifier = one_of Modifier {
+      *None "None",
+      Ctrl "Ctrl",
+      Shift "Shift",
+   },
+      "Required modifier",
+      "Only react while this key is held down during the double-click. Works on computers, and on a Mac Ctrl means Command";
 }
 
-thread_local! {
-   static LISTENER: RefCell<Option<chat::Watch>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   LISTENER: Option<chat::Watch>;
 }
 
 fn listen(modifier: Modifier) -> Result<(), Trouble> {
    LISTENER.set(None);
-   let listener = match chat::watch_taps(DOUBLE_TAP, modifier.tap()) {
-      Err(Trouble::OtherSystem) => chat::watch_taps(DOUBLE_TAP, Tap::Two)?,
+   let listener = match chat::watch_taps(TAPPED_TWICE, modifier.tap()) {
+      Err(Trouble::OtherSystem) => chat::watch_taps(TAPPED_TWICE, Tap::Two)?,
       added => added?,
    };
    LISTENER.set(Some(listener));

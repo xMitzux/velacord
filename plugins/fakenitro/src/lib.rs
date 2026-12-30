@@ -13,26 +13,22 @@ mod swap;
 mod theme;
 mod video;
 
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Spot,
    Tree,
    Verdict,
    app,
+   commands,
    commands::{
-      self,
       Call,
       Command,
       Field,
-      Form,
       Given,
       Hint,
-      Takes,
+      Slash,
    },
+   events,
    events::{
-      self,
       Event,
       Heard,
       Listener,
@@ -46,8 +42,8 @@ use velacord_sdk::{
       Row,
       Sticker,
    },
+   rest,
    rest::{
-      self,
       Endpoint,
       Method,
       Request,
@@ -55,207 +51,116 @@ use velacord_sdk::{
       Target,
    },
    screen,
-   typing::{
-      self,
-      Moment,
-   },
+   typing,
+   typing::Moment,
    view,
 };
 
-#[derive(Clone, Copy, velacord_sdk::Offers)]
-enum EmojiSize {
-   #[offer(value = "48", label = "48")]
-   Px48,
-   #[offer(value = "32", label = "32")]
-   Px32,
-   #[offer(value = "64", label = "64")]
-   Px64,
-   #[offer(value = "96", label = "96")]
-   Px96,
-   #[offer(value = "128", label = "128")]
-   Px128,
-   #[offer(value = "160", label = "160")]
-   Px160,
-}
+velacord_sdk::options! {
+   stream_quality as "enableStreamQualityBypass" = switch(on, tweak UnlockStreamQuality),
+      "Nitro quality for your streams",
+      "Stream in 1080p, 1440p or Source and with 60 FPS";
 
-#[derive(Clone, Copy, velacord_sdk::Offers)]
-enum StickerSize {
-   #[offer(value = "160", label = "160")]
-   Px160,
-   #[offer(value = "80", label = "80")]
-   Px80,
-   #[offer(value = "320", label = "320")]
-   Px320,
-   #[offer(value = "512", label = "512")]
-   Px512,
-}
+   stream_height = number(0.0),
+      "Your stream's height",
+      "In pixels, for example 900 or 1440. 0 keeps what you pick in Discord. New numbers count from your next stream on at the latest";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum SendAs {
-   #[offer(value = "link", label = "Link")]
-   Link,
-   #[offer(value = "file", label = "Image file")]
-   File,
-}
+   stream_rate = number(0.0),
+      "Your stream's FPS",
+      "From 5 to 144. 0 keeps what you pick in Discord";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
-enum Sharpen {
-   #[offer(value = "off", label = "Off")]
-   Off,
-   #[offer(value = "any", label = "On, any graphics card")]
-   AnyCard,
-   #[offer(value = "nvidia", label = "On, NVIDIA RTX")]
-   Nvidia,
-}
+   stream_megabits = number(0.0),
+      "Your stream's highest bitrate",
+      "In Mbit/s, from 0.5 to 50. 0 keeps Discord's limit of 3.5 or 9. Your upload has to be faster than this";
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "enableStreamQualityBypass",
-      title = "Unlock Nitro stream quality",
-      about = "Stream in 1080p, 1440p or Source and with 60 FPS",
-      usual = true,
-      tweak = UnlockStreamQuality
-   )]
-   #[expect(dead_code, reason = "the tweak reads it, not the plugin")]
-   stream_quality:       bool,
-   #[option(
-      key = "streamHeight",
-      title = "Your stream's height",
-      about = "In pixels, for example 900 or 1440. 0 keeps what you pick in Discord. New numbers count from your next stream on at the latest",
-      usual = 0.0
-   )]
-   stream_height:        f64,
-   #[option(
-      key = "streamRate",
-      title = "Your stream's FPS",
-      about = "From 5 to 144. 0 keeps what you pick in Discord",
-      usual = 0.0
-   )]
-   stream_rate:          f64,
-   #[option(
-      key = "streamMegabits",
-      title = "Your stream's highest bitrate",
-      about = "In Mbit/s, from 0.5 to 50. 0 keeps Discord's limit of 3.5 or 9. Your upload has to be faster than this",
-      usual = 0.0
-   )]
-   stream_megabits:      f64,
-   #[option(
-      key = "sharpenStreams",
-      title = "Sharpen other people's streams",
-      about = "Makes a stream sharper when you watch it bigger than it was sent. Only you see it. NVIDIA RTX needs RTX Video Enhancement turned on in the NVIDIA app",
-      usual = Sharpen::Off
-   )]
-   sharpen:              Sharpen,
-   #[option(
-      key = "chooseCameraBackground",
-      title = "Choose your camera background",
-      about = "Choose a picture here. Then open Discord's Voice & Video settings and pick any video background without a play symbol, your picture shows up instead. It stays on this PC, people in the call see it in your video"
-   )]
-   #[expect(dead_code, reason = "a button holds no value")]
-   choose_camera:        (),
-   #[option(
-      key = "removeCameraBackground",
-      title = "Remove your camera background",
-      about = "Deletes the picture, Discord's own backgrounds look normal again"
-   )]
-   #[expect(dead_code, reason = "a button holds no value")]
-   remove_camera:        (),
-   #[option(
-      key = "enableAppearanceBypass",
-      title = "Unlock Nitro themes and app icons",
-      about = "Use Discord's color themes and app icons. You find both in Settings under Appearance, and only this device shows them",
-      usual = true
-   )]
-   appearance:           bool,
-   #[option(
-      key = "sendAs",
-      title = "Send emojis and stickers as",
-      about = "An image file also works where links show no picture, but sending takes a moment longer",
-      usual = SendAs::Link
-   )]
-   send_as:              SendAs,
-   #[option(key = "emojiSize", title = "Emoji size", usual = EmojiSize::Px48)]
-   emoji_size:           EmojiSize,
-   #[option(
-      key = "useHyperLinks",
-      title = "Hide links behind the name",
-      about = "People see a short name to click instead of the whole link",
-      usual = true
-   )]
-   use_hyper_links:      bool,
-   #[option(
-      key = "hyperLinkText",
-      title = "Link text",
-      about = "The text people click. {{NAME}} stands for the name of the emoji or sticker",
-      usual = "{{NAME}}"
-   )]
-   hyper_link_text:      String,
-   #[option(
-      key = "onlyPicture",
-      title = "Show only the picture",
-      about = "People without Fake Nitro see just the picture, without the name next to it. Only for links hidden behind the name",
-      usual = false
-   )]
-   only_picture:         bool,
-   #[option(key = "stickerSize", title = "Sticker size", usual = StickerSize::Px160)]
-   sticker_size:         StickerSize,
-   #[option(
-      key = "renderFakeEmojis",
-      title = "Render fake emojis",
-      about = "When someone sends an emoji as a link, you see the emoji",
-      usual = true
-   )]
-   render_fake_emojis:   bool,
-   #[option(
-      key = "renderFakeStickers",
-      title = "Render fake stickers",
-      about = "When someone sends a sticker as a link, you see the sticker",
-      usual = true
-   )]
-   render_fake_stickers: bool,
-   #[option(
-      key = "renderFakeGifs",
-      title = "Render fake GIFs",
-      about = "GIFs hidden behind a short link look like normal GIFs, without the text around them",
-      usual = true
-   )]
-   render_fake_gifs:     bool,
-   #[option(
-      key = "renderOwnMessages",
-      title = "Include your own messages",
-      about = "Your own links look like emojis, stickers and GIFs to you too, not only the ones from others",
-      usual = true
-   )]
-   render_own_messages:  bool,
-   #[option(
-      key = "renderFakeProfiles",
-      title = "Show profile extras",
-      about = "Show the colors, effects, frames, avatar decorations, nameplates and name styles that people hid in their bio or pronouns",
-      usual = true
-   )]
-   profile_extras:       bool,
-   #[option(
-      key = "showPictures",
-      title = "Show custom avatars and banners",
-      about = "Also show the avatars and banners people hid in their bio. They load from Imgur, which sees your IP address",
-      usual = false
-   )]
-   pictures:             bool,
-   #[option(
-      key = "openProfileExtras",
-      title = "Choose your profile extras",
-      about = "Pick colors, a name style, a decoration, a nameplate, an effect, a frame, an avatar and a banner, and save them in your bio"
-   )]
-   #[expect(dead_code, reason = "a button holds no value")]
-   open_extras:          (),
-   #[option(
-      key = "forceFake",
-      title = "Always spoof emojis",
-      about = "If you have Nitro, still send emojis from other servers and animated ones as links, for places that block them",
-      usual = false
-   )]
-   force_fake:           bool,
+   sharpen as "sharpenStreams" = one_of Sharpen {
+      *Off "Off",
+      AnyCard as "any" "On, any graphics card",
+      Nvidia "On, NVIDIA RTX",
+   },
+      "Sharpen other people's streams",
+      "Makes a stream sharper when you watch it bigger than it was sent. Only you see it. NVIDIA RTX needs RTX Video Enhancement turned on in the NVIDIA app";
+
+   choose_camera as "chooseCameraBackground" = button,
+      "Choose your camera background",
+      "Choose a picture here. Then open Discord's Voice & Video settings and pick any video background without a play symbol, your picture shows up instead. It stays on this PC, people in the call see it in your video";
+
+   remove_camera as "removeCameraBackground" = button,
+      "Remove your camera background",
+      "Deletes the picture, Discord's own backgrounds look normal again";
+
+   appearance as "enableAppearanceBypass" = switch(on),
+      "Themes and app icons from Nitro",
+      "Use Discord's color themes and app icons. You find both in Settings under Appearance, and only this device shows them";
+
+   send_as = one_of SendAs {
+      *Link "Link",
+      File "Image file",
+   },
+      "Send emojis and stickers as",
+      "An image file also works where links show no picture, but sending takes a moment longer";
+
+   emoji_size = one_of EmojiSize {
+      *Px48 as "48" "48",
+      Px32 as "32" "32",
+      Px64 as "64" "64",
+      Px96 as "96" "96",
+      Px128 as "128" "128",
+      Px160 as "160" "160",
+   },
+      "Emoji size";
+
+   use_hyper_links = switch(on),
+      "Put the link behind the name",
+      "People see a short name to click instead of the whole link";
+
+   hyper_link_text = line("{{NAME}}"),
+      "Link text",
+      "The text people click. {{NAME}} stands for the name of the emoji or sticker";
+
+   only_picture = switch(off),
+      "Show only the picture",
+      "People without Fake Nitro see just the picture, without the name next to it. Only for links hidden behind the name";
+
+   sticker_size = one_of StickerSize {
+      *Px160 as "160" "160",
+      Px80 as "80" "80",
+      Px320 as "320" "320",
+      Px512 as "512" "512",
+   },
+      "Sticker size";
+
+   render_fake_emojis = switch(on),
+      "Show fake emojis as emojis",
+      "When someone sends an emoji as a link, you see the emoji";
+
+   render_fake_stickers = switch(on),
+      "Show fake stickers as stickers",
+      "When someone sends a sticker as a link, you see the sticker";
+
+   render_fake_gifs = switch(on),
+      "Show fake GIFs as GIFs",
+      "GIFs hidden behind a short link look like normal GIFs, without the text around them";
+
+   render_own_messages = switch(on),
+      "Do it for your own messages too",
+      "Your own links look like emojis, stickers and GIFs to you too, not only the ones from others";
+
+   profile_extras as "renderFakeProfiles" = switch(on),
+      "Show profile extras",
+      "Show the colors, effects, frames, avatar decorations, nameplates and name styles that people hid in their bio or pronouns";
+
+   pictures as "showPictures" = switch(off),
+      "Show custom avatars and banners",
+      "Also show the avatars and banners people hid in their bio. They load from Imgur, which sees your IP address";
+
+   open_extras as "openProfileExtras" = button,
+      "Choose your profile extras",
+      "Pick colors, a name style, a decoration, a nameplate, an effect, a frame, an avatar and a banner, and save them in your bio";
+
+   force_fake = switch(off),
+      "Fake each emoji, even if you could send it",
+      "If you have Nitro, still send emojis from other servers and animated ones as links, for places that block them";
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -366,11 +271,11 @@ struct Live {
    _picks:        [typing::Watch; 2],
 }
 
-thread_local! {
-   static LIVE: RefCell<Option<Live>> = const { RefCell::new(None) };
+velacord_sdk::memory! {
+   LIVE: Option<Live>;
 }
 
-fn patch_user(user: &Tree, options: &Options) {
+fn adjust_user(user: &Tree, options: &Options) {
    account::before_change(user);
    if options.profile_extras && !profile::dress_own(user) {
       account::sync_soon();
@@ -388,9 +293,9 @@ fn keep_theme_here(body: &Tree) -> Verdict {
       return Verdict::Keep;
    };
    if Options::load().appearance
-      && let Err(err) = theme::remember_theme(&settings, &theme::theme_key(account::user()))
+      && let Err(err) = theme::keep_theme(&settings, &theme::key_of_theme(account::user()))
    {
-      app::warn(&format!("reading the sent theme: {err}"));
+      app::warn(&format!("the theme they sent can't be read: {err}"));
    }
    if account::has_full_nitro() {
       return Verdict::Keep;
@@ -407,11 +312,11 @@ fn keep_theme_here(body: &Tree) -> Verdict {
    Verdict::Keep
 }
 
-fn patch_ready(ready: &Tree) {
+fn adjust_ready(ready: &Tree) {
    let options = Options::load();
    let user = ready.at("user");
    if let Some(user) = &user {
-      patch_user(user, &options);
+      adjust_user(user, &options);
    }
    if options.profile_extras {
       profile::dress_start(ready);
@@ -441,41 +346,20 @@ fn given(invocation: &Call, option: &str) -> Option<String> {
 
 fn sound_command() -> Option<Command> {
    let option = |name: &str, description: &str, required| {
-      Field {
-         name: name.to_owned(),
-         about: description.to_owned(),
-         takes: Takes::Text,
-         needed: required,
-         hints: true,
-         ..Default::default()
-      }
+      Field::text(name, description).needed_if(required).hinted()
    };
-   let shape = Form::Fields(vec![
-      option(SOUND_OPTION, "The soundboard sound to send", true),
-      option(SERVER_OPTION, "Take the sound from another server", false),
-   ]);
-   commands::add(
-      Hook::Sound,
-      "sound",
-      "Send a soundboard sound as a file",
-      None,
-      &shape,
-   )
-   .inspect_err(|err| app::note(&format!("no /sound: {err:?}")))
-   .ok()
+   Slash::new("sound", "Send a soundboard sound as a file")
+      .asks([
+         option(SOUND_OPTION, "The soundboard sound to send", true),
+         option(SERVER_OPTION, "Take the sound from another server", false),
+      ])
+      .add(Hook::Sound)
+      .inspect_err(|err| app::note(&format!("no /sound: {err:?}")))
+      .ok()
 }
 
-fn person_row(hook: Hook, label: &str) -> Option<Entry> {
-   let row = Row {
-      face:       Choice {
-         label:  label.to_owned(),
-         icon:   Some(Icon::Named("Eye".to_owned())),
-         danger: false,
-      },
-      order:      0,
-      asks_first: true,
-      children:   Vec::new(),
-   };
+fn row_of_person(hook: Hook, label: &str) -> Option<Entry> {
+   let row = Row::new(label, "Eye").asking();
    velacord_sdk::menus::add(hook, On::Person, &row)
       .inspect_err(|err| app::warn(&format!("no row in the user menu: {}", err.name())))
       .ok()
@@ -574,8 +458,8 @@ impl Plugin for Fakenitro {
          _interceptors: interceptors,
          _sound:        sound_command(),
          _person:       [
-            person_row(Hook::HideExtras, "Hide profile extras"),
-            person_row(Hook::ShowExtras, "Show profile extras"),
+            row_of_person(Hook::HideExtras, "Hide profile extras"),
+            row_of_person(Hook::ShowExtras, "Show profile extras"),
          ],
          _send:         typing::follow(message, Moment::Send)?,
          _picks:        [
@@ -592,8 +476,8 @@ impl Plugin for Fakenitro {
    async fn later(tag: Hook, id: u64) {
       match tag {
          Hook::Reload => library::load().await,
-         Hook::Tier => account::read_tier().await,
-         Hook::Sticker => sending::send_sticker().await,
+         Hook::Tier => account::tier_from().await,
+         Hook::Sticker => sending::post_sticker().await,
          Hook::Outbox => files::send_queued(id).await,
          Hook::Perks => {
             let options = Options::load();
@@ -631,7 +515,7 @@ impl Plugin for Fakenitro {
          return commands::Answer::Nothing;
       };
       if let Err(why) = files::send_sound(channel, sound).await {
-         screen::toast(&format!("Couldn't send the sound: {why}"));
+         screen::toast(&format!("The sound wasn't sent: {why}"));
       }
       commands::Answer::Nothing
    }
@@ -734,7 +618,7 @@ impl Plugin for Fakenitro {
          Hook::GuildCreate => library::joined_server(&event),
          Hook::EmojisUpdate => library::changed_emojis(&event),
          Hook::StickersUpdate => library::changed_stickers(&event),
-         Hook::ChannelCreate => library::new_channel(&event),
+         Hook::ChannelCreate => library::channel_was_made(&event),
          Hook::UserUpdate => account::seen(&event),
          Hook::Ready => {
             if let Some(user) = event.at("user") {
@@ -752,8 +636,8 @@ impl Plugin for Fakenitro {
    fn passes(tag: Hook, payload: &Heard) -> bool {
       let options = Options::load();
       match tag {
-         Hook::Ready => patch_ready(payload),
-         Hook::UserUpdate => patch_user(payload, &options),
+         Hook::Ready => adjust_ready(payload),
+         Hook::UserUpdate => adjust_user(payload, &options),
          Hook::SettingsPush => {
             if options.appearance {
                theme::restore_pushed(payload, account::user());
@@ -784,11 +668,11 @@ impl Plugin for Fakenitro {
    }
 
    fn before_emoji(_tag: Hook, emoji: u64, place: Spot) -> Verdict {
-      sending::emoji_picked(emoji, place).map_or(Verdict::Keep, Verdict::Swap)
+      sending::emoji_was_chosen(emoji, place).map_or(Verdict::Keep, Verdict::Swap)
    }
 
    fn before_sticker(_tag: Hook, sticker: u64, place: Spot) -> Verdict {
-      if sending::sticker_picked(sticker, place) {
+      if sending::sticker_was_chosen(sticker, place) {
          Verdict::Drop
       } else {
          Verdict::Keep
@@ -846,14 +730,15 @@ impl Plugin for Fakenitro {
 
 #[cfg(test)]
 mod tests {
+   use velacord_sdk::coding::{
+      base64,
+      from_base64,
+   };
+
    use super::{
       Hook,
       PLAIN_HOOKS,
-      theme::{
-         from_base64,
-         to_base64,
-         without_theme,
-      },
+      theme::without_theme,
    };
 
    const VERSIONS: [u8; 4] = [10, 2, 24, 12];
@@ -864,7 +749,7 @@ mod tests {
       proto.extend([106, u8::try_from(appearance.len()).unwrap()]);
       proto.extend_from_slice(appearance);
       proto.extend(LOCALE);
-      to_base64(&proto)
+      base64(&proto)
    }
 
    #[test]
@@ -883,7 +768,7 @@ mod tests {
    #[test]
    fn settings_without_a_theme_go_out_as_they_are() {
       assert_eq!(without_theme(&settings(&[8, 1])), Ok(None));
-      assert_eq!(without_theme(&to_base64(&VERSIONS)), Ok(None));
+      assert_eq!(without_theme(&base64(&VERSIONS)), Ok(None));
    }
 
    #[test]
@@ -900,7 +785,7 @@ mod tests {
    #[test]
    fn broken_settings_are_reported() {
       assert!(without_theme("***").is_err());
-      assert!(without_theme(&to_base64(&[106, 9, 8])).is_err());
+      assert!(without_theme(&base64(&[106, 9, 8])).is_err());
    }
 
    #[test]
@@ -909,7 +794,7 @@ mod tests {
          let bytes = (0..length)
             .map(|byte| byte.wrapping_mul(37))
             .collect::<Vec<_>>();
-         assert_eq!(from_base64(&to_base64(&bytes)), Some(bytes));
+         assert_eq!(from_base64(&base64(&bytes)), Some(bytes));
       }
    }
 }

@@ -1,40 +1,36 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-      VecDeque,
-   },
+use std::collections::{
+   HashMap,
+   HashSet,
+   VecDeque,
 };
 
 use velacord_sdk::{
+   Hold,
    Tree,
    Trouble,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   marks,
    marks::{
-      self,
       Drawing,
       Marker,
-      Piece,
       Place,
    },
    past,
    rest,
 };
 
-const MAX_LINKS: usize = 3;
+const LINKS_AT_MOST: usize = 3;
 const MAX_HOSTS: usize = 2000;
 const MAX_LINKED: usize = 2000;
 const MAX_CHARS: usize = 300;
 const MAX_LINES: usize = 4;
-const RETRY_MS: u64 = 15_000;
+const NEXT_TRY: u64 = 15_000;
 const HOSTS: [&str; 6] = [
    "discord.com",
    "discordapp.com",
@@ -113,10 +109,9 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
-   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+velacord_sdk::memory! {
+   STATE: State;
+   DECORATOR: Option<Marker>;
 }
 
 fn snowflake(text: &str) -> Option<u64> {
@@ -176,14 +171,14 @@ fn find_links(content: &str, own: u64) -> Vec<Link> {
       if message != own && seen.insert(message) {
          links.push(link);
       }
-      if links.len() >= MAX_LINKS {
+      if links.len() >= LINKS_AT_MOST {
          break;
       }
    }
    links
 }
 
-fn author_name(author: Option<Tree>) -> String {
+fn name_of_author(author: Option<Tree>) -> String {
    author
       .and_then(|author| {
          author
@@ -239,7 +234,7 @@ fn preview_from(json: &Tree) -> Preview {
       }
    }
    Preview {
-      author: author_name(json.at("author")),
+      author: name_of_author(json.at("author")),
       text,
    }
 }
@@ -335,7 +330,7 @@ async fn resolve(id: u64) {
             Linked::Found(preview)
          },
          Fetched::Missing => Linked::Missing,
-         Fetched::Retry => Linked::RetryAt(app::clock() + RETRY_MS),
+         Fetched::Retry => Linked::RetryAt(app::clock() + NEXT_TRY),
       };
       STATE.with_borrow_mut(|state| state.remember_linked(link.message, outcome));
    }
@@ -368,11 +363,9 @@ impl Plugin for MessageLinkEmbeds {
       STATE.with_borrow_mut(|state| state.markup = markup);
       DECORATOR.set(Some(decorator));
       let all = || Only::ALL;
-      let hooks = [Event::MessageCreate.name(), Event::MessageUpdate.name()]
-         .into_iter()
-         .filter_map(|event| events::listen(Hook::Changed, event, all()).ok())
-         .collect();
-      HOOKS.set(hooks);
+      for event in [Event::MessageCreate.name(), Event::MessageUpdate.name()] {
+         events::listen(Hook::Changed, event, all()).offer("the entry stays away");
+      }
       Ok(())
    }
 
@@ -401,14 +394,7 @@ impl Plugin for MessageLinkEmbeds {
       if lines.is_empty() {
          return None;
       }
-      Some(Drawing {
-         pieces: vec![Piece {
-            text:    lines.join("\n"),
-            color:   None,
-            symbols: Vec::new(),
-         }],
-         wash:   None,
-      })
+      Some(Drawing::words(lines.join("\n"), None))
    }
 
    async fn later(_tag: Hook, id: u64) {

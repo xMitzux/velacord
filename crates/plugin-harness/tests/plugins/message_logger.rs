@@ -75,7 +75,7 @@ fn files() -> PathBuf {
 fn time_now() -> u64 {
    let since = SystemTime::now()
       .duration_since(SystemTime::UNIX_EPOCH)
-      .expect("the clock is right");
+      .expect("this computer has the right time");
    u64::try_from(since.as_millis()).expect("the time fits")
 }
 
@@ -83,7 +83,7 @@ struct Lab(Session);
 
 fn lab(test: &str, settings: &Value, history: Option<&str>, body: impl FnOnce(&Lab)) {
    if env::var(CHILD).as_deref() != Ok(test) {
-      let ran = Command::new(env::current_exe().expect("the test binary has a path"))
+      let ran = Command::new(env::current_exe().expect("this test program knows where it is"))
          .args([
             &format!("message_logger::{test}"),
             "--exact",
@@ -92,7 +92,7 @@ fn lab(test: &str, settings: &Value, history: Option<&str>, body: impl FnOnce(&L
          ])
          .env(CHILD, test)
          .output()
-         .expect("the test binary starts");
+         .expect("this test program can start");
       assert!(
          ran.status.success(),
          "{}",
@@ -119,16 +119,16 @@ impl Lab {
    fn event(&self, name: &str, data: &Value) -> Option<Value> {
       while self.0.taken().is_some() {}
       let frame = format!(r#"{{"t":{name:?},"d":{data}}}"#);
-      self.0.receive(&frame).expect("the plugin settles");
+      self.0.receive(&frame).expect("the plugin comes to rest");
       self
          .0
          .taken()
-         .map(|taken| serde_json::from_str(&taken).expect("an event is JSON"))
+         .map(|taken| serde_json::from_str(&taken).expect("events are written as JSON"))
    }
 
    fn drawn(&self, spot: Decoration, id: u64) -> String {
       drop(phoenix_runtime::wasm_decorate(spot, id));
-      self.0.wait().expect("the plugin settles");
+      self.0.wait().expect("the plugin comes to rest");
       phoenix_runtime::wasm_decorate(spot, id)
          .iter()
          .flat_map(|rendered| &rendered.pieces)
@@ -143,10 +143,10 @@ impl Lab {
 
    fn answer(&self, method: &str, path: &str, status: i32, body: &Value) -> (i32, Value) {
       let url = format!("https://discord.com/api/v9{path}");
-      let watched = discord::watch_response(method, &url).expect("the plugin listens");
+      let watched = discord::expect_response(method, &url).expect("the plugin listens");
       let (status, body) =
-         discord::run_response_hooks(watched, status, body.to_string().into_bytes());
-      self.0.wait().expect("the plugin settles");
+         discord::tell_response_watchers(watched, status, body.to_string().into_bytes());
+      self.0.wait().expect("the plugin comes to rest");
       (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
    }
 
@@ -172,7 +172,7 @@ impl Lab {
 
    fn set(&self, key: &str, value: phoenix_runtime::Chosen) {
       phoenix_runtime::set_setting(NAME, key, value);
-      self.0.wait().expect("the plugin settles");
+      self.0.wait().expect("the plugin comes to rest");
    }
 }
 
@@ -269,7 +269,7 @@ fn an_old_saved_list_loads_completely() {
          assert_eq!(lab.page("?limit=50", &[]), [1_454_109_000_000_000_001]);
 
          let before = serde_json::from_str::<Vec<Value>>(&format!("[{}]", old_list()))
-            .expect("the list is JSON");
+            .expect("this list is written as JSON");
          lab.event("MESSAGE_CREATE", &message(2_000, "new"));
          assert_eq!(lab.event("MESSAGE_DELETE", &deletion(2_000)), None);
          let after = lab.saved();
@@ -363,7 +363,7 @@ fn a_removed_file_is_noted_once_and_stays() {
          for _ in 0..3 {
             let shown = lab
                .event("MESSAGE_UPDATE", &message(50, "look"))
-               .expect("the edit goes on");
+               .expect("editing keeps going");
             assert_eq!(shown["attachments"], json!([file]));
          }
          let marks = lab.marks(50);
@@ -377,7 +377,7 @@ fn a_removed_file_is_noted_once_and_stays() {
          lab.0.turn(true).expect("the plugin starts");
          let shown = lab
             .event("MESSAGE_UPDATE", &message(50, "look"))
-            .expect("the edit goes on");
+            .expect("editing keeps going");
          assert_eq!(shown["attachments"], json!([file]));
          assert_eq!(lab.marks(50), marks);
       },
@@ -529,7 +529,7 @@ fn a_deleted_message_is_put_back_whatever_comes_first() {
             );
             let came_back = (0..40).any(|_| {
                thread::sleep(Duration::from_millis(50));
-               lab.0.receive(&frame).expect("the plugin settles");
+               lab.0.receive(&frame).expect("the plugin comes to rest");
                std::iter::from_fn(|| lab.0.taken())
                   .any(|event| event.contains("\"mine\"") && event.contains(&format!("\"{id}\"")))
             });

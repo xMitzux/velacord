@@ -42,12 +42,12 @@ use phoenix_runtime::{
    traffic,
 };
 use phoenix_sigs::locate::http::{
-   ERROR_AT,
    ERROR_KIND,
+   ERROR_PLACE,
 };
 
 use super::{
-   DropReplyFn,
+   DropReplyCall,
    Failure,
    Outgoing,
    STOPPED,
@@ -80,7 +80,7 @@ const SEATS: usize = 64;
 const GRACE: Duration = Duration::from_secs(5);
 const LONGEST_ERROR: usize = 1 << 20;
 const KINDS: u8 = 64;
-const FAILED: &str = "Discord's transport failed the request";
+const FAILED: &str = "Discord couldn't send it";
 
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
@@ -117,7 +117,7 @@ impl Reply {
 }
 
 pub fn fly(outgoing: Outgoing) -> Answer {
-   let seat = Seat::take().ok_or("too many plugin requests are already waiting on Discord")?;
+   let seat = Seat::take().ok_or("plugins already have too many requests open")?;
    let worker = worker()?;
    let (reply, answer) = mpsc::sync_channel(1);
    locked(&JOBS).push(Job {
@@ -136,7 +136,7 @@ pub fn fly(outgoing: Outgoing) -> Answer {
 }
 
 fn gone() -> Failure {
-   "the request thread is gone".into()
+   "its thread has ended".into()
 }
 
 fn worker() -> Result<&'static Thread, Failure> {
@@ -170,8 +170,8 @@ fn work() {
       Ok(transport)
    });
    match &transport {
-      Ok(_) => log::info!("discord desktop: plugin requests run on Discord's runtime"),
-      Err(why) => log::error!("discord desktop: plugin requests can't run: {why}"),
+      Ok(_) => log::info!("requests: plugins share Discord's runtime"),
+      Err(why) => log::error!("requests: plugins can't send any: {why}"),
    }
    let waker = Waker::from(Arc::new(Unpark(thread::current())));
    let mut flights = Vec::<Flight>::new();
@@ -201,7 +201,7 @@ fn work() {
 
 struct Held {
    reply: Box<Streamed>,
-   end:   DropReplyFn,
+   end:   DropReplyCall,
 }
 
 impl Drop for Held {
@@ -252,7 +252,7 @@ impl Flight {
       } = outgoing;
       let logged = traffic::start(METHODS[usize::from(method)], &path, &headers, &body);
       if let Some(logged) = logged {
-         traffic::sent_for_plugin(logged);
+         traffic::note_sent_by_plugin(logged);
       }
       let place = request.as_mut_ptr().cast();
       let future = unsafe { SEND.function()(ptr::with_exposed_provenance(client.data()), place) };
@@ -270,19 +270,16 @@ impl Flight {
    }
 
    fn lands(&mut self, transport: &Transport, waker: &Waker) -> bool {
-      let answer = if self.left().is_zero() {
-         Some(Err(Failure::Timeout))
-      } else {
-         self.poll(transport, waker)
-      };
-      let Some(answer) = answer else {
+      let too_late = self.left().is_zero().then_some(Err(Failure::Timeout));
+      let Some(answer) = too_late.or_else(|| self.poll(transport, waker)) else {
          return false;
       };
       if let Some(logged) = self.logged {
-         let answered = answer.as_ref().ok();
-         let (status, body) =
-            answered.map_or((0, &[][..]), |answer| (answer.status, &answer.body[..]));
-         traffic::finish(logged, status, body, self.since.elapsed());
+         let took = self.since.elapsed();
+         match &answer {
+            Ok(answer) => traffic::finish(logged, answer.status, &answer.body, took),
+            Err(_) => traffic::finish(logged, 0, &[], took),
+         }
       }
       self.reply.give(answer);
       true
@@ -299,7 +296,7 @@ impl Flight {
                   Streamed::WAITING => return None,
                   Streamed::FAILED => {
                      let error = ptr::from_ref(&*reply).cast::<u8>();
-                     return Some(Err(unsafe { failure(error.add(ERROR_AT)) }));
+                     return Some(Err(unsafe { failure(error.add(ERROR_PLACE)) }));
                   },
                   _ => {},
                }
@@ -313,7 +310,7 @@ impl Flight {
                   end: transport.drop_reply,
                };
                let Some(stream) = stream else {
-                  return Some(Err("the response's body isn't a stream".into()));
+                  return Some(Err("the answer has no stream for a body".into()));
                };
                self.stage = Stage::Reading {
                   _reply: held,
@@ -333,7 +330,7 @@ impl Flight {
                match unsafe { read_next(*stream, cx, body) } {
                   Next::Waiting => return None,
                   Next::Chunk if body.len() > LIMIT => {
-                     return Some(Err(format!("larger than {LIMIT} bytes").into()));
+                     return Some(Err(format!("more than {LIMIT} bytes").into()));
                   },
                   Next::Chunk => {},
                   Next::End => {
@@ -354,18 +351,18 @@ impl Flight {
 }
 
 unsafe fn failure(error: *const u8) -> Failure {
-   match unsafe { take_error(error) } {
+   match unsafe { claim_failure(error) } {
       Ok(said) if said.is_empty() => FAILED.into(),
       Ok(said) => format!("{FAILED}: {said}").into(),
       Err(why) => {
-         log::error!("discord desktop: plugin requests stop: {why}");
+         log::error!("requests: plugins can't send more: {why}");
          STOPPED.get_or_init(|| why);
          FAILED.into()
       },
    }
 }
 
-unsafe fn take_error(error: *const u8) -> Result<String, String> {
+unsafe fn claim_failure(error: *const u8) -> Result<String, String> {
    let (text, kind) = unsafe {
       (
          error.cast::<VecParts>().read_unaligned(),
@@ -375,12 +372,11 @@ unsafe fn take_error(error: *const u8) -> Result<String, String> {
    let VecParts { cap, ptr, len } = text;
    if cap > LONGEST_ERROR || len > cap || (cap > 0 && ptr.is_null()) || kind >= KINDS {
       return Err(format!(
-         "an error of its transport doesn't read as a message (capacity {cap}, length {len}, kind \
-          {kind})"
+         "a transport error can't be read (capacity {cap}, length {len}, kind {kind})"
       ));
    }
    let said = str::from_utf8(unsafe { text.read() })
-      .map_err(|_| "an error of its transport holds a message that isn't UTF-8".to_owned())?
+      .map_err(|_| "a transport error holds bytes that aren't text".to_owned())?
       .to_owned();
    unsafe { memory::free(ptr, cap, 1) };
    Ok(said)
@@ -526,7 +522,7 @@ pub mod tests {
    fn a_body_that_is_no_stream_is_refused() {
       let (mut flight, answer) = flight(vec![Streamed::without_stream()]);
       assert!(flight.lands(&transport(), Waker::noop()));
-      assert_eq!(said(&answer), "the response's body isn't a stream");
+      assert_eq!(said(&answer), "the answer has no stream for a body");
       assert_eq!(ENDED.get(), 1);
    }
 
@@ -542,7 +538,7 @@ pub mod tests {
    fn errors_read_as_discord_lays_them_out() {
       let text = "connection reset";
       let at = text.as_ptr().expose_provenance();
-      let taken = |words: [usize; 4]| unsafe { take_error(words.as_ptr().cast()) };
+      let taken = |words: [usize; 4]| unsafe { claim_failure(words.as_ptr().cast()) };
       assert_eq!(taken([text.len(), at, text.len(), 3]).as_deref(), Ok(text));
       assert_eq!(taken([0, 1, 0, 0]).as_deref(), Ok(""));
       for words in [
@@ -551,15 +547,11 @@ pub mod tests {
          [4, 0, 1, 0],
          [4, at, 1, usize::from(KINDS)],
       ] {
-         assert!(
-            taken(words)
-               .unwrap_err()
-               .contains("doesn't read as a message")
-         );
+         assert!(taken(words).unwrap_err().contains("can't be read"));
       }
       let odd = [0xFF_u8, 0xFE];
       let words = [2, odd.as_ptr().expose_provenance(), 2, 0];
-      assert!(taken(words).unwrap_err().contains("isn't UTF-8"));
+      assert!(taken(words).unwrap_err().contains("aren't text"));
    }
 
    #[test]

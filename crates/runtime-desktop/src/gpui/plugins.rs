@@ -11,7 +11,7 @@ use std::{
 };
 
 use phoenix_runtime::{
-   PluginInfo,
+   PluginFacts,
    display::display_name,
    repos::{
       self,
@@ -25,7 +25,7 @@ use phoenix_runtime::{
 
 use super::{
    actions::{
-      OnClick,
+      CalledOnClick,
       click,
       click_apart,
    },
@@ -40,20 +40,19 @@ use super::{
    },
    commands,
    hosted,
-   page::search_bar,
+   page::field_above,
+   page_of_plugin,
    people,
-   plugin_page,
    raw::{
-      RawDiv,
-      W_FULL,
+      BareBox,
+      FULL_WIDTH,
       gpui_px,
       share_done,
    },
    seen,
    style::{
-      ALIGN_START,
-      ALIGN_STRETCH,
-      JUSTIFY_BETWEEN,
+      STARTING_ITEMS,
+      STRETCHED_ITEMS,
    },
    view,
    words,
@@ -61,7 +60,7 @@ use super::{
 use crate::{
    modal::{
       self,
-      PageField,
+      FieldOnPage,
    },
    switches::locked,
 };
@@ -88,7 +87,7 @@ const BROKEN: Hsla = [0.0, 0.85, 0.68, 1.0];
 const FRESH: Hsla = [0.0, 0.84, 0.62, 1.0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PluginFilter {
+pub(super) enum ShownPlugins {
    All,
    Enabled,
    Disabled,
@@ -97,7 +96,7 @@ pub(super) enum PluginFilter {
    Yours,
 }
 
-impl PluginFilter {
+impl ShownPlugins {
    const ALL: [Self; 6] = [
       Self::All,
       Self::Enabled,
@@ -122,7 +121,7 @@ impl PluginFilter {
       !matches!(self, Self::Unavailable | Self::New)
    }
 
-   const fn keeps(self, plugin: &PluginInfo, facts: &Facts) -> bool {
+   const fn keeps(self, plugin: &PluginFacts, facts: &Facts) -> bool {
       match self {
          Self::All => true,
          Self::Enabled => plugin.state.is_on(),
@@ -167,12 +166,12 @@ pub(super) struct Context {
 }
 
 impl Context {
-   pub(super) fn gather(all: &[PluginInfo]) -> Self {
+   pub(super) fn gather(all: &[PluginFacts]) -> Self {
       let listed = match update::catalog() {
          Catalog::Loaded(listed) => listed,
          Catalog::Loading | Catalog::Failed(_) => Vec::new(),
          Catalog::Unasked => {
-            update::fetch_catalog();
+            update::bring_catalog();
             Vec::new()
          },
       };
@@ -181,15 +180,15 @@ impl Context {
          new:      seen::new_plugins(all),
          official: official.map(|item| item.name).collect(),
          sources:  repos::sources(),
-         restart:  phoenix_runtime::restart_pending(),
+         restart:  phoenix_runtime::awaiting_restart(),
       }
    }
 
-   pub(super) const fn restart_pending(&self) -> usize {
+   pub(super) const fn awaiting_restart(&self) -> usize {
       self.restart.len()
    }
 
-   pub(super) fn facts(&self, plugin: &PluginInfo) -> Facts {
+   pub(super) fn facts(&self, plugin: &PluginFacts) -> Facts {
       let name = &plugin.name;
       let known = self.official.contains(name) || ships_with_velacord(name);
       let official = known && !self.sources.contains_key(name);
@@ -202,9 +201,9 @@ impl Context {
    }
 }
 
-fn problem(plugin: &PluginInfo) -> Option<String> {
+fn problem(plugin: &PluginFacts) -> Option<String> {
    if !plugin.state.supported() {
-      return Some("Not available on this platform".to_owned());
+      return Some("Doesn't run on this system".to_owned());
    }
    let missing = if plugin.state.is_on() {
       crate::holds::missing(&plugin.name)
@@ -271,28 +270,28 @@ fn show_more() {
    modal::force_redraw();
 }
 
-pub(super) fn more_button(ui: &Ui, left: usize) -> Option<RawDiv> {
+pub(super) fn more_button(ui: &Ui, left: usize) -> Option<BareBox> {
    if left == 0 {
       return None;
    }
-   let row = ui.row(0.0).styled(|s| s.wide(W_FULL));
+   let row = ui.row(0.0).styled(|s| s.wide(FULL_WIDTH));
    let label = format!("Show {} more ({left} left)", left.min(PER_STEP));
    let more = Button::small("velacord-show-more", &label, click(show_more));
    Some(ui.buttons(row, [more]))
 }
 
 struct Shown<'a> {
-   plugin: &'a PluginInfo,
+   plugin: &'a PluginFacts,
    facts:  Facts,
 }
 
 pub(super) fn draw(
    ui: &Ui,
-   root: RawDiv,
-   all: &[PluginInfo],
-   search: Option<PageField>,
+   root: BareBox,
+   all: &[PluginFacts],
+   search: Option<FieldOnPage>,
    context: &Context,
-) -> RawDiv {
+) -> BareBox {
    let mut plugins: Vec<Shown> = all
       .iter()
       .map(|plugin| {
@@ -303,7 +302,7 @@ pub(super) fn draw(
       })
       .collect();
    let filter = view::now().filter;
-   let (bar, query) = search_bar(ui, search);
+   let (bar, query) = field_above(ui, search);
    let bar = bar.with(filters(ui, filter, &plugins)).with(tools(ui));
    let root = root.with(bar);
 
@@ -317,6 +316,7 @@ pub(super) fn draw(
       filter.keeps(plugin, facts)
          && (search.finds_plugin(&plugin.name, header.description.as_deref()) || by_author())
    });
+   plugins.sort_by_key(|shown| !search.finds_plugin(&shown.plugin.name, None));
    let most = shown_of(format!("plugins|{}|{}", filter.label(), search.words()));
    let more = more_button(ui, plugins.len().saturating_sub(most));
    let (yours, ours): (Vec<_>, Vec<_>) = plugins.iter().partition(|shown| shown.facts.yours);
@@ -327,11 +327,11 @@ pub(super) fn draw(
          .map(|shown| card(ui, shown))
          .collect()
    };
-   let your_cards: Vec<RawDiv> = cards(&yours, most);
-   let our_cards: Vec<RawDiv> = cards(&ours, most - your_cards.len());
+   let your_cards: Vec<BareBox> = cards(&yours, most);
+   let our_cards: Vec<BareBox> = cards(&ours, most - your_cards.len());
 
    let searching = !search.words().is_empty();
-   if filter == PluginFilter::Yours {
+   if filter == ShownPlugins::Yours {
       if yours.is_empty() && !searching {
          return root.with(nothing_of_yours(ui));
       }
@@ -362,10 +362,10 @@ pub(super) fn draw(
 }
 
 fn offered(
-   current: PluginFilter,
+   current: ShownPlugins,
    plugins: &[Shown],
-) -> impl Iterator<Item = (PluginFilter, usize)> {
-   let counted = PluginFilter::ALL.map(|filter| {
+) -> impl Iterator<Item = (ShownPlugins, usize)> {
+   let counted = ShownPlugins::ALL.map(|filter| {
       let kept = plugins
          .iter()
          .filter(|shown| filter.keeps(shown.plugin, &shown.facts));
@@ -376,8 +376,8 @@ fn offered(
       .filter(move |&(filter, count)| count > 0 || filter == current || filter.stays_when_empty())
 }
 
-fn filters(ui: &Ui, current: PluginFilter, plugins: &[Shown]) -> RawDiv {
-   let filters: Vec<(PluginFilter, String)> = offered(current, plugins)
+fn filters(ui: &Ui, current: ShownPlugins, plugins: &[Shown]) -> BareBox {
+   let filters: Vec<(ShownPlugins, String)> = offered(current, plugins)
       .map(|(filter, count)| {
          let label = format!("{} {count}", filter.label());
          (filter, label.replace(' ', "\u{a0}"))
@@ -385,7 +385,7 @@ fn filters(ui: &Ui, current: PluginFilter, plugins: &[Shown]) -> RawDiv {
       .collect();
    let pick = |filter| click(move || view::select_filter(filter));
    let row = ui.wrapping_row(8.0);
-   if hosted::has_segmented() {
+   if hosted::can_draw_segments() {
       let choice = Choice {
          id:      "velacord-plugin-filters",
          options: filters
@@ -397,7 +397,7 @@ fn filters(ui: &Ui, current: PluginFilter, plugins: &[Shown]) -> RawDiv {
       };
       if let Some(mut control) = ui.segments(&choice) {
          let mut row = row;
-         super::push_any(&mut row, &mut control);
+         super::append_any(&mut row, &mut control);
          return row;
       }
    }
@@ -411,21 +411,21 @@ fn filters(ui: &Ui, current: PluginFilter, plugins: &[Shown]) -> RawDiv {
 fn install_buttons(ids: [&str; 3]) -> [Button<'_>; 3] {
    let [link, file, folder] = ids;
    [
-      Button::small(link, "Install from link", click(modal::open_install_url)).primary(),
+      Button::small(link, "Add from a link", click(modal::ask_where_from)).primary(),
       Button::small(
          file,
-         "Install from file",
+         "Add from a file",
          click_apart(commands::install_from_file),
       ),
       Button::small(
          folder,
-         "Open plugins folder",
+         "Show the plugins folder",
          click_apart(commands::open_plugins_folder),
       ),
    ]
 }
 
-fn tools(ui: &Ui) -> RawDiv {
+fn tools(ui: &Ui) -> BareBox {
    let turn_all = |on| click(move || commands::turn_all_plugins(on));
    let [link, file, folder] = install_buttons([
       "velacord-toolbar-install-url",
@@ -452,7 +452,7 @@ fn tools(ui: &Ui) -> RawDiv {
       })
 }
 
-fn nothing_of_yours(ui: &Ui) -> RawDiv {
+fn nothing_of_yours(ui: &Ui) -> BareBox {
    const ABOUT: [&str; 2] = [
       "Anyone can write a Velacord plugin. Install one from a link or a file, or drop it into \
        your plugins folder.",
@@ -486,7 +486,7 @@ fn given(text: Option<&String>) -> Option<&str> {
    text.map(String::as_str).filter(|text| !text.is_empty())
 }
 
-fn card(ui: &Ui, Shown { plugin, facts }: &Shown) -> RawDiv {
+fn card(ui: &Ui, Shown { plugin, facts }: &Shown) -> BareBox {
    let header = &plugin.header;
    let new = facts.new.then(|| ui.chip("New", FRESH, 0.16));
    let title = ui
@@ -498,7 +498,7 @@ fn card(ui: &Ui, Shown { plugin, facts }: &Shown) -> RawDiv {
       Some(version) => format!("v{version} · {author}"),
       None => author,
    };
-   let about = given(header.description.as_ref()).unwrap_or("No description yet.");
+   let about = given(header.description.as_ref()).unwrap_or("Nothing written about it yet.");
    let mut text = ui
       .stack(6.0)
       .with(title)
@@ -510,7 +510,7 @@ fn card(ui: &Ui, Shown { plugin, facts }: &Shown) -> RawDiv {
    }
 
    let name = plugin.name.clone();
-   let open: OnClick = Arc::new(move |at| plugin_page::open(&name, at));
+   let open: CalledOnClick = Arc::new(move |at| page_of_plugin::open(&name, at));
    let (icon, otherwise) = if plugin.settings.is_empty() {
       INFO
    } else {
@@ -528,19 +528,19 @@ fn card(ui: &Ui, Shown { plugin, facts }: &Shown) -> RawDiv {
    });
    let controls = ui
       .row(8.0)
-      .with_all(ui.icon_button(icon, otherwise, open))
+      .with_all(ui.button_with_icon(icon, otherwise, open))
       .with_all(switch);
    frame(ui, text, controls)
 }
 
-fn badges(ui: &Ui, plugin: &PluginInfo, facts: &Facts) -> Vec<RawDiv> {
+fn badges(ui: &Ui, plugin: &PluginFacts, facts: &Facts) -> Vec<BareBox> {
    let quiet = |text| ui.chip(text, ui.colors.muted, 0.12);
    let state = facts.problem.as_ref().map_or_else(
       || Support::of(&plugin.name, &plugin.header.platform).badge(ui),
       |problem| ui.chip(problem, BROKEN, 0.14),
    );
    let restart = if facts.restart {
-      ui.chip("Restart to apply", ui.colors.accent, 0.16)
+      ui.chip("Needs a restart", ui.colors.accent, 0.16)
    } else {
       let needed = plugin.header.restart;
       needed.then(|| quiet("Needs a restart")).flatten()
@@ -560,7 +560,13 @@ fn author_line(author: Option<&str>) -> String {
    format!("By {}", author.unwrap_or_default().trim())
 }
 
-pub(super) fn grid(ui: &Ui, title: &str, total: usize, cards: Vec<RawDiv>, empty: &str) -> RawDiv {
+pub(super) fn grid(
+   ui: &Ui,
+   title: &str,
+   total: usize,
+   cards: Vec<BareBox>,
+   empty: &str,
+) -> BareBox {
    let title = ui.title(&format!("{title} ({total})"), ui.colors.text, 16.0);
    let body = ui.stack(10.0).with_all(title);
    if cards.is_empty() {
@@ -570,7 +576,7 @@ pub(super) fn grid(ui: &Ui, title: &str, total: usize, cards: Vec<RawDiv>, empty
          round: 8.0,
          line:  0.18,
       });
-      return body.with(message.with(ui.kit.text_block("Nothing here", empty)));
+      return body.with(message.with(ui.kit.block_of_text("Nothing here", empty)));
    }
    let free_half = || {
       ui.kit.div().styled(|s| {
@@ -584,27 +590,28 @@ pub(super) fn grid(ui: &Ui, title: &str, total: usize, cards: Vec<RawDiv>, empty
       let right = cards.next().unwrap_or_else(free_half);
       let row = ui
          .row(12.0)
-         .styled(|s| s.set(s.at.flex.align, ALIGN_STRETCH));
+         .styled(|s| s.set(s.at.flex.align, STRETCHED_ITEMS));
       rows = rows.with(row.with(left).with(right));
    }
    body.with(rows)
 }
 
-pub(super) fn frame(ui: &Ui, text: RawDiv, controls: RawDiv) -> RawDiv {
-   let card = ui.kit.flex(ui.kit.div()).styled(|s| {
-      s.lengths(&s.at.flex.gap, gpui_px(12.0));
-      s.set(s.at.flex.align, ALIGN_START);
-      s.set(s.at.flex.justify, JUSTIFY_BETWEEN);
-      s.outline(faded(ui.colors.line, 0.24));
-      s.round(10.0);
-      s.pad(14.0);
-      s.solid_background(faded(ui.colors.text, 0.03));
-      s.wide(share_done(0.5));
+pub(super) fn frame(ui: &Ui, text: BareBox, controls: BareBox) -> BareBox {
+   let look = Card {
+      gap:   12.0,
+      pad:   14.0,
+      round: 10.0,
+      line:  0.24,
+   };
+   let text = text.styled(super::style::Style::shrinks_to_nothing);
+   let controls = controls.styled(|s| s.shrink(0.0));
+   let half = ui.framed(ui.spread_row(look.gap), &look).styled(|s| {
+      s.set(s.at.flex.align, STARTING_ITEMS);
+      s.plain_ground(faded(ui.colors.text, 0.03));
       s.length(s.at.min_size[0], gpui_px(0.0));
+      s.wide(share_done(0.5));
    });
-   card
-      .with(text.styled(super::style::Style::shrinks_to_nothing))
-      .with(controls.styled(|s| s.shrink(0.0)))
+   half.with(text).with(controls)
 }
 
 #[cfg(test)]
@@ -613,7 +620,7 @@ mod tests {
 
    #[test]
    fn a_search_finds_every_word_in_any_order() {
-      let about = Some("Keeps deleted messages and edit history");
+      let about = Some("Keeps a history of what was deleted or edited");
       let finds = |query: &str| Search::new(query.to_owned()).finds("message-logger", about);
       for query in [
          "",
@@ -647,17 +654,30 @@ mod tests {
    }
 
    #[test]
-   fn own_plugins_are_told_from_shipped_ones() {
-      assert!(ships_with_velacord("message-logger"));
-      for name in ["example", "canary", "", "members"] {
-         assert!(!ships_with_velacord(name), "{name}");
-      }
+   fn only_released_plugins_count_as_shipped() {
+      let mut names = Vec::from([
+         "account-stats",
+         "canary",
+         "dearrow",
+         "example",
+         "members",
+         "my",
+         "",
+      ]);
+      names.retain(|name| ships_with_velacord(name));
+      assert_eq!(names, ["account-stats", "dearrow"]);
    }
 
    #[test]
-   fn a_plugin_without_an_author_is_from_the_team() {
-      assert_eq!(author_line(None), "By the Velacord team");
-      assert_eq!(author_line(Some(" Someone ")), "By Someone");
+   fn a_card_names_who_made_the_plugin() {
+      for (author, line) in [
+         (None, "By the Velacord team"),
+         (Some(" "), "By the Velacord team"),
+         (Some("VELACORD"), "By the Velacord team"),
+         (Some("\tAda L. "), "By Ada L."),
+      ] {
+         assert_eq!(author_line(author), line);
+      }
    }
 
    #[test]
@@ -668,8 +688,8 @@ mod tests {
             .collect::<Vec<_>>()
       };
       let usual = [("All", 0), ("On", 0), ("Off", 0), ("Mine", 0)];
-      assert_eq!(labels(PluginFilter::All), usual);
+      assert_eq!(labels(ShownPlugins::All), usual);
       let with_new = [("All", 0), ("On", 0), ("Off", 0), ("New", 0), ("Mine", 0)];
-      assert_eq!(labels(PluginFilter::New), with_new);
+      assert_eq!(labels(ShownPlugins::New), with_new);
    }
 }

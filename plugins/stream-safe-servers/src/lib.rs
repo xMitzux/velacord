@@ -1,29 +1,23 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 use velacord_sdk::{
+   Hold,
    Spot,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
+   lists,
    lists::{
-      self,
       RuleSet,
       Which,
    },
-   screen::{
-      self,
-      Keys,
-      Shown,
-   },
+   screen,
+   screen::Shown,
    view,
 };
 
@@ -33,30 +27,18 @@ enum Hook {
    Shortcut,
 }
 
-#[derive(Clone, velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "servers",
-      title = "Private servers",
-      about = "These servers leave your server list while you stream",
-      usual = "",
-      ids = "servers"
-   )]
-   servers:  String,
-   #[option(
-      key = "auto",
-      title = "Hide them while you stream",
-      about = "Turn off to hide them only with the shortcut",
-      usual = true
-   )]
-   auto:     bool,
-   #[option(
-      key = "shortcut",
-      title = "Hide or show with Ctrl+Alt+H",
-      about = "While Discord is focused",
-      usual = true
-   )]
-   shortcut: bool,
+velacord_sdk::options! {
+   servers = servers,
+      "Private servers",
+      "These servers leave your server list while you stream";
+
+   auto = switch(on),
+      "Hide them while you stream",
+      "Turn off to hide them only with the shortcut";
+
+   shortcut = switch(on),
+      "Hide or show with Ctrl+Alt+H",
+      "While you're in Discord";
 }
 
 #[derive(Default)]
@@ -68,8 +50,6 @@ struct State {
    shown_anyway: bool,
    published:    Vec<u64>,
    rules:        Option<RuleSet>,
-   hooks:        Vec<Listener>,
-   shortcut:     Option<Shown>,
 }
 
 impl State {
@@ -86,8 +66,9 @@ impl State {
    }
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   KEYS: Option<Shown>;
+   STATE: State;
 }
 
 fn ids_in(text: &str) -> BTreeSet<u64> {
@@ -185,26 +166,6 @@ fn toggle_by_hand() {
    });
 }
 
-fn sync_shortcut(on: bool) {
-   if !on {
-      STATE.with_borrow_mut(|state| state.shortcut = None);
-      return;
-   }
-   if STATE.with_borrow(|state| state.shortcut.is_some()) {
-      return;
-   }
-   let shortcut = Keys {
-      key:   "h".to_owned(),
-      ctrl:  true,
-      shift: false,
-      alt:   true,
-   };
-   match screen::shortcut(Hook::Shortcut, &shortcut) {
-      Ok(held) => STATE.with_borrow_mut(|state| state.shortcut = Some(held)),
-      Err(err) => app::note(&format!("stream-safe-servers: no shortcut: {}", err.name())),
-   }
-}
-
 struct StreamSafeServers;
 
 #[velacord_sdk::plugin(
@@ -229,13 +190,12 @@ impl Plugin for StreamSafeServers {
       }
       let rules = lists::rules(Which::Servers).map_err(|err| err.name().to_owned())?;
       let all = Only::ALL;
-      let hook = events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
-         .map_err(|err| format!("voice events are not available: {}", err.name()))?;
+      events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
+         .needed("voice events are not available")?;
       STATE.with_borrow_mut(|state| {
          state.rules = Some(rules);
-         state.hooks = vec![hook];
       });
-      sync_shortcut(options.shortcut);
+      screen::hold_shortcut(&KEYS, options.shortcut, Hook::Shortcut, "Ctrl+Alt+H");
       Ok(())
    }
 
@@ -253,7 +213,9 @@ impl Plugin for StreamSafeServers {
 
    async fn changed(key: OptionsKey, options: Options) {
       match key {
-         OptionsKey::Shortcut => sync_shortcut(options.shortcut),
+         OptionsKey::Shortcut => {
+            screen::hold_shortcut(&KEYS, options.shortcut, Hook::Shortcut, "Ctrl+Alt+H")
+         },
          OptionsKey::Servers | OptionsKey::Auto => {
             STATE.with_borrow_mut(|state| {
                state.servers = ids_in(&options.servers);

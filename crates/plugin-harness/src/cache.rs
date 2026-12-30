@@ -36,7 +36,7 @@ fn key(id: u64) -> String {
    format!("{id:020}")
 }
 
-fn key_in(server: u64, id: u64) -> String {
+fn key_within(server: u64, id: u64) -> String {
    format!("{server:020}:{id:020}")
 }
 
@@ -66,7 +66,7 @@ fn rows(world: &World) -> Vec<Row> {
          json!({ "properties": {}, "member_count": server.members.len(), "joined_at_ms": 0 });
       rows.push(row("guilds", key(server.id), guild));
       for member in &server.members {
-         let place = key_in(server.id, member.person);
+         let place = key_within(server.id, member.person);
          let member = json!({
             "user_id": member.person.to_string(),
             "nick": member.nick,
@@ -99,7 +99,7 @@ fn channel(server: Option<u64>, id: u64) -> Row {
       "flags": 0,
       "position": 0,
    });
-   row("channels", key_in(server.unwrap_or(0), id), value)
+   row("channels", key_within(server.unwrap_or(0), id), value)
 }
 
 pub fn write(world: &World, file: &Path) -> rusqlite::Result<()> {
@@ -126,8 +126,8 @@ mod tests {
    #[test]
    fn a_channel_is_kept_under_its_server_and_a_dm_under_none() {
       let mut world = World::default();
-      let server = world.add_server();
-      let room = world.add_channel(server);
+      let server = world.with_new_server();
+      let room = world.with_new_channel(server);
       let dm = world.open_dm();
       let friend = world.add_person();
       world.person(friend).bond = Some(Bond::Friend);
@@ -138,9 +138,9 @@ mod tests {
          let row = rows.iter().find(|row| row.table == table && row.key == key);
          &row.unwrap_or_else(|| panic!("{table} has no {key}")).value
       };
-      assert_eq!(find("channels", &key_in(server, room))["type"], 0);
-      assert_eq!(find("channels", &key_in(0, dm))["type"], 1);
-      assert_eq!(find("members", &key_in(server, friend))["nick"], "Nick");
+      assert_eq!(find("channels", &key_within(server, room))["type"], 0);
+      assert_eq!(find("channels", &key_within(0, dm))["type"], 1);
+      assert_eq!(find("members", &key_within(server, friend))["nick"], "Nick");
       assert_eq!(find("relationships", &key(friend))["type"], 1);
       assert_eq!(find("guilds", &key(server))["member_count"], 1);
    }

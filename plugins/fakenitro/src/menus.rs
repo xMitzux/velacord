@@ -1,21 +1,16 @@
-use std::cell::RefCell;
-
 use velacord_sdk::{
-   Icon,
    Trouble,
    app,
+   menus,
    menus::{
-      self,
       Choice,
       Entry,
       Menu,
       On,
       Row,
    },
-   options::{
-      self,
-      Value,
-   },
+   options,
+   options::Value,
 };
 
 use crate::{
@@ -30,12 +25,12 @@ const PICKED: &str = "velacord:radio-on";
 const OPEN: &str = "velacord:radio-off";
 const USUAL: &str = "Discord's choice";
 const NEARLY: f64 = 0.001;
-const SEND_KEY: &str = "sendAs";
+const KEY_TO_SEND: &str = "sendAs";
 const SHARPEN_KEY: &str = "sharpenStreams";
 const NAME_KEY: &str = "onlyPicture";
 
-thread_local! {
-   static ROWS: RefCell<Rows> = const { RefCell::new(Rows::new()) };
+velacord_sdk::memory! {
+   ROWS: Rows = const { Rows::new() };
 }
 
 struct Rows {
@@ -131,11 +126,7 @@ fn radio(label: &str, picked: bool) -> Choice {
 }
 
 fn row(label: &str, icon: &str) -> Choice {
-   Choice {
-      label:  label.to_owned(),
-      icon:   Some(Icon::Named(icon.to_owned())),
-      danger: false,
-   }
+   Choice::new(label).icon(icon)
 }
 
 const SHARPEN: [(Sharpen, &str, &str); 3] = [
@@ -152,12 +143,10 @@ fn sharpen_rows(now: Sharpen) -> Vec<Choice> {
 }
 
 fn action(row: Choice, priority: i32, conditional: bool, children: Vec<Choice>) -> Row {
-   Row {
-      face: row,
-      order: priority,
-      asks_first: conditional,
-      children,
-   }
+   Row::of(row)
+      .at(priority)
+      .asking_if(conditional)
+      .with(children)
 }
 
 fn kept<T>(what: &str, made: Result<T, Trouble>) -> Option<T> {
@@ -344,7 +333,7 @@ fn swap_send_as() -> &'static str {
       SendAs::Link => ("file", "Emojis and stickers now go out as image files."),
       SendAs::File => ("link", "Emojis and stickers now go out as links."),
    };
-   save(SEND_KEY, &Value::Text(value.to_owned()));
+   save(KEY_TO_SEND, &Value::Text(value.to_owned()));
    said
 }
 
@@ -356,6 +345,8 @@ fn save(key: &str, value: &Value) {
 
 #[cfg(test)]
 mod tests {
+   use velacord_sdk::Icon;
+
    use super::*;
 
    fn picked(rows: &[Choice]) -> Vec<&str> {

@@ -1,12 +1,12 @@
 use super::{
    Argument,
    ArgumentRule,
-   ParameterKind,
+   KindOfValue,
    Subcommand,
    Value,
    tree::{
+      end_of_path,
       follow,
-      leaf_at,
       leaves,
       pick_one,
    },
@@ -44,7 +44,7 @@ impl Run {
       }
       let (path, arguments) = if subcommands.is_empty() {
          if let Some(word) = path.first() {
-            return Err(format!("there is no subcommand {word}"));
+            return Err(format!("{word} isn't one of its subcommands"));
          }
          (Vec::new(), parse(parameters.unwrap_or_default(), input)?)
       } else {
@@ -64,7 +64,7 @@ fn invoke(
       let (leaf, rest) = follow(subcommands, &line)?;
       return Ok((leaf.path, parse(&leaf.parameters, Input::Typed(rest))?));
    }
-   let Some(leaf) = leaf_at(subcommands, path) else {
+   let Some(leaf) = end_of_path(subcommands, path) else {
       let known = leaves(subcommands).into_iter();
       return Err(pick_one(known.map(|leaf| leaf.path.join(" "))));
    };
@@ -79,7 +79,7 @@ pub fn parse(parameters: &[ArgumentRule], input: Input<'_>) -> Result<Vec<Argume
 }
 
 fn missing(parameter: &ArgumentRule) -> String {
-   format!("{} is required", parameter.name)
+   format!("{} has to be filled in", parameter.name)
 }
 
 fn typed(parameters: &[ArgumentRule], text: &str) -> Result<Vec<Argument>, String> {
@@ -88,7 +88,7 @@ fn typed(parameters: &[ArgumentRule], text: &str) -> Result<Vec<Argument>, Strin
    let mut rest = text.trim();
    while let ([parameter, later @ ..], false) = (open, rest.is_empty()) {
       let word;
-      if later.is_empty() && parameter.kind == ParameterKind::Text {
+      if later.is_empty() && parameter.kind == KindOfValue::Text {
          (word, rest) = (whole(rest), "");
       } else {
          (word, rest) = next_word(rest)?;
@@ -97,7 +97,9 @@ fn typed(parameters: &[ArgumentRule], text: &str) -> Result<Vec<Argument>, Strin
       open = later;
    }
    if !rest.is_empty() {
-      return Err(format!("{rest:?} is more than the command takes"));
+      return Err(format!(
+         "{rest:?} is left over, the command has no place for it"
+      ));
    }
    let forgotten = open.iter().find(|parameter| parameter.required);
    forgotten.map_or(Ok(arguments), |parameter| Err(missing(parameter)))
@@ -113,7 +115,7 @@ fn whole(text: &str) -> &str {
 fn next_word(text: &str) -> Result<(&str, &str), String> {
    let (word, rest) = if let Some(quoted) = text.strip_prefix('"') {
       let split = quoted.split_once('"');
-      split.ok_or_else(|| "a quote is never closed".to_owned())?
+      split.ok_or_else(|| "there's a quote without its end".to_owned())?
    } else {
       let end = text.find(char::is_whitespace);
       text.split_at(end.unwrap_or(text.len()))
@@ -133,7 +135,7 @@ fn picked(parameters: &[ArgumentRule], given: &[Argument]) -> Result<Vec<Argumen
    }
    let known = |name: &str| parameters.iter().any(|parameter| parameter.name == name);
    match given.iter().find(|argument| !known(&argument.name)) {
-      Some(Argument { name, .. }) => Err(format!("no parameter is named {name}")),
+      Some(Argument { name, .. }) => Err(format!("the command knows no option called {name}")),
       None => Ok(arguments),
    }
 }
@@ -184,7 +186,7 @@ impl ArgumentRule {
          None => {
             let names = self.choices.iter().map(|choice| choice.name.as_str());
             let names = names.collect::<Vec<_>>().join(", ");
-            Err(format!("{} takes one of {names}", self.name))
+            Err(format!("{} has to be one of {names}", self.name))
          },
       }
    }
@@ -192,9 +194,9 @@ impl ArgumentRule {
    fn convert(&self, value: Value) -> Result<Value, String> {
       match (self.kind, value) {
          (kind, value) if value.kind() == kind => Ok(value),
-         (ParameterKind::Number, Value::Integer(whole)) => Ok(Value::Number(as_number(whole))),
-         (ParameterKind::Text, Value::Integer(whole)) => Ok(Value::Text(whole.to_string())),
-         (ParameterKind::Mentionable, Value::Role(id) | Value::User(id)) => {
+         (KindOfValue::Number, Value::Integer(whole)) => Ok(Value::Number(as_number(whole))),
+         (KindOfValue::Text, Value::Integer(whole)) => Ok(Value::Text(whole.to_string())),
+         (KindOfValue::Mentionable, Value::Role(id) | Value::User(id)) => {
             Ok(Value::Mentionable(id))
          },
          _ => Err(format!("{} takes {}", self.name, self.kind.facts().words)),
@@ -203,24 +205,24 @@ impl ArgumentRule {
 
    fn read(&self, text: &str) -> Result<Value, String> {
       let value = match self.kind {
-         ParameterKind::Text => Some(Value::Text(text.to_owned())),
-         ParameterKind::Integer => text.parse().ok().map(Value::Integer),
-         ParameterKind::Number => {
+         KindOfValue::Text => Some(Value::Text(text.to_owned())),
+         KindOfValue::Integer => text.parse().ok().map(Value::Integer),
+         KindOfValue::Number => {
             let number = text.parse().ok().filter(|number: &f64| number.is_finite());
             number.map(Value::Number)
          },
-         ParameterKind::Boolean => switch(text).map(Value::Boolean),
-         ParameterKind::User => mentioned(text, &["@!", "@"]).map(Value::User),
-         ParameterKind::Role => mentioned(text, &["@&"]).map(Value::Role),
-         ParameterKind::Channel => mentioned(text, &["#"]).map(Value::Channel),
-         ParameterKind::Mentionable => mentioned(text, &["@!", "@&", "@"]).map(Value::Mentionable),
-         ParameterKind::Attachment => {
-            return Err(format!("{} takes a file, which can't be typed", self.name));
+         KindOfValue::Boolean => switch(text).map(Value::Boolean),
+         KindOfValue::User => mentioned(text, &["@!", "@"]).map(Value::User),
+         KindOfValue::Role => mentioned(text, &["@&"]).map(Value::Role),
+         KindOfValue::Channel => mentioned(text, &["#"]).map(Value::Channel),
+         KindOfValue::Mentionable => mentioned(text, &["@!", "@&", "@"]).map(Value::Mentionable),
+         KindOfValue::Attachment => {
+            return Err(format!("{} is a file, so typing can't fill it", self.name));
          },
       };
       value.ok_or_else(|| {
          let takes = self.kind.facts().words;
-         format!("{} takes {takes}, not {text:?}", self.name)
+         format!("{} needs {takes}, got {text:?}", self.name)
       })
    }
 
@@ -234,16 +236,20 @@ impl ArgumentRule {
             let short = self.min_chars.filter(|&low| length < low);
             let long = self.max_chars.filter(|&high| length > high);
             return match (short, long) {
-               (Some(low), _) => Some(format!("{name} takes at least {low} characters")),
-               (_, Some(high)) => Some(format!("{name} takes at most {high} characters")),
+               (Some(low), _) => {
+                  Some(format!(
+                     "{name} is too short, it starts at {low} characters"
+                  ))
+               },
+               (_, Some(high)) => Some(format!("{name} is too long, it ends at {high} characters")),
                _ => None,
             };
          },
          _ => return None,
       };
       match (self.floor_value, self.ceiling_value) {
-         (Some(low), _) if number < low => Some(format!("{name} is at least {low}")),
-         (_, Some(high)) if number > high => Some(format!("{name} is at most {high}")),
+         (Some(low), _) if number < low => Some(format!("{name} can't go below {low}")),
+         (_, Some(high)) if number > high => Some(format!("{name} can't go above {high}")),
          _ => None,
       }
    }

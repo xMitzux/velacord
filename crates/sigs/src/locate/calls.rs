@@ -7,8 +7,6 @@ use crate::{
    },
 };
 
-const NO_BUTTON: u64 = u64::MAX;
-
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CallBar {
    pub func:  usize,
@@ -16,9 +14,9 @@ pub struct CallBar {
 }
 
 pub fn call_bar(ix: &CodeMap<'_>) -> Found<CallBar> {
-   let func = ix
-      .literal(b"PrivateChannelCallButton")
-      .one("call buttons")?;
+   const NO_BUTTON: u64 = u64::MAX;
+   let func = ix.literal(b"PrivateChannelCallButton");
+   let func = func.one("call buttons")?;
    if func.callers().is_empty() {
       return Err(format!("nothing calls {func:?}"));
    }

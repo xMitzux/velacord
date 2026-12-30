@@ -1,27 +1,21 @@
-use std::{
-   cell::RefCell,
-   collections::{
-      BTreeSet,
-      HashMap,
-   },
+use std::collections::{
+   BTreeSet,
+   HashMap,
 };
 
 use velacord_sdk::{
+   Hold,
    Tree,
    app,
+   events,
    events::{
-      self,
       Event,
       Heard,
-      Listener,
       Only,
    },
-   past::{
-      self,
-      Cell,
-   },
+   past,
+   screen,
    screen::{
-      self,
       Panel,
       UserPanel,
    },
@@ -32,46 +26,29 @@ const STREAM_UPDATE: &str = "STREAM_UPDATE";
 const STREAM_DELETE: &str = "STREAM_DELETE";
 const SHOWN_NAMES: usize = 8;
 
-#[derive(velacord_sdk::Options)]
-struct Options {
-   #[option(
-      key = "show_panel",
-      title = "Viewer panel",
-      about = "Show who is watching above your account while you stream",
-      usual = true
-   )]
-   show_panel: bool,
-   #[option(
-      key = "toasts",
-      title = "Tell me when someone joins or leaves",
-      about = "Show a short message when someone starts or stops watching your stream",
-      usual = true
-   )]
-   toasts:     bool,
+velacord_sdk::options! {
+   bring_panel as "show_panel" = switch(on),
+      "Viewer panel",
+      "Show who is watching above your account while you stream";
+
+   toasts = switch(on),
+      "Tell me when someone joins or leaves",
+      "Show a short message when someone starts or stops watching your stream";
 }
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Listener>,
    panel:   Option<UserPanel>,
    streams: HashMap<String, BTreeSet<u64>>,
    names:   HashMap<u64, String>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
+velacord_sdk::memory! {
+   STATE: State;
 }
 
 fn streamer(key: &str) -> Option<u64> {
    key.rsplit(':').next()?.parse().ok()
-}
-
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
 }
 
 async fn learn_names(ids: &BTreeSet<u64>) {
@@ -93,7 +70,7 @@ async fn learn_names(ids: &BTreeSet<u64>) {
    let rows = match past::ask(query, keys).await {
       Ok(rows) => rows,
       Err(err) => {
-         app::warn(&format!("reading viewer names: {err}"));
+         app::warn(&format!("the names of who watches can't be read: {err}"));
          return;
       },
    };
@@ -101,17 +78,15 @@ async fn learn_names(ids: &BTreeSet<u64>) {
       .rows
       .iter()
       .filter_map(|row| {
-         let id = cell_text(row.first())?.parse::<u64>().ok()?;
-         let name = cell_text(row.get(1))
-            .filter(|name| !name.is_empty())
-            .or_else(|| cell_text(row.get(2)).filter(|name| !name.is_empty()))?;
+         let id = row.number::<u64>(0)?;
+         let name = row.text(1).or_else(|| row.text(2))?;
          Some((id, name))
       })
       .collect::<Vec<_>>();
    STATE.with_borrow_mut(|state| state.names.extend(found));
 }
 
-fn name_of(state: &State, id: u64) -> String {
+fn its_name(state: &State, id: u64) -> String {
    state
       .names
       .get(&id)
@@ -141,7 +116,7 @@ fn draw(state: &State) {
    let watching = viewers(state);
    let names = watching
       .iter()
-      .map(|id| name_of(state, *id))
+      .map(|id| its_name(state, *id))
       .collect::<Vec<_>>();
    let title = match names.len() {
       0 => "No one is watching your stream".to_owned(),
@@ -191,7 +166,7 @@ fn announce(state: &State, before: &BTreeSet<u64>, after: &BTreeSet<u64>) {
       [one] => {
          screen::toast(&format!(
             "{} started watching your stream",
-            name_of(state, **one)
+            its_name(state, **one)
          ))
       },
       many => {
@@ -206,7 +181,7 @@ fn announce(state: &State, before: &BTreeSet<u64>, after: &BTreeSet<u64>) {
       [one] => {
          screen::toast(&format!(
             "{} stopped watching your stream",
-            name_of(state, **one)
+            its_name(state, **one)
          ))
       },
       many => {
@@ -243,29 +218,23 @@ struct WhosWatching;
 impl Plugin for WhosWatching {
    async fn start() -> Result<(), String> {
       let all = Only::ALL;
-      let mut hooks = Vec::new();
-      for event in [STREAM_CREATE, STREAM_UPDATE, STREAM_DELETE] {
-         match events::listen(0u32, event, all) {
-            Ok(hook) => hooks.push(hook),
-            Err(err) => app::warn(&format!("{event} is not tracked: {err:?}")),
-         }
-      }
-      if hooks.is_empty() {
+      if !events::watch([
+         (0u32, STREAM_CREATE),
+         (0u32, STREAM_UPDATE),
+         (0u32, STREAM_DELETE),
+      ]) {
          return Err("This Discord build doesn't share who is watching streams".to_owned());
       }
-      if let Ok(ready) = events::listen(0u32, Event::Ready, all) {
-         hooks.push(ready);
-      }
-      let show = Options::load().show_panel;
+      events::listen(0u32, Event::Ready, all).offer("one of the events can't be followed here");
+      let show = Options::load().bring_panel;
       STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
          mount_panel(state, show);
       });
       Ok(())
    }
 
    async fn changed(_key: OptionsKey, options: Options) {
-      STATE.with_borrow_mut(|state| mount_panel(state, options.show_panel));
+      STATE.with_borrow_mut(|state| mount_panel(state, options.bring_panel));
    }
 
    async fn account(_user: u64) {
