@@ -110,7 +110,11 @@ impl HostNode for Guest {
 
    fn fill_in(&mut self, node: Resource<Node>, text: String) {
       if let Ok(tree) = self.tree(&node) {
-         tree.data().typed = Some(text);
+         {
+            let mut data = tree.data();
+            data.typed = Some(text);
+            data.filled = data.filled.wrapping_add(1);
+         }
          redraw(&tree);
       }
    }

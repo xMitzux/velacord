@@ -22,6 +22,8 @@ mod work;
 
 use phoenix_hook::image::Image;
 
+#[cfg(all(windows, x86_desktop))]
+pub use self::press::push_growing;
 #[cfg(windows)] pub use self::redraw::hook_redraw;
 use self::windows::{
    WINDOWS,

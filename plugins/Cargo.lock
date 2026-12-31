@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "copy-tools"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -3086,7 +3086,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk"
-version = "1.24.1"
+version = "1.24.2"
 dependencies = [
  "talc",
  "velacord-sdk-macros",
@@ -3095,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk-macros"
-version = "1.24.1"
+version = "1.24.2"
 dependencies = [
  "proc-macro2",
  "quote",

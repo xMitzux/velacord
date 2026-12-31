@@ -13,6 +13,12 @@ use crate::{
    },
    locate::{
       check_entry_for_hook,
+      scroll::{
+         Listeners,
+         PushToVec,
+         grown_list,
+         grows_elements,
+      },
       terms::{
          Term,
          evaluate,
@@ -155,6 +161,26 @@ pub fn drop_zone(ix: &CodeMap<'_>) -> Found<usize> {
       zones.retain(|&zone| keeps_floats(ix, zone));
    }
    hooked(ix, zones.into_iter().single("the server list's drop zone")?)
+}
+
+pub fn drops(ix: &CodeMap<'_>, render: usize) -> Found<Listeners> {
+   const HEAD: usize = 64;
+   const TYPE_AND_LISTENER: u64 = 32;
+   let vec = ix.isa.takes(0)?;
+   let typed = |push: usize| {
+      let (list, grow) = grown_list(&ix.func(push).ok()?.head(HEAD), vec)?;
+      grows_elements(ix, grow, vec, TYPE_AND_LISTENER).then_some((list, grow))
+   };
+   let render = ix.func(render)?;
+   let lists = render.calls().into_iter().flat_map(|added| {
+      let inner = ix.func(added).map(|func| func.calls()).unwrap_or_default();
+      inner.into_iter().chain([added]).filter_map(typed)
+   });
+   let (list, grow) = lists.agreed("where the server list keeps what is dropped on it")?;
+   Ok(Listeners {
+      at:   usize::try_from(list).map_err(|err| err.to_string())?,
+      push: PushToVec::Grow(grow),
+   })
 }
 
 fn keeps_floats(ix: &CodeMap<'_>, zone: usize) -> bool {

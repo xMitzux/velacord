@@ -10,6 +10,7 @@ mod channel_audience;
 mod clear_urls;
 mod collapse_channels;
 mod content_warning;
+mod copy_tools;
 mod copy_transcript;
 mod dearrow;
 mod desktop_themes;

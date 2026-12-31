@@ -449,29 +449,7 @@ impl MoveOfMouse {
 fn inlined_move(ix: &CodeMap<'_>) -> Found<MoveOfMouse> {
    const HEAD: usize = 48;
    let vec = ix.isa.takes(0)?;
-   let grows = |steps: &[Step]| {
-      steps.windows(2).enumerate().find_map(|(at, pair)| {
-         let (
-            Op::Offset {
-               reg,
-               base,
-               disp: listeners,
-            },
-            Op::Call(grow),
-         ) = (pair[0].op, pair[1].op)
-         else {
-            return None;
-         };
-         (reg == vec
-            && base != vec
-            && LISTENERS.contains(&listeners)
-            && steps[..at].iter().any(|step| {
-               matches!(step.op, Op::Load { base: from, disp, size: 8, .. }
-                  if from == base && disp == listeners + 16)
-            }))
-         .then_some((listeners, grow))
-      })
-   };
+   let grows = |steps: &[Step]| grown_list(steps, vec);
    let mut drags = Vec::new();
    let mut others = Vec::new();
    for func in ix
@@ -513,6 +491,30 @@ fn inlined_move(ix: &CodeMap<'_>) -> Found<MoveOfMouse> {
    let push = push.ok_or_else(|| format!("{grow:#x} grows no list of pointer pairs"))?;
    let left = left_button(ix, &wrappers, dragged)?;
    MoveOfMouse::new(listeners, push, dragged, left)
+}
+
+pub(super) fn grown_list(steps: &[Step], vec: Reg) -> Option<(isize, usize)> {
+   steps.windows(2).enumerate().find_map(|(at, pair)| {
+      let (
+         Op::Offset {
+            reg,
+            base,
+            disp: listeners,
+         },
+         Op::Call(grow),
+      ) = (pair[0].op, pair[1].op)
+      else {
+         return None;
+      };
+      (reg == vec
+         && base != vec
+         && LISTENERS.contains(&listeners)
+         && steps[..at].iter().any(|step| {
+            matches!(step.op, Op::Load { base: from, disp, size: 8, .. }
+               if from == base && disp == listeners + 16)
+         }))
+      .then_some((listeners, grow))
+   })
 }
 
 pub(crate) fn pair_push(ix: &CodeMap<'_>, grow: usize) -> Option<PushToVec> {

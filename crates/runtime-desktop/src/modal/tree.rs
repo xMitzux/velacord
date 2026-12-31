@@ -289,12 +289,14 @@ impl<'a> Tree<'a> {
          KindOfPage::Input {
             placeholder,
             text,
+            filled,
             multiline,
             ..
          } => {
             canvas.field(&FieldSpec {
                id:        &self.id(node),
                initial:   text,
+               filled:    *filled,
                shape:     Shape {
                   multiline:   *multiline,
                   placeholder: intern_str(placeholder),

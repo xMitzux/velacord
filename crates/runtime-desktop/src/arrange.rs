@@ -288,6 +288,8 @@ unsafe extern "C" fn div_detour(out: *mut BareBox, place: *const c_void) -> *mut
    let built = unsafe { DIV_NEW.function()(out, place) };
    if !built.is_null() && !place.is_null() {
       size_part(unsafe { &mut *built }, place);
+      #[cfg(all(windows, x86_desktop))]
+      crate::folders::part_of_rail(unsafe { &mut *built });
       ZONE_PARTS.with_borrow_mut(|parts| {
          if let Some(parts) = parts {
             dress_box(unsafe { &mut *built }, |style| parts.push(style.start()));
@@ -363,6 +365,12 @@ unsafe extern "C" fn zone_detour(
    click: usize,
    cx: usize,
 ) -> *mut u8 {
+   #[cfg(all(windows, x86_desktop))]
+   let tall = if crate::folders::takes_no_drops(side) {
+      0.0
+   } else {
+      tall
+   };
    let outer = ZONE_PARTS.replace(own_bar().then(Vec::new));
    let built = unsafe { ZONE.function()(out, rail, side, target, top, tall, click, cx) };
    if let Some(parts) = ZONE_PARTS.replace(outer) {

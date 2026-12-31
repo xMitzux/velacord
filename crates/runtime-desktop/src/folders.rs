@@ -33,9 +33,12 @@ use phoenix_runtime::{
       SideList,
    },
 };
-use phoenix_sigs::locate::rail_folders::{
-   RailFolders,
-   SET_ITEMS,
+use phoenix_sigs::locate::{
+   rail_folders::{
+      RailFolders,
+      SET_ITEMS,
+   },
+   scroll::PushToVec,
 };
 
 use crate::{
@@ -54,6 +57,7 @@ use crate::{
       pile_up,
       store_any,
    },
+   host::Parts,
    located::{
       self,
       LazyMap,
@@ -105,11 +109,15 @@ const GROUP: usize = 16;
 const FREE_AT: usize = 7;
 const FREE: u8 = 0xFF;
 const MARKS: u8 = 0x80;
+const MOST_PARTS: usize = 256;
+const PLACE_IN_ROW: u32 = 0x3FF;
+const FIRST_SERVER: u32 = 2;
 
 static PLACES: OnceLock<RailFolders> = OnceLock::new();
 static SHOWN: Original<ShownCall> = Original::new();
 static ROWS: Original<RowsCall> = Original::new();
 static UNREAD: Original<UnreadCall> = Original::new();
+static DROPS: OnceLock<(usize, usize)> = OnceLock::new();
 static ROW_INDEX: OnceLock<isize> = OnceLock::new();
 static RULES: Mutex<Option<FolderRules>> = Mutex::new(None);
 static FRESH: AtomicBool = AtomicBool::new(false);
@@ -127,6 +135,17 @@ thread_local! {
    static LEFT: RefCell<Vec<LeftRow>> = const { RefCell::new(Vec::new()) };
    static SLIDE: Cell<Slide> = const { Cell::new(Slide::CLOSED) };
    static ROOM: Cell<f32> = const { Cell::new(0.0) };
+   static PARTS: RefCell<Option<Vec<*mut u8>>> = const { RefCell::new(None) };
+   static HEARD: Cell<Option<HeardDrop>> = const { Cell::new(None) };
+   static HEAD_OUT_OF_SIGHT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct HeardDrop {
+   kind:  [usize; 2],
+   held:  *mut u8,
+   table: *const ClosureTable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -460,6 +479,12 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
       "NEW can point at servers that are in the second bar",
    ) {
       unsafe { UNREAD.at_entry(image, place, unread_detour, "unread servers out of sight") };
+   }
+   let drops = located::RAIL_DROPS.get(ix);
+   if let Some(found) = drops.or_warn("folders", "nothing can be dropped on the second bar")
+      && let PushToVec::Grow(grow) = found.push
+   {
+      DROPS.get_or_init(|| (found.at, grow));
    }
 }
 
@@ -1034,6 +1059,64 @@ pub unsafe fn add_bar(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut
    }
 }
 
+pub fn draw_rail<T>(draw: impl FnOnce() -> T) -> T {
+   PARTS.set(in_charge().map(|_| Vec::new()));
+   let drawn = draw();
+   let parts = PARTS.take().unwrap_or_default();
+   HEARD.set(
+      parts
+         .into_iter()
+         .find_map(|part| unsafe { heard_drop(part) }),
+   );
+   drawn
+}
+
+pub fn part_of_rail(built: &mut BareBox) {
+   PARTS.with_borrow_mut(|parts| {
+      if let Some(parts) = parts.as_mut().filter(|parts| parts.len() < MOST_PARTS) {
+         parts.extend(modal::interactivity(built));
+      }
+   });
+}
+
+unsafe fn heard_drop(part: *mut u8) -> Option<HeardDrop> {
+   let &(at, _) = DROPS.get()?;
+   let heard = unsafe { Parts::at(part.add(at)) };
+   (heard.len > 0).then(|| unsafe { heard.start().cast::<HeardDrop>().read() })
+}
+
+fn hear_drops(shelf: &mut BareBox) {
+   static SAME_CALL: OnceLock<ClosureTable> = OnceLock::new();
+   let (Some(heard), Some(&(at, grow)), Some(shelf)) =
+      (HEARD.take(), DROPS.get(), modal::interactivity(shelf))
+   else {
+      return;
+   };
+   let call = unsafe { (*heard.table).call };
+   let table = SAME_CALL.get_or_init(|| ClosureTable::zst(call));
+   if table.call == call {
+      unsafe { modal::push_growing(shelf.add(at).cast(), grow, HeardDrop { table, ..heard }) };
+   }
+}
+
+pub fn takes_no_drops(place: u32) -> bool {
+   HEAD_OUT_OF_SIGHT.get() && place & PLACE_IN_ROW < FIRST_SERVER
+}
+
+struct HeadOutOfSight(bool);
+
+impl HeadOutOfSight {
+   fn new(hidden: bool) -> Self {
+      Self(HEAD_OUT_OF_SIGHT.replace(hidden))
+   }
+}
+
+impl Drop for HeadOutOfSight {
+   fn drop(&mut self) {
+      HEAD_OUT_OF_SIGHT.set(self.0);
+   }
+}
+
 unsafe fn join(out: *mut u8, bar: BareBox) -> bool {
    let (Some(size), Some(mut row)) = (gpui::layout().map(|layout| layout.div.bytes), bare_box())
    else {
@@ -1073,6 +1156,7 @@ unsafe fn second_bar(
       s.set(s.at.flex.align, STARTING_ITEMS);
    });
    modal::block_mouse(&mut shelf);
+   hear_drops(&mut shelf);
    let rows = unsafe { folder_rows(at, rail) };
    let shelves = SHELVES.with_borrow(Clone::clone);
    let mut moving = false;
@@ -1131,6 +1215,7 @@ unsafe fn folder_cell(
       }))
    };
    let mut whole = cell()?;
+   let head = shelf.head.share();
    let mut built = unsafe {
       let set = rail.offset(at.expanded);
       let is_open = std::mem::transmute::<usize, OpenCall>(at.open);
@@ -1140,9 +1225,9 @@ unsafe fn folder_cell(
       let _open = (!shelf.alone && !row.open)
          .then(|| HeldOpen::new(set, row.folder, |set, folder| is_open(set, folder)))
          .flatten();
+      let _no_drops = HeadOutOfSight::new(head < 1.0);
       server_list::native_row(rail, row.index, window, cx)
    }?;
-   let head = shelf.head.share();
    unsafe { start_card_at(&raw mut built, above_card(head)) };
    if !append_any(&mut whole, &mut built) {
       return None;
@@ -1277,6 +1362,21 @@ mod tests {
    #[test]
    fn the_card_starts_where_the_servers_do() {
       assert_eq!([1.0, 0.9, 0.5, 0.0].map(above_card), [0.0, 0.0, 20.0, 48.0]);
+   }
+
+   #[test]
+   fn only_a_hidden_folder_icon_takes_no_drops() {
+      const ROW: u32 = 5 << 10;
+      let taken = || [0, 1, 2, 3, PLACE_IN_ROW].map(|place| !takes_no_drops(ROW | place));
+      assert_eq!(taken(), [true; 5]);
+      let hidden = HeadOutOfSight::new(true);
+      assert_eq!(taken(), [false, false, true, true, true]);
+      let shown = HeadOutOfSight::new(false);
+      assert_eq!(taken(), [true; 5]);
+      drop(shown);
+      assert!(!taken()[0]);
+      drop(hidden);
+      assert_eq!(taken(), [true; 5]);
    }
 
    const IN_A: u64 = 11;

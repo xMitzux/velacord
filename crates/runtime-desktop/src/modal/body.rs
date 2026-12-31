@@ -163,6 +163,7 @@ impl Canvas {
             let field = self.field(&FieldSpec {
                id,
                initial,
+               filled: 0,
                shape: Shape {
                   multiline: *multiline,
                   ..Shape::line("")
@@ -181,6 +182,7 @@ impl Canvas {
             let field = self.field(&FieldSpec {
                id,
                initial: "",
+               filled: 0,
                shape: Shape::line(placeholder),
                on_change,
             });

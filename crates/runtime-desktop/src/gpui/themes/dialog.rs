@@ -451,6 +451,7 @@ fn field(key: u32, text: String, placeholder: String) -> NodeOnPage {
       return node(key, KindOfPage::Input {
          text,
          placeholder,
+         filled: 0,
          search: false,
          multiline: false,
       });

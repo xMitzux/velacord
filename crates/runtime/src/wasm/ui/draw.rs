@@ -221,6 +221,7 @@ impl Data {
          Part::Input(input) => {
             KindOfPage::Input {
                text:        self.typed.as_ref().unwrap_or(&input.text).clone(),
+               filled:      self.filled,
                placeholder: input.hint.clone(),
                multiline:   input.many_lines,
                search:      matches!(input.look, view::InputLook::Search),

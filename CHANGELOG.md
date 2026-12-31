@@ -2,6 +2,18 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 42.1 (1.24.2)
+
+December 31, 2026. Fixes for Better Folders, Hidden Chats and Copy Tools.
+
+### Server list
+- **Better Folders:** servers in the second bar couldn't be moved. You could drag them, but nothing happened when you let go. Now you can sort them inside a folder, move them to another folder, take them out to the left bar or put them into a folder, like in Discord itself.
+
+### Plugins
+- **Hidden Chats:** your PIN stayed readable while you typed it. Now it turns into dots, and after a wrong PIN the field is empty again.
+- **Copy Tools 1.0.1:** "Copy channel mention" is gone from the menu of group chats, because a group can't be mentioned.
+- **If you write plugins:** `fill-in` now also changes a text field that is already on the screen. Before, the new text only showed up after the window was opened again.
+
 ## Beta, Update 42 (1.24.1)
 
 December 31, 2026. Fixes for bugs that came up after Update 42.

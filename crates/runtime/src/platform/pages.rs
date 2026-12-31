@@ -146,6 +146,7 @@ pub enum KindOfPage {
    Input {
       placeholder: String,
       text:        String,
+      filled:      u32,
       multiline:   bool,
       search:      bool,
    },

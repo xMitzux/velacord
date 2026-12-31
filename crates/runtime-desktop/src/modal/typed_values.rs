@@ -64,6 +64,7 @@ struct Field {
    shape:   Shape,
    seen:    String,
    written: Option<String>,
+   filled:  u32,
    refill:  bool,
 }
 
@@ -83,6 +84,7 @@ impl Field {
          shape,
          seen: String::new(),
          written: None,
+         filled: 0,
          refill: true,
       }
    }
@@ -100,6 +102,22 @@ impl Field {
       text.clone_into(&mut self.seen);
       before != text
    }
+
+   fn next(&mut self, text: Option<String>, filled: u32) -> Next {
+      let is_filled = mem::replace(&mut self.filled, filled) != filled;
+      match text {
+         Some(text) if self.is_new(&text) => Next::Tell(text),
+         _ if is_filled => Next::Write,
+         _ => Next::Keep,
+      }
+   }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+   Keep,
+   Tell(String),
+   Write,
 }
 
 fn with_field<T>(id: &str, change: impl FnOnce(&mut Field) -> T) -> Option<T> {
@@ -123,6 +141,7 @@ unsafe fn entity(app: *mut c_void, window: *mut c_void, id: &str, shape: Shape) 
 pub struct FieldSpec<'a> {
    pub id:        &'a str,
    pub initial:   &'a str,
+   pub filled:    u32,
    pub shape:     Shape,
    pub on_change: &'a OnText,
 }
@@ -130,23 +149,27 @@ pub struct FieldSpec<'a> {
 impl FieldSpec<'_> {
    pub unsafe fn draw(&self, window: *mut c_void, app: *mut c_void) -> Option<RawElement> {
       let entity = unsafe { entity(app, window, self.id, self.shape) }?;
-      if with_field(self.id, |field| field.refill)? {
-         unsafe { entity.write(app, window, self.initial) };
-         with_field(self.id, |field| field.wrote(self.initial));
-      } else if !unsafe { entity.is_changing(app) } {
-         match unsafe { entity.text(app) } {
-            Some(text) => self.tell(text),
-            None => log::warn!("the text in page field {} can't be read", self.id),
+      let mut write = with_field(self.id, |field| field.refill)?;
+      if !write && !unsafe { entity.is_changing(app) } {
+         let text = unsafe { entity.text(app) };
+         if text.is_none() {
+            log::warn!("the text in page field {} can't be read", self.id);
+         }
+         let next = with_field(self.id, |field| field.next(text, self.filled))?;
+         write = matches!(next, Next::Write);
+         if let Next::Tell(text) = next {
+            let on_change = self.on_change.clone();
+            do_for_page(move || on_change(text));
          }
       }
-      entity.element(self.shape)
-   }
-
-   fn tell(&self, text: String) {
-      if with_field(self.id, |field| field.is_new(&text)) == Some(true) {
-         let on_change = self.on_change.clone();
-         do_for_page(move || on_change(text));
+      if write {
+         unsafe { entity.write(app, window, self.initial) };
+         with_field(self.id, |field| {
+            field.wrote(self.initial);
+            field.filled = self.filled;
+         });
       }
+      entity.element(self.shape)
    }
 }
 
@@ -344,6 +367,30 @@ mod tests {
       field.wrote("again");
       assert!(field.is_new("typed at once"));
       assert!(!field.is_new("typed at once"));
+   }
+
+   #[test]
+   fn a_plugin_fills_a_field_that_is_already_there() {
+      let says = |text: &str| Some(text.to_owned());
+      let mut field = Field::new(Entity::empty(), Shape::line(""));
+      field.wrote("");
+      assert_eq!(field.next(says(""), 0), Next::Keep);
+      assert_eq!(field.next(says("1"), 0), Next::Tell("1".to_owned()));
+      assert_eq!(field.next(says("1"), 1), Next::Write);
+      field.wrote("*");
+      assert_eq!(field.next(says("*"), 1), Next::Keep);
+      assert_eq!(field.next(says("*2"), 1), Next::Tell("*2".to_owned()));
+      assert_eq!(field.next(None, 2), Next::Write);
+   }
+
+   #[test]
+   fn what_was_typed_meanwhile_is_not_overwritten() {
+      let mut field = Field::new(Entity::empty(), Shape::line(""));
+      field.wrote("*");
+      let typed = Some("*23".to_owned());
+      assert_eq!(field.next(typed.clone(), 1), Next::Tell("*23".to_owned()));
+      assert_eq!(field.next(typed.clone(), 1), Next::Keep);
+      assert_eq!(field.next(typed, 2), Next::Write);
    }
 
    #[test]

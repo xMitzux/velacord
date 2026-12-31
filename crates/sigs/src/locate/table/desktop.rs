@@ -502,6 +502,9 @@ pub const LOCATORS: &[Locator] = &[
    }),
    find("servers: names", |ix| shown(rail::tips(ix))),
    find("servers: dropping", |ix| hex(rail::drop_zone(ix))),
+   find("servers: dropped on the list", |ix| {
+      shown(rail::drops(ix, rail::list(ix)?.render))
+   }),
    find("servers: shape of icons", |ix| {
       shown(blob_mask::blob_mask(ix))
    }),

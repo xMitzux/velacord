@@ -119,7 +119,7 @@ pub fn interactivity(div: &mut BareBox) -> Option<*mut u8> {
    (!held.is_null()).then_some(held)
 }
 
-pub(super) unsafe fn push_growing<T>(list: *mut c_void, grow: usize, value: T) {
+pub unsafe fn push_growing<T>(list: *mut c_void, grow: usize, value: T) {
    let place = list.cast::<u8>();
    unsafe {
       let held = Parts::at(place);

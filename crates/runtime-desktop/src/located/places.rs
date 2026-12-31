@@ -207,6 +207,9 @@ places! {
       |ix| locate::rail::tips(ix);
    RAIL_ZONE: usize = "rail::drop_zone", LATER,
       |ix| locate::rail::drop_zone(ix);
+   #[cfg(all(windows, x86_desktop))]
+   RAIL_DROPS: locate::scroll::Listeners = "rail::drops", LATER,
+      |ix| locate::rail::drops(ix, RAIL_LIST.get(ix)?.render);
    BLOB_MASK: locate::blob_mask::BlobMask = "blob_mask::blob_mask", LATER,
       |ix| locate::blob_mask::blob_mask(ix);
    FOLDER_GRID: locate::folder_icon::GridOfFolder = "folder_icon::grid_of_folder", EARLY,

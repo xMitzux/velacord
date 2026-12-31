@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use velacord_sdk::{
    Hold,
    Message,
@@ -10,6 +12,7 @@ use velacord_sdk::{
       On,
       Row,
    },
+   names,
    rest,
    screen,
 };
@@ -19,6 +22,10 @@ enum Hook {
    Mention,
    Bio,
    ChannelMention,
+}
+
+velacord_sdk::memory! {
+   GROUPS: HashSet<u64>;
 }
 
 fn row(label: &str, icon: &str) -> Row {
@@ -86,7 +93,7 @@ struct CopyTools;
 #[velacord_sdk::plugin(
    tags: Hook,
    description: "Adds menu rows that copy someone's mention or bio, and a channel's mention",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for CopyTools {
@@ -97,14 +104,23 @@ impl Plugin for CopyTools {
          menus::add(
             Hook::ChannelMention,
             On::Channel,
-            &row("Copy channel mention", "Copy"),
+            &row("Copy channel mention", "Copy").asking(),
          )
          .offer("the menu of channels stays without its row"),
       ];
       if !placed.contains(&true) {
          return Err("No menu could take the copy rows on this platform".to_owned());
       }
+      GROUPS.set(names::group_chats().await);
       Ok(())
+   }
+
+   async fn account(_me: u64) {
+      GROUPS.set(names::group_chats().await);
+   }
+
+   fn row_fits(_tag: Hook, _target: On, id: u64) -> bool {
+      GROUPS.with_borrow(|groups| !groups.contains(&id))
    }
 
    async fn row_chosen(tag: Hook, _child: Option<u32>, _target: On, id: u64) {
