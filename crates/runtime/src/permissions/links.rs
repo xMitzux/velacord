@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::shared::until;
 
 const BADGE: &str = "phx_u_";
-const ENDS_A_SENTENCE: [char; 13] = [
-   '.', ',', '!', '?', ';', ':', ']', ')', '>', '"', '\'', '*', '~',
+const ENDS_A_SENTENCE: [char; 15] = [
+   '.', ',', '!', '?', ';', ':', ']', ')', '>', '"', '\'', '*', '~', '`', '|',
 ];
 const VANISHING: [char; 3] = ['\t', '\n', '\r'];
 
@@ -193,12 +193,14 @@ impl Links {
       links
    }
 
-   pub(crate) fn inside_payload(json: &str) -> Self {
+   pub(crate) fn inside(payload: &Value) -> Self {
       let mut links = Self::default();
-      if let Ok(payload) = serde_json::from_str(json) {
-         links.collect_all(&payload);
-      }
+      links.collect_all(payload);
       links
+   }
+
+   pub(crate) fn inside_payload(json: &str) -> Self {
+      serde_json::from_str(json).map_or_else(|_| Self::default(), |payload| Self::inside(&payload))
    }
 
    pub(super) fn in_text(text: &str) -> Self {

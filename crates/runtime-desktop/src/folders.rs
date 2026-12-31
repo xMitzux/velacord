@@ -76,6 +76,7 @@ type SetCall = unsafe extern "C" fn(*mut c_void, u64, bool);
 type ReloadCall = unsafe extern "C" fn(*mut u8, *mut c_void);
 type OpenCall = unsafe extern "C" fn(*const u8, *const u64) -> bool;
 type RowsCall = unsafe extern "C" fn(*mut *mut u8, *mut u8, *mut c_void, *mut c_void) -> usize;
+type UnreadCall = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 type ShownCall = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u64) -> f32;
 
 const MOST_POSITIONS: usize = 2000;
@@ -108,6 +109,7 @@ const MARKS: u8 = 0x80;
 static PLACES: OnceLock<RailFolders> = OnceLock::new();
 static SHOWN: Original<ShownCall> = Original::new();
 static ROWS: Original<RowsCall> = Original::new();
+static UNREAD: Original<UnreadCall> = Original::new();
 static ROW_INDEX: OnceLock<isize> = OnceLock::new();
 static RULES: Mutex<Option<FolderRules>> = Mutex::new(None);
 static FRESH: AtomicBool = AtomicBool::new(false);
@@ -451,6 +453,13 @@ pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if let Some(found) = rows.or_warn("folders", "a hidden server can leave an empty space") {
       ROW_INDEX.get_or_init(|| found.index);
       unsafe { ROWS.at_entry(image, found.draw, rows_instead, "rows of the server list") };
+   }
+   let unread = located::RAIL_UNREAD.get(ix);
+   if let Some(place) = unread.or_warn(
+      "folders",
+      "NEW can point at servers that are in the second bar",
+   ) {
+      unsafe { UNREAD.at_entry(image, place, unread_detour, "unread servers out of sight") };
    }
 }
 
@@ -1181,6 +1190,14 @@ unsafe fn start_card_at(row: *mut RawElement, top: f32) {
          }
       });
    }
+}
+
+unsafe extern "C" fn unread_detour(out: *mut u8, rail: *mut u8) -> *mut u8 {
+   let _put_back = in_charge()
+      .and_then(|_| PLACES.get())
+      .filter(|_| !rail.is_null())
+      .map(|at| unsafe { PutBack::emptied(rail.offset(at.expanded + SET_ITEMS).cast::<usize>()) });
+   unsafe { UNREAD.function()(out, rail) }
 }
 
 unsafe extern "C" fn shown_detour(window: *mut c_void, cx: *mut c_void, folder: *const u64) -> f32 {

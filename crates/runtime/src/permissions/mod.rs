@@ -211,6 +211,14 @@ impl Permissions {
       refused.cloned()
    }
 
+   pub fn out_of_reach<'links>(&self, links: &'links Links) -> impl Iterator<Item = &'links str> {
+      let is_foreign = |hosts: &BTreeSet<LinkHost>| !hosts.iter().all(|host| self.reaches(host));
+      links
+         .each()
+         .filter(move |(_, hosts)| is_foreign(hosts))
+         .map(|(url, _)| url)
+   }
+
    #[must_use]
    pub fn added(
       &self,

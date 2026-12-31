@@ -214,7 +214,7 @@ struct BlurNsfw;
 
 #[velacord_sdk::plugin(
    description: "Covers every picture, video and GIF in age-restricted channels until you click it, whatever is in it",
-   version: "0.3.3",
+   version: "0.3.4",
    author: "Velacord",
    enabled: false,
    tags: Hook,

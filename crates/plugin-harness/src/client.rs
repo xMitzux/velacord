@@ -1,5 +1,6 @@
 use std::{
    collections::{
+      BTreeMap,
       BTreeSet,
       VecDeque,
    },
@@ -12,6 +13,7 @@ use std::{
    },
    path::Path,
    sync::{
+      Arc,
       LazyLock,
       Mutex,
       MutexGuard,
@@ -150,6 +152,7 @@ pub struct Book {
    pub copied:   Vec<String>,
    pub picks:    VecDeque<u32>,
    pub memory:   Option<MemoryUse>,
+   pub shown:    BTreeMap<u64, Arc<str>>,
 }
 
 impl Book {
@@ -295,6 +298,10 @@ impl Platform for Client {
          guild:   None,
          channel: world().open.map(|channel| channel.to_string()),
       }
+   }
+
+   fn message_on_screen(&self, message: u64) -> Option<Arc<str>> {
+      book().shown.get(&message).cloned()
    }
 
    fn staff(&self, _: &'static Image<'static>) {}

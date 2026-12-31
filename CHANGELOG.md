@@ -2,6 +2,28 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 42 (1.24.1)
+
+December 31, 2026. Fixes for bugs that came up after Update 42.
+
+### Server list
+- **The red "NEW" at the bottom of the server list** could flash for a moment if you used Better Folders and had an unread mention in an open folder. With RAM Saver on, that happened every few seconds. The servers in the second bar were counted as if they were further down in the server list. Now "NEW" only shows up when there really is something out of sight.
+
+### Reply Marks
+- **Reply Marks 1.0.1:** since Update 42, replies that pinged you were marked even with "Also mark replies that pinged you" off. The setting works again, for the mark and for the tinted text.
+
+### Group chats
+- **DM Categories and Hidden Chats:** when you right-clicked a group chat, their entries were missing. Now you can sort groups into categories and hide them, like any other chat.
+- **More entries on group chats:** Jump To, Speed Dial, Channel Notes, Auto Delete Sent, Bypass Status and Message Logger also show theirs there now.
+- **Channel Audience 1.0.3, Permissions Viewer 1.4.2 and Voice Chat Utilities 1.0.2** leave their entries out on group chats, because roles and permissions only exist on servers.
+
+### Messages with links
+- **Spoiler Mode 1.4.3:** a message that ended with a link was sent without the spoiler. Now it is covered like every other message.
+- **Content Warning 1.0.3:** a message with one of your trigger words stayed visible when it ended with a link. Now it is covered. If a trigger word is part of a link, the whole link is covered.
+- **Blur NSFW 0.3.4:** pictures, videos and GIFs posted as a link stayed visible in age-restricted channels. Now they are covered too.
+- **Stranger Link Lock 1.0.3:** links from people who aren't your friends stayed clickable. Now they are locked again, and "Unlock links" gives them back. "Always trust their links" also stays after a restart.
+- **Hide Media and Reveal All Spoilers:** "Show media" and "Reveal all spoilers" did nothing when the message had a link to another website. Now they work there too.
+
 ## Beta, Quest Completer 0.2.1
 
 December 30, 2026. Only Quest Completer changed. Velacord itself and the other plugins are the same as in Update 42.

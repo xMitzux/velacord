@@ -11,16 +11,21 @@ use crate::{
       CodeMap,
       Isa,
    },
-   locate::rail_entries::{
-      decode,
-      head,
-      memory_at,
-      targets,
+   locate::{
+      check_entry_for_hook,
+      rail::loader,
+      rail_entries::{
+         decode,
+         head,
+         memory_at,
+         targets,
+      },
    },
    one,
 };
 
 const KEY_IN_STORE: &[u8] = b"guilds_bar.expanded_folders";
+const UNREAD_MARK: &[u8] = b"rail-unread-bottom";
 const LEAST_FIELD: isize = 0x100;
 const NEAR_INSNS: usize = 5;
 const FOLDER_INSNS: usize = 8;
@@ -590,6 +595,21 @@ pub fn rows(ix: &CodeMap<'_>, item: usize, open: usize) -> Found<RailRows> {
       })
       .collect::<Vec<_>>();
    one("the rows of the server list", &found)
+}
+
+pub fn unread(ix: &CodeMap<'_>, render: usize, open: usize) -> Found<usize> {
+   let mark = loader(ix, UNREAD_MARK)?;
+   let steps = calls(ix, render);
+   let drawn = steps.iter().position(|&callee| callee == mark);
+   let marked = drawn
+      .and_then(|at| steps[..at].last().copied())
+      .ok_or("the server list never draws its unread mark")?;
+   if !calls(ix, marked).contains(&open) {
+      return Err(format!(
+         "{marked:#x} looks for unread servers without asking for open folders"
+      ));
+   }
+   check_entry_for_hook(ix, marked).map(|()| marked)
 }
 
 pub fn folders(ix: &CodeMap<'_>, item: usize) -> Found<RailFolders> {

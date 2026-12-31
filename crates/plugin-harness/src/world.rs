@@ -71,6 +71,7 @@ pub struct World {
    pub people:  Vec<Person>,
    pub servers: Vec<Server>,
    pub dms:     Vec<u64>,
+   pub groups:  Vec<u64>,
    pub said:    Vec<Said>,
    pub open:    Option<u64>,
    pub locale:  Option<String>,
@@ -139,6 +140,12 @@ impl World {
       let id = self.new_id();
       self.dms.push(id);
       self.open = Some(id);
+      id
+   }
+
+   pub fn open_group(&mut self) -> u64 {
+      let id = self.new_id();
+      self.groups.push(id);
       id
    }
 

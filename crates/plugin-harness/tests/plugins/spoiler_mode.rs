@@ -43,3 +43,13 @@ fn keeps_spoilers_the_user_wrote() {
       );
    });
 }
+
+#[test]
+fn covers_a_link_too() {
+   with_plugin(|app| {
+      app.set("enabled", true);
+      let (text, file) = post(app, "look https://example.com/page");
+      assert_eq!(text.matches("||").count(), 2, "{text}");
+      assert_eq!(file, "SPOILER_cat.png");
+   });
+}

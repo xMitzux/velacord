@@ -3,6 +3,6 @@ dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "spoiler-mode"
-version = "1.4.2"
+version = "1.4.3"
 publish.workspace = true
 edition.workspace = true

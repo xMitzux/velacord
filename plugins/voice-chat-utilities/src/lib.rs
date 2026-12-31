@@ -382,7 +382,7 @@ struct VoiceChatUtilities;
    options: Options,
    tags: Hook,
    description: "Adds voice channel menu rows to mention, move, disconnect, mute or deafen everyone in it at once",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for VoiceChatUtilities {
@@ -430,7 +430,8 @@ impl Plugin for VoiceChatUtilities {
    fn row_fits(_tag: Hook, _target: On, id: u64) -> bool {
       STATE.with_borrow(|state| {
          let me = app::me();
-         state.people_in(id).iter().any(|user| Some(*user) != me)
+         state.server_it_is_on(id).is_some()
+            && state.people_in(id).iter().any(|user| Some(*user) != me)
       })
    }
 

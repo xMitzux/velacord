@@ -155,6 +155,7 @@ impl App {
       self.happens(("TYPING_START", typing));
       let first = self.session.taken()?;
       self.session.taken()?;
+      book().shown.clear();
       Some(read_event("MESSAGE_UPDATE", &first))
    }
 
@@ -385,6 +386,18 @@ impl App {
    }
 
    #[must_use]
+   pub fn row_called(&self, menu: WhereInMenu, wanted: &str) -> Row<'_> {
+      let mut called = rows(menu);
+      called.retain(|(_, label)| label == wanted);
+      let (id, label) = self.newest(called, &format!("row {wanted} in the {menu:?} menu"));
+      Row {
+         app: self,
+         id,
+         label,
+      }
+   }
+
+   #[must_use]
    pub fn page(&self) -> Page<'_> {
       let page = held(|held| {
          match held {
@@ -460,6 +473,7 @@ impl Button<'_> {
 pub enum On<'a> {
    Message(&'a Message),
    Person(u64),
+   Channel(u64),
 }
 
 impl<'a> From<&'a Message> for On<'a> {
@@ -491,6 +505,7 @@ impl Row<'_> {
       let shows = match on.into() {
          On::Message(message) => phoenix_runtime::wasm_action_asked(self.id, &message.checked()),
          On::Person(id) => phoenix_runtime::wasm_menu_asked(self.id, WhereInMenu::User, id),
+         On::Channel(id) => phoenix_runtime::wasm_menu_asked(self.id, WhereInMenu::Channel, id),
       };
       shows.expect("the plugin says if its row shows")
    }
@@ -506,9 +521,14 @@ impl Row<'_> {
    fn choose(&self, child: Option<u32>, on: On<'_>) {
       match on {
          On::Message(message) => {
-            phoenix_runtime::wasm_action_press(self.id, child, &message.checked());
+            let json = message.checked();
+            book().shown.insert(message.id(), json.as_str().into());
+            phoenix_runtime::wasm_action_press(self.id, child, &json);
          },
          On::Person(id) => phoenix_runtime::wasm_menu_press(self.id, child, WhereInMenu::User, id),
+         On::Channel(id) => {
+            phoenix_runtime::wasm_menu_press(self.id, child, WhereInMenu::Channel, id);
+         },
       }
       self.app.settle();
    }

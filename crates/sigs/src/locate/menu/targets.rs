@@ -66,6 +66,7 @@ pub struct TargetMenus {
    pub user:    Found<TargetMenu>,
    pub channel: Found<TargetMenu>,
    pub guild:   Found<TargetMenu>,
+   pub group:   Found<TargetMenu>,
 }
 
 pub fn menus_on_target(ix: &CodeMap<'_>, item_size: usize) -> Found<TargetMenus> {
@@ -84,6 +85,11 @@ pub fn menus_on_target(ix: &CodeMap<'_>, item_size: usize) -> Found<TargetMenus>
       b"MOVE_TO_MENU",
       b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
    ]);
+   let group = menu("group", &[
+      b"LEAVE_GROUP_DM",
+      b"INSTANT_INVITES",
+      b"EDIT_GDM",
+   ]);
    match (user, channel, guild) {
       (Err(user), Err(channel), Err(guild)) => Err([user, channel, guild].join("; ")),
       (user, channel, guild) => {
@@ -91,6 +97,7 @@ pub fn menus_on_target(ix: &CodeMap<'_>, item_size: usize) -> Found<TargetMenus>
             user,
             channel,
             guild,
+            group,
          })
       },
    }

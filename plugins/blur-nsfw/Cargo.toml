@@ -3,6 +3,6 @@ dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "blur-nsfw"
-version = "0.3.3"
+version = "0.3.4"
 publish.workspace = true
 edition.workspace = true

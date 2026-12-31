@@ -105,6 +105,21 @@ fn a_shortened_link_is_still_the_old_one() {
 }
 
 #[test]
+fn marks_right_behind_a_link_do_not_make_it_a_new_one() {
+   let page = "https://a.b/c";
+   let known = Links::in_text(page);
+   for covered in ["||{}||", "`{}`", "look ||*{}*||.", "**`{}`**"] {
+      let covered = covered.replace("{}", page);
+      let now = Links::in_text(&covered);
+      assert!(now.urls().all(|url| known.vouch_for(url)), "{covered}");
+   }
+   for other in ["https://a.b/c|d", "https://a.b/c`d", "https://a.b/c||/d"] {
+      let now = Links::in_text(other);
+      assert!(!now.urls().all(|url| known.vouch_for(url)), "{other}");
+   }
+}
+
+#[test]
 fn links_are_found_wherever_a_payload_hides_them() {
    let urls = |text: &str| {
       Links::scan(text)

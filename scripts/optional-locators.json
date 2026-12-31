@@ -19,7 +19,8 @@
     "messages: question before deleting",
     "stickers: ads",
     "servers: folders",
-    "servers: rows"
+    "servers: rows",
+    "servers: unread out of sight"
   ],
   "macos-aarch64": [
     "mouse: what a box lets through",
@@ -48,6 +49,7 @@
     "people: account in front",
     "servers: folders",
     "servers: rows",
+    "servers: unread out of sight",
     "streams: shape",
     "streams: upscaler",
     "calls: camera picture",
@@ -62,6 +64,7 @@
     "messages: delete on hover",
     "messages: question before deleting",
     "servers: folders",
-    "servers: rows"
+    "servers: rows",
+    "servers: unread out of sight"
   ]
 }

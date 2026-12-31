@@ -169,7 +169,7 @@ struct StrangerLinkLock;
    options: Options,
    description: "Makes links in DMs from people who aren't your friends unclickable until you unlock them, so a quick tap can't open a scam page",
    warning: "Saves the IDs of the people whose links you unlocked, up to 3000, on this PC. Nothing is sent anywhere",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
@@ -187,7 +187,7 @@ impl Plugin for StrangerLinkLock {
       )
       .hold()?;
       let trusted = store::load::<Tree>(TRUSTED);
-      OPEN_FOR.set(trusted.into_iter().flat_map(|list| list.ids("*")).collect());
+      OPEN_FOR.set(trusted.into_iter().flat_map(|list| list.ids("")).collect());
       friends::load().await;
       Ok(())
    }

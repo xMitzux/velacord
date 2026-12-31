@@ -22,6 +22,10 @@ const TABLES: [&str; 7] = [
    "relationships",
 ];
 
+const ROOM: u8 = 0;
+const DM: u8 = 1;
+const GROUP: u8 = 3;
+
 struct Row {
    table: &'static str,
    key:   String,
@@ -83,18 +87,19 @@ fn rows(world: &World) -> Vec<Row> {
          server
             .channels
             .iter()
-            .map(|id| channel(Some(server.id), *id)),
+            .map(|id| channel(Some(server.id), *id, ROOM)),
       );
    }
-   rows.extend(world.dms.iter().map(|id| channel(None, *id)));
+   rows.extend(world.dms.iter().map(|id| channel(None, *id, DM)));
+   rows.extend(world.groups.iter().map(|id| channel(None, *id, GROUP)));
    rows
 }
 
-fn channel(server: Option<u64>, id: u64) -> Row {
+fn channel(server: Option<u64>, id: u64, kind: u8) -> Row {
    let value = json!({
       "id": id.to_string(),
       "guild_id": server.map(|server| server.to_string()),
-      "type": u8::from(server.is_none()),
+      "type": kind,
       "nsfw": false,
       "flags": 0,
       "position": 0,
@@ -129,6 +134,7 @@ mod tests {
       let server = world.with_new_server();
       let room = world.with_new_channel(server);
       let dm = world.open_dm();
+      let group = world.open_group();
       let friend = world.add_person();
       world.person(friend).bond = Some(Bond::Friend);
       world.add_member(server, friend).nick = Some("Nick".to_owned());
@@ -140,6 +146,7 @@ mod tests {
       };
       assert_eq!(find("channels", &key_within(server, room))["type"], 0);
       assert_eq!(find("channels", &key_within(0, dm))["type"], 1);
+      assert_eq!(find("channels", &key_within(0, group))["type"], 3);
       assert_eq!(find("members", &key_within(server, friend))["nick"], "Nick");
       assert_eq!(find("relationships", &key(friend))["type"], 1);
       assert_eq!(find("guilds", &key(server))["member_count"], 1);

@@ -68,12 +68,13 @@ impl Hooked {
    }
 }
 
-const CAMERA: usize = 3;
+const CAMERA: usize = 4;
 
-static HOOKED: [Hooked; 4] = [
+static HOOKED: [Hooked; 5] = [
    Hooked::new("person", WhereInMenu::User, (built::<0>, rows::<0>)),
    Hooked::new("channel", WhereInMenu::Channel, (built::<1>, rows::<1>)),
    Hooked::new("server", WhereInMenu::Guild, (built::<2>, rows::<2>)),
+   Hooked::new("group", WhereInMenu::Channel, (built::<3>, rows::<3>)),
    Hooked::new(
       "camera",
       WhereInMenu::Camera,
@@ -98,13 +99,13 @@ pub(super) fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    else {
       return;
    };
-   let found = [found.user, found.channel, found.guild];
+   let found = [found.user, found.channel, found.guild, found.group];
    let menus: Vec<Option<TargetMenu>> = HOOKED
       .iter()
       .zip(found)
       .map(|(hooked, menu)| usable(hooked.name, menu))
       .collect();
-   let mut rows_at = [None; 3];
+   let mut rows_at = [None; 4];
    for (at, menu) in menus.iter().enumerate() {
       let Some(menu) = menu else {
          continue;

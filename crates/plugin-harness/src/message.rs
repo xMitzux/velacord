@@ -5,7 +5,10 @@ use serde_json::{
 
 use crate::{
    shape::Json,
-   world::ME,
+   world::{
+      ME,
+      username,
+   },
 };
 
 pub struct Event {
@@ -119,6 +122,25 @@ impl Message {
    }
 
    #[must_use]
+   pub fn answering(self, original: u64, writer: u64) -> Self {
+      let original = original.to_string();
+      let author = json!({ "id": writer.to_string(), "username": username(writer) });
+      self
+         .with("type", 19)
+         .with("message_reference", json!({ "message_id": original }))
+         .with(
+            "referenced_message",
+            json!({ "id": original, "author": author }),
+         )
+   }
+
+   #[must_use]
+   pub fn pinging(self, person: u64) -> Self {
+      let person = json!({ "id": person.to_string(), "username": username(person) });
+      self.with("mentions", json!([person]))
+   }
+
+   #[must_use]
    pub fn file(self, name: &str) -> Self {
       let number = self.0["attachments"].as_array().map_or(0, Vec::len) + 1;
       let folder = self.0["id"].as_str().unwrap_or_default();
@@ -137,8 +159,24 @@ impl Message {
    }
 
    #[must_use]
+   pub fn picture(self, url: &str) -> Self {
+      let embed = json!({ "url": url, "type": "image", "thumbnail": { "url": url } });
+      self.adding("embeds", embed)
+   }
+
+   #[must_use]
+   pub fn private(self) -> Self {
+      self.with("channel_type", 1)
+   }
+
+   #[must_use]
    pub fn video(self, url: &str, title: &str) -> Self {
       self.adding("embeds", json!({ "url": url, "title": title }))
+   }
+
+   pub(crate) fn id(&self) -> u64 {
+      let id = self.0["id"].as_str().and_then(|id| id.parse().ok());
+      id.expect("a message has a number")
    }
 
    pub(crate) fn checked(&self) -> String {

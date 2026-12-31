@@ -93,6 +93,9 @@ pub fn before(event: EventNumber, name: &str, json: &str) -> Rewritten {
    };
    let everyone_sees_it = matches!(name, "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK");
    let targets = listeners(event, true, &parsed);
+   if !targets.is_empty() {
+      super::remember_links(name, &parsed);
+   }
    let deleted = keepers::deleted(name, &parsed);
    if let Some(message) = deleted {
       KEEPERS.ask(

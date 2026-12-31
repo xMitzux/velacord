@@ -361,11 +361,11 @@ unsafe extern "C" fn draw_whole_list(
       }
       crate::folders::follow(rail, app);
    }
+   let drawn = crate::arrange::draw_bar(|| unsafe { LIST.function()(out, rail, window, app) });
    let is_late = !rail.is_null() && MEASURE_AGAIN.turn(false) && !unsafe { measure_again(rail) };
    if is_late {
       MEASURE_AGAIN.turn(true);
    }
-   let drawn = crate::arrange::draw_bar(|| unsafe { LIST.function()(out, rail, window, app) });
    #[cfg(all(windows, x86_desktop))]
    unsafe {
       crate::folders::add_bar(drawn, rail, window, app);

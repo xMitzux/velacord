@@ -166,9 +166,12 @@ const MESSAGE: &str = r#"{
    "id": "id", "channel_id": "id", "guild_id?": "id", "nonce?": "id", "type?": 0, "flags?": 0,
    "content": "",
    "author": { "id": "id", "username": "", "bot?": true, "avatar_decoration_data?": { "asset": "" } },
-   "embeds?": [{ "url": "", "title?": "" }],
+   "embeds?": [{ "url": "", "title?": "", "type?": "", "thumbnail?": { "url": "" } }],
    "attachments?": [{ "id": "id", "filename": "", "url": "", "content_type": "", "flags?": 0 }],
-   "mentions?": [{ "id": "id", "username": "" }]
+   "channel_type?": 0,
+   "mentions?": [{ "id": "id", "username": "" }],
+   "message_reference?": { "message_id": "id" },
+   "referenced_message?": { "id": "id", "author": { "id": "id", "username": "" } }
 }"#;
 
 pub fn same_place(pattern: &str, place: &str) -> bool {

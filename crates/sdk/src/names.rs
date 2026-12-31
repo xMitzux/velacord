@@ -38,6 +38,9 @@ const CHAT: &str = "SELECT json_extract(CAST(v AS TEXT), '$.type'), json_extract
                     '$.name'), json_extract(CAST(v AS TEXT), '$.recipient_ids'), \
                     json_extract(CAST(v AS TEXT), '$.recipients') FROM channels WHERE k LIKE ? \
                     LIMIT 1";
+const GROUP_CHATS: &str = "SELECT substr(k, 22) FROM channels WHERE k LIKE \
+                           '00000000000000000000:%' AND json_extract(CAST(v AS TEXT), '$.type') = \
+                           3";
 const ROLES: &str =
    "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k = ? LIMIT 1";
 const TIES: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.type'), json_extract(CAST(v AS \
@@ -221,6 +224,11 @@ pub async fn channel(id: u64) -> Channel {
       CHANNELS.with_borrow_mut(|channels| channels.kept.keep(id, found.clone()));
    }
    found
+}
+
+pub async fn group_chats() -> HashSet<u64> {
+   let groups = past::rows(GROUP_CHATS, Vec::new()).await;
+   groups.iter().filter_map(|row| row.id(0)).collect()
 }
 
 pub fn forget_channel(id: u64) {

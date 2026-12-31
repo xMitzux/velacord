@@ -41,6 +41,10 @@ use super::{
       Lease,
       snowflake,
    },
+   links::{
+      came_from_discord,
+      remember,
+   },
    next_id,
    session::Call,
    trouble::Trouble,
@@ -86,6 +90,24 @@ impl Drop for Listener {
    }
 }
 
+fn is_a_message(event: &str) -> bool {
+   matches!(event, "MESSAGE_CREATE" | "MESSAGE_UPDATE")
+}
+
+fn remember_links(event: &str, json: &Json) {
+   if is_a_message(event) {
+      remember(&Links::inside(json));
+   }
+}
+
+fn on_screen(event: &str, json: &Json) -> Links {
+   let message = json.get("id").filter(|_| is_a_message(event));
+   let shown = message
+      .and_then(snowflake)
+      .and_then(|id| crate::platform()?.message_on_screen(id));
+   shown.map_or_else(Links::default, |shown| Links::inside_payload(&shown))
+}
+
 fn deliver(name: &str, doc: &Arc<Document>, targets: &[Target]) {
    for (session, tag) in targets.iter().filter_map(Target::reach) {
       session.run(Call::Heard {
@@ -114,6 +136,9 @@ pub fn after(event: EventNumber, name: &str, json: &str, parsed: Option<Parsed>)
       );
    }
    let targets = doc.read(|json| listeners(event, false, json));
+   if !targets.is_empty() {
+      doc.read(|json| remember_links(name, json));
+   }
    deliver(name, &doc, &targets);
 }
 
@@ -193,13 +218,19 @@ impl events_edit::Host for Guest {
    fn feed(&mut self, event: String, json: String) -> Result<(), Trouble> {
       let id = crate::gateway::event(&event).ok_or(Trouble::OtherBuild)?;
       let parsed = serde_json::from_str::<Json>(&json).map_err(|_| Trouble::Invalid)?;
+      let shown = on_screen(&event, &parsed);
       let stranger = self
          .plugin
          .permissions
-         .foreign(&Links::scan(&json), |_| false);
-      if stranger.is_some() {
+         .added(&shown, &Links::scan(&json), came_from_discord);
+      if let Some(host) = stranger {
+         log::warn!(
+            "[{}] an event that adds {host:?} is refused",
+            self.plugin.name
+         );
          return Err(Trouble::NotAllowed);
       }
+      remember(&shown);
       if let Some(message) = keepers::deleted(&event, &parsed)
          && KEEPERS.others_keep(message, &self.session)
       {

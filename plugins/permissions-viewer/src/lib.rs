@@ -5,6 +5,8 @@ mod rights;
 mod sections;
 mod server;
 
+use std::collections::HashSet;
+
 use cache::{
    Author,
    Rules,
@@ -95,6 +97,7 @@ velacord_sdk::memory! {
    MENU: Vec<Entry>;
    SECTION: Option<Marker>;
    LINES: Lines;
+   GROUP_CHATS: HashSet<u64>;
 }
 
 const fn stack(gap: Gap, align: Align) -> Stack {
@@ -379,7 +382,7 @@ struct PermissionsViewer;
 #[velacord_sdk::plugin(
    description: "Shows someone's roles and permissions, what a channel allows or denies, and every role of a server with its permissions and members",
    warning: "Asks Discord who has a role when you open its members. It changes nothing, and nothing is saved or sent anywhere else",
-   version: "1.4.1",
+   version: "1.4.2",
    author: "Velacord",
 )]
 impl Plugin for PermissionsViewer {
@@ -389,7 +392,8 @@ impl Plugin for PermissionsViewer {
          (Hook::Channel, On::Channel, "channel"),
          (Hook::Server, On::Guild, "server"),
       ] {
-         match menus::add(u32::from(hook), target, &Row::of(row("View Permissions"))) {
+         let row = Row::of(row("View Permissions")).asking();
+         match menus::add(u32::from(hook), target, &row) {
             Ok(menu) => MENU.with_borrow_mut(|menus| menus.push(menu)),
             Err(err) => {
                app::note(&format!(
@@ -401,7 +405,16 @@ impl Plugin for PermissionsViewer {
       }
       let section = marks::add_section(u32::from(Hook::Section), "Permissions", 0)?;
       SECTION.set(Some(section));
+      GROUP_CHATS.set(velacord_sdk::names::group_chats().await);
       Ok(())
+   }
+
+   async fn account(_me: u64) {
+      GROUP_CHATS.set(velacord_sdk::names::group_chats().await);
+   }
+
+   fn row_fits(_tag: u32, _target: On, id: u64) -> bool {
+      GROUP_CHATS.with_borrow(|groups| !groups.contains(&id))
    }
 
    async fn touched(tag: u32, event: Touch, _place: Spot) {

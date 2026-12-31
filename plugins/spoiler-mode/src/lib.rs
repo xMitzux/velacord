@@ -4,6 +4,7 @@ use velacord_sdk::{
    Tree,
    Verdict,
    app,
+   links,
    options,
    rest,
    rest::{
@@ -85,7 +86,7 @@ fn cover_text(post: &Tree) -> bool {
    if text.trim().is_empty() || text.contains(MARKS) {
       return true;
    }
-   let covered = format!("{MARKS}{text}{MARKS}");
+   let covered = format!("{MARKS}{text}{}{MARKS}", links::room_behind(&text));
    if covered.chars().count() > LONGEST_MESSAGE {
       screen::toast("There's no room left for the spoiler marks");
       return true;
@@ -110,7 +111,7 @@ struct SpoilerMode;
 #[velacord_sdk::plugin(
    options: Options,
    description: "Covers everything you write and upload as a spoiler while the eye button at the message box is on",
-   version: "1.4.2",
+   version: "1.4.3",
    author: "Velacord",
    enabled: false,
 )]

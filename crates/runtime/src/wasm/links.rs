@@ -19,13 +19,16 @@ const DEEPEST: usize = 127;
 
 static FROM_DISCORD: LazyLock<Mutex<UrlsSeen>> = LazyLock::new(Mutex::default);
 
-fn came_from_discord(url: &str) -> bool {
+pub(super) fn came_from_discord(url: &str) -> bool {
    lock(&FROM_DISCORD).contains(url)
 }
 
 pub(crate) fn remember(links: &Links) {
    let mut known = lock(&FROM_DISCORD);
-   links.urls().for_each(|url| known.insert(url));
+   let everyone = Permissions::default();
+   everyone
+      .out_of_reach(links)
+      .for_each(|url| known.insert(url));
 }
 
 #[derive(Default)]

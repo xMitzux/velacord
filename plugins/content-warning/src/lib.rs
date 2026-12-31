@@ -10,6 +10,7 @@ use velacord_sdk::{
       Heard,
       Only,
    },
+   links,
    pattern::{
       Matcher,
       Mode,
@@ -121,20 +122,30 @@ fn spans(content: &str) -> Vec<(usize, usize)> {
    })
 }
 
+fn hidden(part: &str) -> String {
+   format!("||{part}{}||", links::room_behind(part))
+}
+
 fn covered(content: &str, found: &[(usize, usize)], cover: Cover) -> String {
    match cover {
-      Cover::Message => format!("||{}||", content.replace("||", "")),
+      Cover::Message => hidden(&content.replace("||", "")),
       Cover::Words => {
          let mut out = String::with_capacity(content.len() + found.len() * 4);
          let mut copied = 0;
+         let addresses = links::find(content);
          for &(start, end) in found {
+            let (start, end) = addresses
+               .iter()
+               .map(|link| &link.place)
+               .find(|place| place.start < end && start < place.end)
+               .map_or((start, end), |place| {
+                  (start.min(place.start), end.max(place.end))
+               });
             if start < copied {
                continue;
             }
             out.push_str(&content[copied..start]);
-            out.push_str("||");
-            out.push_str(&content[start..end]);
-            out.push_str("||");
+            out.push_str(&hidden(&content[start..end]));
             copied = end;
          }
          out.push_str(&content[copied..]);
@@ -198,7 +209,7 @@ struct ContentWarning;
    options: Options,
    tags: Hook,
    description: "Blurs messages that contain words you pick until you click them",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

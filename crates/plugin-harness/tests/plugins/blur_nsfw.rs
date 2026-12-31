@@ -52,3 +52,19 @@ fn leaves_the_kinds_that_are_switched_off() {
       assert_eq!(blurred_in(app, ADULT), ["photo.png"]);
    });
 }
+
+#[test]
+fn covers_a_link_with_a_picture() {
+   with_plugin(|app| {
+      app.happens((
+         "CHANNEL_CREATE",
+         json!({ "id": ADULT.to_string(), "nsfw": true }),
+      ));
+      let link = "https://example.com/cat.gif";
+      let message = Message::new(901).channel(ADULT).text(link).picture(link);
+      let shown = app.send_in(&message).expect("Discord lets the message in");
+      let text = shown.at("/content").as_str().unwrap_or_default();
+      assert_eq!(text.matches("||").count(), 2, "{text}");
+      assert!(text.contains(link));
+   });
+}

@@ -68,6 +68,11 @@ places! {
    #[cfg(all(windows, x86_desktop))]
    RAIL_ROWS: locate::rail_folders::RailRows = "rail_folders::rows", EARLY,
       |ix| locate::rail_folders::rows(ix, ITEM_IN_RAIL.get(ix)?, RAIL_FOLDERS.get(ix)?.open);
+   #[cfg(all(windows, x86_desktop))]
+   RAIL_UNREAD: usize = "rail_folders::unread", LATER,
+      |ix| {
+         locate::rail_folders::unread(ix, RAIL_LIST.get(ix)?.render, RAIL_FOLDERS.get(ix)?.open)
+      };
 
    GATE_OF_ACCESS: usize = "locate::gate_of_access", EARLY,
       |ix| Ok(locate::gate_of_access(ix)?.start);

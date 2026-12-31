@@ -253,6 +253,7 @@ pub(super) fn menus_on_target(ix: &CodeMap<'_>) -> Found<String> {
       ("person", menus.user.as_ref().err()),
       ("channel", menus.channel.as_ref().err()),
       ("server", menus.guild.as_ref().err()),
+      ("group", menus.group.as_ref().err()),
    ];
    let refusals = refusals.iter();
    let refusals = refusals.filter_map(|(target, err)| Some(format!("{target} menu: {}", (*err)?)));

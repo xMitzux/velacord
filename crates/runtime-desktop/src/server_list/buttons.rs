@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use super::{
    AUTO,
    CENTER_PACKED,
+   invalidate,
    refilter,
    small_text,
 };
@@ -48,6 +49,13 @@ pub struct Button {
    pub id:    u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+   Nothing,
+   Words,
+   Room,
+}
+
 struct Press;
 
 impl WhenPressed for Press {
@@ -57,19 +65,30 @@ impl WhenPressed for Press {
 }
 
 pub fn set(button: Button) {
-   if put(&mut locked(&BUTTONS), button) {
-      refilter();
+   let change = put(&mut locked(&BUTTONS), button);
+   match change {
+      Change::Nothing => {},
+      Change::Words => invalidate(),
+      Change::Room => refilter(),
    }
 }
 
-fn put(buttons: &mut Vec<Button>, new: Button) -> bool {
-   let known = buttons.iter_mut().find(|button| button.id == new.id);
-   let is_new = known.as_deref() != Some(&new);
-   match known {
-      Some(known) => *known = new,
-      None => buttons.push(new),
+fn put(buttons: &mut Vec<Button>, new: Button) -> Change {
+   let Some(known) = buttons.iter_mut().find(|button| button.id == new.id) else {
+      buttons.push(new);
+      return Change::Room;
+   };
+   if *known == new {
+      return Change::Nothing;
    }
-   is_new
+   let long = |button: &Button| button.label.chars().count();
+   let change = if long(known) == long(&new) {
+      Change::Words
+   } else {
+      Change::Room
+   };
+   *known = new;
+   change
 }
 
 pub fn remove(ids: &[u64]) {
@@ -172,10 +191,11 @@ mod tests {
    #[test]
    fn only_a_change_counts() {
       let mut buttons = Vec::new();
-      assert!(put(&mut buttons, button(1, "one")));
-      assert!(put(&mut buttons, button(2, "one")));
-      assert!(!put(&mut buttons, button(1, "one")));
-      assert!(put(&mut buttons, button(1, "first")));
+      assert_eq!(put(&mut buttons, button(1, "one")), Change::Room);
+      assert_eq!(put(&mut buttons, button(2, "one")), Change::Room);
+      assert_eq!(put(&mut buttons, button(1, "one")), Change::Nothing);
+      assert_eq!(put(&mut buttons, button(1, "two")), Change::Words);
+      assert_eq!(put(&mut buttons, button(1, "first")), Change::Room);
       assert_eq!(buttons, [button(1, "first"), button(2, "one")]);
    }
 }

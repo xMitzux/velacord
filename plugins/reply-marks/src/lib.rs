@@ -108,7 +108,7 @@ async fn reply_to_me(message: &Tree) -> Option<Ping> {
       None => who_wrote(original).await?,
    };
    (answered == me).then(|| {
-      if message.ids("mentions/*/id").contains(&me) {
+      if message.people("mentions").contains(&me) {
          Ping::Loud
       } else {
          Ping::Silent
@@ -121,7 +121,7 @@ struct ReplyMarks;
 #[velacord_sdk::plugin(
    options: Options,
    description: "Marks replies to your messages in a color of your choice, also the ones that didn't ping you",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -1,6 +1,8 @@
 mod access;
 mod shared;
 
+use std::collections::HashSet;
+
 use velacord_sdk::{
    Hold,
    Message,
@@ -66,6 +68,7 @@ struct Shown {
 
 velacord_sdk::memory! {
    SHOWN: Option<Shown>;
+   GROUPS: HashSet<u64>;
 }
 
 struct Audience {
@@ -372,16 +375,25 @@ struct ChannelAudience;
 
 #[velacord_sdk::plugin(
    description: "Adds a Who can see this row to channels that shows which roles and people can read it before you post",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ChannelAudience {
    async fn start() -> Result<(), String> {
-      let entry = Row::new("Who can see this", "Eye");
+      let entry = Row::new("Who can see this", "Eye").asking();
       menus::add_somewhere(MENU, On::Channel, entry)
          .offer("the menu of channels stays without its row");
+      GROUPS.set(names::group_chats().await);
       Ok(())
+   }
+
+   async fn account(_me: u64) {
+      GROUPS.set(names::group_chats().await);
+   }
+
+   fn row_fits(_tag: u32, _target: On, id: u64) -> bool {
+      GROUPS.with_borrow(|groups| !groups.contains(&id))
    }
 
    fn message_fits(_tag: u32, message: &Message) -> bool {

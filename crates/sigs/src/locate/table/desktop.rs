@@ -496,6 +496,10 @@ pub const LOCATORS: &[Locator] = &[
       let open = rail_folders::folders(ix, item)?.open;
       shown(rail_folders::rows(ix, item, open))
    }),
+   find("servers: unread out of sight", |ix| {
+      let open = rail_folders::folders(ix, rail::item(ix)?)?.open;
+      hex(rail_folders::unread(ix, rail::list(ix)?.render, open))
+   }),
    find("servers: names", |ix| shown(rail::tips(ix))),
    find("servers: dropping", |ix| hex(rail::drop_zone(ix))),
    find("servers: shape of icons", |ix| {

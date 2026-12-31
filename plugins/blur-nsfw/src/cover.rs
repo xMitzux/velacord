@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use velacord_sdk::links::room_behind;
+
 const MARKS: &str = "||";
 const SCHEMES: [&str; 2] = ["https://", "http://"];
 
@@ -52,6 +54,10 @@ fn links_in(text: &str) -> Vec<Link> {
    links
 }
 
+fn hidden(part: &str) -> String {
+   format!("{MARKS}{part}{}{MARKS}", room_behind(part))
+}
+
 fn is_covered(text: &str, at: usize) -> bool {
    text[..at].matches(MARKS).count() % 2 == 1 && text[at..].contains(MARKS)
 }
@@ -82,9 +88,7 @@ pub fn cover_links(text: &str, previews: &[String]) -> Option<Covered> {
       }
       let part = &text[link.shown.clone()];
       out.push_str(&text[copied..link.shown.start]);
-      out.push_str(MARKS);
-      out.push_str(part);
-      out.push_str(MARKS);
+      out.push_str(&hidden(part));
       copied = link.shown.end;
       parts.push(part.to_owned());
    }
@@ -97,7 +101,7 @@ pub fn cover_links(text: &str, previews: &[String]) -> Option<Covered> {
 
 pub fn uncover(text: &str, parts: &[String]) -> String {
    parts.iter().fold(text.to_owned(), |current, part| {
-      current.replacen(&format!("{MARKS}{part}{MARKS}"), part, 1)
+      current.replacen(&hidden(part), part, 1)
    })
 }
 
@@ -120,7 +124,7 @@ mod tests {
       let text = format!("see {GIF}, and https://a.b/c");
       assert_eq!(
          covered(&text, &[GIF]),
-         Some(format!("see ||{GIF}||, and https://a.b/c"))
+         Some(format!("see ||{GIF} ||, and https://a.b/c"))
       );
    }
 
@@ -128,7 +132,7 @@ mod tests {
    fn covers_every_link_when_the_preview_has_another_address() {
       assert_eq!(
          covered("https://a.b/c https://d.e", &[GIF]),
-         Some("||https://a.b/c|| ||https://d.e||".to_owned())
+         Some("||https://a.b/c || ||https://d.e ||".to_owned())
       );
    }
 
@@ -136,7 +140,7 @@ mod tests {
    fn covers_a_named_link_as_a_whole() {
       assert_eq!(
          covered(&format!("[cat]({GIF})"), &[GIF]),
-         Some(format!("||[cat]({GIF})||"))
+         Some(format!("||[cat]({GIF}) ||"))
       );
    }
 

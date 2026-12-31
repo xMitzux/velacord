@@ -95,9 +95,38 @@ pub fn addresses(text: &str) -> Vec<String> {
    urls
 }
 
+#[must_use]
+pub fn room_behind(text: &str) -> &'static str {
+   let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();
+   let word = word.to_ascii_lowercase();
+   let ends_with_link = SCHEMES
+      .iter()
+      .any(|scheme| word.contains(&format!("{scheme}:")));
+   if ends_with_link { " " } else { "" }
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn only_a_link_at_the_end_needs_room() {
+      for text in [
+         "https://a.example",
+         "see (HTTPS://a.example/x).",
+         "<http://a.example>",
+      ] {
+         assert_eq!(room_behind(text), " ", "{text:?}");
+      }
+      for text in [
+         "",
+         "a word",
+         "https://a.example ",
+         "https://a.example is nice",
+      ] {
+         assert_eq!(room_behind(text), "", "{text:?}");
+      }
+   }
 
    #[test]
    fn links_end_where_the_sentence_goes_on() {
