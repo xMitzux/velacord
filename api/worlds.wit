@@ -57,4 +57,5 @@ world everything {
    export on-typing;
    export on-wire;
    export on-groups;
+   export on-theme;
 }

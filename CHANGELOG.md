@@ -2,6 +2,14 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 43 (1.25.1)
+
+January 1, 2027. Glass UI can use your Discord theme.
+
+- **Glass UI 1.1.0, your Discord theme behind the glass:** there is a new choice under "Background" in the Glass UI window. It takes the theme you picked in Discord under Appearance, also a Nitro color theme or your own gradient, and lays the glass on top. When you change the theme in Discord, the glass changes with it. Bright themes are darkened, so that text stays readable.
+- **No new permissions for it:** Velacord gives the plugin only the colors of your theme. Glass UI can't read your messages and sends nothing.
+- **If you write plugins:** `theme-in-use` in `glass` tells a plugin the theme picked in Discord, and `on-theme` tells it about every change. Both work without a permission.
+
 ## Beta, Update 43 (1.25.0)
 
 January 1, 2027. Two new plugins, Glass UI and Discord Lock, and a fix for plugins that showed no friends.

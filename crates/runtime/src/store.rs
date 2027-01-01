@@ -209,6 +209,21 @@ pub fn person_signed_in(files: &Path) -> Option<u64> {
    Some(user)
 }
 
+pub fn own_settings(files: &Path, account: u64) -> Result<Option<Vec<u8>>, StoreTrouble> {
+   const FIND: &str = "SELECT v FROM user_settings_proto WHERE k = ?";
+
+   let database = files.join("store").join(account.to_string()).join(CACHE);
+   if !database.is_file() {
+      return Ok(None);
+   }
+   let found = query(&database, FIND, &["settings.preloaded".to_owned()])?;
+   let cell = found.rows.into_iter().flatten().next();
+   Ok(match cell {
+      Some(Cell::Blob(settings)) => Some(settings),
+      _ => None,
+   })
+}
+
 fn ending_with(files: &Path, id: u64, sql: &str) -> Option<String> {
    one_text(&database(files).ok()?, sql, format!("%:{id:020}")).ok()?
 }

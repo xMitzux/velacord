@@ -11,6 +11,7 @@ use crate::{
       Hint,
    },
    events::Heard,
+   glass::DiscordTheme,
    lists::GroupWish,
    marks::Drawing,
    menus::{
@@ -43,6 +44,8 @@ pub trait Plugin {
    async fn stop() {}
 
    async fn account(_me: Id) {}
+
+   async fn theme(_theme: DiscordTheme) {}
 
    async fn changed(_key: <Self::Options as Options>::Key, _now: <Self::Options as Options>::Now) {}
 

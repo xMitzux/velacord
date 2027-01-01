@@ -1,6 +1,7 @@
 mod design;
 mod on_dark;
 mod picture;
+mod theme;
 mod window;
 
 use design::{
@@ -12,6 +13,8 @@ use design::{
    Preset,
    parsed,
 };
+use picture::Blend;
+use theme::Kept;
 use velacord_sdk::{
    Spot,
    app,
@@ -20,7 +23,10 @@ use velacord_sdk::{
       Call,
       Slash,
    },
-   glass,
+   glass::{
+      self,
+      DiscordTheme,
+   },
    looks::{
       self,
       Look,
@@ -52,6 +58,7 @@ use window::{
 
 const DESIGN_KEY: &str = "design";
 const OFF_KEY: &str = "off";
+const THEME_KEY: &str = "discordTheme";
 const OPEN: &str = "open";
 const PANEL_BUTTON: &str = "panelButton";
 const REDRAW_MS: u32 = 60;
@@ -138,6 +145,8 @@ struct State {
    drawing: bool,
    waiting: bool,
    can:     Can,
+   theme:   Blend,
+   kept:    Option<Kept>,
 }
 
 velacord_sdk::memory! {
@@ -155,6 +164,8 @@ velacord_sdk::memory! {
          bend:         true,
          show_desktop: true,
       },
+      theme:         Kept::unknown().blend(),
+      kept:          None,
    };
 }
 
@@ -166,30 +177,30 @@ fn show_button() {
    BUTTON.show(options::switched_on(PANEL_BUTTON, true), button_look);
 }
 
-fn paint_picture(design: &Design) -> Result<(), LookTrouble> {
-   let (Some(colors), Some(file)) = (design.blend(), design.picture_file()) else {
+fn paint_picture(design: &Design, theme: &Blend) -> Result<(), LookTrouble> {
+   let (Some(blend), Some(file)) = (design.blend(theme), design.picture_file(theme)) else {
       return Ok(());
    };
    if store::files().contains(&file) {
       return Ok(());
    }
-   store::save_file(&file, &picture::gradient(colors))
+   store::save_file(&file, &picture::gradient(&blend))
       .map_err(|why| LookTrouble::Failed(why.name().to_owned()))
 }
 
-fn dressed(design: &Design, can: Can) -> Result<Vec<Look>, LookTrouble> {
-   paint_picture(design)?;
+fn dressed(design: &Design, can: Can, theme: &Blend) -> Result<Vec<Look>, LookTrouble> {
+   paint_picture(design, theme)?;
    Ok(vec![
       looks::style(&design.css())?,
       looks::furnish(&design.room())?,
-      glass::glaze(&design.pane(can))?,
+      glass::glaze(&design.pane(can, theme))?,
    ])
 }
 
 fn draw() {
    let fresh = STATE.with_borrow(|state| {
       if state.on {
-         dressed(&state.design, state.can)
+         dressed(&state.design, state.can, &state.theme)
       } else {
          Ok(Vec::new())
       }
@@ -221,7 +232,7 @@ fn forget_pictures() {
          .iter()
          .map(|(design, _)| design)
          .chain([&state.design])
-         .flat_map(|design| [design.picture.clone(), design.picture_file()])
+         .flat_map(|design| [design.picture.clone(), design.picture_file(&state.theme)])
          .flatten()
          .collect::<Vec<_>>()
    });
@@ -364,6 +375,21 @@ async fn use_background(key: &str) {
    change(|design| design.set_behind(behind)).await;
 }
 
+fn remember_theme(now: DiscordTheme) -> bool {
+   let kept = Kept::from(now);
+   STATE.with_borrow_mut(|state| {
+      if state.kept.as_ref() == Some(&kept) {
+         return false;
+      }
+      store::keep(THEME_KEY, &kept);
+      let theme = kept.blend();
+      let is_new = state.theme != theme;
+      state.theme = theme;
+      state.kept = Some(kept);
+      is_new && state.on && state.design.behind() == Behind::Discord
+   })
+}
+
 fn come_back_on_top(preset: &Preset) {
    let old = STATE.with_borrow_mut(|state| {
       let is_worn = state
@@ -435,10 +461,10 @@ struct GlassUi;
 
 #[velacord_sdk::plugin(
    platform: "windows",
-   description: "Turns Discord into glass, like on a phone. Your desktop shines through every area, or your wallpaper, your own picture or colors if you prefer. Pick a look or set everything yourself with the button next to the settings gear or with /glass",
-   warning: "Saves your look and a copy of your picture on this PC and sends nothing. If you use another theme plugin too, the one you changed last is shown",
-   version: "1.0.0",
-   min_velacord: "2026.12.31.1635",
+   description: "Turns Discord into glass, like on a phone. Your desktop shines through every area, or your wallpaper, your own picture, your Discord theme or colors if you prefer. Pick a look or set everything yourself with the button next to the settings gear or with /glass",
+   warning: "Saves your look, a copy of your picture and the colors of your Discord theme on this PC and sends nothing. It gets those colors from Velacord and has no access to your messages or your account. If you use another theme plugin too, the one you changed last is shown",
+   version: "1.1.0",
+   min_velacord: "2027.01.01.1600",
    author: "Mitzu",
    enabled: false,
    tags: Hook,
@@ -467,7 +493,12 @@ impl Plugin for GlassUi {
       STATE.with_borrow_mut(|state| {
          state.design = saved.unwrap_or_else(Design::untouched);
          state.on = !is_off;
+         state.kept = store::load::<Kept>(THEME_KEY);
+         state.theme = state.kept.clone().unwrap_or_else(Kept::unknown).blend();
       });
+      if let Some(now) = glass::theme_in_use() {
+         remember_theme(now);
+      }
       look_again();
       draw();
       app::sleep(FIRST_FRAMES_MS).await;
@@ -492,6 +523,12 @@ impl Plugin for GlassUi {
    async fn pressed(key: String) {
       if key == OPEN {
          open();
+      }
+   }
+
+   async fn theme(now: DiscordTheme) {
+      if remember_theme(now) {
+         draw_soon().await;
       }
    }
 

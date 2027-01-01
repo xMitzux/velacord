@@ -12,7 +12,7 @@ use crate::world::{
    username,
 };
 
-const TABLES: [&str; 7] = [
+const TABLES: [&str; 8] = [
    "meta",
    "guilds",
    "channels",
@@ -20,6 +20,7 @@ const TABLES: [&str; 7] = [
    "members",
    "messages",
    "relationships",
+   "user_settings_proto",
 ];
 
 const ROOM: u8 = 0;
@@ -119,6 +120,12 @@ pub fn write(world: &World, file: &Path) -> rusqlite::Result<()> {
    for Row { table, key, value } in rows(world) {
       let insert = format!("INSERT INTO {table} (k, v) VALUES (?1, ?2)");
       change.execute(&insert, (key, value.to_string().into_bytes()))?;
+   }
+   if let Some(settings) = world.saved_settings() {
+      change.execute(
+         "INSERT INTO user_settings_proto (k, v) VALUES ('settings.preloaded', ?1)",
+         [settings],
+      )?;
    }
    change.commit()
 }

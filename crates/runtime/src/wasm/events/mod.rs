@@ -11,6 +11,7 @@ pub use kept::{
    KEPT_EVENT,
    keeps,
    may_keep,
+   of_another_account,
    own_sessions,
 };
 use phoenix_sigs::registry::EventNumber;

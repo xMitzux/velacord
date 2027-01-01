@@ -14,6 +14,11 @@ use plugin_harness::{
    App,
    with_plugin,
 };
+use serde_json::json;
+
+const TWO_COLORS: &str = "ahoIARoWIhQKByNFNTVBRTcKByNGRjdBMDAgQQ==";
+const READY_MADE: &str = "aggIARoEEgIICQ==";
+const USUAL: &str = "agIIAQ==";
 
 fn glass(app: &App) -> Option<Glass> {
    app.looks().into_iter().find_map(|look| {
@@ -113,6 +118,107 @@ fn only_sliders_that_do_something_are_shown() {
       app.soon("the other sliders", || shown() == [true; 5]);
       app.page().pick("See Through");
       app.soon("the short window", || shown() == [false; 5]);
+   });
+}
+
+fn settings_change(app: &App, settings: &str, is_partial: bool) {
+   app.happens((
+      "USER_SETTINGS_PROTO_UPDATE",
+      json!({ "partial": is_partial, "settings": { "type": 1, "proto": settings } }),
+   ));
+}
+
+fn pixels(app: &App) -> Vec<u8> {
+   let file = picture(app).expect("a picture lies behind the glass");
+   std::fs::read(file).expect("the picture is there")
+}
+
+#[test]
+fn the_discord_theme_lies_behind_the_glass_and_is_followed() {
+   with_plugin(|app| {
+      settings_change(app, TWO_COLORS, true);
+      opens(app);
+      app.page().pick("Your Discord theme");
+      app.soon("the whole glass", || {
+         glass(app).is_some_and(|glass| glass.sight == Sight::Hidden && glass.lens.is_some())
+      });
+      app.soon("the two colors", || {
+         pixels(app)
+            .windows(3)
+            .any(|color| color == [0x6D, 0x34, 0x00])
+      });
+      assert!(app.page().texts().contains(&"Darken"));
+      let two_colors = pixels(app);
+
+      settings_change(app, READY_MADE, true);
+      app.soon("the other theme", || pixels(app) != two_colors);
+      let ready_made = pixels(app);
+      settings_change(app, "WgA=", true);
+      settings_change(app, "***", false);
+      app.wait(Duration::from_secs(1));
+      assert_eq!(pixels(app), ready_made);
+
+      restart_once_kept(app);
+      assert_eq!(pixels(app), ready_made);
+
+      settings_change(app, USUAL, true);
+      app.soon("Discord's usual color", || pixels(app) != ready_made);
+      opens(app);
+      app.page().pick("See Through");
+      app.soon("the desktop again", || picture(app).is_none());
+      assert!(app.requests().is_empty());
+   });
+}
+
+#[test]
+fn the_discord_theme_of_your_own_account_is_known_from_the_start() {
+   with_plugin(|app| {
+      let signs_in = |account: u64, settings: &str| {
+         app.happens((
+            "READY",
+            json!({
+               "session_id": "session",
+               "user": { "id": account.to_string() },
+               "user_settings_proto": settings,
+            }),
+         ));
+      };
+      signs_in(app.me(), TWO_COLORS);
+      opens(app);
+      app.page().pick("Your Discord theme");
+      app.soon("the theme", || picture(app).is_some());
+      let two_colors = pixels(app);
+
+      signs_in(app.me() + 1, READY_MADE);
+      app.wait(Duration::from_secs(1));
+      assert_eq!(pixels(app), two_colors);
+      signs_in(app.me(), READY_MADE);
+      app.soon("the new theme", || pixels(app) != two_colors);
+   });
+}
+
+#[test]
+fn a_theme_discord_has_only_saved_is_known_after_a_start() {
+   with_plugin(|app| {
+      opens(app);
+      app.page().pick("Your Discord theme");
+      app.soon("the usual color", || picture(app).is_some());
+      let usual = pixels(app);
+
+      app.world().save_settings(TWO_COLORS);
+      restart_once_kept(app);
+      app.soon("the saved theme", || pixels(app) != usual);
+      let two_colors = pixels(app);
+
+      app.happens((
+         "READY",
+         json!({ "session_id": "session", "user": { "id": app.me().to_string() } }),
+      ));
+      app.wait(Duration::from_secs(1));
+      assert_eq!(pixels(app), two_colors);
+      settings_change(app, READY_MADE, true);
+      app.soon("the picked theme", || pixels(app) != two_colors);
+      assert!(app.requests().is_empty());
    });
 }
 

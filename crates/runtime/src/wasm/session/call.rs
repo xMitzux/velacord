@@ -15,6 +15,7 @@ use crate::{
       Guest,
       bindings::velacord::api::{
          base::Spot,
+         glass::DiscordTheme,
          menus::Subject,
          options::Value,
          rest::Request,
@@ -71,6 +72,7 @@ pub enum Call {
    Own(Job),
    Start,
    Stop(Sender<()>),
+   Theme(DiscordTheme),
    Touched {
       tag:   u32,
       touch: Touch,
@@ -165,6 +167,11 @@ impl Call {
                stop.call_stop(accessor).await?;
             }
             drop(until_done);
+         },
+         Self::Theme(now) => {
+            if let Some(theme) = &exports.theme {
+               theme.call_theme(accessor, now).await?;
+            }
          },
          Self::Touched {
             tag,

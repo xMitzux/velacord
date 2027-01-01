@@ -237,6 +237,11 @@ fn inner_of(design: &Design, can: Can) -> Option<(Node, Vec<ColorField>)> {
       fields.push(field);
    }
    let about = match design.behind() {
+      Behind::Discord if can.bend => {
+         Some(
+            "The theme you picked in Discord's settings under Appearance, like your Nitro colors. It follows when you change it there.",
+         )
+      },
       behind if !can.bend && !behind.is_desktop() => {
          Some("Your graphics card can't draw this background, so your desktop shines through.")
       },
@@ -250,7 +255,7 @@ fn inner_of(design: &Design, can: Can) -> Option<(Node, Vec<ColorField>)> {
             "A wallpaper, a picture or colors can also be blurred, darkened and bent at the edges.",
          )
       },
-      Behind::Gradient | Behind::Color => None,
+      Behind::Discord | Behind::Gradient | Behind::Color => None,
    };
    if let Some(about) = about {
       build::add(&inner, build::text(about, Lettering::Quiet));

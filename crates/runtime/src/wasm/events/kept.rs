@@ -7,13 +7,16 @@ use super::{
    fits,
    latest,
 };
-use crate::wasm::{
-   bindings::velacord::api::events::Only,
-   data::snowflake,
-   lock,
-   next_id,
-   packed::Packed,
-   session::detach,
+use crate::{
+   theme_in_use,
+   wasm::{
+      bindings::velacord::api::events::Only,
+      data::snowflake,
+      lock,
+      next_id,
+      packed::Packed,
+      session::detach,
+   },
 };
 
 pub const KEPT_EVENT: &str = "READY_SUPPLEMENTAL";
@@ -33,17 +36,19 @@ pub(super) enum Kind {
    Presence,
    Voice,
    MemberList,
+   Settings,
 }
 
 impl Kind {
    pub(super) fn of(name: &str) -> Option<Self> {
       Some(match name {
-         "READY" => Self::Login,
+         theme_in_use::LOGIN => Self::Login,
          KEPT_EVENT => Self::Friends,
          SESSIONS => Self::Sessions,
          "PRESENCE_UPDATE" => Self::Presence,
          "VOICE_STATE_UPDATE" => Self::Voice,
          "GUILD_MEMBER_LIST_UPDATE" => Self::MemberList,
+         theme_in_use::CHANGE => Self::Settings,
          _ => return None,
       })
    }
@@ -52,7 +57,7 @@ impl Kind {
       match self {
          Self::MemberList => json.contains(r#""SYNC""#),
          Self::Presence => !json.contains(r#""guild_id":""#),
-         Self::Login | Self::Friends | Self::Sessions | Self::Voice => true,
+         Self::Login | Self::Friends | Self::Sessions | Self::Voice | Self::Settings => true,
       }
    }
 }
@@ -185,6 +190,7 @@ fn put(event: EventNumber, account: Option<u64>, list: Option<List>, json: &str)
 struct SignIn {
    account:  Option<u64>,
    sessions: Json,
+   settings: Option<String>,
 }
 
 impl SignIn {
@@ -199,12 +205,15 @@ impl SignIn {
          #[serde(default)]
          sessions: Json,
          user:     Option<User>,
+         #[serde(default, rename = "user_settings_proto")]
+         settings: Option<String>,
       }
 
       let login: Login = serde_json::from_str(login).ok()?;
       Some(Self {
          account:  login.user.and_then(|user| snowflake(&user.id)),
          sessions: login.sessions,
+         settings: login.settings,
       })
    }
 
@@ -249,6 +258,11 @@ pub(super) fn store(
       Kind::Login => {
          let login = SignIn::read(json);
          *lock(&SIGNED_IN_LAST) = login.as_ref().and_then(|login| login.account);
+         if let Some(login) = &login
+            && let Some(settings) = &login.settings
+         {
+            theme_in_use::at_login(login.account, settings);
+         }
          if let Some(event) = crate::gateway::event(SESSIONS)
             && let Some(sessions) =
                login.and_then(|login| login.own_sessions(crate::account::person_signed_in))
@@ -269,6 +283,10 @@ pub(super) fn store(
          parsed().iter().for_each(latest::voice);
          false
       },
+      Kind::Settings => {
+         theme_in_use::changed(crate::account::person_signed_in(), json);
+         false
+      },
       Kind::Friends => {
          let account = *lock(&SIGNED_IN_LAST);
          bring_others_up_to_date(event, account);
@@ -284,6 +302,20 @@ pub(super) fn store(
          }
          found
       },
+   }
+}
+
+pub fn of_another_account(name: &str, account: Option<u64>, json: &str) {
+   match name {
+      theme_in_use::CHANGE if account.is_some() => theme_in_use::changed(account, json),
+      theme_in_use::LOGIN => {
+         if let Some(login) = SignIn::read(json)
+            && let Some(settings) = login.settings
+         {
+            theme_in_use::at_login(login.account.or(account), &settings);
+         }
+      },
+      _ => {},
    }
 }
 

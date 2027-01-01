@@ -13,6 +13,7 @@ use velacord_sdk::{
 
 use crate::{
    on_dark,
+   picture::Blend,
    window::Colored,
 };
 
@@ -34,6 +35,7 @@ const WHITE: u32 = 0xFF_FFFF;
 pub enum Behind {
    Wallpaper,
    Picture,
+   Discord,
    Gradient,
    Color,
    Blurred,
@@ -41,9 +43,10 @@ pub enum Behind {
 }
 
 impl Behind {
-   pub const ALL: [Self; 6] = [
+   pub const ALL: [Self; 7] = [
       Self::Wallpaper,
       Self::Picture,
+      Self::Discord,
       Self::Gradient,
       Self::Color,
       Self::Blurred,
@@ -54,6 +57,7 @@ impl Behind {
       match self {
          Self::Wallpaper => "wallpaper",
          Self::Picture => "picture",
+         Self::Discord => "discord",
          Self::Gradient => "gradient",
          Self::Color => "color",
          Self::Blurred => "blurred",
@@ -65,6 +69,7 @@ impl Behind {
       match self {
          Self::Wallpaper => "Your Windows wallpaper",
          Self::Picture => "Your own picture",
+         Self::Discord => "Your Discord theme",
          Self::Gradient => "Three colors that blend",
          Self::Color => "One color",
          Self::Blurred => "See through to your desktop, blurred",
@@ -295,7 +300,7 @@ const fn small(value: f64) -> f32 {
    value as f32
 }
 
-fn mixed(from: u32, to: u32, share: f64) -> u32 {
+pub fn mixed(from: u32, to: u32, share: f64) -> u32 {
    let [from, to] = [from, to].map(u32::to_be_bytes);
    let [red, green, blue] = [1, 2, 3].map(|at| {
       let [from, to] = [from[at], to[at]].map(f64::from);
@@ -317,7 +322,7 @@ fn brightness(color: u32) -> f64 {
    red.mul_add(0.299, green.mul_add(0.587, blue * 0.114))
 }
 
-fn dark_enough(color: u32) -> u32 {
+pub fn dark_enough(color: u32) -> u32 {
    let bright = brightness(color);
    if bright > DARK_ENOUGH {
       mixed(0, color, DARK_ENOUGH / bright)
@@ -332,6 +337,10 @@ fn held(value: f64, least: f64, most: f64) -> f64 {
    } else {
       least
    }
+}
+
+fn colors_file([first, middle, last]: [u32; 3]) -> String {
+   format!("colors-{first:06x}-{middle:06x}-{last:06x}.png")
 }
 
 pub fn parsed(text: &str) -> Option<u32> {
@@ -448,22 +457,25 @@ impl Design {
       self.solid.get(area as usize).copied().unwrap_or(100.0)
    }
 
-   pub fn blend(&self) -> Option<[u32; 3]> {
+   pub fn blend(&self, theme: &Blend) -> Option<Blend> {
       let [first, middle, last] = *self.colors.as_array()?;
       match self.behind() {
-         Behind::Gradient => Some([first, middle, last]),
-         Behind::Color => Some([first; 3]),
+         Behind::Discord => Some(theme.clone()),
+         Behind::Gradient => Some(Blend::corners([first, middle, last])),
+         Behind::Color => Some(Blend::corners([first; 3])),
          _ => None,
       }
    }
 
-   pub fn picture_file(&self) -> Option<String> {
-      if self.behind() == Behind::Picture {
-         return self.picture.clone();
+   pub fn picture_file(&self, theme: &Blend) -> Option<String> {
+      let [first, middle, last] = *self.colors.as_array()?;
+      match self.behind() {
+         Behind::Picture => self.picture.clone(),
+         Behind::Discord => Some(theme.file()),
+         Behind::Gradient => Some(colors_file([first, middle, last])),
+         Behind::Color => Some(colors_file([first; 3])),
+         _ => None,
       }
-      self
-         .blend()
-         .map(|[first, middle, last]| format!("colors-{first:06x}-{middle:06x}-{last:06x}.png"))
    }
 
    fn raised(&self) -> u32 {
@@ -534,7 +546,7 @@ impl Design {
       can.show_desktop && (self.behind().is_desktop() || !can.bend)
    }
 
-   pub fn pane(&self, can: Can) -> Pane {
+   pub fn pane(&self, can: Can, theme: &Blend) -> Pane {
       let share = |percent: f64| small(percent / 100.0);
       let behind = self.behind();
       let is_desktop = self.shows_desktop(can);
@@ -549,7 +561,7 @@ impl Design {
          sheen: share(self.light) / 2.0,
          lens:  (can.bend || !is_desktop).then(|| {
             Lens {
-               picture:    self.picture_file(),
+               picture:    self.picture_file(theme),
                bend:       share(self.bend),
                light:      share(self.light),
                saturation: share(self.color),
@@ -572,6 +584,25 @@ mod tests {
       show_desktop: true,
    };
 
+   fn theme() -> Blend {
+      Blend::turned(90.0, vec![(0.0, 0x10_2030), (1.0, 0x30_2010)])
+   }
+
+   #[test]
+   fn a_discord_theme_gets_the_whole_glass() {
+      let mut design = Design::untouched();
+      design.set_behind(Behind::Discord);
+      assert_eq!(design.blend(&theme()), Some(theme()));
+      assert!(!design.shows_desktop(ALL));
+      let pane = design.pane(ALL, &theme());
+      assert_eq!(pane.sight, Sight::Hidden);
+      assert_eq!(
+         pane.lens.and_then(|lens| lens.picture),
+         Some(theme().file())
+      );
+      assert_eq!(design.clone().mended(), design);
+   }
+
    #[test]
    fn the_desktop_shines_through_from_the_start() {
       let design = Design::untouched();
@@ -579,7 +610,7 @@ mod tests {
          design.preset().map(|preset| preset.name),
          Some("See Through")
       );
-      let pane = design.pane(ALL);
+      let pane = design.pane(ALL, &theme());
       assert_eq!(pane.sight, Sight::Frosted);
       assert!(
          pane
@@ -590,7 +621,7 @@ mod tests {
          show_desktop: false,
          ..ALL
       };
-      let pane = design.pane(old_windows);
+      let pane = design.pane(old_windows, &theme());
       assert_eq!(pane.sight, Sight::Hidden);
       assert!(pane.lens.is_some_and(|lens| lens.picture.is_none()));
    }
@@ -644,7 +675,7 @@ mod tests {
    #[test]
    fn the_background_decides_what_lies_behind_the_glass() {
       let mut design = Design::untouched();
-      let lens = |design: &Design| design.pane(ALL).lens;
+      let lens = |design: &Design| design.pane(ALL, &theme()).lens;
       design.set_behind(Behind::Wallpaper);
       assert_eq!(lens(&design).and_then(|lens| lens.picture), None);
       design.set_behind(Behind::Picture);
@@ -656,21 +687,21 @@ mod tests {
       );
       design.set_behind(Behind::Color);
       design.colors = vec![0x05_070D, 1, 2];
-      assert_eq!(design.blend(), Some([0x05_070D; 3]));
+      assert_eq!(design.blend(&theme()), Some(Blend::corners([0x05_070D; 3])));
       assert_eq!(
-         design.picture_file().as_deref(),
+         design.picture_file(&theme()).as_deref(),
          Some("colors-05070d-05070d-05070d.png")
       );
       design.set_behind(Behind::Clear);
       assert!(lens(&design).is_some_and(|lens| lens.picture.is_none()));
-      assert_eq!(design.pane(ALL).sight, Sight::Clear);
+      assert_eq!(design.pane(ALL, &theme()).sight, Sight::Clear);
    }
 
    #[test]
    fn without_a_lens_the_desktop_shows_through() {
       let mut design = Design::untouched();
       design.set_behind(Behind::Wallpaper);
-      let pane = design.pane(Can { bend: false, ..ALL });
+      let pane = design.pane(Can { bend: false, ..ALL }, &theme());
       assert!(pane.lens.is_none());
       assert_eq!(pane.sight, Sight::Frosted);
    }

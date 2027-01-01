@@ -70,6 +70,7 @@ use crate::{
    SwitchTrouble,
    lists::DmEvent,
    permissions::Permissions,
+   theme_in_use::Theme,
 };
 
 const STARTING_MAY_TAKE: Duration = Duration::from_secs(5);
@@ -645,6 +646,12 @@ impl Host {
    pub fn other_account(&self, user: u64) {
       for session in self.sessions() {
          session.run(Call::Account(user));
+      }
+   }
+
+   pub fn theme_changed(&self, theme: &Theme) {
+      for session in self.sessions() {
+         session.run(Call::Theme(theme.into()));
       }
    }
 

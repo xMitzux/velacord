@@ -163,7 +163,25 @@ interface glass {
       lens: option<lens>,
    }
 
+   enum ground { ash, light, dark, onyx }
+
+   record discord-theme {
+      ground: ground,
+      ready-made: option<u32>,
+      colors: list<u32>,
+      places: list<f32>,
+      angle: u32,
+      strength: u32,
+   }
+
    glaze: func(pane: pane) -> result<look, look-trouble>;
    shows-desktop: func() -> bool;
    bends: func() -> bool;
+   theme-in-use: func() -> option<discord-theme>;
+}
+
+interface on-theme {
+   use glass.{discord-theme};
+
+   theme: async func(theme: discord-theme);
 }

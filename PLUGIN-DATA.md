@@ -96,7 +96,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Game Stats | Saves which games you and your friends play and for how long on this PC, for 30 days |
 | Get Past Voice Blocks | Sends two tiny empty packets to the Discord voice server of each call you join, right before Discord's own. Nothing is saved and nothing goes anywhere else |
 | GIF History | Saves links to the last 120 GIFs you send on this PC |
-| Glass UI | Saves your look and a copy of your picture on this PC and sends nothing. If you use another theme plugin too, the one you changed last is shown |
+| Glass UI | Saves your look, a copy of your picture and the colors of your Discord theme on this PC and sends nothing. It gets those colors from Velacord and has no access to your messages or your account. If you use another theme plugin too, the one you changed last is shown |
 | Hidden Chats | Hidden chats aren't encrypted. The PIN only locks the screen, it does not protect your files, and turning this plugin off shows everything again. While hidden, it clears Discord's image cache and removes their IDs from Discord's log files and analytics. It saves a check value of your PIN and a code for each hidden chat on this PC |
 | Hide Media | Saves the IDs of the messages whose media you hide on this PC |
 | Hide Servers | Saves the IDs of the servers you hide on this PC |

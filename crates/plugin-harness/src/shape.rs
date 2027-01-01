@@ -29,6 +29,10 @@ const SHAPES: &[(&str, &str)] = &[
    ),
    ("TYPING_START", r#"{ "user_id": "id", "channel_id": "id" }"#),
    (
+      "USER_SETTINGS_PROTO_UPDATE",
+      r#"{ "partial": true, "settings": { "type": 1, "proto": "text" } }"#,
+   ),
+   (
       "VOICE_STATE_UPDATE",
       r#"{
          "user_id": "id", "channel_id?": "id", "guild_id?": "id", "session_id": "",
@@ -50,6 +54,7 @@ const SHAPES: &[(&str, &str)] = &[
       "READY",
       r#"{
          "session_id": "",
+         "user_settings_proto?": "text",
          "user": { "id": "id", "username?": "", "email?": "", "phone?": "", "mfa_enabled?": true, "flags?": 0 },
          "relationships?": [{ "id": "id", "type": 0, "nickname?": "" }],
          "sessions?": [{ "session_id": "", "status": "", "activities?": [{ "type": 0, "name": "", "details?": "", "state?": "" }] }]

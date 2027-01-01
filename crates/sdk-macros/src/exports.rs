@@ -167,6 +167,11 @@ pub fn exports() -> Vec<Export> {
             Own::wished(key, wish).await;
          }
       }
+      "on-theme" uses ["glass" "looks"] for ["theme"] {
+         async fn theme(theme: api::glass::DiscordTheme) {
+            Own::theme(theme).await;
+         }
+      }
    }
 }
 

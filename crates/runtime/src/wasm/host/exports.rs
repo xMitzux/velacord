@@ -53,6 +53,7 @@ exports! {
    request: on_request,
    stop: on_stop,
    tap: on_tap,
+   theme: on_theme,
    touch: on_touch,
    typing: on_typing,
    wire: on_wire,

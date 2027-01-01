@@ -116,6 +116,7 @@ fn tell(user: u64) {
       return;
    };
    host.other_account(user);
+   crate::theme_in_use::tell();
 }
 
 #[cfg(test)]

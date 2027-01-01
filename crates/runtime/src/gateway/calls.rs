@@ -39,6 +39,7 @@ use crate::{
       keep,
       keeps,
       may_keep,
+      of_another_account,
    },
 };
 
@@ -161,6 +162,9 @@ unsafe fn receive(call: Call, event: &RawEvent, fallback: Option<EventHandler>) 
    }
    let heard_or_kept = gateway.is_heard(id) || may_keep(name);
    if heard_or_kept && !accounts::on_screen(call.store, name) {
+      if let Some(data) = *data {
+         guarded(|| of_another_account(name, accounts::of(call.store), data));
+      }
       return pass_on(event);
    }
    let Some(heard) = Heard::now(id) else {

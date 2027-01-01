@@ -76,6 +76,7 @@ pub struct World {
    pub open:    Option<u64>,
    pub locale:  Option<String>,
    pub private: bool,
+   settings:    Option<Vec<u8>>,
    devices:     Vec<Value>,
    gifs:        Vec<String>,
    ids:         u64,
@@ -176,6 +177,14 @@ impl World {
 
    pub fn add_favorite_gif(&mut self, link: &str) {
       self.gifs.push(link.to_owned());
+   }
+
+   pub fn save_settings(&mut self, settings: &str) {
+      self.settings = STANDARD.decode(settings).ok();
+   }
+
+   pub fn saved_settings(&self) -> Option<&[u8]> {
+      self.settings.as_deref()
    }
 
    pub fn say(&mut self, channel: u64, author: u64, content: &str) -> u64 {

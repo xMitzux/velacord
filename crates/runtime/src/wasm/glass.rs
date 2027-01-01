@@ -3,6 +3,8 @@ use wasmtime::component::Resource;
 use super::{
    Guest,
    bindings::velacord::api::glass::{
+      DiscordTheme,
+      Ground,
       Host,
       Lens,
       LookTrouble,
@@ -14,7 +16,10 @@ use super::{
       picture_file,
    },
 };
-use crate::Glass;
+use crate::{
+   Glass,
+   theme_in_use,
+};
 
 const MOST_SOFT: f32 = 60.0;
 const MOST_COLOR: f32 = 3.0;
@@ -29,6 +34,24 @@ fn at_most(value: f32, most: f32) -> f32 {
 
 fn share(value: f32) -> f32 {
    at_most(value, 1.0)
+}
+
+impl From<&theme_in_use::Theme> for DiscordTheme {
+   fn from(theme: &theme_in_use::Theme) -> Self {
+      Self {
+         ground:     match theme.ground {
+            theme_in_use::Ground::Ash => Ground::Ash,
+            theme_in_use::Ground::Light => Ground::Light,
+            theme_in_use::Ground::Dark => Ground::Dark,
+            theme_in_use::Ground::Onyx => Ground::Onyx,
+         },
+         ready_made: theme.ready_made,
+         colors:     theme.colors.clone(),
+         places:     theme.places.clone(),
+         angle:      theme.angle,
+         strength:   theme.strength,
+      }
+   }
 }
 
 impl Guest {
@@ -74,6 +97,10 @@ impl Host for Guest {
 
    fn bends(&mut self) -> bool {
       crate::platform().is_some_and(crate::Platform::bends)
+   }
+
+   fn theme_in_use(&mut self) -> Option<DiscordTheme> {
+      theme_in_use::now().as_ref().map(DiscordTheme::from)
    }
 }
 
