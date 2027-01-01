@@ -217,6 +217,7 @@ pub fn start_with_hooks(
    let first_run = !state.file_of_choices().exists();
    platform.ahead_of_plugins(&state.home);
    let plugins = load(state, bundled)?;
+   wasm::lock_screen::after_plugins();
    platform.started(first_run, &plugins);
    Ok(Started {
       build: state.image.build_id,

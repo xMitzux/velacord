@@ -307,7 +307,7 @@ struct ActivityLog;
 #[velacord_sdk::plugin(
    description: "Keeps a log of what your friends played, watched and streamed, from when to when, so you can look it up later with /activitylog",
    warning: "Saves the names and activities of your friends with times on this PC, up to 600 entries",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
@@ -389,5 +389,9 @@ impl Plugin for ActivityLog {
          },
          _ => {},
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::switched().await;
    }
 }

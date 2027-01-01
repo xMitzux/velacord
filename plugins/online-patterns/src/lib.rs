@@ -519,7 +519,7 @@ struct OnlinePatterns;
 
 #[velacord_sdk::plugin(
    description: "Shows at which hours your friends are usually online. On a computer, right-click one of their messages and pick Online times. On a phone, open the Online times tab on their profile",
-   version: "1.0.4",
+   version: "1.0.5",
    author: "Velacord",
    warning: "Saves on this PC at which times your friends were online, for the last 28 days",
    enabled: false,
@@ -563,6 +563,7 @@ impl Plugin for OnlinePatterns {
    async fn heard(tag: u32, payload: &Heard) {
       let json = payload;
       match tag {
+         HOOK_READY if app::is_other_login(json) => {},
          HOOK_READY => {
             stop_all();
             if let Some(list) = json.at("relationships") {
@@ -611,5 +612,11 @@ impl Plugin for OnlinePatterns {
       if let (TAB, Touch::Opened(user)) = (tag, event) {
          bring_tab(user);
       }
+   }
+
+   async fn account(_user: u64) {
+      stop_all();
+      STATE.with_borrow_mut(|state| state.friends.clear());
+      load_friends().await;
    }
 }

@@ -3,6 +3,6 @@ dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "theme-studio"
-version = "0.3.1"
+version = "0.3.2"
 publish.workspace = true
 edition.workspace = true

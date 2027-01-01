@@ -199,7 +199,7 @@ struct StrangerGroupGuard;
    options: Options,
    description: "When someone who isn't your friend adds you to a group chat full of strangers, keeps it quiet or leaves it for you",
    warning: "If you choose to leave, it leaves group chats by itself when a stranger adds you. Saves the IDs of the groups it kept quiet on this PC",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
@@ -258,5 +258,9 @@ impl Plugin for StrangerGroupGuard {
       if tag == Hook::Added && STATE.with_borrow_mut(|state| state.quiet.remove(&id)) {
          save_quiet();
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::load().await;
    }
 }

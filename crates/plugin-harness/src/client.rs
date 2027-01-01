@@ -32,6 +32,8 @@ use phoenix_runtime::{
    GifRow,
    Here,
    Holding,
+   LockFace,
+   LockMood,
    Look,
    LookDenied,
    LookOfRow,
@@ -53,6 +55,7 @@ use phoenix_runtime::{
    WasmHints,
    WasmMark,
    WasmStickerAction,
+   Wearer,
    WhereInMenu,
    account::AccountInFront,
    discord::{
@@ -113,6 +116,14 @@ pub struct Banner {
    pub body:  String,
 }
 
+#[derive(Clone, Debug)]
+pub struct LockShown {
+   pub id:   u64,
+   pub face: LockFace,
+   pub text: String,
+   pub mood: LockMood,
+}
+
 pub enum Held {
    Row(WhereInMenu, u64, String),
    Button(ButtonSpot, u64, String),
@@ -153,6 +164,7 @@ pub struct Book {
    pub picks:    VecDeque<u32>,
    pub memory:   Option<MemoryUse>,
    pub shown:    BTreeMap<u64, Arc<str>>,
+   pub lock:     Option<LockShown>,
 }
 
 impl Book {
@@ -422,6 +434,30 @@ impl Platform for Client {
       Ok(())
    }
 
+   fn show_lock(&self, id: u64, face: &LockFace) -> Result<(), Denied> {
+      ask::<Denied>("show_lock", format!("{face:?}"))?;
+      book().lock = Some(LockShown {
+         id,
+         face: face.clone(),
+         text: String::new(),
+         mood: LockMood::Quiet,
+      });
+      Ok(())
+   }
+
+   fn answer_lock(&self, id: u64, text: &str, mood: LockMood) {
+      note("answer_lock", format!("{text:?} {mood:?}"));
+      if let Some(lock) = book().lock.as_mut().filter(|lock| lock.id == id) {
+         text.clone_into(&mut lock.text);
+         lock.mood = mood;
+      }
+   }
+
+   fn open_lock(&self, id: u64) {
+      note("open_lock", String::new());
+      book().lock.take_if(|lock| lock.id == id);
+   }
+
    fn memory_use(&self) -> Option<MemoryUse> {
       book().memory
    }
@@ -654,10 +690,18 @@ impl Platform for Client {
       gone("release_hold", &holding, &format!("{holding:?}"));
    }
 
-   fn wear_look(&self, id: u64, look: &Look) -> Result<(), LookDenied> {
+   fn wear_look(&self, id: u64, _: Wearer<'_>, look: &Look) -> Result<(), LookDenied> {
       ask::<LookDenied>("wear_look", format!("{id} {look:?}"))?;
       book().hold(format!("look {id}"), Held::Look(look.clone()));
       Ok(())
+   }
+
+   fn shows_desktop(&self) -> bool {
+      true
+   }
+
+   fn bends(&self) -> bool {
+      true
    }
 
    fn look_dropped(&self, id: u64) {

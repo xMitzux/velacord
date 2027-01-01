@@ -109,8 +109,9 @@ pub(super) fn needs(import: &str) -> Option<Option<Permission>> {
       "calls" => Permission::Voice,
       "replay" => Permission::Recording,
       "share" => Permission::Sharing,
-      "app" | "base" | "chat" | "commands" | "data" | "desktop" | "lists" | "looks" | "marks"
-      | "menus" | "options" | "pattern" | "screen" | "store" | "tweaks" | "view" => {
+      "app" | "base" | "chat" | "commands" | "data" | "desktop" | "glass" | "lists"
+      | "lock-screen" | "looks" | "marks" | "menus" | "options" | "pattern" | "screen"
+      | "store" | "tweaks" | "view" => {
          return Some(None);
       },
       _ => return None,
@@ -231,7 +232,7 @@ pub(super) mod tests {
       let calls = calls.filter_map(|line| line.trim().strip_prefix("import "));
       let known = calls.map(|name| (name, needs(&format!("velacord:api/{name}@1.0.0"))));
       let known = known.collect::<Vec<_>>();
-      assert_eq!(known.len(), 30);
+      assert_eq!(known.len(), 32);
       for (name, needed) in known {
          assert!(needed.is_some(), "{name}");
       }

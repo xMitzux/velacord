@@ -28,7 +28,7 @@ use crate::{
 };
 
 type FocusChanged = unsafe fn(*const u8, *const u8, *mut c_void, *mut c_void);
-type FocusNumber = [u32; 2];
+pub type FocusNumber = [u32; 2];
 
 struct Recent<K, V>(Mutex<Vec<(K, V)>>);
 
@@ -142,21 +142,24 @@ pub unsafe fn swaps(window: *const c_void) -> bool {
    SWAPPED.is_on() && unsafe { message_box_focused(window) }
 }
 
+pub fn focus_in(window: *mut c_void) -> Option<*mut FocusNumber> {
+   let layout = LAYOUT.get().filter(|_| !window.is_null())?;
+   Some(window.wrapping_byte_add(layout.in_focus).cast())
+}
+
+fn suggests_in(focus: FocusNumber) -> Option<bool> {
+   DRAWN_EDITORS.get(EDITORS.get(focus)?)
+}
+
+pub fn is_message_box(focus: FocusNumber) -> bool {
+   suggests_in(focus).is_some()
+}
+
 pub unsafe fn message_box_focused(window: *const c_void) -> bool {
-   let focused = LAYOUT
-      .get()
-      .filter(|_| !window.is_null())
-      .map(|layout| unsafe {
-         window
-            .byte_add(layout.in_focus)
-            .cast::<FocusNumber>()
-            .read_unaligned()
-      })
+   let focused = focus_in(window.cast_mut())
+      .map(|focus| unsafe { focus.read_unaligned() })
       .filter(|&[index, _]| index != 0);
-   let suggesting = focused
-      .and_then(|id| EDITORS.get(id))
-      .and_then(|entity| DRAWN_EDITORS.get(entity));
-   suggesting == Some(false)
+   focused.and_then(suggests_in) == Some(false)
 }
 
 #[cfg(test)]
@@ -176,6 +179,17 @@ mod tests {
          [Some(100), None, Some(2), Some(32)]
       );
       assert_eq!(recent.entries().len(), 32);
+   }
+
+   #[test]
+   fn only_the_box_of_a_chat_counts_as_one() {
+      const CHAT: FocusNumber = [90_001, 1];
+      const FIELD: FocusNumber = [90_002, 1];
+      EDITORS.put(CHAT, 90_011);
+      EDITORS.put(FIELD, 90_012);
+      editor_was_drawn(90_011, false);
+      assert!(is_message_box(CHAT));
+      assert!(!is_message_box(FIELD) && !is_message_box([90_003, 1]));
    }
 
    #[test]

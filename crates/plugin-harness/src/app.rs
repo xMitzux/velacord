@@ -17,6 +17,7 @@ use phoenix_runtime::{
    CommandEnd,
    Decoration,
    Gesture,
+   LockMood,
    Look,
    MemoryUse,
    PagePlan,
@@ -44,6 +45,7 @@ use crate::{
    client::{
       Banner,
       Held,
+      LockShown,
       Use,
       book,
    },
@@ -71,6 +73,7 @@ const AS_HOST: &str = "VELACORD_TEST_HOST";
 const PICK_LIMIT: Duration = Duration::from_secs(2);
 const PICK_LOOK: Duration = Duration::from_millis(10);
 const AFTER_PICK: Duration = Duration::from_millis(100);
+const SOON: Duration = Duration::from_secs(10);
 
 pub struct Choice(Chosen);
 
@@ -112,7 +115,12 @@ impl App {
    }
 
    pub fn restart(&self) {
+      self.restart_after(Duration::ZERO);
+   }
+
+   pub fn restart_after(&self, pause: Duration) {
       self.session.turn(false).expect("the plugin stops");
+      thread::sleep(pause);
       self.session.turn(true).expect("the plugin starts");
    }
 
@@ -395,6 +403,42 @@ impl App {
          id,
          label,
       }
+   }
+
+   #[must_use]
+   pub fn lock(&self) -> Option<LockShown> {
+      book().lock.clone()
+   }
+
+   pub fn types_into_the_lock(&self, text: &str) {
+      let id = {
+         let mut book = book();
+         let lock = book.lock.as_mut().expect("Discord is locked");
+         lock.mood = LockMood::Busy;
+         lock.id
+      };
+      phoenix_runtime::lock_entered(id, text.to_owned());
+      let busy = || self.lock().is_some_and(|lock| lock.mood == LockMood::Busy);
+      self.soon("an answer from the lock", || !busy());
+   }
+
+   pub fn soon(&self, what: &str, happens: impl Fn() -> bool) {
+      let started = Instant::now();
+      while !happens() {
+         assert!(started.elapsed() < SOON, "{what} never came");
+         thread::sleep(PICK_LOOK);
+      }
+      self.settle();
+   }
+
+   #[must_use]
+   pub fn has_page(&self) -> bool {
+      book().held().any(|held| matches!(held, Held::Page(..)))
+   }
+
+   pub fn press_option(&self, key: &str) {
+      phoenix_runtime::press(self.session.plugin(), key);
+      self.settle();
    }
 
    #[must_use]

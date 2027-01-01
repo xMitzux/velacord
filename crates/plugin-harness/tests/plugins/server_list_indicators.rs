@@ -4,19 +4,49 @@ use plugin_harness::{
    Bond,
    with_plugin,
 };
+use serde_json::json;
 
-fn befriend(app: &App) {
+use crate::friend_list::{
+   SOMEBODY_ELSE,
+   online,
+   signs_in,
+   starts,
+};
+
+fn befriend(app: &App) -> u64 {
    let friend = app.world().add_person();
    app.world().person(friend).bond = Some(Bond::Friend);
+   friend
+}
+
+fn number(app: &App) -> String {
+   app.button(ButtonSpot::ServerList).label().to_owned()
 }
 
 #[test]
 fn counts_online_friends() {
    with_plugin(|app| {
-      befriend(app);
-      befriend(app);
+      let friends = [befriend(app), befriend(app), befriend(app)];
+      signs_in(app, app.me(), &friends, &json!([]));
+      online(app, &friends[..1], &json!([]));
+      assert_eq!(number(app), "1 on");
+      starts(app, friends[1], &json!([]));
+      starts(app, 404, &json!([]));
+      assert_eq!(number(app), "2 on");
+      signs_in(app, SOMEBODY_ELSE, &[], &json!([]));
+      online(app, &[404], &json!([]));
+      assert_eq!(number(app), "2 on");
+   });
+}
+
+#[test]
+fn another_account_takes_no_friends_away() {
+   with_plugin(|app| {
+      let friends = [befriend(app), befriend(app)];
       app.button(ButtonSpot::ServerList).press();
-      assert_eq!(app.button(ButtonSpot::ServerList).label(), "2 on");
+      online(app, &friends, &json!([]));
+      online(app, &[404], &json!([]));
+      assert_eq!(number(app), "2 on");
    });
 }
 
@@ -26,6 +56,6 @@ fn counts_servers_when_set_to() {
       app.world().with_new_server();
       befriend(app);
       app.set("mode", "both");
-      assert_eq!(app.button(ButtonSpot::ServerList).label(), "1 srv");
+      assert_eq!(number(app), "1 srv");
    });
 }

@@ -3,6 +3,6 @@ dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "online-patterns"
-version = "1.0.4"
+version = "1.0.5"
 publish.workspace = true
 edition.workspace = true

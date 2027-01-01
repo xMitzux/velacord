@@ -200,6 +200,8 @@ pub trait Platform: Sync {
 
       fn release_hold(holding: Holding);
       fn look_dropped(id: u64);
+      fn shows_desktop() -> bool;
+      fn bends() -> bool;
       fn set_blurred(message: u64, blurred: bool);
       fn messages_changed();
       fn set_picker(active: bool) -> bool;
@@ -216,6 +218,8 @@ pub trait Platform: Sync {
       fn running_programs(names: &[String]) -> Vec<String>;
       fn free_global_shortcut(id: u64);
       fn close_cover(id: u64);
+      fn answer_lock(id: u64, text: &str, mood: LockMood);
+      fn open_lock(id: u64);
       fn set_stream_key(id: u64, key: String);
       fn end_text_stream(id: u64);
 
@@ -262,9 +266,10 @@ pub trait Platform: Sync {
       fn restart_in_background() -> Result<(), Denied>;
       fn claim_global_shortcut(id: u64, shortcut: ShortcutPlan) -> Result<(), Denied>;
       fn show_cover(id: u64, look: CoverLook) -> Result<(), Denied>;
+      fn show_lock(id: u64, face: &LockFace) -> Result<(), Denied>;
 
       fn restart() -> Result<(), LookDenied>;
-      fn wear_look(id: u64, look: &Look) -> Result<(), LookDenied>;
+      fn wear_look(id: u64, by: Wearer<'_>, look: &Look) -> Result<(), LookDenied>;
       fn themes() -> Result<Vec<ThemeFacts>, LookDenied>;
       fn show_theme_folder() -> Result<(), LookDenied>;
       fn set_face(plugin: &str, face: Face) -> Result<(), LookDenied>;

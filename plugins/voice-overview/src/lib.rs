@@ -336,7 +336,7 @@ struct VoiceOverview;
 
 #[velacord_sdk::plugin(
    description: "Shows every voice channel in your servers that has people in it right now, with who is inside, who is live and your friends on top, with /voicenow",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

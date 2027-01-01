@@ -22,6 +22,7 @@ mod scene;
 mod shaders;
 
 pub use self::scene::{
+   KeptFrame,
    SceneLayers,
    ScenePaint,
    draws_scene,

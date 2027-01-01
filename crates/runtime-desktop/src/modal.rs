@@ -16,6 +16,7 @@ mod spec;
 mod stage;
 mod tree;
 mod typed_values;
+mod typing;
 mod window;
 mod windows;
 mod work;

@@ -5,6 +5,7 @@ use crate::{
    window_theme::geometry::{
       QUAD_BYTES,
       read4,
+      size_of_scene,
       write4,
    },
 };
@@ -16,11 +17,12 @@ const NEARLY_SOLID: u32 = 0xFE00_0000;
 const BOUNDS: usize = 8;
 const MASK: usize = 24;
 const KIND: usize = 40;
-const COLOR: usize = 48;
+pub(super) const COLOR: usize = 48;
 const FADE: [usize; 2] = [68, 88];
 const FADING: u32 = 1;
-const BORDER: usize = 112;
+pub(super) const BORDER: usize = 112;
 const BRAND: u32 = 0xFF58_65F2;
+const LEAST_ALPHA: u32 = 1 << 24;
 const SAME: f32 = 0.002;
 const TITLE_BAR: f32 = 0.1;
 const STAGE: [f32; 2] = [0.4, 0.15];
@@ -37,6 +39,10 @@ pub fn card_mark(profile: u32) -> u32 {
    profile & RGB | NEARLY_SOLID
 }
 
+pub fn page_mark(chat: u32) -> u32 {
+   chat - u32::from(chat >> 24 > 1) * LEAST_ALPHA
+}
+
 #[derive(Clone, Copy, Default)]
 struct Backgrounds {
    pages: [u32; 3],
@@ -44,11 +50,11 @@ struct Backgrounds {
    board: u32,
 }
 
-fn solid<const N: usize>(colors: [u32; N]) -> [Option<[f32; 4]>; N] {
+pub(super) fn solid<const N: usize>(colors: [u32; N]) -> [Option<[f32; 4]>; N] {
    colors.map(|color| (color >= SOLID).then(|| argb_as_hsla(color)))
 }
 
-fn one_of(colors: &[Option<[f32; 4]>], color: [f32; 4]) -> bool {
+pub(super) fn one_of(colors: &[Option<[f32; 4]>], color: [f32; 4]) -> bool {
    colors.iter().flatten().any(|known| same(color, *known))
 }
 
@@ -125,12 +131,7 @@ fn recolor(
    let profile = argb_as_hsla(surfaces.profile | SOLID);
    let call = own_paint(surfaces.call);
    let board = board_paint(surfaces.call, backgrounds.board);
-   let size = quads
-      .chunks_exact(QUAD_BYTES)
-      .map(|quad| read4(quad, MASK))
-      .fold([0.0_f32; 2], |[wide, tall], [x, y, w, h]| {
-         [wide.max(x + w), tall.max(y + h)]
-      });
+   let size = size_of_scene(quads);
    let mark = argb_as_hsla(card_mark(surfaces.profile));
    let page = argb_as_hsla(card_mark(surfaces.chat));
    let mut in_window = false;
@@ -145,6 +146,7 @@ fn recolor(
       surfaces.servers,
       surfaces.channels,
       surfaces.chat,
+      page_mark(surfaces.chat),
       surfaces.members,
    ]
    .map(|color| (color >> 24 > 0).then(|| argb_as_hsla(color)));
@@ -253,6 +255,12 @@ fn recolor(
    }
 }
 
+pub(super) fn scale_of(quads: &[u8], window: f32) -> Option<f32> {
+   let [wide, _] = size_of_scene(quads);
+   let scale = wide / window;
+   (window >= 1.0 && (0.5..=6.0).contains(&scale)).then_some(scale)
+}
+
 pub(super) fn tint(
    quads: &mut [u8],
    accent: Option<u32>,
@@ -260,10 +268,7 @@ pub(super) fn tint(
    window: f32,
    save: &mut impl FnMut(usize, [f32; 4]),
 ) {
-   let wide = quads
-      .chunks_exact(QUAD_BYTES)
-      .map(|quad| read4(quad, MASK))
-      .fold(0.0_f32, |wide, [x, _, w, _]| wide.max(x + w));
+   let [wide, _] = size_of_scene(quads);
    let scale = wide / window.max(1.0);
    let brand = argb_as_hsla(BRAND);
    let accent = accent.map(argb_as_hsla);
@@ -339,10 +344,7 @@ pub(super) fn uncover(
    window: f32,
    save: &mut impl FnMut(usize, [f32; 4]),
 ) {
-   let wide = quads
-      .chunks_exact(QUAD_BYTES)
-      .map(|quad| read4(quad, MASK))
-      .fold(0.0_f32, |wide, [x, _, w, _]| wide.max(x + w));
+   let [wide, _] = size_of_scene(quads);
    let scale = wide / window.max(1.0);
    for (index, quad) in quads.chunks_exact_mut(QUAD_BYTES).enumerate() {
       let color = read4(quad, COLOR);
@@ -363,7 +365,7 @@ pub(super) fn uncover(
    }
 }
 
-fn seen([x, y, w, h]: [f32; 4], [left, top, wide, tall]: [f32; 4]) -> [f32; 4] {
+pub(super) fn seen([x, y, w, h]: [f32; 4], [left, top, wide, tall]: [f32; 4]) -> [f32; 4] {
    let (near, high) = (x.max(left), y.max(top));
    [
       near,
@@ -390,7 +392,7 @@ fn board_paint(call: u32, board: u32) -> Option<[f32; 4]> {
    (call != 0).then(|| own_paint(call | SOLID))
 }
 
-fn holds(outer: [f32; 4], inner: [f32; 4]) -> bool {
+pub(super) fn holds(outer: [f32; 4], inner: [f32; 4]) -> bool {
    inner[0] >= outer[0] - 1.0
       && inner[1] >= outer[1] - 1.0
       && inner[0] + inner[2] <= outer[0] + outer[2] + 1.0
@@ -476,7 +478,11 @@ fn is_faint([hue, saturation, lightness, alpha]: [f32; 4], faint: [f32; 4]) -> b
    alpha > 0.0 && alpha <= faint[3] + SAME && same([hue, saturation, lightness, faint[3]], faint)
 }
 
-fn dims([x, y, w, h]: [f32; 4], [_, _, _, alpha]: [f32; 4], [wide, tall]: [f32; 2]) -> bool {
+pub(super) fn dims(
+   [x, y, w, h]: [f32; 4],
+   [_, _, _, alpha]: [f32; 4],
+   [wide, tall]: [f32; 2],
+) -> bool {
    alpha > 0.05
       && alpha < 0.99
       && x <= 1.0
@@ -485,7 +491,7 @@ fn dims([x, y, w, h]: [f32; 4], [_, _, _, alpha]: [f32; 4], [wide, tall]: [f32; 
       && y + h >= tall - 1.0
 }
 
-fn same(left: [f32; 4], right: [f32; 4]) -> bool {
+pub(super) fn same(left: [f32; 4], right: [f32; 4]) -> bool {
    left
       .iter()
       .zip(right)

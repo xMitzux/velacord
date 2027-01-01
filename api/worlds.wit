@@ -22,6 +22,7 @@ world calls-out {
    import wire;
    import web;
    import desktop;
+   import lock-screen;
    import travel;
    import tweaks;
    import lists;
@@ -31,6 +32,7 @@ world calls-out {
    import replay;
    import share;
    import looks;
+   import glass;
 }
 
 world everything {

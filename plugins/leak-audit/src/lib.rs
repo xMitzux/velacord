@@ -640,7 +640,7 @@ struct LeakAudit;
 
 #[velacord_sdk::plugin(
    description: "Shows exactly what your Discord client is broadcasting about you right now: status, platform (desktop/mobile/web), activities, custom status, voice and streaming state, plus who can see it. A live mirror of your own footprint so you know how visible you are. It only reads. It sends nothing to anyone.",
-   version: "1.1.4",
+   version: "1.1.5",
    author: "Velacord",
 )]
 impl Plugin for LeakAudit {
@@ -726,6 +726,7 @@ impl Plugin for LeakAudit {
    async fn heard(tag: u32, payload: &Heard) {
       let json = payload;
       match tag {
+         HOOK_READY if app::is_other_login(json) => {},
          HOOK_READY => learn_ready(&json),
          HOOK_SESSIONS => {
             if json.sort() == data::Kind::List {

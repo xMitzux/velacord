@@ -193,7 +193,7 @@ struct StrangerFileLock;
    tags: Hook,
    options: Options,
    description: "Holds back programs, scripts and disk images that people who aren't your friends send you in DMs, until you choose to show them",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
@@ -250,5 +250,9 @@ impl Plugin for StrangerFileLock {
             screen::toast("Couldn't show the files again");
          },
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::load().await;
    }
 }

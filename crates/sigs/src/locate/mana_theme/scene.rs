@@ -37,6 +37,17 @@ pub struct ScenePaint {
    pub clips:   Option<usize>,
    #[serde(default)]
    pub layers:  Option<SceneLayers>,
+   #[serde(default)]
+   pub kept:    Option<KeptFrame>,
+}
+
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct KeptFrame {
+   pub forget:   usize,
+   pub frame:    usize,
+   pub is_stale: usize,
 }
 
 #[derive(
@@ -71,6 +82,7 @@ fn drawn_by_metal(ix: &CodeMap<'_>) -> Found<ScenePaint> {
       shadows: None,
       clips: None,
       layers: layers(ix, &draw, quads),
+      kept: None,
    })
 }
 
@@ -94,10 +106,11 @@ fn drawn_as_described(ix: &CodeMap<'_>) -> Found<ScenePaint> {
    confirm_quads(ix)?;
    let shadows = described.shadows;
    let shadows = shadows.filter(|&at| reads(at) && shaders::SHADOW.is_confirmed(ix));
-   let (entry, clips) = if ix.isa == (Isa::X86_64 { win64: true }) {
-      (outermost(ix, draw, scene), clips(ix, &drawing[1..]))
+   let (entry, clips, kept) = if ix.isa == (Isa::X86_64 { win64: true }) {
+      let entry = outermost(ix, draw, scene);
+      (entry, clips(ix, &drawing[1..]), kept_frame(ix, entry))
    } else {
-      (draw.start, None)
+      (draw.start, None, None)
    };
    Ok(ScenePaint {
       draw: draw.start,
@@ -106,6 +119,7 @@ fn drawn_as_described(ix: &CodeMap<'_>) -> Found<ScenePaint> {
       shadows,
       clips,
       layers: layers(ix, &draw, quads),
+      kept,
    })
 }
 
@@ -258,6 +272,62 @@ fn clips(ix: &CodeMap<'_>, drawing: &[Func<'_>]) -> Option<usize> {
    clips.settled().into_iter().lone()
 }
 
+fn kept_frame(ix: &CodeMap<'_>, entry: usize) -> Option<KeptFrame> {
+   let entry = ix.func(entry).ok()?;
+   let code = ix.image.read(entry.start, entry.size())?;
+   kept_frame_in(code, entry.start as u64)
+}
+
+fn kept_frame_in(code: &[u8], ip: u64) -> Option<KeptFrame> {
+   use iced_x86::{
+      Code,
+      Decoder,
+      DecoderOptions,
+      Instruction,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   const FAR: usize = 0x400;
+   let insns = Decoder::with_ip(64, code, ip, DecoderOptions::NONE)
+      .into_iter()
+      .filter(|insn| insn.mnemonic() != Mnemonic::Nop)
+      .collect::<Vec<_>>();
+   let renderer = insns
+      .iter()
+      .take_while(|insn| insn.mnemonic() != Mnemonic::Call)
+      .filter(|insn| insn.code() == Code::Mov_r64_rm64 || insn.code() == Code::Mov_rm64_r64)
+      .filter(|insn| insn.op0_kind() == OpKind::Register && insn.op1_register() == Register::RCX)
+      .map(Instruction::op0_register)
+      .settled()
+      .into_iter()
+      .lone()?;
+   let field = |insn: &Instruction| {
+      let is_field = insn.memory_base() == renderer && insn.memory_index() == Register::None;
+      usize::try_from(insn.memory_displacement64())
+         .ok()
+         .filter(|_| is_field)
+   };
+   let kept = insns.windows(3).filter_map(|three| {
+      let [place, call, mark] = three else {
+         return None;
+      };
+      let is_told = place.mnemonic() == Mnemonic::Lea
+         && place.op0_register() == Register::RCX
+         && call.code() == Code::Call_rel32_64
+         && mark.code() == Code::Mov_rm8_imm8
+         && mark.immediate8() == 1;
+      let (frame, is_stale) = (field(place)?, field(mark)?);
+      let is_near = (frame..frame + FAR).contains(&is_stale);
+      (is_told && is_near).then_some(KeptFrame {
+         forget: usize::try_from(call.near_branch64()).ok()?,
+         frame,
+         is_stale,
+      })
+   });
+   kept.settled().into_iter().lone()
+}
+
 fn capped_words(ix: &CodeMap<'_>, steps: &[Step], arg: Reg) -> Vec<(usize, Option<u64>)> {
    const NEAR: usize = 2;
    let held = RegSet::along(ix.isa, steps, arg);
@@ -292,6 +362,30 @@ mod tests {
       });
       assert_eq!(layers_in(&draws(0x8A8), 0), layers);
       assert_eq!(layers_in(&draws(0x8A8).repeat(2), 0), layers);
+   }
+
+   fn forgets(is_stale: u32) -> Vec<u8> {
+      const LEA_RCX_FROM_R13: &[u8] = &[0x49, 0x8D, 0x8D, 0x88, 0x09, 0, 0];
+      const CALL_AND_NOP: &[u8] = &[0xE8, 0, 1, 0, 0, 0x90];
+      const MOV_BYTE_OF_R13: &[u8] = &[0x41, 0xC6, 0x85];
+      let at = is_stale.to_le_bytes();
+      [LEA_RCX_FROM_R13, CALL_AND_NOP, MOV_BYTE_OF_R13, &at, &[1]].concat()
+   }
+
+   #[test]
+   fn a_kept_frame_is_forgotten_where_the_renderer_does_it() {
+      const MOV_R13_RCX: &[u8] = &[0x49, 0x89, 0xCD];
+      let found = |code: &[&[u8]]| kept_frame_in(&code.concat(), 0);
+      let kept = Some(KeptFrame {
+         forget:   3 + 7 + 5 + 0x100,
+         frame:    0x988,
+         is_stale: 0xAB6,
+      });
+      assert_eq!(found(&[MOV_R13_RCX, &forgets(0xAB6)]), kept);
+      assert_eq!(found(&[&forgets(0xAB6)]), None);
+      assert_eq!(found(&[MOV_R13_RCX, &forgets(0x1AB6)]), None);
+      let two = [forgets(0xAB6), forgets(0xAB7)].concat();
+      assert_eq!(found(&[MOV_R13_RCX, &two]), None);
    }
 
    #[test]

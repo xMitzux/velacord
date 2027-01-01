@@ -109,7 +109,7 @@ struct Relation {
    user:    Option<Person>,
 }
 
-#[derive(FromJson)]
+#[derive(Default, FromJson)]
 struct Ready {
    relationships: Option<Vec<Relation>>,
    sessions:      Option<Vec<Heard>>,
@@ -233,6 +233,7 @@ struct Circle {
    friends: Option<HashSet<u64>>,
    extra:   HashSet<u64>,
    people:  HashMap<u64, Presence>,
+   others:  HashMap<u64, Presence>,
    mine:    Option<Presence>,
    seen:    Vec<Seen>,
    seeded:  bool,
@@ -278,21 +279,51 @@ impl Circle {
 
    fn seed(&mut self, list: Vec<Heard>) {
       for heard in list {
-         self.hear(heard, true);
+         let person = heard.user.as_ref().and_then(|person| person.id);
+         match heard.user_id.or(person) {
+            Some(user) if !self.follows(user) => self.set_aside(user, Presence::of(heard)),
+            _ => self.hear(heard, true),
+         }
+      }
+   }
+
+   fn set_aside(&mut self, user: u64, presence: Presence) {
+      if !presence.online() {
+         self.others.remove(&user);
+      } else if self.others.len() < KEPT || self.others.contains_key(&user) {
+         self.others.insert(user, presence);
       }
    }
 
    fn befriend(&mut self, friends: HashSet<u64>) {
       self.friends = Some(friends);
-      let mut people = mem::take(&mut self.people);
-      people.retain(|user, _| self.follows(*user));
-      self.people = people;
+      let others = mem::take(&mut self.others);
+      let known = others.into_iter().chain(mem::take(&mut self.people));
+      for (user, presence) in known {
+         if self.follows(user) {
+            self.people.insert(user, presence);
+         } else {
+            self.set_aside(user, presence);
+         }
+      }
+   }
+
+   fn sign_in(&mut self, ready: Ready, is_me: bool) {
+      if is_me {
+         if let Some(relations) = ready.relationships {
+            self.read_friends(relations);
+         }
+         if let Some(sessions) = ready.sessions {
+            self.read_mine(sessions);
+         }
+      }
+      self.seed(ready.presences);
    }
 
    fn read_friends(&mut self, relations: Vec<Relation>) {
       let friends = relations.into_iter().filter(|one| one.kind == Some(FRIEND));
       let friends = friends.filter_map(|one| {
-         let id = one.id.or(one.user_id).or(one.user.as_ref()?.id)?;
+         let id = one.id.or(one.user_id).or_else(|| one.user.as_ref()?.id)?;
          if let Some(name) = one.user.as_ref().and_then(Person::name) {
             names::learn(id, &name);
          }
@@ -331,14 +362,8 @@ pub fn handle(event: &str, json: &Tree) -> Vec<Seen> {
             circle.seeded = true;
          },
          "READY" => {
-            if let Some(ready) = json.read::<Ready>() {
-               if let Some(relations) = ready.relationships {
-                  circle.read_friends(relations);
-               }
-               if let Some(sessions) = ready.sessions {
-                  circle.read_mine(sessions);
-               }
-               circle.seed(ready.presences);
+            if let Some(ready) = json.read() {
+               circle.sign_in(ready, !app::is_other_login(json));
             }
          },
          "READY_SUPPLEMENTAL" => {
@@ -382,6 +407,15 @@ pub async fn load() {
       && !loaded()
    {
       CIRCLE.with_borrow_mut(|circle| circle.befriend(friends));
+   }
+}
+
+pub async fn switched() {
+   if let Some(friends) = names::friends().await {
+      CIRCLE.with_borrow_mut(|circle| {
+         circle.me = app::me();
+         circle.befriend(friends);
+      });
    }
 }
 
@@ -515,6 +549,45 @@ mod tests {
       assert_eq!(left, [1, 3]);
       circle.hear(heard(2, "idle", Vec::new()), false);
       assert_eq!(circle.seen.len(), 3);
+   }
+
+   #[test]
+   fn another_account_signing_in_keeps_the_friends() {
+      let relation = |id: u64| {
+         Relation {
+            kind:    Some(FRIEND),
+            id:      Some(id),
+            user_id: None,
+            user:    None,
+         }
+      };
+      let login = |friends: &[u64]| {
+         Ready {
+            relationships: Some(friends.iter().copied().map(relation).collect()),
+            ..Ready::default()
+         }
+      };
+      let online = |circle: &Circle| {
+         let mut online: Vec<u64> = circle.people.keys().copied().collect();
+         online.sort_unstable();
+         online
+      };
+      let mut circle = Circle::default();
+      circle.sign_in(login(&[1, 2]), true);
+      circle.seed(vec![
+         heard(1, "online", Vec::new()),
+         heard(2, "offline", Vec::new()),
+      ]);
+      circle.sign_in(login(&[]), false);
+      circle.seed(vec![heard(7, "idle", Vec::new())]);
+      assert_eq!(circle.friends, Some(HashSet::from([1, 2])));
+      assert_eq!(online(&circle), [1]);
+      assert_eq!(circle.seen.len(), 1);
+      circle.befriend(HashSet::from([7]));
+      assert_eq!(online(&circle), [7]);
+      circle.befriend(HashSet::from([1, 2]));
+      assert_eq!(online(&circle), [1]);
+      assert_eq!(circle.seen.len(), 1);
    }
 
    #[test]

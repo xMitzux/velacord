@@ -73,6 +73,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Custom Commands | Saves the commands you create on this PC |
 | Custom Idle | Others do not see that you are away. Discord also treats you as active, so it may not send push messages to your phone while you are away |
 | Custom Rpc | Everyone who can see your activity sees the text, pictures and buttons you enter. Saves the start time on this PC, so the time goes on after a restart |
+| Discord Lock | This is a screen lock against curious eyes, not encryption: it doesn't protect the files on your PC, Discord without Velacord opens as usual, and desktop notifications still show new messages. Saves a check value of your PIN on this PC, never the PIN itself |
 | Discord Time | Saves which servers and DMs you spend time in on this PC |
 | DM Categories | Saves your categories, with the IDs of the DMs in them, on this PC |
 | DM Stats | Saves names, message counts, reply times and call times for up to 200 people on this PC. Message text is not saved |
@@ -95,6 +96,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Game Stats | Saves which games you and your friends play and for how long on this PC, for 30 days |
 | Get Past Voice Blocks | Sends two tiny empty packets to the Discord voice server of each call you join, right before Discord's own. Nothing is saved and nothing goes anywhere else |
 | GIF History | Saves links to the last 120 GIFs you send on this PC |
+| Glass UI | Saves your look and a copy of your picture on this PC and sends nothing. If you use another theme plugin too, the one you changed last is shown |
 | Hidden Chats | Hidden chats aren't encrypted. The PIN only locks the screen, it does not protect your files, and turning this plugin off shows everything again. While hidden, it clears Discord's image cache and removes their IDs from Discord's log files and analytics. It saves a check value of your PIN and a code for each hidden chat on this PC |
 | Hide Media | Saves the IDs of the messages whose media you hide on this PC |
 | Hide Servers | Saves the IDs of the servers you hide on this PC |
@@ -156,7 +158,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Stranger Link Lock | Saves the IDs of the people whose links you unlocked, up to 3000, on this PC. Nothing is sent anywhere |
 | Stream History | Saves who streamed, where and when on this PC |
 | Stream Stats | Saves who watched your streams and for how long on this PC |
-| Theme Studio | Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins |
+| Theme Studio | Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. If another plugin changes colors or fonts too, the one you changed last is shown |
 | Timezones | Saves the time zones you set for people, with their user IDs, on this PC |
 | Unsent Typing Log | Saves who typed to you in DMs without sending, on this PC |
 | User Messages Pronouns | Asks Discord for the profile of people whose messages you see, at most 40 an hour, to read their pronouns. Nothing is saved, it is forgotten when Discord closes. Turn off Look up pronouns to stop this |

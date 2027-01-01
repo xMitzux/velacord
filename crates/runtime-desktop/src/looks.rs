@@ -1,29 +1,44 @@
 use std::{
+   fs,
    path::{
       Path,
       PathBuf,
    },
-   sync::Mutex,
+   sync::{
+      LazyLock,
+      Mutex,
+   },
    thread,
 };
 
 use phoenix_runtime::{
-   Arrangement,
    FolderRules,
    ScreenPiece,
    ServerBar,
+   Wearer,
+   whole_file,
 };
 
 use crate::{
    arrange,
    camera,
    emoji_style,
+   glass,
    layout,
    mana_theme,
    settings,
    switches::locked,
    window_font,
    window_theme,
+};
+
+mod wardrobe;
+
+pub use wardrobe::Part;
+use wardrobe::{
+   Shown,
+   Wardrobe,
+   Worn,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -86,7 +101,6 @@ static LAYOUT: Look = Look::new(|| {
 static SERVER_BAR: Look = Look::new(|| {
    arrange::set_server_bar(&ServerBar::default());
 });
-static ARRANGED: Look = Look::new(|| arrange::apply(&Arrangement::default()));
 static FONTS: Look = Look::new(window_font::clear);
 static EMOJI: Look = Look::new(emoji_style::clear);
 
@@ -114,11 +128,87 @@ pub fn set_server_bar(owner: Owner, bar: &ServerBar) -> bool {
    SERVER_BAR.set(owner, || arrange::set_server_bar(bar))
 }
 
-pub fn arrange(owner: Owner, arrangement: &Arrangement) {
-   ARRANGED.set(owner, || {
-      arrange::apply(arrangement);
-      true
-   });
+static WARDROBE: LazyLock<Mutex<Wardrobe>> = LazyLock::new(|| {
+   let mut wardrobe = Wardrobe::default();
+   wardrobe.remember(saved_turns());
+   Mutex::new(wardrobe)
+});
+
+fn file_of_turns() -> Option<PathBuf> {
+   let state = phoenix_runtime::state()?;
+   Some(state.folder_for_plugins().with_file_name("looks.json"))
+}
+
+fn saved_turns() -> Vec<String> {
+   let Some(text) = file_of_turns().and_then(|file| fs::read_to_string(file).ok()) else {
+      return Vec::new();
+   };
+   serde_json::from_str(&text).unwrap_or_else(|err| {
+      log::warn!("looks: the saved order can't be read: {err}");
+      Vec::new()
+   })
+}
+
+fn save_turns(turns: &[String]) {
+   let Some(file) = file_of_turns() else {
+      return;
+   };
+   let saved = serde_json::to_vec(turns)
+      .map_err(|err| err.to_string())
+      .and_then(|text| whole_file::replace(&file, &text).map_err(|err| err.to_string()));
+   if let Err(err) = saved {
+      log::warn!("looks: the order can't be saved: {err}");
+   }
+}
+
+pub fn wear_part(id: u64, by: Wearer<'_>, part: Part) -> Result<(), String> {
+   let mut wardrobe = locked(&WARDROBE);
+   if wardrobe.put_on(id, by, part) {
+      save_turns(wardrobe.turns());
+   }
+   let worn = show(&wardrobe, Some(id));
+   if worn.is_err() {
+      wardrobe.take_off(id);
+      show(&wardrobe, None)?;
+   }
+   worn
+}
+
+fn take_part_off(id: u64) {
+   let mut wardrobe = locked(&WARDROBE);
+   if wardrobe.take_off(id)
+      && let Err(err) = show(&wardrobe, None)
+   {
+      log::warn!("looks: the look before can't come back: {err}");
+   }
+}
+
+fn show(wardrobe: &Wardrobe, fresh: Option<u64>) -> Result<(), String> {
+   let Shown { theme, room, glass } = wardrobe.shown();
+   let worn = show_theme(theme, fresh);
+   arrange::apply(&room);
+   glass::set(glass.cloned());
+   worn
+}
+
+fn show_theme(wanted: Option<&Worn>, fresh: Option<u64>) -> Result<(), String> {
+   let owner = locked(&THEME).as_ref().map(|theme| theme.owner.clone());
+   let Some(Worn { id, part, .. }) = wanted else {
+      if matches!(owner, Some(Owner::Wasm(_))) {
+         forget_theme();
+      }
+      return Ok(());
+   };
+   let is_settled = owner == Some(Owner::Wasm(*id));
+   if is_settled || owner == Some(Owner::Settings) && fresh != Some(*id) {
+      return Ok(());
+   }
+   match part {
+      Part::Css(css) if use_css(Owner::Wasm(*id), css) => Ok(()),
+      Part::Css(_) => Err("none of the CSS names a token Velacord knows".to_owned()),
+      Part::File(file) => use_file(Owner::Wasm(*id), file),
+      Part::Room(_) | Part::Glass(_) => Ok(()),
+   }
 }
 
 pub fn wear_fonts(owner: Owner, main: &str, mono: &str) {
@@ -133,14 +223,11 @@ pub fn set_emoji(owner: Owner, folder: &Path) -> Result<(), String> {
 }
 
 pub fn release(owner: &Owner) {
-   for look in [&CAMERA, &FOLDERS, &LAYOUT, &SERVER_BAR, &ARRANGED] {
+   for look in [&CAMERA, &FOLDERS, &LAYOUT, &SERVER_BAR] {
       look.release(owner);
    }
-   let theme = locked(&THEME);
-   let has_theme = theme.as_ref().is_some_and(|theme| theme.is_from(owner));
-   drop(theme);
-   if has_theme {
-      forget_theme();
+   if let Owner::Wasm(id) = owner {
+      take_part_off(*id);
    }
    FONTS.release(owner);
    EMOJI.release(owner);
@@ -149,12 +236,6 @@ pub fn release(owner: &Owner) {
 struct Theme {
    owner: Owner,
    file:  Option<String>,
-}
-
-impl Theme {
-   fn is_from(&self, owner: &Owner) -> bool {
-      self.owner == *owner
-   }
 }
 
 static THEME: Mutex<Option<Theme>> = Mutex::new(None);
@@ -180,7 +261,7 @@ pub fn use_file(owner: Owner, file: &str) -> Result<(), String> {
    }
 }
 
-pub fn use_css(owner: Owner, css: &str) -> bool {
+fn use_css(owner: Owner, css: &str) -> bool {
    wear(owner, None);
    mana_theme::drop_saved();
    window_theme::use_css(css)
@@ -241,6 +322,8 @@ mod tests {
       Ordering,
    };
 
+   use phoenix_runtime::Arrangement;
+
    use super::*;
 
    #[test]
@@ -259,16 +342,6 @@ mod tests {
       let hides = |owner| hides_saved(&Theme { owner, file: None });
       assert!(hides(Owner::Wasm(3)));
       assert!(!hides(Owner::Settings));
-   }
-
-   #[test]
-   fn a_theme_belongs_to_who_set_it() {
-      let theme = Theme {
-         owner: Owner::Wasm(3),
-         file:  None,
-      };
-      assert!(theme.is_from(&Owner::Wasm(3)));
-      assert!(!theme.is_from(&Owner::Wasm(4)) && !theme.is_from(&Owner::Settings));
    }
 
    #[test]

@@ -138,3 +138,32 @@ interface looks {
    open-design: async func() -> result<option<design-file>, look-trouble>;
    restart: func() -> result<_, look-trouble>;
 }
+
+interface glass {
+   use looks.{look, look-trouble};
+
+   enum sight { hidden, clear, soft, frosted }
+
+   record lens {
+      picture: option<string>,
+      bend: f32,
+      light: f32,
+      saturation: f32,
+      dim: f32,
+      blur: f32,
+      soft: f32,
+      shadow: f32,
+   }
+
+   record pane {
+      sight: sight,
+      rim: f32,
+      shine: f32,
+      sheen: f32,
+      lens: option<lens>,
+   }
+
+   glaze: func(pane: pane) -> result<look, look-trouble>;
+   shows-desktop: func() -> bool;
+   bends: func() -> bool;
+}

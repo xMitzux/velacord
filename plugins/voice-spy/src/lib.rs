@@ -700,7 +700,7 @@ struct VoiceSpy;
 #[velacord_sdk::plugin(
    tags: Hook,
    description: "Live tracker for your friends' voice activity in the servers you share with them. See who joins, leaves, mutes, deafens or streams. It only reads what Discord already sends you.",
-   version: "1.1.2",
+   version: "1.1.3",
    author: "Velacord",
 )]
 impl Plugin for VoiceSpy {
@@ -766,7 +766,9 @@ impl Plugin for VoiceSpy {
             }
          },
          Hook::Ready => {
-            if let Some(list) = json.at("relationships") {
+            if !app::is_other_login(json)
+               && let Some(list) = json.at("relationships")
+            {
                read_friends(&list);
             }
             seed(&json);
@@ -826,5 +828,9 @@ impl Plugin for VoiceSpy {
          CLEAR_HISTORY => clear_history(),
          _ => {},
       }
+   }
+
+   async fn account(_user: u64) {
+      load_friends().await;
    }
 }

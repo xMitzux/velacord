@@ -326,7 +326,7 @@ struct ReactionNotifier;
    options: Options,
    tags: Hook,
    description: "Sends you a notification when someone reacts to one of your messages",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -350,6 +350,7 @@ impl Plugin for ReactionNotifier {
       let json = payload;
       match tag {
          Hook::Reaction => on_reaction(&json).await,
+         Hook::Ready if app::is_other_login(json) => {},
          Hook::Ready => learn_ready(&json),
          Hook::Proto => learn_proto(&json),
          Hook::RelationAdd => {
@@ -376,5 +377,10 @@ impl Plugin for ReactionNotifier {
 
    async fn changed(_key: OptionsKey, options: Options) {
       SETTINGS.set(Some(settings_from(&options)));
+   }
+
+   async fn account(_user: u64) {
+      STATE.with_borrow_mut(|state| state.friends.clear());
+      load_friends().await;
    }
 }

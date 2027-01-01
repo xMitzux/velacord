@@ -2,6 +2,29 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 43 (1.25.0)
+
+January 1, 2027. Two new plugins, Glass UI and Discord Lock, and a fix for plugins that showed no friends.
+
+### New plugins
+- **Glass UI (Windows):** turns Discord into glass, like on a phone. The areas float with round corners and bright edges, and your desktop shines through. If you prefer, put your wallpaper, your own picture or colors behind the glass, then its edges bend the picture like real glass. Pick one of six looks or set everything yourself: open it with the button next to the settings gear or with `/glass`. Every change shows right away, and Undo takes the last one back. If transparency effects are off in Windows, the see-through look is dark instead.
+- **Discord Lock (Windows):** puts Discord behind a PIN, a word or a sentence. Discord starts locked and stays that way until you type it. Lock it with the small lock in your panel, with Control+0, with `/lock` or by leaving it alone for a while. The lock screen shows the night sky of Velacord or your own picture. It keeps curious people out while you are away. It doesn't encrypt your files, and desktop notifications still show new messages.
+
+### Friends
+- **Free Friends and Now Playing:** `/free` and `/nowplaying` often said that no friend was online, even when that wasn't true. Since Update 42, the friend list of these plugins was empty after Discord started. It only filled up if you turned the plugin off and on again. Now they know your friends right after the start.
+- **The same bug** was in five more plugins. Activity Log and Status History wrote nothing down, Music Feed stayed empty, Play Together Alert said nothing, and Game Quiet also kept messages from friends quiet.
+- **Server List Indicators 1.0.4:** if you turned it on while two accounts were signed in, the number under Home could leave out your own online friends. Now it counts the friends of the account you are using.
+- **More than one account:** a second account that signs in no longer replaces the friends or the voice channels of the one you are using. After you switch accounts, plugins that use your friend list load the one of the new account.
+
+### Plugins
+- **Voice Replay 1.0.1:** if you said no to "Turn on Voice Replay?", it asked again at every start. Now it asks once and remembers your answer.
+- **Theme Studio 0.3.2:** works next to Glass UI. The look you changed last is shown.
+- **Windows of plugins:** if you opened one from the message box, for example with `/lock`, and typed right away, the text went into the chat behind it. Now the chat gets nothing while a window is open. Close it, and you can go on writing there.
+
+### If you write plugins
+- `lock-screen` is new: a plugin can cover Discord with a lock screen, even before Discord shows its first chat.
+- `glass` is new: a plugin can show the desktop through Discord, and draw bent and bright glass edges.
+
 ## Beta, Update 42.1 (1.24.2)
 
 December 31, 2026. Fixes for Better Folders, Hidden Chats and Copy Tools.

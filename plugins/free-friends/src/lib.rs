@@ -66,6 +66,14 @@ fn busy_reason(user: u64, presence: &friends::Presence) -> Option<String> {
    None
 }
 
+fn counted(people: usize) -> String {
+   if people == 0 && !friends::seeded() {
+      "?".to_owned()
+   } else {
+      people.to_string()
+   }
+}
+
 async fn build() -> Option<Node> {
    let column = build::column(0, Gap::Medium)?;
    let mut free = Vec::new();
@@ -85,16 +93,11 @@ async fn build() -> Option<Node> {
    let tiles = build::row(0, Gap::Small)?;
    build::add(
       &tiles,
-      build::stat("Probably free", &free.len().to_string(), None, Some(GREEN)),
+      build::stat("Probably free", &counted(free.len()), None, Some(GREEN)),
    );
    build::add(
       &tiles,
-      build::stat(
-         "Online but busy",
-         &busy.len().to_string(),
-         None,
-         Some(AMBER),
-      ),
+      build::stat("Online but busy", &counted(busy.len()), None, Some(AMBER)),
    );
    column.put(&tiles, None);
    build::add(&column, build::button(RELOAD, "Refresh", ButtonLook::Bare));
@@ -187,7 +190,7 @@ struct FreeFriends;
 
 #[velacord_sdk::plugin(
    description: "Shows which friends are online and probably free to talk, not playing, not in voice and not on do not disturb, with /free",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -249,5 +252,10 @@ impl Plugin for FreeFriends {
          },
          _ => {},
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::switched().await;
+      refresh().await;
    }
 }

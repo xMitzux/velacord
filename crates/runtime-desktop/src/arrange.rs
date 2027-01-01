@@ -43,6 +43,7 @@ use phoenix_sigs::locate::{
 
 use crate::{
    detour::Original,
+   glass,
    gpui::{
       BareBox,
       FULL_WIDTH,
@@ -74,6 +75,10 @@ use crate::{
       OrWarn as _,
    },
    switches::locked,
+   window_theme::{
+      card_mark,
+      page_mark,
+   },
 };
 
 const WHAT: &str = "arrange";
@@ -140,7 +145,18 @@ pub const CHILD: usize = 0x20;
 const MOST_CHILDREN: usize = 32;
 const WORKSPACE: &[u8] = b"workspace";
 const PANEL: &[u8] = b"user-panels-host";
+const HEADER_DROP: f32 = 8.0;
+const NARROWER: f32 = 4.0;
+const HEAD_TOOLS: &[u8] = b"toolbar.rs";
+const HEAD_SEARCH: &[u8] = b"search.rs";
+const TOOLS_INSIDE: f32 = 14.0;
+const INSIDE_CORNERS: f32 = 6.0;
+const USUAL_SEARCH: f32 = 244.0;
+const FREE_CORNER: f32 = 12.0;
+const SIDE_PANELS: &[u8] = b"side-panel-";
+const ABOVE_FIELD: f32 = 24.0;
 const PANEL_MARGIN: f32 = 8.0;
+const PANEL_ROUND: f32 = 8.0;
 const USUAL_PANEL_HEIGHT: f32 = 90.0;
 const MOST_PANEL_HEIGHT: f32 = 700.0;
 pub const HEADER_HEIGHT: f32 = 50.0;
@@ -180,6 +196,40 @@ thread_local! {
    static SIZES: RefCell<Vec<(usize, [f32; 2])>> = const { RefCell::new(Vec::new()) };
    static BAR_PART: Cell<u8> = const { Cell::new(0) };
    static AFTER_TILE: Cell<bool> = const { Cell::new(false) };
+   static HEAD: Cell<Option<bool>> = const { Cell::new(None) };
+   static IN_THREAD: Cell<bool> = const { Cell::new(false) };
+   static BESIDE: Cell<Beside> = const { Cell::new(Beside::Nothing) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Beside {
+   Nothing,
+   Members,
+   Thread,
+   Search,
+   Profile,
+   ModView,
+}
+
+impl Beside {
+   fn named(name: &[u8]) -> Option<Self> {
+      Some(match name {
+         b"members" => Self::Members,
+         b"thread" => Self::Thread,
+         b"search" => Self::Search,
+         b"dm-profile" => Self::Profile,
+         b"mod-view" => Self::ModView,
+         _ => return None,
+      })
+   }
+
+   const fn past_members(self) -> f32 {
+      match self {
+         Self::Search => 155.0,
+         Self::Profile => 56.0,
+         Self::Nothing | Self::Members | Self::Thread | Self::ModView => 0.0,
+      }
+   }
 }
 
 type PageCall =
@@ -204,6 +254,8 @@ static ROUND: AtomicBool = AtomicBool::new(false);
 static CHANNELS_RIGHT: AtomicBool = AtomicBool::new(false);
 static PANEL_ON_TOP: AtomicBool = AtomicBool::new(false);
 static HEIGHT_OF_PANEL: AtomicU32 = AtomicU32::new(USUAL_PANEL_HEIGHT.to_bits());
+static ROOM_AROUND_PAGE: AtomicU32 = AtomicU32::new(0);
+static PANEL_SEEN: AtomicU32 = AtomicU32::new(0);
 static WINDOW_WIDTH: AtomicU32 = AtomicU32::new(0);
 static HEIGHT_OF_WINDOW: AtomicU32 = AtomicU32::new(0);
 static BODY_HEIGHT: AtomicU32 = AtomicU32::new(0);
@@ -245,7 +297,11 @@ unsafe extern "C" fn page_detour(
    a7: usize,
 ) -> *mut u8 {
    if !layout::used() {
-      return unsafe { PAGE.function()(out, a1, a2, a3, a4, a5, a6, a7) };
+      BESIDE.set(Beside::Nothing);
+      PAGE_IS_UP.set(room_around_page() > 0.0);
+      let built = unsafe { PAGE.function()(out, a1, a2, a3, a4, a5, a6, a7) };
+      PAGE_IS_UP.set(false);
+      return built;
    }
    CLIPS.with_borrow_mut(Vec::clear);
    MEMBERS_OUT.set(members_out());
@@ -287,6 +343,9 @@ fn members_out() -> bool {
 unsafe extern "C" fn div_detour(out: *mut BareBox, place: *const c_void) -> *mut BareBox {
    let built = unsafe { DIV_NEW.function()(out, place) };
    if !built.is_null() && !place.is_null() {
+      if let Some(before_tools) = HEAD.get() {
+         dress_head(unsafe { &mut *built }, source_of(place), before_tools);
+      }
       size_part(unsafe { &mut *built }, place);
       #[cfg(all(windows, x86_desktop))]
       crate::folders::part_of_rail(unsafe { &mut *built });
@@ -300,7 +359,13 @@ unsafe extern "C" fn div_detour(out: *mut BareBox, place: *const c_void) -> *mut
          && shows_page(source_of(place))
       {
          PAGE_IS_UP.set(false);
-         shape(unsafe { &mut *built }, ScreenPart::Chat);
+         if layout::used() {
+            shape(unsafe { &mut *built }, ScreenPart::Chat);
+         } else {
+            dress_box(unsafe { &mut *built }, |style| {
+               style.lengths(&style.at.padding, gpui_px(room_around_page()));
+            });
+         }
       }
       if MEMBERS_OUT.get() && shows_page(source_of(place)) {
          dress_box(unsafe { &mut *built }, |style| {
@@ -340,7 +405,7 @@ unsafe extern "C" fn div_detour(out: *mut BareBox, place: *const c_void) -> *mut
          if left {
             style.length(style.at.inset[3], gpui_px(0.0));
          }
-         if gap > 0.0 {
+         if gap > 0.0 && BESIDE.get() == Beside::Members {
             style.lengths(&style.at.padding, gpui_px(gap));
          }
       } else if left {
@@ -541,11 +606,96 @@ pub fn dress(div: &mut BareBox, id: &[u8]) {
       dress_rail(div);
       return;
    }
+   if id == b"sidebar-nav" && holds_glass() {
+      let [drop, narrower] = if has_panes() {
+         [HEADER_DROP, NARROWER]
+      } else {
+         [0.0; 2]
+      };
+      dress_box(div, |style| {
+         let [top, right, _, left] = style.at.padding;
+         style.lengths(&[right, left], gpui_px(half_gap() + narrower));
+         style.length(top, gpui_px(drop));
+      });
+      return;
+   }
+   if id == b"chat-pane" || id == WORKSPACE {
+      HEAD.set(None);
+   }
+   if id == b"composer-area" && has_panes() {
+      dress_box(div, |style| {
+         let [top, ..] = style.at.padding;
+         style.length(top, gpui_px(ABOVE_FIELD));
+      });
+   }
+   if let Some(beside) = id.strip_prefix(SIDE_PANELS).and_then(Beside::named) {
+      if beside != Beside::ModView {
+         BESIDE.set(beside);
+      }
+      if half_gap() > 0.0 {
+         dress_box(div, |style| {
+            let [top, right, bottom, _] = style.at.padding;
+            match beside {
+               Beside::Search | Beside::Profile => {
+                  style.lengths(&[top, right, bottom], gpui_px(half_gap()));
+               },
+               Beside::ModView if has_panes() => {
+                  style.length(style.at.margin[1], gpui_px(half_gap()));
+               },
+               _ => {},
+            }
+         });
+      }
+   }
+   if id == b"mod-view" && has_panes() {
+      let body = f32::from_bits(BODY_HEIGHT.load(Ordering::Acquire));
+      dress_box(div, |style| {
+         style.length(style.at.margin[0], gpui_px(half_gap()));
+         style.length(style.at.inset[1], gpui_px(half_gap()));
+         if body > SMALLEST_WINDOW {
+            let tall = 2.0f32.mul_add(-half_gap(), body);
+            style.length(style.at.max_size[1], gpui_px(tall));
+         }
+      });
+      return;
+   }
+   if id == b"thread-header" && has_panes() {
+      dress_box(div, |style| {
+         let [_, right, _, left] = style.at.margin;
+         style.length(style.at.inset[0], gpui_px(HEADER_DROP));
+         style.length(right, gpui_px(INSIDE_CORNERS));
+         style.length(left, gpui_px(INSIDE_CORNERS - half_gap()));
+      });
+      return;
+   }
+   if id == b"thread-pane" && half_gap() > 0.0 {
+      IN_THREAD.set(true);
+      dress_box(div, |style| {
+         style.length(style.at.padding[2], gpui_px(2.0 * half_gap()));
+      });
+   }
+   if id == b"channel-header" {
+      IN_THREAD.set(false);
+   }
+   if id == b"channel-header" && has_panes() {
+      HEAD.set(Some(true));
+      dress_box(div, |style| {
+         let [_, _, _, left] = style.at.margin;
+         style.length(style.at.inset[0], gpui_px(HEADER_DROP));
+         style.length(left, gpui_px(NARROWER));
+      });
+      return;
+   }
    if id != PANEL {
       paint(div, id);
       free_a_slot(div, id);
       return;
    }
+   glass::lay_on(
+      div,
+      [0.0; 4],
+      surfaces().map_or(PANEL_ROUND, |surfaces| limited(surfaces.round, MOST_ROUND)),
+   );
    if layout::solved().is_some() {
       return;
    }
@@ -583,7 +733,7 @@ pub fn rail_wide() -> f32 {
 }
 
 #[cfg(all(windows, x86_desktop))]
-pub fn under_list() -> f32 {
+fn under_list() -> f32 {
    let gap = half_gap();
    if gap > 0.0 {
       2.0_f32.mul_add(gap, past_panel())
@@ -1188,8 +1338,10 @@ fn dress_window(div: &mut BareBox) {
          None => image_behind(&shown.url, shown.strength),
       }
    });
-   if let Some(frame) = frame
-      && let Some(mut behind) = color_behind(argb_as_hsla(frame | SOLID), [0.0; 4], 0.0)
+   let shows_desktop = glass::shows_desktop();
+   let ground = frame.map(|frame| if shows_desktop { frame } else { frame | SOLID });
+   if let Some(ground) = ground.filter(|ground| ground & SOLID != 0)
+      && let Some(mut behind) = color_behind(argb_as_hsla(ground), [0.0; 4], 0.0)
    {
       append_any(div, &mut behind);
    }
@@ -1212,11 +1364,87 @@ fn height_of_panel() -> f32 {
    if let Some(panel) = layout::solved().and_then(|_| layout::measured(ScreenPart::Panel)) {
       return panel.tall;
    }
+   let seen = f32::from_bits(PANEL_SEEN.load(Ordering::Acquire));
+   if glass::is_worn() && seen > 0.0 {
+      return seen;
+   }
    f32::from_bits(HEIGHT_OF_PANEL.load(Ordering::Acquire))
+}
+
+pub fn saw_panel(tall: f32) {
+   remember(&PANEL_SEEN, tall);
+}
+
+pub fn saw_page(is_bare: bool) {
+   remember(&ROOM_AROUND_PAGE, if is_bare { half_gap() } else { 0.0 });
+}
+
+fn room_around_page() -> f32 {
+   if has_panes() {
+      f32::from_bits(ROOM_AROUND_PAGE.load(Ordering::Acquire))
+   } else {
+      0.0
+   }
+}
+
+pub fn panel_place() -> [f32; 2] {
+   [PANEL_MARGIN, width_of_panel()]
+}
+
+pub fn known_width() -> f32 {
+   let [measured, _] = layout::size_of_window();
+   if measured >= 1.0 {
+      return measured;
+   }
+   f32::from_bits(WINDOW_WIDTH.load(Ordering::Acquire))
+}
+
+fn holds_glass() -> bool {
+   glass::is_worn() && layout::solved().is_none()
+}
+
+fn dress_head(div: &mut BareBox, source: &[u8], before_tools: bool) {
+   let [is_tool, is_search] = [HEAD_TOOLS, HEAD_SEARCH].map(|file| source.ends_with(file));
+   let side = if is_tool {
+      HEAD.set(Some(false));
+      before_tools.then_some(1)
+   } else if is_search {
+      HEAD.set(None);
+      Some(3)
+   } else {
+      None
+   };
+   let beside = BESIDE.get();
+   if let Some(side) = side {
+      dress_box(div, |style| {
+         let margin = style.at.margin[side];
+         if is_search {
+            let wider = beside.past_members();
+            if wider > 0.0 {
+               style.length(style.at.min_size[0], gpui_px(USUAL_SEARCH + wider));
+            }
+            style.length(margin, gpui_px(TOOLS_INSIDE));
+         } else {
+            let further = match beside {
+               Beside::Nothing | Beside::Thread => FREE_CORNER,
+               _ => beside.past_members(),
+            };
+            style.length(margin, gpui_px(TOOLS_INSIDE + further));
+         }
+      });
+   }
+}
+
+fn has_panes() -> bool {
+   holds_glass() && half_gap() > 0.0 && !under_panel()
 }
 
 fn list_reserve() -> f32 {
    height_of_panel() - PANEL_MARGIN
+}
+
+fn past_list() -> f32 {
+   (list_reserve() - PANEL_MARGIN).max(0.0)
 }
 
 fn past_panel() -> f32 {
@@ -1315,6 +1543,16 @@ fn free_a_slot(div: &mut BareBox, id: &[u8]) {
       return;
    }
    let rail = id == b"rail";
+   if id == b"channels" && glass::is_worn() && !under_panel() {
+      dress_box(div, |style| {
+         let [_, _, bottom, _] = style.at.margin;
+         style.length(
+            bottom,
+            gpui_px(height_of_panel() + PANEL_MARGIN + 2.0 * half_gap() - past_list()),
+         );
+      });
+      return;
+   }
    if !under_panel() || (id != b"channels" && (!rail || apart())) {
       return;
    }
@@ -1328,16 +1566,52 @@ fn free_a_slot(div: &mut BareBox, id: &[u8]) {
    });
 }
 
+fn glass_rail() -> Option<[f32; 2]> {
+   let gap = half_gap();
+   let is_glass = glass::is_worn() && !apart() && !under_panel() && gap > 0.0;
+   is_glass.then(|| [gap, 2.0_f32.mul_add(PANEL_MARGIN, gap)])
+}
+
+fn lay_servers(div: &mut BareBox, inset: [f32; 4]) {
+   let Some(surfaces) = surfaces().filter(|surfaces| surfaces.servers >> 24 > 0) else {
+      return;
+   };
+   let round = limited(surfaces.round, MOST_ROUND);
+   if let Some(mut behind) = color_behind(argb_as_hsla(surfaces.servers), inset, round) {
+      append_any(div, &mut behind);
+      glass::lay_on(div, inset, round);
+   }
+}
+
+#[cfg(all(windows, x86_desktop))]
+pub fn lay_second_bar(holder: &mut BareBox) {
+   let gap = half_gap();
+   let Some([top, below]) = glass_rail() else {
+      dress_box(holder, |style| {
+         style.length(style.at.padding[2], gpui_px(under_list()));
+      });
+      return;
+   };
+   let end = below + gap;
+   lay_servers(holder, [top, gap, end, gap]);
+   dress_box(holder, |style| {
+      style.length(style.at.padding[0], gpui_px(gap + PANEL_MARGIN));
+      style.length(style.at.padding[2], gpui_px(end));
+   });
+}
+
 fn dress_rail(div: &mut BareBox) {
    let gap = half_gap();
-   let (top, below) = if under_panel() && !apart() {
+   let glassy = glass_rail();
+   let (top, below) = if let Some([top, below]) = glassy {
+      (top, below)
+   } else if under_panel() && !apart() {
       (lowered_by(true, gap), -list_reserve())
    } else if apart() || gap == 0.0 {
       (gap, -list_reserve())
    } else {
       (gap, past_panel())
    };
-   let surfaces = *locked(&SURFACES);
    let tall = layout::solved()
       .and_then(|solved| solved.rect(ScreenPart::Servers))
       .map_or_else(
@@ -1346,16 +1620,7 @@ fn dress_rail(div: &mut BareBox) {
       );
    let longer = apart() && tall > 0.0;
    let end = if longer { gap } else { below + gap };
-   if let Some(surfaces) = surfaces
-      && surfaces.servers >> 24 > 0
-      && let Some(mut behind) = color_behind(
-         argb_as_hsla(surfaces.servers),
-         [top, gap, end, gap],
-         limited(surfaces.round, MOST_ROUND),
-      )
-   {
-      append_any(div, &mut behind);
-   }
+   lay_servers(div, [top, gap, end, gap]);
    dress_box(div, |style| {
       if longer {
          style.length(style.at.min_size[1], gpui_px(tall));
@@ -1364,21 +1629,27 @@ fn dress_rail(div: &mut BareBox) {
          2.0 * gap
       } else if under_panel() {
          top + end + gap
+      } else if glassy.is_some() {
+         end
       } else if gap > 0.0 {
          end + gap
       } else {
          return;
       };
       style.length(style.at.padding[2], gpui_px(padding.max(0.0)));
+      if glassy.is_some() {
+         style.length(style.at.padding[0], gpui_px(gap + PANEL_MARGIN));
+      }
    });
 }
 
-fn paint_page(div: &mut BareBox, color: u32, gap: f32, round: f32) {
+fn paint_page(div: &mut BareBox, color: u32, inset: [f32; 4], round: f32) {
+   let round = limited(round, MOST_ROUND);
    if color >> 24 > 0
-      && let Some(mut behind) =
-         color_behind(argb_as_hsla(color), [gap; 4], limited(round, MOST_ROUND))
+      && let Some(mut behind) = color_behind(argb_as_hsla(color), inset, round)
    {
       append_any(div, &mut behind);
+      glass::lay_on(div, inset, round);
    }
 }
 
@@ -1389,6 +1660,8 @@ fn paint(div: &mut BareBox, id: &[u8]) {
          | b"channels"
          | b"chat-pane"
          | b"member-list-aside"
+         | b"dm-profile-aside"
+         | b"side-panel-search"
          | b"forum-page"
          | b"friends-main"
          | b"profile-popout"
@@ -1411,39 +1684,78 @@ fn paint(div: &mut BareBox, id: &[u8]) {
       b"channels" => surfaces.channels,
       b"chat-pane" => surfaces.chat,
       b"member-list-aside" => surfaces.members,
-      b"forum-page" | b"friends-main" => {
-         paint_page(div, surfaces.chat, gap, surfaces.round);
+      b"dm-profile-aside" | b"side-panel-search" if !has_panes() => return,
+      b"dm-profile-aside" | b"side-panel-search" => surfaces.members,
+      b"forum-page" | b"friends-main" if has_panes() => {
+         let is_forum = id == b"forum-page";
+         let top = if is_forum { gap - HEADER_HEIGHT } else { gap };
+         let inset = [top, gap, gap, gap];
+         paint_page(div, page_mark(surfaces.chat), inset, surfaces.round);
+         dress_box(div, |style| {
+            let [top, right, bottom, _] = style.at.padding;
+            style.lengths(&[right, bottom], gpui_px(gap));
+            if !is_forum {
+               style.length(top, gpui_px(HEADER_DROP));
+            }
+         });
          return;
       },
-      b"profile-popout" if surfaces.profile == 0 => return,
+      b"forum-page" | b"friends-main" => {
+         paint_page(div, surfaces.chat, [gap; 4], surfaces.round);
+         return;
+      },
+      b"profile-popout" if surfaces.profile == 0 || glass::is_worn() => return,
       b"profile-popout" => {
          dress_box(div, |style| {
-            style.plain_ground(argb_as_hsla(crate::window_theme::card_mark(
-               surfaces.profile,
-            )))
+            style.plain_ground(argb_as_hsla(card_mark(surfaces.profile)))
          });
          return;
       },
       _ => return,
    };
    let round = limited(surfaces.round, MOST_ROUND);
-   let longer = id == b"channels" && gap > 0.0 && under_panel();
-   if longer
+   let inset = if has_panes() {
+      Some(match id {
+         b"channels" => [-HEADER_HEIGHT - HEADER_DROP, 0.0, past_list(), 0.0],
+         b"dm-profile-aside" | b"side-panel-search" => [gap - HEADER_HEIGHT, gap, gap, gap],
+         _ => [-HEADER_HEIGHT, 0.0, 0.0, 0.0],
+      })
+   } else {
+      (id == b"channels" && gap > 0.0 && under_panel()).then(|| [0.0, 0.0, list_reserve(), 0.0])
+   };
+   if let Some(inset) = inset
       && color >> 24 > 0
-      && let Some(mut behind) =
-         color_behind(argb_as_hsla(color), [0.0, 0.0, list_reserve(), 0.0], round)
+      && let Some(mut behind) = color_behind(argb_as_hsla(color), inset, round)
    {
       append_any(div, &mut behind);
+      glass::lay_on(div, inset, round);
+   } else if color >> 24 > 0 && inset.is_none() {
+      glass::lay_on(div, [0.0; 4], round);
+   }
+   if id == b"side-panel-search" {
+      return;
    }
    dress_box(div, |style| {
-      if color >> 24 > 0 && !longer {
+      if color >> 24 > 0 && inset.is_none() {
          style.plain_ground(argb_as_hsla(color));
       }
       if round > 0.0 {
          style.lengths(&style.at.border.corners, gpui_px(round));
       }
-      if gap > 0.0 && (id != b"member-list-aside" || SIDE.get().is_none()) {
+      let is_beside = matches!(id, b"member-list-aside" | b"dm-profile-aside");
+      if gap > 0.0 && (!is_beside || SIDE.get().is_none()) {
          style.lengths(&style.at.margin, gpui_px(gap));
+         if id == b"chat-pane" && IN_THREAD.take() {
+            style.length(style.at.margin[3], gpui_px(0.0));
+         }
+         if id == b"channels" && holds_glass() {
+            let [_, right, _, left] = style.at.margin;
+            let past = if has_panes() { -NARROWER } else { 0.0 };
+            style.lengths(&[right, left], gpui_px(past));
+         }
+      }
+      if id == b"member-list-aside" && has_panes() {
+         style.length(style.at.padding[2], gpui_px(0.0));
       }
       if gap > 0.0 && id == b"member-list-aside" {
          style.length(style.at.max_size[0], gpui_px(MEMBERS_WIDTH - 2.0 * gap));

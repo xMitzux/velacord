@@ -8,10 +8,12 @@ pub mod data;
 pub mod desktop;
 pub mod events;
 pub mod files;
+pub mod glass;
 mod host;
 mod limits;
 mod links;
 pub mod lists;
+pub mod lock_screen;
 pub mod looks;
 pub mod marks;
 pub mod media;
@@ -50,11 +52,14 @@ use std::{
          Ordering,
       },
    },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use bindings::velacord::api::options::OptionRow;
 use data::Shapes;
-pub(crate) use host::min_velacord;
 pub use host::{
    Choices,
    Exports,
@@ -65,6 +70,10 @@ pub use host::{
    rights_in,
    start,
    version_in,
+};
+pub(crate) use host::{
+   min_velacord,
+   starts,
 };
 use limits::Limits;
 pub use limits::MEMORY_CAP;
@@ -105,9 +114,12 @@ pub struct Shared {
    answer:      Mutex<Option<(u16, Vec<u8>)>>,
    io:          Mutex<Io>,
    memory_peak: AtomicUsize,
+   returned:    Mutex<Option<Instant>>,
 }
 
 impl Shared {
+   const SETTLING: Duration = Duration::from_secs(10);
+
    fn new(
       name: &str,
       permissions: Permissions,
@@ -125,7 +137,16 @@ impl Shared {
          answer: Mutex::default(),
          io: Mutex::default(),
          memory_peak: AtomicUsize::new(0),
+         returned: Mutex::new(Some(Instant::now())),
       }
+   }
+
+   fn starts(&self, by_hand: bool) {
+      *lock(&self.returned) = (!by_hand).then(Instant::now);
+   }
+
+   fn is_returning(&self) -> bool {
+      lock(&self.returned).is_some_and(|since| since.elapsed() < Self::SETTLING)
    }
 
    #[cfg(test)]

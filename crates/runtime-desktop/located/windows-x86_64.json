@@ -1,6 +1,6 @@
 {
    "discord": "2.0.102170",
-   "key": "8b9bcd4d242e2b72:569367480:3827031824260646346",
+   "key": "650ed96484ff3aca:569367480:3827031824260646346",
    "base": 5368709120,
    "end": 5938132348,
    "results": {
@@ -100,7 +100,7 @@
       "locate::sight_in_settings": {"Ok":[{"cmp":5537138102,"first":9,"len":3,"span":16}]},
       "locate::staff::staff": {"Ok":{"field":{"tag":14592,"value":14600}}},
       "locate::title_in_settings": {"Ok":{"header":{"draw":5492727186,"page":{"argument":1,"shows_page":true}},"name":{"call":5492727304,"func":5537135942,"translate":5556923568}}},
-      "mana_theme::draws_scene": {"Ok":{"clips":2176,"draw":5664349728,"entry":5664343648,"layers":{"list":2224,"size":2576},"quads":1704,"shadows":1680}},
+      "mana_theme::draws_scene": {"Ok":{"clips":2176,"draw":5664349728,"entry":5664343648,"kept":{"forget":5562864912,"frame":2440,"is_stale":2742},"layers":{"list":2224,"size":2576},"quads":1704,"shadows":1680}},
       "mana_theme::mana_theme": {"Ok":{"colors":{"get_mut":5590775871,"size":3008,"table_size":3016},"layout":{"arc":{"data":16,"theme":112},"base_theme":184,"gradient":{"at":160,"none":2},"link":{"base":0,"colors":16,"filter":32}},"set":{"global":5554397136,"window":5560767296},"sync":{"pool":5560768800,"theme":5560780736},"theme":{"drop":5554724432,"size":192}}},
       "media_viewer::avatar_viewer": {"Ok":{"build":5624704188,"copy":748,"items":8,"save":749,"without_menu":33}},
       "media_viewer::image_viewer": {"Ok":{"count":544,"index":1272,"items":536,"stride":760,"view":5457352512,"zoom":1372}},

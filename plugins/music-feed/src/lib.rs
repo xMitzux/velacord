@@ -254,7 +254,7 @@ struct MusicFeed;
 
 #[velacord_sdk::plugin(
    description: "Shows what your friends listen to right now and which songs and artists they played lately, with /musicfeed",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    warning: "Saves the last 400 songs your friends listened to on this PC",
    enabled: false,
@@ -318,5 +318,9 @@ impl Plugin for MusicFeed {
          },
          _ => {},
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::switched().await;
    }
 }

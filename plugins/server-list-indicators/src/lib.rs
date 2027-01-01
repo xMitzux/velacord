@@ -1,17 +1,10 @@
-use std::collections::HashSet;
-
 use velacord_sdk::{
-   Hold,
    Spot,
-   Tree,
    Trouble,
    app,
    events,
-   events::{
-      Event,
-      Heard,
-      Only,
-   },
+   events::Heard,
+   friends,
    past,
    screen,
    screen::{
@@ -29,16 +22,10 @@ use velacord_sdk::{
 
 const FRIENDS: u32 = 1;
 const SERVERS: u32 = 2;
-const READY: u32 = 3;
-const PRESENCES: u32 = 4;
-const PRESENCE: u32 = 5;
-const RELATIONSHIP: u32 = 6;
-const RECOUNT: u32 = 7;
+const PRESENCE: u32 = 3;
+const RECOUNT: u32 = 4;
 
-const PRESENCE_CHANGED: &str = "PRESENCE_UPDATE";
-const FRIEND: i64 = 1;
 const RECOUNT_MS: u32 = 30_000;
-const SAVING_MS: u32 = 3_000;
 
 velacord_sdk::options! {
    mode = one_of Mode {
@@ -85,25 +72,13 @@ impl Counter {
 
 #[derive(Default)]
 struct State {
-   friends:         HashSet<u64>,
-   online:          HashSet<u64>,
-   presences_known: bool,
-   foreign_login:   bool,
-   servers:         Option<usize>,
-   friend_counter:  Option<Counter>,
-   server_counter:  Option<Counter>,
-   round:           u64,
+   servers:        Option<usize>,
+   friend_counter: Option<Counter>,
+   server_counter: Option<Counter>,
+   round:          u64,
 }
 
 impl State {
-   fn words_for_friends(&self) -> String {
-      if self.presences_known {
-         format!("{} on", self.friends.intersection(&self.online).count())
-      } else {
-         "? on".to_owned()
-      }
-   }
-
    fn servers_label(&self) -> String {
       self
          .servers
@@ -111,7 +86,7 @@ impl State {
    }
 
    fn relabel(&mut self) {
-      let (friends, servers) = (self.words_for_friends(), self.servers_label());
+      let (friends, servers) = (words_for_friends(), self.servers_label());
       if let Some(counter) = &mut self.friend_counter {
          counter.relabel(friends);
       }
@@ -119,20 +94,23 @@ impl State {
          counter.relabel(servers);
       }
    }
-
-   fn login(&mut self, friends_online: HashSet<u64>) {
-      if !self.foreign_login {
-         let friends = &self.friends;
-         self.online.retain(|user| !friends.contains(user));
-      }
-      self.online.extend(friends_online);
-      self.presences_known = true;
-      self.relabel();
-   }
 }
 
 velacord_sdk::memory! {
    STATE: State;
+}
+
+fn words_for_friends() -> String {
+   let everyone = friends::everyone();
+   let online = everyone
+      .iter()
+      .filter(|(user, presence)| friends::is_friend(*user) && presence.online())
+      .count();
+   if online == 0 && !friends::seeded() {
+      "? on".to_owned()
+   } else {
+      format!("{online} on")
+   }
 }
 
 fn face(label: &str) -> Part {
@@ -144,7 +122,7 @@ fn place_counters(mode: Mode) -> Result<(), Trouble> {
       state.friend_counter = None;
       state.server_counter = None;
       if mode != Mode::Servers {
-         state.friend_counter = Some(Counter::show(FRIENDS, state.words_for_friends())?);
+         state.friend_counter = Some(Counter::show(FRIENDS, words_for_friends())?);
       }
       if mode != Mode::Friends {
          state.server_counter = Some(Counter::show(SERVERS, state.servers_label())?);
@@ -155,119 +133,21 @@ fn place_counters(mode: Mode) -> Result<(), Trouble> {
    })
 }
 
-async fn first_column(query: &str) -> Option<Vec<u64>> {
-   match past::ask(query.to_owned(), Vec::new()).await {
-      Ok(found) => {
-         Some(
-            found
-               .rows
-               .iter()
-               .filter_map(|row| row.first()?.id())
-               .collect(),
-         )
-      },
-      Err(err) => {
-         app::warn(&format!("Discord's saved data can't be read: {err}"));
-         None
-      },
-   }
-}
-
 async fn count_friends() {
-   let friends =
-      first_column("SELECT k FROM relationships WHERE json_extract(CAST(v AS TEXT), '$.type') = 1")
-         .await;
-   if let Some(friends) = friends {
-      STATE.with_borrow_mut(|state| {
-         state.friends = friends.into_iter().collect();
-         state.relabel();
-      });
-   }
+   friends::switched().await;
+   STATE.with_borrow_mut(State::relabel);
 }
 
 async fn servers_counted() {
-   let servers = first_column("SELECT k FROM guilds").await;
-   if let Some(servers) = servers {
-      STATE.with_borrow_mut(|state| {
-         state.servers = Some(servers.len());
-         state.relabel();
-      });
+   match past::ask("SELECT k FROM guilds", Vec::new()).await {
+      Ok(found) => {
+         STATE.with_borrow_mut(|state| {
+            state.servers = Some(found.rows.len());
+            state.relabel();
+         });
+      },
+      Err(err) => app::warn(&format!("Discord's saved data can't be read: {err}")),
    }
-}
-
-fn person_in(json: &Tree) -> Option<u64> {
-   json
-      .at("user_id")
-      .or_else(|| json.at("user")?.at("id"))
-      .or_else(|| json.at("id"))?
-      .as_id()
-}
-
-fn is_online(presence: &Tree) -> bool {
-   presence
-      .text("status")
-      .is_some_and(|status| status != "offline" && status != "invisible")
-}
-
-fn is_friend(relationship: &Tree) -> bool {
-   relationship.whole("type") == Some(FRIEND)
-}
-
-fn take_account(ready: &Tree) {
-   let account = ready.at("user").as_ref().and_then(person_in);
-   let front = app::me();
-   let foreign = front.is_some() && account != front;
-   let friends = ready
-      .at("relationships")
-      .filter(|_| !foreign)
-      .map(|relationships| {
-         relationships
-            .items()
-            .iter()
-            .filter(|relationship| is_friend(relationship))
-            .filter_map(person_in)
-            .collect::<HashSet<u64>>()
-      });
-   STATE.with_borrow_mut(|state| {
-      state.foreign_login = foreign;
-      if let Some(friends) = friends {
-         state.friends = friends;
-         state.relabel();
-      }
-   });
-}
-
-fn presences_arrived(supplement: &Tree) {
-   let friends = supplement
-      .at("merged_presences")
-      .and_then(|merged| merged.at("friends"));
-   let Some(friends) = friends else {
-      return;
-   };
-   let online = friends
-      .items()
-      .iter()
-      .filter(|presence| is_online(presence))
-      .filter_map(person_in)
-      .collect();
-   STATE.with_borrow_mut(|state| state.login(online));
-}
-
-fn presence_changed(presence: &Tree) {
-   let Some(user) = person_in(presence) else {
-      return;
-   };
-   let online = is_online(presence);
-   STATE.with_borrow_mut(|state| {
-      let changed = if online {
-         state.online.insert(user)
-      } else {
-         state.online.remove(&user)
-      };
-      if changed {
-         state.relabel();
-      }
-   });
 }
 
 struct ServerListIndicators;
@@ -276,26 +156,22 @@ struct ServerListIndicators;
    platform: "desktop",
    options: Options,
    description: "Shows a small number under Home in the server list: how many friends are online, how many servers you are in, or both (desktop app)",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ServerListIndicators {
    async fn start() -> Result<(), String> {
-      count_friends().await;
+      friends::load().await;
       place_counters(Options::load().mode).map_err(|err| {
          format!(
             "There is no room under Home in this Discord version: {}",
             err.name()
          )
       })?;
-      let everywhere = Only::ALL;
-      events::listen(READY, Event::Ready, everywhere).hold()?;
-      events::listen(PRESENCES, Event::ReadySupplemental, everywhere).hold()?;
-      events::listen(PRESENCE, PRESENCE_CHANGED, everywhere).hold()?;
-      events::listen(RELATIONSHIP, Event::RelationshipAdd, everywhere).hold()?;
-      events::listen(RELATIONSHIP, Event::RelationshipUpdate, everywhere).hold()?;
-      events::listen(RELATIONSHIP, Event::RelationshipRemove, everywhere).hold()?;
+      if !events::watch(friends::EVENTS.map(|event| (PRESENCE, event))) {
+         return Err("This Discord version doesn't share who is online with plugins".to_owned());
+      }
       Ok(())
    }
 
@@ -310,16 +186,10 @@ impl Plugin for ServerListIndicators {
       }
    }
 
-   async fn heard(tag: u32, payload: &Heard) {
-      match tag {
-         READY => take_account(payload),
-         PRESENCES => presences_arrived(payload),
-         PRESENCE if payload.guild().is_none() => presence_changed(payload),
-         RELATIONSHIP => {
-            app::sleep(SAVING_MS).await;
-            count_friends().await;
-         },
-         _ => {},
+   async fn heard(_tag: u32, payload: &Heard) {
+      let seen = friends::handle(&payload.name, payload);
+      if payload.name != "PRESENCE_UPDATE" || !seen.is_empty() {
+         STATE.with_borrow_mut(State::relabel);
       }
    }
 

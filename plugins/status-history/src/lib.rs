@@ -247,7 +247,7 @@ struct StatusHistory;
 #[velacord_sdk::plugin(
    description: "Remembers your friends' earlier custom statuses and shows them on their profile and with /statushistory",
    warning: "Saves your friends' custom statuses on this PC",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
@@ -322,5 +322,9 @@ impl Plugin for StatusHistory {
          (WIPE, Touch::Pressed) => wipe().await,
          _ => {},
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::switched().await;
    }
 }

@@ -1,6 +1,7 @@
 use std::{
    ffi::c_void,
    ptr,
+   slice,
    sync::{
       OnceLock,
       atomic::{
@@ -32,6 +33,7 @@ use super::{
    press::push_growing,
    redraw::redraw_overlays,
    stage,
+   typing,
    window,
    windows::WINDOWS,
 };
@@ -226,6 +228,11 @@ const unsafe fn holds_list(place: *const Parts) -> bool {
 }
 
 fn draw_ours(list: *mut Parts, window: *mut c_void, app: *mut c_void) {
+   guarded(|| {
+      if let Some(frost) = crate::glass::frost().and_then(BareBox::into_element) {
+         unsafe { put_first(list, frost) };
+      }
+   });
    guarded(|| draw_window(list, window, app));
    guarded(picker::begin_frame);
    let layers: &[Layer] = &[
@@ -234,6 +241,7 @@ fn draw_ours(list: *mut Parts, window: *mut c_void, app: *mut c_void) {
       crate::image_zoom::overlay,
       |window, app| unsafe { notices::build(window, app) },
       crate::layout_edit::overlay,
+      |_, _| curtain(),
    ];
    for layer in layers {
       guarded(|| {
@@ -244,7 +252,23 @@ fn draw_ours(list: *mut Parts, window: *mut c_void, app: *mut c_void) {
    }
 }
 
+#[cfg(windows)]
+fn curtain() -> Option<BareBox> {
+   const NIGHT: u32 = 0xFF08_091C;
+   let div = gpui::bare_box().filter(|_| crate::lock::is_on())?;
+   Some(div.styled(|s| {
+      covering(s);
+      s.plain_ground(gpui::argb_as_hsla(NIGHT));
+   }))
+}
+
+#[cfg(not(windows))]
+const fn curtain() -> Option<BareBox> {
+   None
+}
+
 fn draw_window(list: *mut Parts, window: *mut c_void, app: *mut c_void) {
+   typing::goes_to(stage::open_number(), window);
    if !stage::is_visible() {
       OVER_SETTINGS.turn(false);
       return;
@@ -260,10 +284,27 @@ fn draw_window(list: *mut Parts, window: *mut c_void, app: *mut c_void) {
 }
 
 unsafe fn add(list: *mut Parts, layer: BareBox) {
-   let Some((windows, layer)) = WINDOWS.get().zip(layer.into_element()) else {
+   if let Some(layer) = layer.into_element() {
+      unsafe { push(list, raised(layer)) };
+   }
+}
+
+unsafe fn put_first(list: *mut Parts, layer: RawElement) {
+   unsafe {
+      let before = (*list).len;
+      push(list, layer);
+      let Parts { ptr, len, .. } = list.read();
+      if len == before + 1 {
+         let first = ptr::with_exposed_provenance_mut::<RawElement>(ptr);
+         slice::from_raw_parts_mut(first, len).rotate_right(1);
+      }
+   }
+}
+
+unsafe fn push(list: *mut Parts, mut layer: RawElement) {
+   let Some(windows) = WINDOWS.get() else {
       return;
    };
-   let mut layer = raised(layer);
    match windows.found().push {
       PushToVec::Call(push) => unsafe { function_at::<AddLayer>(push)(list, &raw mut layer) },
       PushToVec::Grow(grow) => unsafe { push_growing(list.cast(), grow, layer) },
@@ -330,19 +371,22 @@ unsafe fn draw_above(
    app: *mut c_void,
    is_open: bool,
 ) {
+   typing::goes_to(stage::open_number(), window);
    let modal = is_open.then(|| window::draw(window, app)).flatten();
    if modal.is_some() {
       register_escape("velacord-modal-over-settings", window, app);
       WAS_DRAWN.turn(true);
    }
    let banners = unsafe { notices::build(window, app) };
-   if modal.is_none() && banners.is_none() {
+   let curtain = curtain();
+   if modal.is_none() && banners.is_none() && curtain.is_none() {
       return;
    }
    let whole = gpui::bare_box().map(|div| div.styled(covering));
    let whole = whole.and_then(|whole| whole.holding(unsafe { settings.read() }));
    if let Some(whole) = whole {
-      gpui::store_any(whole.with_all(modal).with_all(banners), settings);
+      let whole = whole.with_all(modal).with_all(banners);
+      gpui::store_any(whole.with_all(curtain), settings);
    }
 }
 

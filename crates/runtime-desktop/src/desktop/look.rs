@@ -6,15 +6,19 @@ use std::{
 use phoenix_runtime::{
    Look,
    LookDenied,
+   Sight,
    ThemeFacts,
+   Wearer,
 };
 
 use crate::{
    camera,
    emoji_style,
+   glass,
    looks::{
       self,
       Owner,
+      Part,
    },
    web_font,
    window_font,
@@ -34,10 +38,11 @@ fn needs_fonts() -> Result<(), LookDenied> {
       .ok_or_else(|| LookDenied::Failed(NO_FONTS.to_owned()))
 }
 
-pub fn set(id: u64, look: &Look) -> Result<(), LookDenied> {
+pub fn set(id: u64, by: Wearer<'_>, look: &Look) -> Result<(), LookDenied> {
    let owner = Owner::Wasm(id);
+   let wear = |part| looks::wear_part(id, by, part).map_err(LookDenied::Failed);
    match look {
-      Look::Arrangement(arrangement) => looks::arrange(owner, arrangement),
+      Look::Arrangement(arrangement) => wear(Part::Room(arrangement.clone()))?,
       Look::CameraPicture(picture) => {
          needs(camera::ready())?;
          looks::set_camera(owner, picture).map_err(LookDenied::Failed)?;
@@ -48,16 +53,17 @@ pub fn set(id: u64, look: &Look) -> Result<(), LookDenied> {
          needs(window_font::is_supported())?;
          looks::wear_fonts(owner, main, mono);
       },
+      Look::Glass(wanted) => {
+         needs(wanted.sight == Sight::Hidden || glass::is_possible())?;
+         wear(Part::Glass(wanted.clone()))?;
+      },
       Look::Layout(pieces) => needs(looks::set_layout(owner, pieces))?,
       Look::ServerBar(bar) => needs(looks::set_server_bar(owner, bar))?,
       Look::ThemeCss(css) => {
          needs(window_theme::is_supported())?;
-         if !looks::use_css(owner, css) {
-            let why = "none of the CSS names a token Velacord knows";
-            return Err(LookDenied::Failed(why.to_owned()));
-         }
+         wear(Part::Css(css.clone()))?;
       },
-      Look::ThemeCard(file) => looks::use_file(owner, file).map_err(LookDenied::Failed)?,
+      Look::ThemeCard(file) => wear(Part::File(file.clone()))?,
    }
    Ok(())
 }

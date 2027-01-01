@@ -3,6 +3,6 @@ dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "voice-replay"
-version = "1.0.0"
+version = "1.0.1"
 publish.workspace = true
 edition.workspace = true

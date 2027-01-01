@@ -3,6 +3,6 @@ dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "leak-audit"
-version = "1.1.4"
+version = "1.1.5"
 publish.workspace = true
 edition.workspace = true

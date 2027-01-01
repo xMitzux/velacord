@@ -146,6 +146,10 @@ fn agreed() -> bool {
    store::read(AGREED).as_deref() == Some(YES)
 }
 
+fn was_asked() -> bool {
+   store::read(AGREED).is_some()
+}
+
 fn warn(text: &str) {
    app::warn(&format!("voice-replay: {text}"));
 }
@@ -167,7 +171,9 @@ fn status_text(keeping: bool) -> String {
       let label = Options::load().length.label();
       return format!("Keeping the last {label} of this call in memory.");
    }
-   "Not keeping anything. It starts when you join a voice channel, or when you mute or unmute in one.".to_owned()
+   "Not keeping anything. It starts when you join a voice channel, or when you mute or unmute in \
+    one."
+      .to_owned()
 }
 
 fn text(value: String, style: Lettering) -> Part {
@@ -293,14 +299,18 @@ async fn ask() -> bool {
    let picked = screen::ask(
       Some("Turn on Voice Replay?".to_owned()),
       Some(
-         "It keeps the last seconds of your calls in memory and only makes a file when you save.\n\n\
-          Nobody in the call is told. In many countries you need their okay first, so ask them before you record."
+         "It keeps the last seconds of your calls in memory and only makes a file when you \
+          save.\n\nNobody in the call is told. In many countries you need their okay first, so \
+          ask them before you record."
             .to_owned(),
       ),
       vec![row("Turn on, I'll ask them"), row("Not now")],
    )
    .await;
    if picked != Some(0) {
+      if let Err(err) = store::write(AGREED, NO) {
+         warn(&format!("saving the answer: {}", err.name()));
+      }
       return false;
    }
    if let Err(err) = store::write(AGREED, YES) {
@@ -448,7 +458,7 @@ struct VoiceReplay;
    enabled: false,
    description: "Saves the last seconds of your voice call as a sound file, with the button beside Mute or a hotkey that also works in games",
    warning: "Keeps the last 30 seconds of your calls in memory (15 seconds to 5 minutes, you pick): everything Discord plays and your microphone while you aren't muted (never with push to talk). It makes a file only when you save, in your Music folder or a folder you pick. Leaving the call clears the memory. Nothing is sent anywhere. Nobody in the call is told, and in many countries you need their okay first",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for VoiceReplay {
@@ -461,7 +471,7 @@ impl Plugin for VoiceReplay {
       }
       BUTTON.show(true, || button_look(false));
       apply_hotkey(&Options::load());
-      if !agreed() {
+      if !was_asked() {
          app::later(Hook::Ask, 0);
       }
       Ok(())

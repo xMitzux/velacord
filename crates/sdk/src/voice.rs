@@ -274,7 +274,7 @@ pub fn handle(event: &str, json: &Tree) -> Vec<Change> {
             }
          },
          "READY" | "READY_SUPPLEMENTAL" => {
-            if event == "READY" {
+            if event == "READY" && !app::is_other_login(json) {
                live.drop_all(|_, _| true);
             }
             if let Some(start) = json.read() {

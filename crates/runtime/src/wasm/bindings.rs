@@ -18,6 +18,7 @@ wasmtime::component::bindgen!({
       "velacord:api/events.listener": crate::wasm::events::Listener,
       "velacord:api/lists.chat-list": crate::wasm::lists::ChatList,
       "velacord:api/lists.rule-set": crate::wasm::lists::Rules,
+      "velacord:api/lock-screen.lock": crate::wasm::lock_screen::Lock,
       "velacord:api/looks.look": crate::wasm::looks::Look,
       "velacord:api/marks.marker": crate::wasm::marks::Marker,
       "velacord:api/menus.entry": crate::wasm::ui::Entry,

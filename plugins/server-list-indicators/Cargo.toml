@@ -3,6 +3,6 @@ dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "server-list-indicators"
-version = "1.0.3"
+version = "1.0.4"
 publish.workspace = true
 edition.workspace = true

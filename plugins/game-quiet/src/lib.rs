@@ -191,7 +191,7 @@ struct GameQuiet;
 
 #[velacord_sdk::plugin(
    description: "Keeps notifications quiet while you play a game, without changing your status, and tells you what you missed when you stop",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -289,5 +289,11 @@ impl Plugin for GameQuiet {
    async fn changed(_key: String, _value: options::Value) {
       STATE.with_borrow_mut(|state| state.options = load_options());
       update_game();
+   }
+
+   async fn account(_user: u64) {
+      if let Some(friends) = names::friends().await {
+         STATE.with_borrow_mut(|state| state.friends = friends);
+      }
    }
 }

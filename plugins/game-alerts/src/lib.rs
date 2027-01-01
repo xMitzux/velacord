@@ -131,7 +131,7 @@ struct GameAlerts;
 
 #[velacord_sdk::plugin(
    description: "Tells you when people you pick start playing a game, or only the games you name",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -173,5 +173,9 @@ impl Plugin for GameAlerts {
 
    async fn changed(_key: String, _value: options::Value) {
       apply_options();
+   }
+
+   async fn account(_user: u64) {
+      friends::switched().await;
    }
 }

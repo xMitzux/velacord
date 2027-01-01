@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+   path::PathBuf,
+   sync::Arc,
+};
 
 use serde::{
    Deserialize,
@@ -115,6 +118,25 @@ impl ShortcutPlan {
 pub enum CoverLook {
    Loading { title: String, detail: String },
    Text(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockFace {
+   pub title:   String,
+   pub line:    String,
+   pub hint:    String,
+   pub button:  String,
+   pub note:    String,
+   pub picture: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockMood {
+   Quiet,
+   Busy,
+   Wrong,
+   Wait,
+   Lost,
 }
 
 #[cfg(test)]

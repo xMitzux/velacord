@@ -50,6 +50,29 @@ interface desktop {
    clear-pictures: async func() -> result<_, trouble>;
 }
 
+interface lock-screen {
+   use base.{trouble};
+
+   record face {
+      title: string,
+      line: string,
+      hint: string,
+      button: string,
+      note: string,
+      picture: option<string>,
+   }
+
+   enum mood { quiet, busy, wrong, wait }
+
+   resource lock {
+      answer: func(text: string, mood: mood);
+   }
+
+   lock-now: func(tag: u32, face: face) -> result<lock, trouble>;
+   from-start: func(face: option<face>) -> result<_, trouble>;
+   is-waiting: func() -> bool;
+}
+
 interface travel {
    use base.{id, trouble};
 

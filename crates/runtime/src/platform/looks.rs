@@ -7,10 +7,41 @@ pub enum Look {
    EmojiStyle(PathBuf),
    Folders(FolderRules),
    Fonts { main: String, mono: String },
+   Glass(Glass),
    Layout(Vec<ScreenPiece>),
    ServerBar(ServerBar),
    ThemeCss(String),
    ThemeCard(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sight {
+   Clear,
+   Frosted,
+   #[default]
+   Hidden,
+   Soft,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lens {
+   pub picture:    Option<PathBuf>,
+   pub bend:       f32,
+   pub light:      f32,
+   pub saturation: f32,
+   pub dim:        f32,
+   pub blur:       f32,
+   pub soft:       f32,
+   pub shadow:     f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Glass {
+   pub sight: Sight,
+   pub rim:   f32,
+   pub sheen: f32,
+   pub shine: f32,
+   pub lens:  Option<Lens>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +89,12 @@ pub struct Surfaces {
    pub profile:  u32,
    pub servers:  u32,
    pub windows:  u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Wearer<'plugin> {
+   pub plugin:  &'plugin str,
+   pub returns: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

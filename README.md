@@ -21,14 +21,15 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 
 ## Features
 
-- **414 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
+- **416 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
 - **Shield:** warnings for scam messages, phishing links, fake invites and dangerous files, right in your chats.
-- **Privacy tools:** QuickBlur (blur anything on screen with one key), Secret Leak Guard (asks before you send a password, token, email address or PayPal account), StreamProof, Hidden Chats, FakeLive and more.
+- **Privacy tools:** Discord Lock (locks Discord behind your PIN, Windows), QuickBlur (blur anything on screen with one key), Secret Leak Guard (asks before you send a password, token, email address or PayPal account), StreamProof, Hidden Chats, FakeLive and more.
 - **Theme Studio:** your own colors, pictures and font. Drag the server bar, lists, panel and chat where you want them, also to the bottom or the middle. Type /theme, every change shows right away. Your pictures and themes stay on your PC until you save a theme as a file and send it to someone.
+- **Glass UI:** Discord made of glass, with your desktop, your wallpaper or your own picture shining through (Windows). Type /glass to open it.
 - **Fonts and emojis:** add any font from Google Fonts with its name or link (Font Changer), and show Discord's emojis in the Apple style (Emoji Style). Both download only when you ask, straight from Google Fonts or jsDelivr, and keep the files on your PC. Windows only for now.
 - **Less memory:** on Windows, Velacord hands memory Discord isn't using back to Windows, also during a call. If you like, limit how often Discord draws, for example to 30 FPS while a game is in front. Both are in Velacord's settings under "Performance".
 - **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for, and the note in the catalog tells you what a plugin sends or keeps before you install it.
-- **Open source:** the core, the plugin interface, the kit for writing plugins and all 414 plugins are in this repository.
+- **Open source:** the core, the plugin interface, the kit for writing plugins and all 416 plugins are in this repository.
 - **Write your own:** plugins are written in Rust. See [Write a plugin](https://velacord.dev/write-a-plugin/).
 - **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins. What Velacord changes in Windows is in the [FAQ](#faq).
 - **Automatic updates:** press "What's new" under **Updater** in Discord's settings to read what an update changes before you install it. Every downloaded file is checked against a published checksum before it is used. Inside Discord and in the Windows launcher, Velacord also checks the signature of the update list. The start scripts for macOS and Linux don't check the signature yet.

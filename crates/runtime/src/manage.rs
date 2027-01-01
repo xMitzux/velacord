@@ -136,6 +136,9 @@ pub enum SwitchTrouble {
 pub(crate) fn try_to_switch(name: &str, on: bool) -> Result<(), SwitchTrouble> {
    let host = component(name).ok_or(SwitchTrouble::Missing)?;
    host.set_enabled(name, on)?;
+   if !on {
+      wasm::lock_screen::forget(name);
+   }
    choices::save();
    needs_restart(name);
    plugin_list_changed();

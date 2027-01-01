@@ -158,7 +158,7 @@ struct RequestWaveAlert;
    tags: Hook,
    options: Options,
    description: "Warns you when lots of strangers suddenly send friend requests or DMs, a sign your name was posted in a raid or scam list",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -218,5 +218,9 @@ impl Plugin for RequestWaveAlert {
             }
          },
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::load().await;
    }
 }

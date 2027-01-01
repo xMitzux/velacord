@@ -48,7 +48,26 @@ const SHAPES: &[(&str, &str)] = &[
    ),
    (
       "READY",
-      r#"{ "session_id": "", "user": { "id": "id", "username?": "", "email?": "", "phone?": "", "mfa_enabled?": true, "flags?": 0 } }"#,
+      r#"{
+         "session_id": "",
+         "user": { "id": "id", "username?": "", "email?": "", "phone?": "", "mfa_enabled?": true, "flags?": 0 },
+         "relationships?": [{ "id": "id", "type": 0, "nickname?": "" }],
+         "sessions?": [{ "session_id": "", "status": "", "activities?": [{ "type": 0, "name": "", "details?": "", "state?": "" }] }]
+      }"#,
+   ),
+   (
+      "PRESENCE_UPDATE",
+      r#"{ "user": { "id": "id" }, "status": "", "activities": [{ "type": 0, "name": "", "details?": "", "state?": "" }] }"#,
+   ),
+   (
+      "READY_SUPPLEMENTAL",
+      r#"{
+         "merged_presences": {
+            "friends": [{ "user_id": "id", "status": "", "activities": [{ "type": 0, "name": "", "details?": "", "state?": "" }] }],
+            "guilds": []
+         },
+         "guilds": []
+      }"#,
    ),
    (
       "USER_UPDATE",

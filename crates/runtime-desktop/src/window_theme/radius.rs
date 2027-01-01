@@ -1,8 +1,16 @@
 use std::{
    cell::Cell,
+   ops::Range,
    ptr,
    slice,
-   sync::OnceLock,
+   sync::{
+      OnceLock,
+      atomic::{
+         AtomicBool,
+         AtomicUsize,
+         Ordering,
+      },
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -14,12 +22,16 @@ use phoenix_sigs::locate::mana_theme::{
 
 use super::{
    geometry::{
+      self,
       QUAD_BYTES,
       mend_quads,
       radii_in_scale,
       read4,
       write4,
    },
+   lists,
+   panes,
+   pictures,
    windows,
 };
 use crate::{
@@ -28,6 +40,10 @@ use crate::{
       Original,
       guarded,
    },
+   glass::{
+      self,
+      Pane,
+   },
    host::Parts,
    layout,
    located::{
@@ -35,10 +51,12 @@ use crate::{
       SCENE_DRAW,
    },
    mana_theme::{
+      self,
       OverGradient,
       over_gradient,
       radius_scale,
    },
+   os,
 };
 
 struct Kind {
@@ -84,8 +102,24 @@ const CLIP: Kind = Kind {
       },
    ],
 };
+const PICTURE: Kind = Kind {
+   size:    pictures::PICTURE_BYTES,
+   corners: &[],
+};
+const LETTER: Kind = Kind {
+   size:    lists::LETTER_BYTES,
+   corners: &[],
+};
+const SLIDE: Kind = Kind {
+   size:    geometry::SLIDE_BYTES,
+   corners: &[],
+};
+const LIST: usize = 3 * size_of::<usize>();
+const LOOKED_AT: usize = 16;
 const SHADOW_BLUR: usize = 4;
+const SHADOW_COLOR: usize = 56;
 const SHADOW_SHAPE: usize = 72;
+const SHADOW_SHIFT: f32 = 4.0;
 const MOST_SHAPES: usize = 1 << 16;
 const MOST_LAYERS: usize = 1 << 8;
 const DEEPEST: usize = 4;
@@ -141,6 +175,68 @@ unsafe fn shapes<'a>(scene: usize, at: usize, kind: &Kind) -> Option<&'a mut [u8
       .ptr
       .is_multiple_of(align_of::<f32>())
       .then(|| unsafe { slice::from_raw_parts_mut(list.start(), bytes) })
+}
+
+unsafe fn looks_like(scene: usize, at: usize, kind: &Kind, is_right: fn(&[u8]) -> bool) -> bool {
+   unsafe { list_at(scene, at, MOST_SHAPES) }.is_some_and(|list| {
+      let bytes = list.len.min(LOOKED_AT) * kind.size;
+      os::copy_from_process(list.ptr, bytes).is_some_and(|bytes| is_right(&bytes))
+   })
+}
+
+unsafe fn place_of_pictures(scene: usize, quads: usize) -> Option<usize> {
+   const FURTHEST: usize = 10;
+   static FOUND: AtomicUsize = AtomicUsize::new(0);
+   let mut at = FOUND.load(Ordering::Relaxed);
+   if at == 0 {
+      at = (1..=FURTHEST)
+         .map(|step| quads + step * LIST)
+         .find(|at| unsafe { looks_like(scene, *at, &PICTURE, pictures::are_pictures) })?;
+      log::info!("desktop themes: pictures are at +{at:#x}");
+      FOUND.store(at, Ordering::Relaxed);
+   }
+   Some(at)
+}
+
+unsafe fn slides(scene: usize, quads: usize) -> Vec<[f32; 2]> {
+   const FURTHEST: usize = 24;
+   static FOUND: AtomicUsize = AtomicUsize::new(0);
+   let mut at = FOUND.load(Ordering::Relaxed);
+   if at == 0 {
+      let found = (1..=FURTHEST)
+         .map(|step| quads + step * LIST)
+         .find(|at| unsafe { looks_like(scene, *at, &SLIDE, geometry::are_slides) });
+      let Some(found) = found else {
+         return Vec::new();
+      };
+      log::info!("desktop themes: sliding parts are at +{found:#x}");
+      FOUND.store(found, Ordering::Relaxed);
+      at = found;
+   }
+   unsafe { shapes(scene, at, &SLIDE) }.map_or_else(Vec::new, |list| geometry::slides(list))
+}
+
+unsafe fn letters<'a>(scene: usize, pictures: usize) -> [Option<&'a [u8]>; 2] {
+   static ARE_KNOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+   [0, 1].map(|index| {
+      let at = pictures.checked_sub((index + 1) * LIST)?;
+      if !ARE_KNOWN[index].load(Ordering::Relaxed) {
+         if !unsafe { looks_like(scene, at, &LETTER, lists::are_letters) } {
+            return None;
+         }
+         log::info!("desktop themes: letters are at +{at:#x}");
+         ARE_KNOWN[index].store(true, Ordering::Relaxed);
+      }
+      unsafe { shapes(scene, at, &LETTER) }.map(|letters| &*letters)
+   })
+}
+
+unsafe fn soften(panes: &mut [Pane], scene: usize, quads: &[u8], pictures: usize, scale: f32) {
+   let mut drawn = vec![lists::quads(quads)];
+   drawn.extend(unsafe { shapes(scene, pictures, &PICTURE) }.map(|list| lists::pictures(list)));
+   let letters = unsafe { letters(scene, pictures) };
+   drawn.extend(letters.into_iter().flatten().map(lists::letters));
+   lists::soften(panes, &drawn, scale);
 }
 
 unsafe fn each_layer(scene: usize, layers: SceneLayers, depth: usize, see: &mut impl FnMut(usize)) {
@@ -219,13 +315,20 @@ impl Wishes {
    unsafe fn apply(&self, scene: usize, found: &ScenePaint, edits: &mut Edits) {
       unsafe {
          self.color(scene, found, edits);
-         self.round(scene, found, edits);
+         let mut above = Vec::new();
          if let Some(layers) = found.layers {
+            let scale = shapes(scene, found.quads, &QUAD)
+               .and_then(|quads| windows::scale_of(quads, arrange::known_width()))
+               .unwrap_or(1.0);
             each_layer(scene, layers, DEEPEST, &mut |layer| {
                self.accent(layer, found, edits);
+               above.extend(self.glaze_layer(layer, scale, found, edits));
                self.round(layer, found, edits);
             });
          }
+         let glazed = self.glaze(scene, found, above, edits);
+         self.round(scene, found, edits);
+         self.edge(scene, found, &glazed, edits);
       }
    }
 
@@ -265,6 +368,129 @@ impl Wishes {
       }
    }
 
+   fn room<'a>(
+      &self,
+      surfaces: &'a Surfaces,
+      shadows: &'a [[f32; 4]],
+      scale: f32,
+   ) -> panes::Room<'a> {
+      let [card, hover] = mana_theme::card_colors();
+      panes::Room {
+         surfaces,
+         shadows,
+         solids: [
+            card,
+            hover,
+            mana_theme::raised_color(),
+            surfaces.windows | 0xFF00_0000,
+         ],
+         field: mana_theme::field_color(),
+         panel: arrange::panel_place(),
+         scale,
+         corners: self.scale.unwrap_or(1.0),
+         can_frost: glass::can_frost(),
+         lens: glass::lens().map(|lens| [lens.soft, lens.shadow]),
+         slides: Vec::new(),
+      }
+   }
+
+   unsafe fn glaze_layer(
+      &self,
+      layer: usize,
+      scale: f32,
+      found: &ScenePaint,
+      edits: &mut Edits,
+   ) -> Vec<[f32; 4]> {
+      let Some(surfaces) = self.surfaces.as_ref().filter(|_| glass::is_worn()) else {
+         return Vec::new();
+      };
+      let Some(quads) = (unsafe { shapes(layer, found.quads, &QUAD) }) else {
+         return Vec::new();
+      };
+      let shadows = unsafe { shadows(layer, found, f32::INFINITY) };
+      let room = self.room(surfaces, &shadows, scale);
+      let mut save = edits.of(quads);
+      panes::glaze_layer(quads, &room, &mut save)
+   }
+
+   unsafe fn glaze(
+      &self,
+      scene: usize,
+      found: &ScenePaint,
+      above: Vec<[f32; 4]>,
+      edits: &mut Edits,
+   ) -> Vec<Range<usize>> {
+      let Some(surfaces) = self.surfaces.as_ref().filter(|_| glass::is_worn()) else {
+         return Vec::new();
+      };
+      let Some(quads) = (unsafe { shapes(scene, found.quads, &QUAD) }) else {
+         return Vec::new();
+      };
+      let Some(scale) = windows::scale_of(quads, arrange::known_width()) else {
+         return Vec::new();
+      };
+      let shadows = unsafe { shadows(scene, found, f32::INFINITY) };
+      let room = panes::Room {
+         slides: unsafe { slides(scene, found.quads) },
+         ..self.room(surfaces, &shadows, scale)
+      };
+      let mut save = edits.of(quads);
+      let mut glazed = panes::glaze(quads, &room, &mut save);
+      drop(save);
+      if let Some(tall) = glazed.panel {
+         arrange::saw_panel(tall);
+      }
+      if glazed.is_page {
+         arrange::saw_page(glazed.is_bare);
+         glass::remember(glazed.floats);
+      }
+      if !glazed.panes.is_empty()
+         && let Some(at) = unsafe { place_of_pictures(scene, found.quads) }
+         && let Some(pictures) = unsafe { shapes(scene, at, &PICTURE) }
+      {
+         unsafe { soften(&mut glazed.panes, scene, quads, at, scale) };
+         let mut save = edits.of(pictures);
+         pictures::fit(pictures, &glazed.panes, scale, &mut save);
+      }
+      if let Some(bar) = glazed.bar
+         && let Some(at) = found.shadows
+         && let Some(shadows) = unsafe { shapes(scene, at, &SHADOW) }
+      {
+         let mut save = edits.of(shadows);
+         clear_shadows_of(shadows, bar, SHADOW_SHIFT * scale, &mut save);
+      }
+      let laid = glass::Laid {
+         panes: glazed.panes,
+         above: glass::Above {
+            covers: [glazed.covers, above].concat(),
+            dim:    glazed.dim,
+         },
+      };
+      if glass::lay(laid, scale, glazed.size) {
+         let mut save = edits.of(quads);
+         panes::open_grounds(quads, &glazed.grounds, &mut save);
+      }
+      glazed.edges
+   }
+
+   unsafe fn edge(
+      &self,
+      scene: usize,
+      found: &ScenePaint,
+      shapes_of_glass: &[Range<usize>],
+      edits: &mut Edits,
+   ) {
+      let Some(strength) = glass::rim().filter(|_| !shapes_of_glass.is_empty()) else {
+         return;
+      };
+      let Some(quads) = (unsafe { shapes(scene, found.quads, &QUAD) }) else {
+         return;
+      };
+      let scale = windows::scale_of(quads, arrange::known_width()).unwrap_or(1.0);
+      let mut save = edits.of(quads);
+      panes::edge(quads, shapes_of_glass, strength, scale, &mut save);
+   }
+
    unsafe fn accent(&self, layer: usize, found: &ScenePaint, edits: &mut Edits) {
       let accent = self.over.and_then(|over| over.accent);
       if accent.is_some()
@@ -273,6 +499,27 @@ impl Wishes {
          let mut save = edits.of(quads);
          let [window, _] = layout::size_of_window();
          windows::tint(quads, accent, &[], window, &mut save);
+      }
+   }
+}
+
+fn clear_shadows_of(
+   shadows: &mut [u8],
+   bar: [f32; 4],
+   shift: f32,
+   save: &mut impl FnMut(usize, [f32; 4]),
+) {
+   let (shapes, _) = shadows.as_chunks_mut::<{ SHADOW.size }>();
+   for (at, shadow) in shapes.iter_mut().enumerate() {
+      let shape = read4(shadow, SHADOW_SHAPE);
+      if shape
+         .iter()
+         .zip(bar)
+         .all(|(one, two)| (one - two).abs() <= shift)
+      {
+         let color = read4(shadow, SHADOW_COLOR);
+         save(at * SHADOW.size + SHADOW_COLOR, color);
+         write4(shadow, SHADOW_COLOR, [color[0], color[1], color[2], 0.0]);
       }
    }
 }
@@ -340,24 +587,72 @@ unsafe fn drawing<T>(scene: usize, draw: impl FnOnce() -> T) -> T {
 
 #[cfg(windows)]
 mod abi {
+   use std::{
+      mem,
+      ptr,
+   };
+
+   use phoenix_sigs::locate::mana_theme::KeptFrame;
+
    use super::{
       DRAW,
+      OUTER,
       Original,
       Pass,
+      SCENE,
       drawing,
    };
+   use crate::glass;
+
+   struct Frame(bool);
+
+   impl Frame {
+      fn begin(renderer: usize) -> Self {
+         let is_first = OUTER.get() == 0;
+         if is_first {
+            glass::begin(renderer);
+         }
+         Self(is_first)
+      }
+   }
+
+   impl Drop for Frame {
+      fn drop(&mut self) {
+         if self.0 {
+            glass::end();
+         }
+      }
+   }
+
+   unsafe fn forget(renderer: usize, kept: KeptFrame) {
+      let drop_frame = ptr::with_exposed_provenance::<()>(kept.forget);
+      let drop_frame: unsafe extern "C" fn(usize) = unsafe { mem::transmute(drop_frame) };
+      unsafe {
+         drop_frame(renderer + kept.frame);
+         ptr::with_exposed_provenance_mut::<u8>(renderer + kept.is_stale).write(1);
+      }
+   }
 
    pub type DrawCall = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 
    pub static ENTRY: Original<DrawCall> = Original::new();
 
-   pub unsafe extern "C" fn draw(renderer: usize, scene: usize, c: usize, d: usize) -> usize {
-      unsafe { drawing(scene, || DRAW.function()(renderer, scene, c, d)) }
+   pub unsafe extern "C" fn draw(renderer: usize, scene: usize, back: usize, d: usize) -> usize {
+      let back = glass::see_through(back);
+      let _frame = Frame::begin(renderer);
+      unsafe { drawing(scene, || DRAW.function()(renderer, scene, back, d)) }
    }
 
-   pub unsafe extern "C" fn enter(renderer: usize, scene: usize, c: usize, d: usize) -> usize {
+   pub unsafe extern "C" fn enter(renderer: usize, scene: usize, back: usize, d: usize) -> usize {
+      let back = glass::see_through(back);
+      let _frame = Frame::begin(renderer);
       let _pass = unsafe { Pass::over(scene) };
-      unsafe { ENTRY.function()(renderer, scene, c, d) }
+      if glass::take_stale()
+         && let Some(kept) = SCENE.get().and_then(|found| found.kept)
+      {
+         unsafe { forget(renderer, kept) };
+      }
+      unsafe { ENTRY.function()(renderer, scene, back, d) }
    }
 }
 
@@ -505,6 +800,24 @@ mod tests {
       let [during] = doubled([clip], &CLIP);
       assert_eq!(read4(&during.0, 16), [30.0; 4]);
       assert!(only_differs_at(&during, &clip, &[16]));
+   }
+
+   #[test]
+   fn only_the_shadow_of_the_bar_is_taken_away() {
+      const BAR: [f32; 4] = [938.0, 89.0, 670.0, 45.0];
+      const CARD: [f32; 4] = [600.0, 300.0, 300.0, 200.0];
+      const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 0.2];
+      let shadow = |shape| Shape::<112>::new(&[(SHADOW_COLOR, BLACK), (SHADOW_SHAPE, shape)]);
+      let mut shadows = [shadow([938.0, 90.0, 670.0, 46.0]), shadow(CARD)]
+         .map(|shape| shape.0)
+         .concat();
+      let mut saved = Vec::new();
+      clear_shadows_of(&mut shadows, BAR, SHADOW_SHIFT, &mut |at, color| {
+         saved.push((at, color));
+      });
+      assert_eq!(saved, [(SHADOW_COLOR, BLACK)]);
+      assert_eq!(read4(&shadows, SHADOW_COLOR), [0.0; 4]);
+      assert_eq!(read4(&shadows[112..], SHADOW_COLOR), BLACK);
    }
 
    #[test]

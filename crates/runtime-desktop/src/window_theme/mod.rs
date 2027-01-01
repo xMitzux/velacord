@@ -12,6 +12,9 @@ use phoenix_themes::{
 use crate::mana_theme;
 
 mod geometry;
+mod lists;
+mod panes;
+mod pictures;
 mod radius;
 mod windows;
 
@@ -20,7 +23,10 @@ pub use mana_theme::{
    use_css,
 };
 pub use radius::install;
-pub use windows::card_mark;
+pub use windows::{
+   card_mark,
+   page_mark,
+};
 
 pub fn clear() {
    mana_theme::drop_saved();

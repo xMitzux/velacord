@@ -436,7 +436,7 @@ struct MyVoiceTime;
 
 #[velacord_sdk::plugin(
    description: "Counts how long you spend in voice each day and in which channels and servers, with your mic-on share and voice streak, on a page and with /voicetime",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    warning: "Saves how long you were in which voice channel on this PC, for the last 60 days",
    enabled: false,

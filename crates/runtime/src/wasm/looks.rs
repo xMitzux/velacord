@@ -49,6 +49,7 @@ use crate::{
    Face,
    LookDenied,
    Platform,
+   Wearer,
    permissions::Permission,
 };
 
@@ -143,7 +144,7 @@ const fn part_back(part: crate::ScreenPart) -> Area {
    }
 }
 
-fn picture_file(dir: &Path, name: &str) -> Result<PathBuf, LookTrouble> {
+pub(super) fn picture_file(dir: &Path, name: &str) -> Result<PathBuf, LookTrouble> {
    if files::valid_name(name) {
       Ok(dir.join(name))
    } else {
@@ -258,9 +259,13 @@ fn emoji_dir(files: &Path, style: &str) -> Result<PathBuf, LookTrouble> {
 }
 
 impl Guest {
-   fn wear_look(&mut self, look: &crate::Look) -> Result<Resource<Look>, LookTrouble> {
+   pub(super) fn wear_look(&mut self, look: &crate::Look) -> Result<Resource<Look>, LookTrouble> {
       let id = next_id();
-      platform()?.wear_look(id, look)?;
+      let by = Wearer {
+         plugin:  &self.plugin.name,
+         returns: self.plugin.is_returning(),
+      };
+      platform()?.wear_look(id, by, look)?;
       self
          .table
          .push(Look(id))

@@ -33,6 +33,7 @@ pub use checks::{
 pub use client::{
    Banner,
    Line,
+   LockShown,
    book,
 };
 pub use commands::check;

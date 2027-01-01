@@ -129,6 +129,10 @@ pub use crate::{
          looks_into_sends as wasm_intercepts_sends,
          sticker as wasm_sticker_pick,
       },
+      lock_screen::{
+         before_plugins as lock_before_plugins,
+         entered as lock_entered,
+      },
       marks::{
          active as wasm_decorates,
          draw_single as wasm_decorate_with,

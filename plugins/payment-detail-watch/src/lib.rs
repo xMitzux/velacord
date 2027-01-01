@@ -142,7 +142,7 @@ struct PaymentDetailWatch;
    tags: Hook,
    options: Options,
    description: "Remembers the bank accounts, wallet addresses and PayPal links people send you and warns you when someone suddenly sends different ones, a classic sign of fraud or a hacked friend",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    warning: "Saves who sent you payment details and a fingerprint of each on this PC, not the details themselves",
    enabled: false,
@@ -172,5 +172,9 @@ impl Plugin for PaymentDetailWatch {
          Hook::Relations => friends::handle(&payload.name, &json),
          Hook::Header => {},
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::load().await;
    }
 }

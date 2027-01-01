@@ -14,11 +14,18 @@ pub use crate::raw::velacord::api::app::{
 };
 use crate::{
    Id,
+   Tree,
    raw::velacord::api::app,
 };
 
 pub fn later(tag: impl Into<u32>, about: Id) {
    app::later(tag.into(), about);
+}
+
+#[must_use]
+pub fn is_other_login(ready: &Tree) -> bool {
+   let both = me().zip(ready.id("user/id"));
+   both.is_some_and(|(me, account)| me != account)
 }
 
 pub fn note(line: &str) {

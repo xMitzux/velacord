@@ -102,6 +102,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    #[cfg(x86_desktop)]
    volume_boost::moved(&home);
    safe_mode::begin(&home);
+   phoenix_runtime::lock_before_plugins(&home);
    #[cfg(windows)]
    system::keep_restore_clicks();
    mana_theme::read_saved(&home);

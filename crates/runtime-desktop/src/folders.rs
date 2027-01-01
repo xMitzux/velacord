@@ -1185,10 +1185,10 @@ unsafe fn second_bar(
       s.float(s.at.flex.shrink, 0.0);
       s.length(s.at.size[0], gpui_px(room));
       s.length(s.at.size[1], FULL_WIDTH);
-      s.length(s.at.padding[2], gpui_px(crate::arrange::under_list()));
       s.set(s.at.overflow.x, CLIPS_OVERFLOW);
       s.set(s.at.overflow.y, CLIPS_OVERFLOW);
    });
+   crate::arrange::lay_second_bar(&mut holder);
    Some(append_box(holder, shelf))
 }
 

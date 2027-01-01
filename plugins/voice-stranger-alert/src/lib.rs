@@ -109,7 +109,7 @@ struct VoiceStrangerAlert;
    tags: Hook,
    options: Options,
    description: "Plays a soft tone when someone who isn't your friend joins the voice channel you are talking in, so nobody listens in unnoticed",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -149,5 +149,9 @@ impl Plugin for VoiceStrangerAlert {
             warn(change.user, joined, guild).await;
          }
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::load().await;
    }
 }

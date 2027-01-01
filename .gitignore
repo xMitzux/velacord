@@ -30,6 +30,9 @@
 !crates/loader/winres.rs
 !crates/inject/velacord.ico
 !crates/inject/sky.jpg
+!crates/runtime-desktop/src/night.jpg
+!crates/runtime-desktop/src/glass/liquid.hlsl
+!crates/runtime-desktop/src/glass/liquid.*.bin
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
@@ -59,6 +62,7 @@
 !plugins/theme-studio/DESIGNS.md
 !plugins/*/src/
 !plugins/*/src/**/
+!plugins/*/src/**/*.jpg
 !plugins/*/src/**/*.png
 !plugins/*/src/**/*.rs
 !plugins/*/src/**/*.ts

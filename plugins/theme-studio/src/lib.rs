@@ -1370,7 +1370,16 @@ async fn start_from(choice: String) {
       screen::toast("That theme is no longer there");
       return;
    };
+   come_back_on_top(&design);
    change(|state| state.design = design).await;
+}
+
+fn come_back_on_top(design: &Design) {
+   let old = STATE.with_borrow_mut(|state| {
+      let is_worn = state.design == *design;
+      is_worn.then(|| state.looks.take())
+   });
+   drop(old);
 }
 
 fn save() {
@@ -1816,8 +1825,8 @@ struct ThemeStudio;
 #[velacord_sdk::plugin(
    platform: "desktop",
    description: "Make your own Discord theme: colors, pictures, font, and every area where you want it. Every change shows right away, also with /theme",
-   warning: "Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins",
-   version: "0.3.1",
+   warning: "Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. If another plugin changes colors or fonts too, the one you changed last is shown",
+   version: "0.3.2",
    author: "Velacord",
 )]
 impl Plugin for ThemeStudio {

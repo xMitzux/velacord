@@ -203,7 +203,7 @@ struct StrangerCallGuard;
    tags: Hook,
    options: Options,
    description: "Keeps calls from people who aren't your friends from ringing, a common start of screen share scams, and tells you about them quietly",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -266,5 +266,9 @@ impl Plugin for StrangerCallGuard {
       if wanted {
          tell(id).await;
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::load().await;
    }
 }

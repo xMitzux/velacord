@@ -45,6 +45,7 @@ use phoenix_runtime::{
    WasmHints,
    WasmMark,
    WasmStickerAction,
+   Wearer,
    WhereSoundIs,
    account::AccountInFront,
    discord::{
@@ -71,6 +72,11 @@ use phoenix_runtime::{
       Slot,
       Update,
    },
+};
+#[cfg(windows)]
+use phoenix_runtime::{
+   LockFace,
+   LockMood,
 };
 #[cfg(all(windows, x86_desktop))]
 use phoenix_runtime::{
@@ -571,6 +577,14 @@ impl Platform for Desktop {
       accessories::set_blurred(message, blurred);
    }
 
+   fn shows_desktop(&self) -> bool {
+      crate::glass::is_possible()
+   }
+
+   fn bends(&self) -> bool {
+      crate::glass::can_bend()
+   }
+
    fn set_picker(&self, active: bool) -> bool {
       let ready = picker::ready();
       if ready {
@@ -597,8 +611,8 @@ impl Platform for Desktop {
       image_zoom::lens()
    }
 
-   fn wear_look(&self, id: u64, look: &Look) -> Result<(), LookDenied> {
-      look::set(id, look)
+   fn wear_look(&self, id: u64, by: Wearer<'_>, look: &Look) -> Result<(), LookDenied> {
+      look::set(id, by, look)
    }
 
    fn look_dropped(&self, id: u64) {
@@ -710,6 +724,21 @@ impl Platform for Desktop {
 
    fn close_cover(&self, id: u64) {
       desk::close_cover(id);
+   }
+
+   #[cfg(windows)]
+   fn show_lock(&self, id: u64, face: &LockFace) -> Result<(), Denied> {
+      lock::show(id, face)
+   }
+
+   #[cfg(windows)]
+   fn answer_lock(&self, id: u64, text: &str, mood: LockMood) {
+      lock::answer(id, text, mood);
+   }
+
+   #[cfg(windows)]
+   fn open_lock(&self, id: u64) {
+      lock::open(id);
    }
 
    fn stream_text(&self, id: u64, text: String) -> Result<(), StreamRefusal> {

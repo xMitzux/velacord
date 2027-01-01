@@ -123,7 +123,7 @@ struct PlayTogetherAlert;
 
 #[velacord_sdk::plugin(
    description: "Tells you when several of your friends are playing the same game at the same time, so you can join in",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -182,5 +182,9 @@ impl Plugin for PlayTogetherAlert {
          state.armed.clear();
       });
       check(true).await;
+   }
+
+   async fn account(_user: u64) {
+      friends::switched().await;
    }
 }

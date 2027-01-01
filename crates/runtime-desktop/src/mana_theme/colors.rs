@@ -29,6 +29,8 @@ struct Shown {
    palette: VelacordPalette,
    pages:   [u32; 3],
    cards:   [u32; 2],
+   raised:  u32,
+   field:   u32,
 }
 
 impl Shown {
@@ -46,6 +48,8 @@ impl Shown {
       },
       pages:   [0; 3],
       cards:   [0; 2],
+      raised:  0,
+      field:   0,
    };
 
    fn in_table(table: &Table) -> Self {
@@ -77,6 +81,8 @@ impl Shown {
          ]
          .map(argb),
          cards:   ["background-surface-high", "background-surface-higher"].map(argb),
+         raised:  argb("background-surface-highest"),
+         field:   argb("chat-background-default"),
       }
    }
 }
@@ -105,6 +111,14 @@ pub fn page_colors() -> [u32; 3] {
 #[must_use]
 pub fn card_colors() -> [u32; 2] {
    locked(&SHOWN).cards
+}
+
+pub fn raised_color() -> u32 {
+   locked(&SHOWN).raised
+}
+
+pub fn field_color() -> u32 {
+   locked(&SHOWN).field
 }
 
 #[must_use]

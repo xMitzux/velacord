@@ -82,15 +82,15 @@ async fn build() -> Option<Node> {
       .iter()
       .map(|(_, players)| players.len())
       .sum::<usize>();
+   let online = if friends.is_empty() && !friends::seeded() {
+      "?".to_owned()
+   } else {
+      friends.len().to_string()
+   };
    let tiles = build::row(0, Gap::Small)?;
    build::add(
       &tiles,
-      build::stat(
-         "Friends online",
-         &friends.len().to_string(),
-         None,
-         Some(GREEN),
-      ),
+      build::stat("Friends online", &online, None, Some(GREEN)),
    );
    build::add(
       &tiles,
@@ -224,7 +224,7 @@ struct NowPlaying;
 
 #[velacord_sdk::plugin(
    description: "Shows what your friends are doing right now on one page, grouped by game, with what they listen to and for how long, with /nowplaying",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -278,5 +278,10 @@ impl Plugin for NowPlaying {
          },
          _ => {},
       }
+   }
+
+   async fn account(_user: u64) {
+      friends::switched().await;
+      refresh().await;
    }
 }

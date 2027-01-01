@@ -703,7 +703,7 @@ struct GameStats;
 #[velacord_sdk::plugin(
    description: "Shows which games you and your friends play most, counted while Discord is open",
    warning: "Saves which games you and your friends play and for how long on this PC, for 30 days",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
 )]
 impl Plugin for GameStats {
@@ -730,6 +730,7 @@ impl Plugin for GameStats {
    async fn heard(tag: u32, payload: &Heard) {
       let json = payload;
       match tag {
+         HOOK_READY if app::is_other_login(json) => {},
          HOOK_READY => {
             stop_all();
             if let Some(list) = json.at("relationships") {
@@ -811,5 +812,11 @@ impl Plugin for GameStats {
          (WIPE, Touch::Pressed) => wipe_all().await,
          _ => {},
       }
+   }
+
+   async fn account(_user: u64) {
+      stop_all();
+      STATE.with_borrow_mut(|state| state.friends.clear());
+      load_friends().await;
    }
 }

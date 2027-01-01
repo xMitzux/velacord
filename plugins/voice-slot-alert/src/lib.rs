@@ -155,7 +155,7 @@ struct VoiceSlotAlert;
 
 #[velacord_sdk::plugin(
    description: "Adds a Tell me when there is room row to full voice channels and notifies you as soon as a spot opens",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

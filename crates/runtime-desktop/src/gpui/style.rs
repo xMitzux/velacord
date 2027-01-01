@@ -27,6 +27,7 @@ pub const POINTING_HAND: u8 = 5;
 const NOTHING: u8 = 0;
 const SET: u32 = 1;
 const SOLID: u64 = 0;
+const FADING: u32 = 1;
 
 #[repr(C)]
 struct Given<T>(u32, T);
@@ -36,6 +37,16 @@ struct Fill {
    kind:  u64,
    color: [f32; 4],
    rest:  [u64; 6],
+}
+
+#[repr(C)]
+struct Fade {
+   kind:  u32,
+   space: u32,
+   solid: [f32; 4],
+   angle: f32,
+   stops: [([f32; 4], f32); 2],
+   rest:  u32,
 }
 
 pub struct Style {
@@ -197,6 +208,18 @@ impl Style {
 
    pub fn text_that_is_shared(&self, field: usize, text: TextRef) {
       self.put(field, text);
+   }
+
+   pub fn fading_ground(&self, angle: f32, [from, to]: [[f32; 4]; 2]) {
+      const { assert!(size_of::<Fade>() == size_of::<Fill>()) };
+      self.put(self.at.background, Fade {
+         kind: FADING,
+         space: 0,
+         solid: [0.0; 4],
+         angle,
+         stops: [(from, 0.0), (to, 1.0)],
+         rest: 0,
+      });
    }
 
    pub fn plain_ground(&self, color: [f32; 4]) {

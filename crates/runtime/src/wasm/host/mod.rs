@@ -74,6 +74,14 @@ use crate::{
 
 const STARTING_MAY_TAKE: Duration = Duration::from_secs(5);
 
+#[must_use]
+pub(crate) fn starts(home: &Path, name: &str) -> bool {
+   let present = home.join("plugins").join(format!("{name}.wasm")).is_file();
+   present
+      && Saved::read(&home.join("plugins.json"))
+         .is_ok_and(|saved| saved.enabled(name) != Some(false))
+}
+
 #[derive(Debug, flub::Error)]
 pub enum WasmError {
    #[error("plugins aren't running")]
@@ -424,6 +432,7 @@ impl Host {
       }
       if enabled {
          if let Some(attempt) = plugin.turn_on() {
+            plugin.shared.starts(true);
             self.start_again(&plugin, attempt);
          }
       } else {
@@ -437,6 +446,7 @@ impl Host {
       if let Some(plugin) = self.plugin(name)
          && let Some(attempt) = plugin.start_over()
       {
+         plugin.shared.starts(false);
          self.start_again(&plugin, attempt);
       }
    }

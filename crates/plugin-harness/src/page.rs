@@ -55,6 +55,16 @@ impl<'app> Page<'app> {
    }
 
    #[must_use]
+   pub fn cards(&self) -> Vec<&str> {
+      self.all(|node| {
+         match &node.kind {
+            KindOfPage::Card { title, .. } => title.as_deref(),
+            _ => None,
+         }
+      })
+   }
+
+   #[must_use]
    pub fn images(&self) -> Vec<&str> {
       self.all(|node| {
          match &node.kind {
@@ -91,6 +101,58 @@ impl<'app> Page<'app> {
          panic!("the page has {} fields to write in, not one", fields.len());
       };
       self.tell(PageTouch::Typed(field, text.to_owned()));
+   }
+
+   pub fn write_in(&self, hint: &str, text: &str) {
+      let key = self.key(hint, |node| {
+         match &node.kind {
+            KindOfPage::Input { placeholder, .. } => Some(placeholder.as_str()),
+            _ => None,
+         }
+      });
+      self.tell(PageTouch::Typed(key, text.to_owned()));
+   }
+
+   pub fn pick(&self, label: &str) {
+      let picked = self.all(|node| {
+         let KindOfPage::Select { entries, .. } = &node.kind else {
+            return None;
+         };
+         let entry = entries.iter().find(|entry| entry.label == label)?;
+         Some((node.key, entry.value.clone()))
+      });
+      let [(key, value)] = &picked[..] else {
+         panic!(
+            "{} lists on the page offer {label:?}, not one",
+            picked.len()
+         );
+      };
+      self.tell(PageTouch::Typed(*key, value.clone()));
+   }
+
+   pub fn slide(&self, label: &str, value: f32) {
+      let key = self.slider(label).key;
+      self.tell(PageTouch::Typed(key, value.to_string()));
+   }
+
+   #[must_use]
+   pub fn slid(&self, label: &str) -> f32 {
+      match self.slider(label).kind {
+         KindOfPage::Slider { value, .. } => value,
+         _ => unreachable!("only a slider is found here"),
+      }
+   }
+
+   fn slider(&self, label: &str) -> &NodeOnPage {
+      let is_label =
+         |node: &NodeOnPage| matches!(&node.kind, KindOfPage::Text { text, .. } if text == label);
+      self
+         .nodes()
+         .into_iter()
+         .filter(|node| node.children.iter().any(is_label))
+         .flat_map(|node| &node.children)
+         .find(|node| matches!(node.kind, KindOfPage::Slider { .. }))
+         .unwrap_or_else(|| panic!("the page has no slider called {label:?}"))
    }
 
    fn key<'page>(

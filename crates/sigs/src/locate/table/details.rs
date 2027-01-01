@@ -448,9 +448,16 @@ pub(super) fn draws_scene(ix: &CodeMap<'_>) -> Found<String> {
       let list = list.map(|list| format!("+{list:#x}"));
       list.unwrap_or_else(|| "off".to_owned())
    });
+   let kept = found.kept.map(|kept| {
+      format!(
+         "forgotten at {:#x} (+{:#x}, +{:#x})",
+         kept.forget, kept.frame, kept.is_stale
+      )
+   });
+   let kept = kept.unwrap_or_else(|| "never forgotten".to_owned());
    Ok(format!(
       "drawn at {draw}, entered at {entry}, quads from +{:#x}, shadows {shadows}, clips {clips}, \
-       layers {layers}",
+       layers {layers}, kept frame {kept}",
       found.quads
    ))
 }

@@ -3,6 +3,6 @@ dependencies.velacord-sdk.workspace = true
 
 [package]
 name = "voice-overview"
-version = "1.0.2"
+version = "1.0.3"
 publish.workspace = true
 edition.workspace = true
