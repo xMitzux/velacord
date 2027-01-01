@@ -120,6 +120,7 @@ unsafe fn began(
    let original: Begin = crate::detour::function_in(original);
    let answer = unsafe { original(surface, rect, kind, out, offset) };
    if answer >= 0
+      && !super::is_beside()
       && let Some(at) = unsafe { offset.as_ref() }
    {
       let sheet = unsafe { out.as_ref().and_then(|sheet| Com::held(*sheet)) }

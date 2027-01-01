@@ -214,7 +214,7 @@ pub fn frost() -> Option<BareBox> {
 #[cfg(windows)]
 pub fn see_through(back: usize) -> usize {
    let is_solid = back & KIND_OF_BACK == SOLID_BACK;
-   if is_solid && sight() != Sight::Hidden && can_show_desktop() {
+   if is_solid && !is_beside() && sight() != Sight::Hidden && can_show_desktop() {
       back | CLEAR_BACK
    } else {
       back
@@ -277,6 +277,9 @@ fn piece(look: impl FnOnce(&Style)) -> Option<RawElement> {
 
 #[cfg(windows)]
 pub fn begin(renderer: usize) {
+   if !is_worn() || liquid::look_beside(renderer) {
+      return;
+   }
    if let Some(lens) = wanted_lens() {
       liquid::begin(
          renderer,
@@ -292,6 +295,13 @@ pub fn begin(renderer: usize) {
          lens.picture,
       );
    }
+}
+
+pub fn is_beside() -> bool {
+   #[cfg(windows)]
+   return liquid::is_beside();
+   #[cfg(not(windows))]
+   false
 }
 
 #[cfg(windows)]

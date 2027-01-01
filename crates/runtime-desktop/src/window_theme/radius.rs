@@ -537,7 +537,7 @@ unsafe fn shadows(scene: usize, found: &ScenePaint, most_blur: f32) -> Vec<[f32;
 }
 
 unsafe fn edited(scene: usize) -> Option<Edits> {
-   let found = SCENE.get().filter(|_| scene != 0)?;
+   let found = SCENE.get().filter(|_| scene != 0 && !glass::is_beside())?;
    let wishes = Wishes::now()?;
    let mut edits = Edits::default();
    guarded(|| unsafe { wishes.apply(scene, found, &mut edits) })?;
@@ -638,14 +638,14 @@ mod abi {
    pub static ENTRY: Original<DrawCall> = Original::new();
 
    pub unsafe extern "C" fn draw(renderer: usize, scene: usize, back: usize, d: usize) -> usize {
-      let back = glass::see_through(back);
       let _frame = Frame::begin(renderer);
+      let back = glass::see_through(back);
       unsafe { drawing(scene, || DRAW.function()(renderer, scene, back, d)) }
    }
 
    pub unsafe extern "C" fn enter(renderer: usize, scene: usize, back: usize, d: usize) -> usize {
-      let back = glass::see_through(back);
       let _frame = Frame::begin(renderer);
+      let back = glass::see_through(back);
       let _pass = unsafe { Pass::over(scene) };
       if glass::take_stale()
          && let Some(kept) = SCENE.get().and_then(|found| found.kept)

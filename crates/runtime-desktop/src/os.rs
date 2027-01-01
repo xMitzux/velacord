@@ -31,6 +31,7 @@ pub use self::windows::{
    is_own,
    is_primary_down,
    modifiers_held,
+   state_of_window,
    system,
 };
 

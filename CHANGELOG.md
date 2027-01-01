@@ -2,6 +2,12 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 43 (1.25.2)
+
+January 2, 2027. Glass UI stays out of the in-game overlay.
+
+- **Glass UI and the in-game overlay:** with Glass UI on, panes of glass in the shape of the server list and the channel list covered a corner of your game. Now the overlay looks the way Discord draws it.
+
 ## Beta, Update 43 (1.25.1)
 
 January 1, 2027. Glass UI can use your Discord theme.

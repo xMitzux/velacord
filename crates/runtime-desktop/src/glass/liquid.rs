@@ -1,3 +1,4 @@
+mod beside;
 mod com;
 mod ends;
 mod painter;
@@ -77,7 +78,13 @@ use windows_sys::{
    },
 };
 
-pub use self::painter::Look;
+pub use self::{
+   beside::{
+      is_now as is_beside,
+      look as look_beside,
+   },
+   painter::Look,
+};
 use self::{
    com::{
       Com,
@@ -466,6 +473,7 @@ pub fn lay(Laid { panes, above }: Laid, scale: f32, size: [f32; 2]) -> Option<()
 
 pub fn end() {
    NEXT.set(None);
+   beside::over();
 }
 
 pub fn take_stale() -> bool {
@@ -548,6 +556,9 @@ unsafe extern "system" fn filled<const AT: usize>(
 ) {
    let original: FillCall = crate::detour::function_in(&FILLED[AT]);
    unsafe { original(context, view, color, rects, count) };
+   if is_beside() {
+      return;
+   }
    let Some([.., strength]) = unsafe { color.as_ref() }.filter(|_| !rects.is_null()) else {
       return;
    };

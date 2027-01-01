@@ -80,13 +80,20 @@ pub fn belongs_to_discord(window: HWND) -> bool {
    name.is_some_and(|name| name.iter().copied().eq("Zed::Window".encode_utf16()))
 }
 
-fn validation(window: HWND, offset: usize) -> Option<usize> {
-   let word = |at| peek::<1>(at).map(|[word]| word);
+fn word_at(place: usize) -> Option<usize> {
+   peek::<1>(place).map(|[word]| word)
+}
+
+pub fn state_of_window(window: HWND) -> Option<usize> {
    let used = |word: &usize| !matches!(*word, 0 | usize::MAX);
-   let state = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) };
-   let shared = word(state.cast_unsigned()).filter(used)?;
-   word(shared).filter(used)?;
-   word(shared.checked_add(offset)?)
+   let kept = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) };
+   let state = word_at(kept.cast_unsigned()).filter(used)?;
+   word_at(state).filter(used)?;
+   Some(state)
+}
+
+fn validation(window: HWND, offset: usize) -> Option<usize> {
+   word_at(state_of_window(window)?.checked_add(offset)?)
 }
 
 pub fn force_redraw(validation_offset: usize) {

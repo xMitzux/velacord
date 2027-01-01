@@ -90,11 +90,14 @@ const fn state_of(sight: Sight) -> u32 {
    }
 }
 
+const fn is_kind_of_page(kind: usize) -> bool {
+   kind & WS_EX_NOREDIRECTIONBITMAP as usize != 0 && kind & WS_EX_TOOLWINDOW as usize == 0
+}
+
 pub fn is_page(window: HWND) -> bool {
    let kind = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) }.cast_unsigned();
    os::belongs_to_discord(window)
-      && kind & WS_EX_NOREDIRECTIONBITMAP as usize != 0
-      && kind & WS_EX_TOOLWINDOW as usize == 0
+      && is_kind_of_page(kind)
       && unsafe { GetWindow(window, GW_OWNER) }.is_null()
 }
 
@@ -153,4 +156,15 @@ pub fn keep(sight: Sight) {
    *looked = Some(Instant::now());
    drop(looked);
    follow(sight);
+}
+
+#[cfg(test)]
+mod tests {
+   use super::is_kind_of_page;
+
+   #[test]
+   fn the_overlay_over_a_game_is_no_page() {
+      assert!(is_kind_of_page(0x0024_0100));
+      assert!(!is_kind_of_page(0x0828_00A8));
+   }
 }
