@@ -112,6 +112,13 @@ passed "the command from the README installs Velacord"
 start_and_expect 1.0-first
 passed "Velacord starts Discord's copy with itself in it"
 
+name_of() { plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist"; }
+signed_as() { codesign -dv "$1" 2>&1 | sed -n 's/^Identifier=//p'; }
+[ "$(name_of "$apps/Discord.app")" = com.hnc.Discord ] || fail "Discord's own app got another identifier"
+[ "$(name_of "$home/Velacord.app")" = tools.velacord.discord ] || fail "the copy still goes by $(name_of "$home/Velacord.app")"
+[ "$(signed_as "$home/Velacord.app")" = tools.velacord.discord ] || fail "the copy is signed as $(signed_as "$home/Velacord.app")"
+passed "macOS tells the copy and Discord apart, so what one is allowed doesn't block the other"
+
 publish 1.1-second
 start_and_expect 1.1-second
 passed "Velacord updates itself at the next start"

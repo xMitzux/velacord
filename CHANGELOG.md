@@ -2,6 +2,14 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 43, screen sharing on macOS
+
+January 2, 2027. Only macOS changed. Velacord itself is still version 1.25.2, so there is nothing new to install on Windows and Linux.
+
+- **Sharing your screen on a Mac:** Discord said it wasn't allowed to record your screen, even with the switch for it turned on. This happened if you had allowed it before for Discord without Velacord, or for a Velacord from before Update 42. macOS kept the old permission under Discord's name, and it didn't fit Velacord. Velacord has its own name there now, so the two no longer get in each other's way.
+- **How you get it:** quit Discord and open Velacord again, it updates itself. When you share your screen, macOS asks for the permission once more. Turn on "Velacord" in System Settings, under Privacy & Security and "Screen & System Audio Recording", then open Velacord again. If macOS also asks whether Velacord may bypass the window picker, press "Allow".
+- **macOS asks for a few things once more** because the name is new: your microphone, your camera and notifications. It can also ask for your Mac password to open "Discord sign-in" in your keychain, like after a Discord update. Press "Always Allow" there. If you deny it, Discord asks you to log in again.
+
 ## Beta, Update 43 (1.25.2)
 
 January 2, 2027. Glass UI stays out of the in-game overlay.

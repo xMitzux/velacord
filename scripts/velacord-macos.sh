@@ -270,7 +270,8 @@ settings=${LIBDISCORD_DATA_DIR:-$HOME/Library/Application Support/libdiscord}/ve
 loader=$home/libphoenix.dylib
 copy=$home/Velacord.app
 lock=$home/rebuild.lock
-look=6
+look=7
+identity=tools.velacord.discord
 update= problem=
 [ "${1-}" != --update ] || update=1
 
@@ -490,9 +491,7 @@ make_copy() {
 }
 
 sign_copy() {
-   identifier=$(plist_value "$bundle" CFBundleIdentifier) || return
-   case $identifier in '' | *[!A-Za-z0-9.-]*) return 1 ;; esac
-   /usr/bin/codesign --force --sign - -r="designated => identifier \"$identifier\"" "$bundle" >/dev/null 2>&1
+   /usr/bin/codesign --force --sign - -r="designated => identifier \"$identity\"" "$bundle" >/dev/null 2>&1
 }
 
 give_up() {
@@ -501,6 +500,7 @@ give_up() {
 }
 
 name_copy() {
+   /usr/bin/plutil -replace CFBundleIdentifier -string "$identity" "$1" || return
    for key in CFBundleName CFBundleDisplayName; do
       /usr/bin/plutil -replace $key -string Velacord "$1" || return
    done
